@@ -6,9 +6,35 @@
 //! `open-gpu-kernel-modules` bindata archives by `crucible-bindgen pack-fw`.
 
 pub const FW_BUNDLE_MAGIC: [u8; 8] = *b"CRUCFW01";
-pub const FW_BUNDLE_VERSION: u32 = 1;
+pub const FW_BUNDLE_VERSION: u32 = 2;
 
-/// Fixed 128-byte header at offset 0 of the initrd bundle.
+/// Metadata for a host-assembled `sm_120` SASS kernel packed into the guest
+/// initrd bundle (zero `libcuda.so` inside the guest).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SassKernelDesc {
+    pub code_off: u64,
+    pub code_len: u64,
+    pub reg_count: u32,
+    pub barrier_count: u32,
+    pub shared_mem_bytes: u32,
+    pub param_cb_offset: u32,
+}
+
+impl SassKernelDesc {
+    pub const fn zeroed() -> Self {
+        Self {
+            code_off: 0,
+            code_len: 0,
+            reg_count: 0,
+            barrier_count: 0,
+            shared_mem_bytes: 0,
+            param_cb_offset: 0,
+        }
+    }
+}
+
+/// Fixed header at offset 0 of the initrd bundle (`CRUCIBLE_FW_BUNDLE_V2`).
 /// Every blob offset is 4 KiB-aligned inside the bundle so the guest can point
 /// GPU DMA directly at the in-place physical memory without copying 72 MiB!
 #[repr(C)]
@@ -42,9 +68,14 @@ pub struct FwBundleHeader {
     /// Offset and size of GB202 GSP-RM bootloader `RM_RISCV_UCODE_DESC` (92 B).
     pub gsp_boot_desc_off: u64,
     pub gsp_boot_desc_len: u64,
+    /// Stage B (`sm_120`) SASS compute kernels (assembled via host `ptxas -arch=sm_120`).
+    pub kernel_axpy: SassKernelDesc,
+    pub kernel_gemm: SassKernelDesc,
+    pub kernel_fault: SassKernelDesc,
 }
 
-const _: () = assert!(core::mem::size_of::<FwBundleHeader>() == 152);
+const _: () = assert!(core::mem::size_of::<SassKernelDesc>() == 32);
+const _: () = assert!(core::mem::size_of::<FwBundleHeader>() == 248);
 
 /// Validated view over a firmware bundle residing at guest physical address `base_phys`.
 #[derive(Debug, Clone, Copy)]
@@ -82,6 +113,9 @@ impl<'a> FwBundleView<'a> {
             (header.gsp_fmc_pkey_off, header.gsp_fmc_pkey_len),
             (header.gsp_boot_img_off, header.gsp_boot_img_len),
             (header.gsp_boot_desc_off, header.gsp_boot_desc_len),
+            (header.kernel_axpy.code_off, header.kernel_axpy.code_len),
+            (header.kernel_gemm.code_off, header.kernel_gemm.code_len),
+            (header.kernel_fault.code_off, header.kernel_fault.code_len),
         ];
         for (off, len) in checks {
             if len == 0 {
@@ -142,5 +176,20 @@ impl<'a> FwBundleView<'a> {
 
     pub fn gsp_boot_desc_bytes(&self) -> &'a [u8] {
         self.slice(self.header.gsp_boot_desc_off, self.header.gsp_boot_desc_len)
+    }
+
+    pub fn kernel_axpy(&self) -> (SassKernelDesc, &'a [u8], u64) {
+        let d = self.header.kernel_axpy;
+        (d, self.slice(d.code_off, d.code_len), self.phys(d.code_off))
+    }
+
+    pub fn kernel_gemm(&self) -> (SassKernelDesc, &'a [u8], u64) {
+        let d = self.header.kernel_gemm;
+        (d, self.slice(d.code_off, d.code_len), self.phys(d.code_off))
+    }
+
+    pub fn kernel_fault(&self) -> (SassKernelDesc, &'a [u8], u64) {
+        let d = self.header.kernel_fault;
+        (d, self.slice(d.code_off, d.code_len), self.phys(d.code_off))
     }
 }

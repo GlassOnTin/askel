@@ -330,4 +330,10 @@ impl GspMsgQueue {
 
         Some((rpc_hdr, copied))
     }
+
+    pub fn diag_statq_ptrs(&self) -> (u32, u32, u32) {
+        let stat_tx_ptr = unsafe { self.base_ptr.add(STAT_QUEUE_OFFSET) as *const MsgqTxHeader };
+        let wp = unsafe { read_volatile(&(*stat_tx_ptr).writePtr) };
+        (self.stat_msg_count, wp, self.rx_read_ptr)
+    }
 }

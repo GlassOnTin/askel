@@ -49,10 +49,22 @@ impl DmaArena {
     }
 
     pub fn alloc_pages(&mut self, bytes: usize) -> Result<(*mut u8, u64), LimbError> {
-        let aligned = (bytes + 4095) & !4095;
-        let next = self.offset.checked_add(aligned).ok_or(LimbError::InsufficientDmaMemory {
-            needed: aligned,
+        self.alloc_aligned(bytes, 4096)
+    }
+
+    pub fn alloc_aligned(&mut self, bytes: usize, align: usize) -> Result<(*mut u8, u64), LimbError> {
+        let a = align.max(4096).next_power_of_two();
+        let cur_phys = (self.base_phys as usize) + self.offset;
+        let aligned_phys = (cur_phys + a - 1) & !(a - 1);
+        let pad = aligned_phys - cur_phys;
+        let start = self.offset.checked_add(pad).ok_or(LimbError::InsufficientDmaMemory {
+            needed: bytes,
             available: self.capacity.saturating_sub(self.offset),
+        })?;
+        let aligned = (bytes + 4095) & !4095;
+        let next = start.checked_add(aligned).ok_or(LimbError::InsufficientDmaMemory {
+            needed: aligned,
+            available: self.capacity.saturating_sub(start),
         })?;
         if next > self.capacity {
             return Err(LimbError::InsufficientDmaMemory {
@@ -60,8 +72,8 @@ impl DmaArena {
                 available: self.capacity.saturating_sub(self.offset),
             });
         }
-        let ptr = unsafe { self.base_ptr.add(self.offset) };
-        let phys = self.base_phys + self.offset as u64;
+        let ptr = unsafe { self.base_ptr.add(start) };
+        let phys = self.base_phys + start as u64;
         unsafe {
             core::ptr::write_bytes(ptr, 0, aligned);
         }
@@ -208,6 +220,7 @@ pub struct Gb202Limb<M: MmioBus> {
     pub bus: M,
     pub pci: PciDeviceInfo,
     pub identity: Option<HardwareIdentity>,
+    pub msgq: Option<GspMsgQueue>,
 }
 
 impl<M: MmioBus> Gb202Limb<M> {
@@ -216,6 +229,7 @@ impl<M: MmioBus> Gb202Limb<M> {
             bus,
             pci,
             identity: None,
+            msgq: None,
         }
     }
 
@@ -510,17 +524,24 @@ impl<M: MmioBus> Gb202Limb<M> {
             NV_VGPU_MSG_FUNCTION_GSP_SET_SYSTEM_INFO,
             &sys_info_payload,
         )?;
-        let empty_reg = PackedRegistryTable {
-            size: core::mem::size_of::<PackedRegistryTable>() as u32,
-            numEntries: 0,
-        };
-        let reg_bytes = unsafe {
-            core::slice::from_raw_parts(
-                (&empty_reg as *const PackedRegistryTable) as *const u8,
-                core::mem::size_of::<PackedRegistryTable>(),
-            )
-        };
-        msgq.send_rpc(&self.bus, NV_VGPU_MSG_FUNCTION_SET_REGISTRY, reg_bytes)?;
+        // Send `SET_REGISTRY` with `RMSetClientRMAllocatedCtxBuffer = 0` so GSP-RM
+        // manages & binds internal GR context buffers directly in VRAM while our
+        // externally-owned `GMMU` V3 page tables translate all compute/DMA buffers.
+        const REG_KEY: &[u8] = b"RMSetClientRMAllocatedCtxBuffer\0";
+        let reg_total = 8 + 16 + REG_KEY.len(); // PackedRegistryTable (8) + PackedRegistryEntry (16) + key (32) = 56
+        let mut reg_buf = [0u8; 64];
+        reg_buf[0..4].copy_from_slice(&(reg_total as u32).to_le_bytes()); // size
+        reg_buf[4..8].copy_from_slice(&1u32.to_le_bytes()); // numEntries = 1
+        reg_buf[8..12].copy_from_slice(&24u32.to_le_bytes()); // entry[0].nameOffset = 24
+        reg_buf[12] = 1; // REGISTRY_TABLE_ENTRY_TYPE_DWORD
+        reg_buf[16..20].copy_from_slice(&0u32.to_le_bytes()); // data = 0 (DISABLED)
+        reg_buf[20..24].copy_from_slice(&4u32.to_le_bytes()); // length = 4
+        reg_buf[24..24 + REG_KEY.len()].copy_from_slice(REG_KEY);
+        msgq.send_rpc(
+            &self.bus,
+            NV_VGPU_MSG_FUNCTION_SET_REGISTRY,
+            &reg_buf[..reg_total],
+        )?;
         report.last_stage = LimbBootStage::InitRpcsQueued;
 
         // 14. Wait for PRIV lockdown release (`_kgspLockdownReleasedOrFmcError`).
@@ -650,6 +671,8 @@ impl<M: MmioBus> Gb202Limb<M> {
             }
         }
 
+        // Retain the active bidirectional GSP-RM message queue for Stage B RM/Channel RPCs.
+        self.msgq = Some(msgq);
         Ok(())
     }
 

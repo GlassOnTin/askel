@@ -1,0 +1,181 @@
+// Crucible Horizon 2 Stage B (V6) — Real Blackwell sm_120 compute kernels.
+// Assembled on host by `/usr/local/cuda/bin/ptxas -arch=sm_120` and packed as
+// raw SASS code into `CRUCIBLE_FW_BUNDLE_V2` (zero libcuda.so inside guest).
+
+.version 8.7
+.target sm_120
+.address_size 64
+
+// ---------------------------------------------------------------------------
+// 1. Vector-AXPY: y[i] = alpha * x[i] + y[i]  (strict IEEE-754 mul.rn + add.rn)
+// ---------------------------------------------------------------------------
+.visible .entry crucible_axpy(
+    .param .u64 param_x,
+    .param .u64 param_y,
+    .param .f32 param_alpha,
+    .param .u32 param_n
+)
+{
+    .reg .pred  %p<2>;
+    .reg .b32   %r<8>;
+    .reg .f32   %f<6>;
+    .reg .b64   %rd<8>;
+
+    ld.param.u64 %rd0, [param_x];
+    ld.param.u64 %rd1, [param_y];
+    ld.param.f32 %f0,  [param_alpha];
+    ld.param.u32 %r0,  [param_n];
+
+    mov.u32      %r1, %ctaid.x;
+    mov.u32      %r2, %ntid.x;
+    mov.u32      %r3, %tid.x;
+    mad.lo.u32   %r4, %r1, %r2, %r3;
+
+    setp.ge.u32  %p0, %r4, %r0;
+    @%p0 bra     DONE;
+
+    mul.wide.u32 %rd2, %r4, 4;
+    add.u64      %rd3, %rd0, %rd2;
+    add.u64      %rd4, %rd1, %rd2;
+
+    ld.global.f32 %f1, [%rd3];
+    ld.global.f32 %f2, [%rd4];
+    mul.rn.f32    %f3, %f0, %f1;
+    add.rn.f32    %f4, %f3, %f2;
+    st.global.f32 [%rd4], %f4;
+
+DONE:
+    ret;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Tiled 16x16 shared-memory FP32 GEMM: C = A * B (N x N, N multiple of 16)
+//    Exercises Blackwell shared memory window + bar.sync + CTA 2D raster.
+// ---------------------------------------------------------------------------
+.visible .entry crucible_gemm_tiled(
+    .param .u64 param_a,
+    .param .u64 param_b,
+    .param .u64 param_c,
+    .param .u32 param_n
+)
+{
+    .shared .align 4 .b8 smem_a[1024]; // 16 * 16 * 4 bytes
+    .shared .align 4 .b8 smem_b[1024]; // 16 * 16 * 4 bytes
+
+    .reg .pred  %p<4>;
+    .reg .b32   %r<28>;
+    .reg .f32   %f<8>;
+    .reg .b64   %rd<12>;
+
+    ld.param.u64 %rd0, [param_a];
+    ld.param.u64 %rd1, [param_b];
+    ld.param.u64 %rd2, [param_c];
+    ld.param.u32 %r0,  [param_n];
+
+    mov.u32      %r1, %tid.x;    // tx (0..15)
+    mov.u32      %r2, %tid.y;    // ty (0..15)
+    mov.u32      %r3, %ctaid.x;  // bx
+    mov.u32      %r4, %ctaid.y;  // by
+
+    shl.b32      %r5, %r4, 4;
+    add.u32      %r6, %r5, %r2;  // row = by * 16 + ty
+    shl.b32      %r7, %r3, 4;
+    add.u32      %r8, %r7, %r1;  // col = bx * 16 + tx
+
+    // Local shared tile flat byte offset: (ty * 16 + tx) * 4
+    shl.b32      %r9, %r2, 4;
+    add.u32      %r10, %r9, %r1;
+    shl.b32      %r11, %r10, 2;
+
+    mov.u32      %r24, smem_a;
+    mov.u32      %r25, smem_b;
+    add.u32      %r26, %r24, %r11; // &smem_a[ty, tx]
+    add.u32      %r27, %r25, %r11; // &smem_b[ty, tx]
+
+    mov.f32      %f0, 0f00000000; // acc = 0.0
+    mov.u32      %r12, 0;         // tile_k = 0
+
+TILE_LOOP:
+    setp.ge.u32  %p0, %r12, %r0;
+    @%p0 bra     TILE_DONE;
+
+    // Load A[row, tile_k + tx] into smem_a[ty, tx]
+    add.u32      %r13, %r12, %r1;
+    mad.lo.u32   %r14, %r6, %r0, %r13;
+    mul.wide.u32 %rd3, %r14, 4;
+    add.u64      %rd4, %rd0, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    st.shared.f32 [%r26], %f1;
+
+    // Load B[tile_k + ty, col] into smem_b[ty, tx]
+    add.u32      %r15, %r12, %r2;
+    mad.lo.u32   %r16, %r15, %r0, %r8;
+    mul.wide.u32 %rd5, %r16, 4;
+    add.u64      %rd6, %rd1, %rd5;
+    ld.global.f32 %f2, [%rd6];
+    st.shared.f32 [%r27], %f2;
+
+    bar.sync     0;
+
+    // Inner K loop: k = 0..16
+    mov.u32      %r17, 0;
+K_LOOP:
+    setp.ge.u32  %p1, %r17, 16;
+    @%p1 bra     K_DONE;
+
+    // smem_a[ty * 16 + k]
+    add.u32      %r18, %r9, %r17;
+    shl.b32      %r19, %r18, 2;
+    add.u32      %r19, %r24, %r19;
+    ld.shared.f32 %f3, [%r19];
+
+    // smem_b[k * 16 + tx]
+    shl.b32      %r20, %r17, 4;
+    add.u32      %r21, %r20, %r1;
+    shl.b32      %r22, %r21, 2;
+    add.u32      %r22, %r25, %r22;
+    ld.shared.f32 %f4, [%r22];
+
+    mul.rn.f32   %f5, %f3, %f4;
+    add.rn.f32   %f0, %f0, %f5;
+
+    add.u32      %r17, %r17, 1;
+    bra          K_LOOP;
+
+K_DONE:
+    bar.sync     0;
+    add.u32      %r12, %r12, 16;
+    bra          TILE_LOOP;
+
+TILE_DONE:
+    // Store C[row, col] = acc
+    mad.lo.u32   %r23, %r6, %r0, %r8;
+    mul.wide.u32 %rd7, %r23, 4;
+    add.u64      %rd8, %rd2, %rd7;
+    st.global.f32 [%rd8], %f0;
+    ret;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Deliberate GMMU page-fault trigger (writes to unmapped GPU VA)
+// ---------------------------------------------------------------------------
+.visible .entry crucible_fault_trigger(
+    .param .u64 param_bad_va,
+    .param .u32 param_pattern
+)
+{
+    .reg .pred %p0;
+    .reg .b32  %r<4>;
+    .reg .b64  %rd0;
+
+    mov.u32     %r0, %tid.x;
+    setp.ne.u32 %p0, %r0, 0;
+    @%p0 bra    SKIP;
+
+    ld.param.u64 %rd0, [param_bad_va];
+    ld.param.u32 %r1,  [param_pattern];
+    st.global.u32 [%rd0], %r1;
+
+SKIP:
+    ret;
+}

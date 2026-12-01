@@ -17,6 +17,7 @@ pub struct KvmRunOptions {
     pub vfio_bdf: Option<String>,
     pub require_gpu: bool,
     pub require_gsp: bool,
+    pub require_v6: bool,
     pub mem_mb: u32,
 }
 
@@ -114,6 +115,97 @@ impl ParsedGspBoot {
 }
 
 #[derive(Debug, Clone)]
+pub struct ParsedStageB {
+    pub all_passed: bool,
+    pub last_stage: String,
+    pub error: String,
+    pub tsc_mhz: u64,
+    pub ptimer_delta_ns: u64,
+    pub vram_alloc_phys: String,
+    pub gmmu_root_phys: String,
+    pub gmmu_mapped_pages: u64,
+    pub gmmu_table_pages: u64,
+    pub dma_bytes: u64,
+    pub dma_src_fnv1a64: String,
+    pub dma_dst_fnv1a64: String,
+    pub dma_bit_exact: bool,
+    pub dma_h2d_us: u64,
+    pub dma_d2h_us: u64,
+    pub gr_promoted_buffers: u64,
+    pub axpy_gpu_fnv1a64: String,
+    pub axpy_bit_exact: bool,
+    pub axpy_us: u64,
+    pub gemm_gpu_fnv1a64: String,
+    pub gemm_bit_exact: bool,
+    pub gemm_us: u64,
+    pub dispatch_samples: u64,
+    pub dispatch_min_ns: u64,
+    pub dispatch_median_ns: u64,
+    pub dispatch_p95_ns: u64,
+    pub dispatch_max_ns: u64,
+    pub dispatch_total_gpu_us: u64,
+    pub fault_target_va: String,
+    pub fault_captured: bool,
+    pub fault_engine: u64,
+    pub fault_chid: u64,
+    pub fault_except_type: u64,
+    pub fault_mmu_addr: String,
+    pub fault_mmu_type: u64,
+    pub mmu_fault_queued_count: u64,
+    pub recovery_us: u64,
+    pub recovery_chid: u64,
+    pub recovery_axpy_fnv1a64: String,
+    pub recovery_bit_exact: bool,
+}
+
+impl ParsedStageB {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("all_passed", self.all_passed.into()),
+            ("last_stage", self.last_stage.clone().into()),
+            ("error", self.error.clone().into()),
+            ("tsc_mhz", self.tsc_mhz.into()),
+            ("ptimer_delta_ns", self.ptimer_delta_ns.into()),
+            ("vram_alloc_phys", self.vram_alloc_phys.clone().into()),
+            ("gmmu_root_phys", self.gmmu_root_phys.clone().into()),
+            ("gmmu_mapped_pages", self.gmmu_mapped_pages.into()),
+            ("gmmu_table_pages", self.gmmu_table_pages.into()),
+            ("dma_bytes", self.dma_bytes.into()),
+            ("dma_src_fnv1a64", self.dma_src_fnv1a64.clone().into()),
+            ("dma_dst_fnv1a64", self.dma_dst_fnv1a64.clone().into()),
+            ("dma_bit_exact", self.dma_bit_exact.into()),
+            ("dma_h2d_us", self.dma_h2d_us.into()),
+            ("dma_d2h_us", self.dma_d2h_us.into()),
+            ("gr_promoted_buffers", self.gr_promoted_buffers.into()),
+            ("axpy_gpu_fnv1a64", self.axpy_gpu_fnv1a64.clone().into()),
+            ("axpy_bit_exact", self.axpy_bit_exact.into()),
+            ("axpy_us", self.axpy_us.into()),
+            ("gemm_gpu_fnv1a64", self.gemm_gpu_fnv1a64.clone().into()),
+            ("gemm_bit_exact", self.gemm_bit_exact.into()),
+            ("gemm_us", self.gemm_us.into()),
+            ("dispatch_samples", self.dispatch_samples.into()),
+            ("dispatch_min_ns", self.dispatch_min_ns.into()),
+            ("dispatch_median_ns", self.dispatch_median_ns.into()),
+            ("dispatch_p95_ns", self.dispatch_p95_ns.into()),
+            ("dispatch_max_ns", self.dispatch_max_ns.into()),
+            ("dispatch_total_gpu_us", self.dispatch_total_gpu_us.into()),
+            ("fault_target_va", self.fault_target_va.clone().into()),
+            ("fault_captured", self.fault_captured.into()),
+            ("fault_engine", self.fault_engine.into()),
+            ("fault_chid", self.fault_chid.into()),
+            ("fault_except_type", self.fault_except_type.into()),
+            ("fault_mmu_addr", self.fault_mmu_addr.clone().into()),
+            ("fault_mmu_type", self.fault_mmu_type.into()),
+            ("mmu_fault_queued_count", self.mmu_fault_queued_count.into()),
+            ("recovery_us", self.recovery_us.into()),
+            ("recovery_chid", self.recovery_chid.into()),
+            ("recovery_axpy_fnv1a64", self.recovery_axpy_fnv1a64.clone().into()),
+            ("recovery_bit_exact", self.recovery_bit_exact.into()),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct KvmRunReport {
     pub kernel: String,
     pub machine: String,
@@ -126,6 +218,7 @@ pub struct KvmRunReport {
     pub traps: Vec<ParsedTrap>,
     pub gb202: Option<ParsedGb202>,
     pub gsp_boot: Option<ParsedGspBoot>,
+    pub stage_b: Option<ParsedStageB>,
     pub kernel_status: Option<String>,
     pub raw_json_events: Vec<String>,
     pub gate_passed: bool,
@@ -159,6 +252,13 @@ impl KvmRunReport {
                 self.gsp_boot
                     .as_ref()
                     .map(ParsedGspBoot::to_json)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "stage_b",
+                self.stage_b
+                    .as_ref()
+                    .map(ParsedStageB::to_json)
                     .unwrap_or(JsonValue::Null),
             ),
             ("kernel_status", self.kernel_status.clone().into()),
@@ -220,12 +320,14 @@ pub fn parse_kernel_events(
     Vec<ParsedTrap>,
     Option<ParsedGb202>,
     Option<ParsedGspBoot>,
+    Option<ParsedStageB>,
     Option<String>,
 ) {
     let mut idt_loaded = false;
     let mut traps = Vec::new();
     let mut gb202 = None;
     let mut gsp_boot = None;
+    let mut stage_b = None;
     let mut status = None;
 
     for line in lines {
@@ -308,6 +410,57 @@ pub fn parse_kernel_events(
                         .unwrap_or_default(),
                 });
             }
+            "gb202_stage_b" => {
+                let u = |k: &str| {
+                    extract_json_bare(obj, k)
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                };
+                let b = |k: &str| extract_json_bare(obj, k).as_deref() == Some("true");
+                let s = |k: &str| extract_json_str(obj, k).unwrap_or_default();
+                stage_b = Some(ParsedStageB {
+                    all_passed: b("all_passed"),
+                    last_stage: s("last_stage"),
+                    error: s("error"),
+                    tsc_mhz: u("tsc_mhz"),
+                    ptimer_delta_ns: u("ptimer_delta_ns"),
+                    vram_alloc_phys: s("vram_alloc_phys"),
+                    gmmu_root_phys: s("gmmu_root_phys"),
+                    gmmu_mapped_pages: u("gmmu_mapped_pages"),
+                    gmmu_table_pages: u("gmmu_table_pages"),
+                    dma_bytes: u("dma_bytes"),
+                    dma_src_fnv1a64: s("dma_src_fnv1a64"),
+                    dma_dst_fnv1a64: s("dma_dst_fnv1a64"),
+                    dma_bit_exact: b("dma_bit_exact"),
+                    dma_h2d_us: u("dma_h2d_us"),
+                    dma_d2h_us: u("dma_d2h_us"),
+                    gr_promoted_buffers: u("gr_promoted_buffers"),
+                    axpy_gpu_fnv1a64: s("axpy_gpu_fnv1a64"),
+                    axpy_bit_exact: b("axpy_bit_exact"),
+                    axpy_us: u("axpy_us"),
+                    gemm_gpu_fnv1a64: s("gemm_gpu_fnv1a64"),
+                    gemm_bit_exact: b("gemm_bit_exact"),
+                    gemm_us: u("gemm_us"),
+                    dispatch_samples: u("dispatch_samples"),
+                    dispatch_min_ns: u("dispatch_min_ns"),
+                    dispatch_median_ns: u("dispatch_median_ns"),
+                    dispatch_p95_ns: u("dispatch_p95_ns"),
+                    dispatch_max_ns: u("dispatch_max_ns"),
+                    dispatch_total_gpu_us: u("dispatch_total_gpu_us"),
+                    fault_target_va: s("fault_target_va"),
+                    fault_captured: b("fault_captured"),
+                    fault_engine: u("fault_engine"),
+                    fault_chid: u("fault_chid"),
+                    fault_except_type: u("fault_except_type"),
+                    fault_mmu_addr: s("fault_mmu_addr"),
+                    fault_mmu_type: u("fault_mmu_type"),
+                    mmu_fault_queued_count: u("mmu_fault_queued_count"),
+                    recovery_us: u("recovery_us"),
+                    recovery_chid: u("recovery_chid"),
+                    recovery_axpy_fnv1a64: s("recovery_axpy_fnv1a64"),
+                    recovery_bit_exact: b("recovery_bit_exact"),
+                });
+            }
             "done" => {
                 status = extract_json_str(obj, "status");
             }
@@ -315,7 +468,7 @@ pub fn parse_kernel_events(
         }
     }
 
-    (idt_loaded, traps, gb202, gsp_boot, status)
+    (idt_loaded, traps, gb202, gsp_boot, stage_b, status)
 }
 
 pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
@@ -436,7 +589,7 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         ));
     }
 
-    let (idt_loaded, traps, gb202, gsp_boot, kernel_status) = parse_kernel_events(&all_lines);
+    let (idt_loaded, traps, gb202, gsp_boot, stage_b, kernel_status) = parse_kernel_events(&all_lines);
 
     // Evaluate Horizon 1 exit gate checks
     let mut gate_checks = Vec::new();
@@ -552,6 +705,51 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         ));
     }
 
+    if opts.require_v6 {
+        let v6_ok = stage_b
+            .as_ref()
+            .map(|s| {
+                s.all_passed
+                    && s.error == "none"
+                    && s.last_stage == "recovery_dispatch_ok"
+                    && s.dma_bit_exact
+                    && s.dma_bytes >= 262_144
+                    && s.axpy_bit_exact
+                    && s.gemm_bit_exact
+                    && s.dispatch_samples >= 100
+                    && s.dispatch_median_ns < 1_000
+                    && s.fault_captured
+                    && s.fault_except_type == 31
+                    && s.fault_mmu_addr == "0xdeadbee000"
+                    && s.recovery_bit_exact
+                    && s.recovery_us < 1_000_000
+            })
+            .unwrap_or(false);
+        gate_checks.push((
+            "gb202_stage_b_v6".into(),
+            v6_ok,
+            match &stage_b {
+                Some(s) => format!(
+                    "stage={} err={} dma={}B(exact={}) axpy={} gemm={} dispatch={}x(med={}ns p95={}ns) fault=Xid{}@{} recov={:.2}ms(exact={})",
+                    s.last_stage,
+                    s.error,
+                    s.dma_bytes,
+                    s.dma_bit_exact,
+                    s.axpy_bit_exact,
+                    s.gemm_bit_exact,
+                    s.dispatch_samples,
+                    s.dispatch_median_ns,
+                    s.dispatch_p95_ns,
+                    s.fault_except_type,
+                    s.fault_mmu_addr,
+                    (s.recovery_us as f64) / 1000.0,
+                    s.recovery_bit_exact
+                ),
+                None => "no gb202_stage_b telemetry observed".into(),
+            },
+        ));
+    }
+
     let gate_passed = gate_checks.iter().all(|(_, ok, _)| *ok)
         && kernel_status.as_deref() == Some("ok");
 
@@ -567,6 +765,7 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         traps,
         gb202,
         gsp_boot,
+        stage_b,
         kernel_status,
         raw_json_events,
         gate_passed,
@@ -591,7 +790,7 @@ mod tests {
             r#"{"event":"done","traps_caught":3,"gb202_found":true,"status":"ok"}"#.to_string(),
         ];
 
-        let (idt, traps, gb202, _gsp_boot, status) = parse_kernel_events(&lines);
+        let (idt, traps, gb202, _gsp_boot, _stage_b, status) = parse_kernel_events(&lines);
         assert!(idt);
         assert_eq!(traps.len(), 3);
         assert_eq!(traps[0].vector, 0);

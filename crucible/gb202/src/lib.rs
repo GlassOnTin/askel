@@ -2,10 +2,14 @@
 
 pub mod bindings_595_99_02;
 pub mod bundle;
+pub mod channel;
 pub mod fsp;
 pub mod gb202;
+pub mod gmmu;
 pub mod limb;
 pub mod msgq;
+pub mod rm;
+pub mod stage_b;
 
 #[cfg(test)]
 mod tests {
@@ -115,5 +119,40 @@ mod tests {
         assert!(h.fsp_boot_complete);
         assert!(!h.wpr2_up);
         assert!(h.gsp_riscv_active);
+    }
+
+    #[test]
+    fn gmmu_v3_five_level_mapping_and_qmdv05_encoding() {
+        use crate::gb202::DmaArena;
+        use crate::gmmu::{va_indices_57, GmmuAperture, GmmuV3Space};
+
+        // Verify 57-bit VA decomposition for 0x0000_0001_1000_0000 (4 GiB + 256 MiB)
+        let va = 0x0000_0001_1000_0000u64;
+        assert_eq!(va_indices_57(va), (0, 0, 0, 8, 128, 0));
+
+        // Build a real 5-level page table in a heap-like static buffer
+        let mut backing = [0u8; 64 * 1024];
+        let base_ptr = backing.as_mut_ptr();
+        let align_off = (4096 - ((base_ptr as usize) & 4095)) & 4095;
+        let aligned_ptr = unsafe { base_ptr.add(align_off) };
+        let fake_phys = 0x2000_0000u64;
+        let mut arena = unsafe { DmaArena::new(aligned_ptr, fake_phys, 48 * 1024) };
+        let mut gmmu = GmmuV3Space::new(&mut arena).expect("gmmu init");
+        gmmu.map_range_4k(&mut arena, va, 0x3000_0000, 8192, GmmuAperture::VidMem, true)
+            .expect("map 2 pages");
+        assert_eq!(gmmu.mapped_pages(), 2);
+        // 1 PD4 + 1 PD3 + 1 PD2 + 1 PD1 + 1 PD0 + 1 PT = 6 pages
+        assert_eq!(gmmu.table_pages_alloc(), 6);
+
+        // Verify QMDV05_00 bitfield setter matches clcec0qmd.h MW(hi:lo)
+        let mut q = QmdV05_00::zeroed();
+        q.set_field(QMDV05_QMD_MAJOR_VERSION, 5);
+        q.set_field(QMDV05_SASS_VERSION, 0xC0);
+        q.set_constant_buffer(0, 0x0000_0001_1101_0000, 0x400);
+        // Bit 471:468 -> word 14 bits 23:20 == 5; bit 455:448 -> word 14 bits 7:0 == 0xC0
+        assert_eq!((q.words[14] >> 20) & 0xF, 5);
+        assert_eq!(q.words[14] & 0xFF, 0xC0);
+        // Constant buffer 0 valid bit 1856 -> word 58 bit 0 == 1
+        assert_eq!(q.words[58] & 1, 1);
     }
 }

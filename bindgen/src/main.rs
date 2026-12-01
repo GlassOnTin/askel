@@ -122,6 +122,18 @@ fn main() {
                     println!("  .fwsig_gb20x: {} bytes", s.gsp_fw_sig_len);
                     println!("  fmc_img:      {} bytes (hash={} sig={} pkey={})", s.gsp_fmc_img_len, s.gsp_fmc_hash_len, s.gsp_fmc_sig_len, s.gsp_fmc_pkey_len);
                     println!("  boot_img:     {} bytes (desc={})", s.gsp_boot_img_len, s.gsp_boot_desc_len);
+                    println!(
+                        "  sm_120 axpy:  {} bytes (regs={}, bars={}, smem={} B, cb0_param=0x{:x})",
+                        s.kernel_axpy.code_len, s.kernel_axpy.reg_count, s.kernel_axpy.barrier_count, s.kernel_axpy.shared_mem_bytes, s.kernel_axpy.param_cb_offset
+                    );
+                    println!(
+                        "  sm_120 gemm:  {} bytes (regs={}, bars={}, smem={} B, cb0_param=0x{:x})",
+                        s.kernel_gemm.code_len, s.kernel_gemm.reg_count, s.kernel_gemm.barrier_count, s.kernel_gemm.shared_mem_bytes, s.kernel_gemm.param_cb_offset
+                    );
+                    println!(
+                        "  sm_120 fault: {} bytes (regs={}, bars={}, smem={} B, cb0_param=0x{:x})",
+                        s.kernel_fault.code_len, s.kernel_fault.reg_count, s.kernel_fault.barrier_count, s.kernel_fault.shared_mem_bytes, s.kernel_fault.param_cb_offset
+                    );
                 }
                 Err(e) => {
                     eprintln!("FAIL: {e}");

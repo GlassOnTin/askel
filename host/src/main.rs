@@ -35,7 +35,7 @@ USAGE:
   crucible-host crucible-bind [--bdf <0000:49:00.0>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
   crucible-host crucible-release [--bdf <0000:49:00.0>] [--dry-run] [--json]
   crucible-host flr-gate [--bdf <0000:49:00.0>] [--cycles <20>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
-  crucible-host kvm-run [--kernel <ELF>] [--initrd <BUNDLE>] [--mem-mb <MB>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--require-gsp] [--json]
+  crucible-host kvm-run [--kernel <ELF>] [--initrd <BUNDLE>] [--mem-mb <MB>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--require-gsp] [--require-v6] [--json]
 
 SAFETY:
   crucible-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
@@ -583,6 +583,7 @@ fn run() -> Result<i32, String> {
     let mut vfio_bdf: Option<String> = None;
     let mut require_gpu = false;
     let mut require_gsp = false;
+    let mut require_v6 = false;
 
     let mut i = 0;
     while i < rest.len() {
@@ -592,6 +593,10 @@ fn run() -> Result<i32, String> {
             "--simulate-idle" => simulate_idle = true,
             "--require-gpu" => require_gpu = true,
             "--require-gsp" => require_gsp = true,
+            "--require-v6" => {
+                require_v6 = true;
+                require_gsp = true;
+            }
             "--bdf" => bdf = Some(parse_flag_value(rest, &mut i, "--bdf")?),
             "--kernel" => kernel_path = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--kernel")?)),
             "--initrd" => initrd_path = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--initrd")?)),
@@ -670,6 +675,7 @@ fn run() -> Result<i32, String> {
                 vfio_bdf,
                 require_gpu,
                 require_gsp,
+                require_v6,
                 mem_mb: mem_mb.unwrap_or(default_mem),
             })?;
             print_kvm_report(&report, as_json);

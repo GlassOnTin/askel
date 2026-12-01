@@ -3,7 +3,8 @@ use core::ptr;
 
 use crucible_gb202::bundle::FwBundleView;
 use crucible_gb202::gb202::{DmaArena, Gb202Limb, GspBootReport, PciDeviceInfo};
-use crucible_gb202::limb::{ComputeLimb, LimbBootStage, MmioBus};
+use crucible_gb202::limb::{ComputeLimb, LimbBootStage, LimbError, MmioBus};
+use crucible_gb202::stage_b::{run_stage_b, StageBReport};
 
 use crate::boot::{map_bar1_window, map_mmio_2m};
 use crate::serial::{inl, outl};
@@ -24,7 +25,7 @@ const DEFAULT_BAR3_GUEST_PHYS: u64 = 0xC400_0000;
 const DEFAULT_BAR1_GUEST_PHYS: u64 = 0x0000_0008_0000_0000;
 
 const BAR1_WORKING_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
-const DMA_ARENA_CAPACITY: usize = 4 * 1024 * 1024; // 4 MiB contiguous DMA workspace
+const DMA_ARENA_CAPACITY: usize = 32 * 1024 * 1024; // 32 MiB contiguous DMA workspace
 
 #[inline]
 fn pci_cfg_addr(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
@@ -54,7 +55,14 @@ fn rdtsc() -> u64 {
     let lo: u32;
     let hi: u32;
     unsafe {
-        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+        asm!(
+            "lfence",
+            "rdtsc",
+            "lfence",
+            out("eax") lo,
+            out("edx") hi,
+            options(nostack, preserves_flags)
+        );
     }
     ((hi as u64) << 32) | (lo as u64)
 }
@@ -102,6 +110,11 @@ impl MmioBus for KernelMmioBus {
     fn now_us(&self) -> u64 {
         // Approximate microseconds on ~4.0-4.3 GHz host TSC without touching GPU PTIMER.
         rdtsc() / 4000
+    }
+
+    #[inline]
+    fn rdtsc(&self) -> u64 {
+        rdtsc()
     }
 }
 
@@ -398,6 +411,10 @@ fn probe_and_boot_gb202(
                     report.last_stage,
                     LimbBootStage::GspInitDone | LimbBootStage::StaticInfoReceived
                 );
+                if init_done {
+                    let sb = run_stage_b(&mut limb, &bundle, &mut arena);
+                    emit_stage_b_json(&sb);
+                }
                 return Some(Gb202ProbeResult {
                     nv_pmc_boot_42,
                     gsp_stage: Some(report.last_stage),
@@ -506,5 +523,101 @@ fn emit_gsp_boot_json(r: &GspBootReport, arena_phys: u64) {
         bar1_pde,
         non_wpr_off,
         frts_off
+    );
+}
+
+fn emit_stage_b_json(r: &StageBReport) {
+    let err_tag = r.error.map(|e| e.tag()).unwrap_or("none");
+    let (err_code_a, err_code_b, err_stage) = match r.error {
+        Some(LimbError::RmRpcTimeout { function }) => (function as u64, 0u64, ""),
+        Some(LimbError::RmRpcFailed { function, status }) => (function as u64, status as u64, ""),
+        Some(LimbError::RmAllocFailed { hclass, status }) => (hclass as u64, status as u64, ""),
+        Some(LimbError::RmControlFailed { cmd, status }) => (cmd as u64, status as u64, ""),
+        Some(LimbError::ChannelTimeout { stage, expected, observed }) => {
+            (expected as u64, observed as u64, stage)
+        }
+        Some(LimbError::VerificationMismatch { stage, expected, observed }) => {
+            (expected, observed, stage)
+        }
+        Some(LimbError::InsufficientDmaMemory { needed, available }) => {
+            (needed as u64, available as u64, "dma_arena")
+        }
+        _ => (0, 0, ""),
+    };
+
+    let (fault_ok, fault_engine, fault_chid, fault_except, fault_addr, fault_type) =
+        match r.fault_event {
+            Some(ev) => (
+                true,
+                ev.engine_type,
+                ev.chid,
+                ev.except_type,
+                ev.mmu_fault_addr,
+                ev.mmu_fault_type,
+            ),
+            None => (false, 0, 0, 0, 0, 0),
+        };
+
+    serial_println!(
+        "{{\"event\":\"gb202_stage_b\",\"all_passed\":{},\"last_stage\":\"{}\",\"error\":\"{}\",\"err_a\":\"0x{:x}\",\"err_b\":\"0x{:x}\",\"err_stage\":\"{}\",\"tsc_mhz\":{},\"ptimer_delta_ns\":{},\"mthdbuf_size\":{},\"vram_alloc_phys\":\"0x{:x}\",\"gmmu_root_phys\":\"0x{:x}\",\"gmmu_mapped_pages\":{},\"gmmu_table_pages\":{},\"ce_chid\":{},\"ce_doorbell_token\":\"0x{:x}\",\"dma_bytes\":{},\"dma_src_fnv1a64\":\"0x{:016x}\",\"dma_dst_fnv1a64\":\"0x{:016x}\",\"dma_bit_exact\":{},\"dma_h2d_us\":{},\"dma_d2h_us\":{},\"gr_chid\":{},\"gr_doorbell_token\":\"0x{:x}\",\"gr_promoted_buffers\":{},\"axpy_cpu_fnv1a64\":\"0x{:016x}\",\"axpy_gpu_fnv1a64\":\"0x{:016x}\",\"axpy_bit_exact\":{},\"axpy_us\":{},\"gemm_cpu_fnv1a64\":\"0x{:016x}\",\"gemm_gpu_fnv1a64\":\"0x{:016x}\",\"gemm_bit_exact\":{},\"gemm_us\":{},\"dispatch_samples\":{},\"dispatch_min_ns\":{},\"dispatch_median_ns\":{},\"dispatch_p95_ns\":{},\"dispatch_max_ns\":{},\"dispatch_total_gpu_us\":{},\"fault_target_va\":\"0x{:x}\",\"fault_captured\":{},\"fault_engine\":{},\"fault_chid\":{},\"fault_except_type\":{},\"fault_mmu_addr\":\"0x{:x}\",\"fault_mmu_type\":{},\"fault_xid_msg\":\"{}\",\"mmu_fault_queued_count\":{},\"recovery_us\":{},\"recovery_chid\":{},\"recovery_axpy_fnv1a64\":\"0x{:016x}\",\"recovery_bit_exact\":{},\"arena_bytes_used\":{},\"diag_last_async_fn\":\"0x{:x}\",\"diag_async_count\":{},\"diag_statq_wptr\":{},\"diag_statq_rptr\":{},\"diag_gsp_cpuctl\":\"0x{:08x}\",\"diag_gr_main_sz\":{},\"diag_gr_main_align\":{}}}",
+        r.all_passed(),
+        r.last_stage,
+        err_tag,
+        err_code_a,
+        err_code_b,
+        err_stage,
+        r.tsc_mhz,
+        r.ptimer_delta_ns,
+        r.mthdbuf_size,
+        r.vram_alloc_phys,
+        r.gmmu_root_phys,
+        r.gmmu_mapped_pages,
+        r.gmmu_table_pages,
+        r.ce_chid,
+        r.ce_doorbell_token,
+        r.dma_bytes,
+        r.dma_src_fnv1a64,
+        r.dma_dst_fnv1a64,
+        r.dma_bit_exact,
+        r.dma_h2d_us,
+        r.dma_d2h_us,
+        r.gr_chid,
+        r.gr_doorbell_token,
+        r.gr_promoted_buffers,
+        r.axpy_cpu_fnv1a64,
+        r.axpy_gpu_fnv1a64,
+        r.axpy_bit_exact,
+        r.axpy_us,
+        r.gemm_cpu_fnv1a64,
+        r.gemm_gpu_fnv1a64,
+        r.gemm_bit_exact,
+        r.gemm_us,
+        r.dispatch_samples,
+        r.dispatch_min_ns,
+        r.dispatch_median_ns,
+        r.dispatch_p95_ns,
+        r.dispatch_max_ns,
+        r.dispatch_total_gpu_us,
+        r.fault_target_va,
+        fault_ok,
+        fault_engine,
+        fault_chid,
+        fault_except,
+        fault_addr,
+        fault_type,
+        r.fault_xid_str(),
+        r.mmu_fault_queued_count,
+        r.recovery_us,
+        r.recovery_chid,
+        r.recovery_axpy_fnv1a64,
+        r.recovery_bit_exact,
+        r.arena_bytes_used,
+        r.diag_last_async_fn,
+        r.diag_async_count,
+        r.diag_statq_wptr,
+        r.diag_statq_rptr,
+        r.diag_gsp_cpuctl,
+        r.diag_gr_main_sz,
+        r.diag_gr_main_align
     );
 }

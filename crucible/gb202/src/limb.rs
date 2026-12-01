@@ -25,6 +25,12 @@ pub trait MmioBus {
     /// Monotonic microsecond timestamp (e.g. from calibrated TSC / PTIMER).
     fn now_us(&self) -> u64;
 
+    /// Raw CPU timestamp counter for sub-microsecond latency measurement
+    /// (calibrated empirically against GPU `NV_PTIMER`).
+    fn rdtsc(&self) -> u64 {
+        self.now_us().saturating_mul(1000)
+    }
+
     /// Short spin-wait hint for polling loops.
     fn spin_hint(&self) {
         core::hint::spin_loop();
@@ -110,6 +116,14 @@ pub enum LimbError {
     MsgqSendFailed(&'static str),
     GspInitDoneTimeout { last_event: u32, rx_count: u32 },
     GspInitDoneFailed { rpc_result: u32 },
+    GspNotBooted,
+    RmRpcTimeout { function: u32 },
+    RmRpcFailed { function: u32, status: u32 },
+    RmAllocFailed { hclass: u32, status: u32 },
+    RmControlFailed { cmd: u32, status: u32 },
+    ChannelTimeout { stage: &'static str, expected: u32, observed: u32 },
+    VerificationMismatch { stage: &'static str, expected: u64, observed: u64 },
+    GmmuFaultNotObserved,
 }
 
 impl LimbError {
@@ -131,6 +145,14 @@ impl LimbError {
             Self::MsgqSendFailed(_) => "msgq_send_failed",
             Self::GspInitDoneTimeout { .. } => "gsp_init_done_timeout",
             Self::GspInitDoneFailed { .. } => "gsp_init_done_failed",
+            Self::GspNotBooted => "gsp_not_booted",
+            Self::RmRpcTimeout { .. } => "rm_rpc_timeout",
+            Self::RmRpcFailed { .. } => "rm_rpc_failed",
+            Self::RmAllocFailed { .. } => "rm_alloc_failed",
+            Self::RmControlFailed { .. } => "rm_control_failed",
+            Self::ChannelTimeout { .. } => "channel_timeout",
+            Self::VerificationMismatch { .. } => "verification_mismatch",
+            Self::GmmuFaultNotObserved => "gmmu_fault_not_observed",
         }
     }
 }

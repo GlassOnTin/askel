@@ -15,9 +15,12 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crucible_gb202::bundle::{FwBundleHeader, FW_BUNDLE_MAGIC, FW_BUNDLE_VERSION};
+use crucible_gb202::bundle::{FwBundleHeader, SassKernelDesc, FW_BUNDLE_MAGIC, FW_BUNDLE_VERSION};
 
 use crate::{sha256, PINNED_GSP_FIRMWARE_BYTES, PINNED_GSP_FIRMWARE_SHA256};
+
+const PTXAS_PATH: &str = "/usr/local/cuda/bin/ptxas";
+const SM120_PARAM_CB_OFFSET: u32 = 0x380;
 
 #[derive(Debug, Clone)]
 pub struct PackSummary {
@@ -31,6 +34,9 @@ pub struct PackSummary {
     pub gsp_fmc_pkey_len: u64,
     pub gsp_boot_img_len: u64,
     pub gsp_boot_desc_len: u64,
+    pub kernel_axpy: SassKernelDesc,
+    pub kernel_gemm: SassKernelDesc,
+    pub kernel_fault: SassKernelDesc,
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> u16 {
@@ -208,6 +214,136 @@ fn inflate_raw_deflate(compressed: &[u8]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
+/// Return the `sh_size` of an optional ELF64 section (including `SHT_NOBITS` like `.nv.shared.<fn>`).
+fn find_elf64_section_size(elf: &[u8], wanted: &str) -> Result<Option<u64>, String> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return Err("not a 64-bit little-endian ELF".into());
+    }
+    let e_shoff = read_u64_le(elf, 40) as usize;
+    let e_shentsize = read_u16_le(elf, 58) as usize;
+    let e_shnum = read_u16_le(elf, 60) as usize;
+    let e_shstrndx = read_u16_le(elf, 62) as usize;
+    if e_shstrndx >= e_shnum || e_shentsize < 64 {
+        return Err("malformed ELF section header table".into());
+    }
+    let strtab_hdr = e_shoff + e_shstrndx * e_shentsize;
+    let strtab_off = read_u64_le(elf, strtab_hdr + 24) as usize;
+    let strtab_sz = read_u64_le(elf, strtab_hdr + 32) as usize;
+    if strtab_off + strtab_sz > elf.len() {
+        return Err("ELF shstrtab out of bounds".into());
+    }
+    let strtab = &elf[strtab_off..strtab_off + strtab_sz];
+
+    for i in 0..e_shnum {
+        let sh = e_shoff + i * e_shentsize;
+        if sh + 64 > elf.len() {
+            return Err("ELF section header out of bounds".into());
+        }
+        let sh_name = read_u32_le(elf, sh) as usize;
+        let sh_size = read_u64_le(elf, sh + 32);
+        if sh_name >= strtab.len() {
+            continue;
+        }
+        let nul = strtab[sh_name..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(strtab.len() - sh_name);
+        let name = core::str::from_utf8(&strtab[sh_name..sh_name + nul]).unwrap_or("");
+        if name == wanted {
+            return Ok(Some(sh_size));
+        }
+    }
+    Ok(None)
+}
+
+struct CompiledSassKernel {
+    code: Vec<u8>,
+    reg_count: u32,
+    barrier_count: u32,
+    shared_mem_bytes: u32,
+    param_cb_offset: u32,
+}
+
+/// Assemble `crucible/gb202/kernels/sm120_kernels.ptx` via host `ptxas -arch=sm_120 -O2 -v`
+/// and extract the raw `.text.<name>` SASS blobs plus register/barrier/smem metadata.
+fn assemble_sm120_kernels(ptx_path: &Path) -> Result<(CompiledSassKernel, CompiledSassKernel, CompiledSassKernel), String> {
+    let tmp_cubin = std::env::temp_dir().join(format!(
+        "crucible-sm120-{}.cubin",
+        std::process::id()
+    ));
+    let out = Command::new(PTXAS_PATH)
+        .args(["-arch=sm_120", "-O2", "-v"])
+        .arg(ptx_path)
+        .arg("-o")
+        .arg(&tmp_cubin)
+        .output()
+        .map_err(|e| format!("failed to run {PTXAS_PATH}: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(&tmp_cubin);
+        return Err(format!(
+            "ptxas failed on {}:\n{}",
+            ptx_path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let cubin = fs::read(&tmp_cubin)
+        .map_err(|e| format!("failed to read compiled cubin {}: {e}", tmp_cubin.display()))?;
+    let _ = fs::remove_file(&tmp_cubin);
+
+    // Parse `Used N registers, used M barriers` per function from ptxas -v output.
+    let parse_stats = |fn_name: &str| -> Result<(u32, u32), String> {
+        let marker = format!("Compiling entry function '{fn_name}'");
+        let mut active = false;
+        for line in stderr.lines() {
+            if line.contains(&marker) {
+                active = true;
+                continue;
+            }
+            if active && line.contains("Compiling entry function") {
+                break;
+            }
+            if active && line.contains("Used ") && line.contains("registers") {
+                let mut regs: Option<u32> = None;
+                let mut bars: u32 = 0;
+                let toks: Vec<&str> = line.split_whitespace().collect();
+                for w in toks.windows(2) {
+                    if w[1].starts_with("registers") {
+                        regs = w[0].parse::<u32>().ok();
+                    } else if w[1].starts_with("barriers") {
+                        bars = w[0].parse::<u32>().unwrap_or(0);
+                    }
+                }
+                if let Some(r) = regs {
+                    return Ok((r, bars));
+                }
+            }
+        }
+        Err(format!("could not parse ptxas register/barrier count for '{fn_name}'"))
+    };
+
+    let load_one = |fn_name: &str| -> Result<CompiledSassKernel, String> {
+        let text_sec = format!(".text.{fn_name}");
+        let code = extract_elf64_section(&cubin, &text_sec)?.to_vec();
+        let (reg_count, barrier_count) = parse_stats(fn_name)?;
+        let smem_sec = format!(".nv.shared.{fn_name}");
+        let shared_mem_bytes = find_elf64_section_size(&cubin, &smem_sec)?.unwrap_or(0) as u32;
+        Ok(CompiledSassKernel {
+            code,
+            reg_count,
+            barrier_count,
+            shared_mem_bytes,
+            param_cb_offset: SM120_PARAM_CB_OFFSET,
+        })
+    };
+
+    Ok((
+        load_one("crucible_axpy")?,
+        load_one("crucible_gemm_tiled")?,
+        load_one("crucible_fault_trigger")?,
+    ))
+}
+
 fn align_up_4k(v: usize) -> usize {
     (v + 4095) & !4095
 }
@@ -282,7 +418,14 @@ pub fn pack_gb202_firmware_bundle(
         ));
     }
 
-    // 3. Assemble 4 KiB-aligned bundle buffer.
+    // 3. Assemble real sm_120 SASS kernels from crucible/gb202/kernels/sm120_kernels.ptx.
+    let ptx_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or_else(|| "cannot resolve repo root".to_string())?
+        .join("crucible/gb202/kernels/sm120_kernels.ptx");
+    let (k_axpy, k_gemm, k_fault) = assemble_sm120_kernels(&ptx_path)?;
+
+    // 4. Assemble 4 KiB-aligned bundle buffer.
     let mut buf = vec![0u8; 4096];
     let append_aligned = |buf: &mut Vec<u8>, data: &[u8]| -> (u64, u64) {
         let aligned = align_up_4k(buf.len());
@@ -300,8 +443,37 @@ pub fn pack_gb202_firmware_bundle(
     let (gsp_fmc_pkey_off, gsp_fmc_pkey_len) = append_aligned(&mut buf, &gsp_fmc_pkey);
     let (gsp_boot_img_off, gsp_boot_img_len) = append_aligned(&mut buf, &gsp_boot_img);
     let (gsp_boot_desc_off, gsp_boot_desc_len) = append_aligned(&mut buf, &gsp_boot_desc);
+
+    let (axpy_off, axpy_len) = append_aligned(&mut buf, &k_axpy.code);
+    let (gemm_off, gemm_len) = append_aligned(&mut buf, &k_gemm.code);
+    let (fault_off, fault_len) = append_aligned(&mut buf, &k_fault.code);
     let final_len = align_up_4k(buf.len());
     buf.resize(final_len, 0);
+
+    let kernel_axpy = SassKernelDesc {
+        code_off: axpy_off,
+        code_len: axpy_len,
+        reg_count: k_axpy.reg_count,
+        barrier_count: k_axpy.barrier_count,
+        shared_mem_bytes: k_axpy.shared_mem_bytes,
+        param_cb_offset: k_axpy.param_cb_offset,
+    };
+    let kernel_gemm = SassKernelDesc {
+        code_off: gemm_off,
+        code_len: gemm_len,
+        reg_count: k_gemm.reg_count,
+        barrier_count: k_gemm.barrier_count,
+        shared_mem_bytes: k_gemm.shared_mem_bytes,
+        param_cb_offset: k_gemm.param_cb_offset,
+    };
+    let kernel_fault = SassKernelDesc {
+        code_off: fault_off,
+        code_len: fault_len,
+        reg_count: k_fault.reg_count,
+        barrier_count: k_fault.barrier_count,
+        shared_mem_bytes: k_fault.shared_mem_bytes,
+        param_cb_offset: k_fault.param_cb_offset,
+    };
 
     let header = FwBundleHeader {
         magic: FW_BUNDLE_MAGIC,
@@ -324,6 +496,9 @@ pub fn pack_gb202_firmware_bundle(
         gsp_boot_img_len,
         gsp_boot_desc_off,
         gsp_boot_desc_len,
+        kernel_axpy,
+        kernel_gemm,
+        kernel_fault,
     };
 
     let hdr_bytes = unsafe {
@@ -352,5 +527,8 @@ pub fn pack_gb202_firmware_bundle(
         gsp_fmc_pkey_len,
         gsp_boot_img_len,
         gsp_boot_desc_len,
+        kernel_axpy,
+        kernel_gemm,
+        kernel_fault,
     })
 }

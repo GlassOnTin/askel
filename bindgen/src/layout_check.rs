@@ -49,6 +49,21 @@ const C_PROBE_SRC: &str = r#"
 #include "nvtypes.h"
 #include "nvmisc.h"
 #include "nvstatus.h"
+#include "nvos.h"
+#include "class/cl0000.h"
+#include "class/cl0080.h"
+#include "class/cl2080.h"
+#include "class/clb0b5sw.h"
+#include "class/clca6f.h"
+#include "ctrl/ctrl906f.h"
+#include "ctrl/ctrla06c.h"
+#include "ctrl/ctrlc36f.h"
+#include "ctrl/ctrl0080/ctrl0080dma.h"
+#include "ctrl/ctrl2080/ctrl2080ce.h"
+#include "ctrl/ctrl2080/ctrl2080dma.h"
+#include "ctrl/ctrl2080/ctrl2080fifo.h"
+#include "ctrl/ctrl2080/ctrl2080gr.h"
+#include "ctrl/ctrl2080/ctrl2080internal.h"
 #include "gsp/gsp_fw_wpr_meta.h"
 #include "gsp/gspifpub.h"
 #include "gpu/fsp/kern_fsp_cot_payload.h"
@@ -75,6 +90,12 @@ typedef struct {
 } BUSINFO;
 
 #include "gpu/gsp/gsp_static_config.h"
+
+#define RPC_STRUCTURES
+#include "vgpu/sdk-structures.h"
+#include "g_sdk-structures.h"
+#include "vgpu/rpc_headers.h"
+#include "g_rpc-structures.h"
 
 #define RPC_MESSAGE_STRUCTURES
 typedef union { NvU32 dummy; } rpc_generic_union;
@@ -212,6 +233,135 @@ int main(void) {
     O(GspStaticConfigInfo, bar2PdeBase);
     O(GspStaticConfigInfo, ecidInfo);
     O(GspStaticConfigInfo, fwWprLayoutOffset);
+
+    P(rpc_gsp_rm_alloc_v03_00);
+    O(rpc_gsp_rm_alloc_v03_00, hClass);
+    O(rpc_gsp_rm_alloc_v03_00, paramsSize);
+    O(rpc_gsp_rm_alloc_v03_00, flags);
+
+    P(rpc_gsp_rm_control_v03_00);
+    O(rpc_gsp_rm_control_v03_00, cmd);
+    O(rpc_gsp_rm_control_v03_00, status);
+    O(rpc_gsp_rm_control_v03_00, paramsSize);
+    O(rpc_gsp_rm_control_v03_00, reserved0);
+
+    P(rpc_free_v03_00);
+    P(NV_MEMORY_DESC_PARAMS_v18_01);
+    O(NV_MEMORY_DESC_PARAMS_v18_01, size);
+    O(NV_MEMORY_DESC_PARAMS_v18_01, addressSpace);
+    O(NV_MEMORY_DESC_PARAMS_v18_01, cacheAttrib);
+
+    P(NV_CHANNEL_ALLOC_PARAMS);
+    O(NV_CHANNEL_ALLOC_PARAMS, gpFifoOffset);
+    O(NV_CHANNEL_ALLOC_PARAMS, hVASpace);
+    O(NV_CHANNEL_ALLOC_PARAMS, hUserdMemory);
+    O(NV_CHANNEL_ALLOC_PARAMS, userdOffset);
+    O(NV_CHANNEL_ALLOC_PARAMS, engineType);
+    O(NV_CHANNEL_ALLOC_PARAMS, cid);
+    O(NV_CHANNEL_ALLOC_PARAMS, instanceMem);
+    O(NV_CHANNEL_ALLOC_PARAMS, userdMem);
+    O(NV_CHANNEL_ALLOC_PARAMS, ramfcMem);
+    O(NV_CHANNEL_ALLOC_PARAMS, mthdbufMem);
+    O(NV_CHANNEL_ALLOC_PARAMS, hPhysChannelGroup);
+    O(NV_CHANNEL_ALLOC_PARAMS, internalFlags);
+    O(NV_CHANNEL_ALLOC_PARAMS, errorNotifierMem);
+
+    P(NV_CHANNEL_ALLOC_PARAMS_v1F_04);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, gpFifoOffset);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, hVASpace);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, userdOffset);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, engineType);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, instanceMem);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, ramfcMem);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, userdMem);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, mthdbufMem);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, hPhysChannelGroup);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, internalFlags);
+    O(NV_CHANNEL_ALLOC_PARAMS_v1F_04, errorNotifierMem);
+
+    P(rpc_alloc_channel_dma_v1F_04);
+    O(rpc_alloc_channel_dma_v1F_04, hClass);
+    O(rpc_alloc_channel_dma_v1F_04, params);
+    O(rpc_alloc_channel_dma_v1F_04, chid);
+
+    P(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05);
+    O(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05, physAddress);
+    O(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05, numEntries);
+    O(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05, flags);
+    O(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05, hVASpace);
+
+    P(rpc_set_page_directory_v1E_05);
+    O(rpc_set_page_directory_v1E_05, pasid);
+    O(rpc_set_page_directory_v1E_05, params);
+
+    P(rpc_rc_triggered_v17_02);
+    O(rpc_rc_triggered_v17_02, nv2080EngineType);
+    O(rpc_rc_triggered_v17_02, chid);
+    O(rpc_rc_triggered_v17_02, exceptType);
+    O(rpc_rc_triggered_v17_02, partitionAttributionId);
+    O(rpc_rc_triggered_v17_02, mmuFaultAddrLo);
+    O(rpc_rc_triggered_v17_02, mmuFaultAddrHi);
+    O(rpc_rc_triggered_v17_02, mmuFaultType);
+    O(rpc_rc_triggered_v17_02, rcJournalBufferSize);
+
+    P(rpc_os_error_log_v17_00);
+    O(rpc_os_error_log_v17_00, exceptType);
+    O(rpc_os_error_log_v17_00, runlistId);
+    O(rpc_os_error_log_v17_00, chid);
+    O(rpc_os_error_log_v17_00, errString);
+
+    P(NV0000_ALLOC_PARAMETERS);
+    O(NV0000_ALLOC_PARAMETERS, processName);
+    O(NV0000_ALLOC_PARAMETERS, pOsPidInfo);
+
+    P(NV0080_ALLOC_PARAMETERS);
+    O(NV0080_ALLOC_PARAMETERS, vaSpaceSize);
+    O(NV0080_ALLOC_PARAMETERS, vaMode);
+    P(NV2080_ALLOC_PARAMETERS);
+    P(NV_VASPACE_ALLOCATION_PARAMETERS);
+    O(NV_VASPACE_ALLOCATION_PARAMETERS, vaSize);
+    O(NV_VASPACE_ALLOCATION_PARAMETERS, bigPageSize);
+    O(NV_VASPACE_ALLOCATION_PARAMETERS, vaBase);
+    O(NV_VASPACE_ALLOCATION_PARAMETERS, pasid);
+    P(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS);
+    O(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS, hVASpace);
+    O(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS, engineType);
+    P(NV_MEMORY_ALLOCATION_PARAMS);
+    O(NV_MEMORY_ALLOCATION_PARAMS, rangeLo);
+    O(NV_MEMORY_ALLOCATION_PARAMS, size);
+    O(NV_MEMORY_ALLOCATION_PARAMS, offset);
+    O(NV_MEMORY_ALLOCATION_PARAMS, hVASpace);
+    O(NV_MEMORY_ALLOCATION_PARAMS, numaNode);
+    P(NVB0B5_ALLOCATION_PARAMETERS);
+    P(NV_GR_ALLOCATION_PARAMETERS);
+    P(NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS);
+    P(NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS);
+    P(NV2080_CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE_PARAMS);
+    P(NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY);
+    O(NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY, physAttr);
+    O(NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY, bufferId);
+    O(NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY, bInitialize);
+    O(NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY, bNonmapped);
+    P(NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS);
+    O(NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS, virtAddress);
+    O(NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS, entryCount);
+    O(NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS, promoteEntry);
+    P(NV2080_CTRL_INTERNAL_STATIC_GR_GET_CONTEXT_BUFFERS_INFO_PARAMS);
+    P(NV2080_CTRL_GR_CTX_BUFFER_INFO);
+    O(NV2080_CTRL_GR_CTX_BUFFER_INFO, physAddr);
+    O(NV2080_CTRL_GR_CTX_BUFFER_INFO, bufferType);
+    O(NV2080_CTRL_GR_CTX_BUFFER_INFO, aperture);
+    O(NV2080_CTRL_GR_CTX_BUFFER_INFO, bIsContigous);
+    O(NV2080_CTRL_GR_CTX_BUFFER_INFO, uuid);
+    P(NV2080_CTRL_GR_GET_CTX_BUFFER_INFO_PARAMS);
+    O(NV2080_CTRL_GR_GET_CTX_BUFFER_INFO_PARAMS, bufferCount);
+    O(NV2080_CTRL_GR_GET_CTX_BUFFER_INFO_PARAMS, ctxBufferInfo);
+    P(NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS);
+    O(NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS, classEngineID);
+    P(NV2080_CTRL_DMA_INVALIDATE_TLB_PARAMS);
+    O(NV2080_CTRL_DMA_INVALIDATE_TLB_PARAMS, hVASpace);
+    P(Nvca6fControl);
+    O(Nvca6fControl, GPPut);
     return 0;
 }
 "#;
@@ -405,6 +555,135 @@ pub fn verify_c_vs_rust_layout(open_gpu_src: &Path) -> Result<LayoutCheckReport,
         ("OFF:GspStaticConfigInfo.bar2PdeBase", b::GSP_STATIC_CONFIG_OFF_BAR2_PDE_BASE),
         ("OFF:GspStaticConfigInfo.ecidInfo", b::GSP_STATIC_CONFIG_OFF_ECID_INFO),
         ("OFF:GspStaticConfigInfo.fwWprLayoutOffset", b::GSP_STATIC_CONFIG_OFF_FW_WPR_LAYOUT_OFFSET),
+
+        ("SIZE:rpc_gsp_rm_alloc_v03_00", size_of::<b::RpcGspRmAllocV03_00>()),
+        ("OFF:rpc_gsp_rm_alloc_v03_00.hClass", offset_of!(b::RpcGspRmAllocV03_00, hClass)),
+        ("OFF:rpc_gsp_rm_alloc_v03_00.paramsSize", offset_of!(b::RpcGspRmAllocV03_00, paramsSize)),
+        ("OFF:rpc_gsp_rm_alloc_v03_00.flags", offset_of!(b::RpcGspRmAllocV03_00, flags)),
+
+        ("SIZE:rpc_gsp_rm_control_v03_00", size_of::<b::RpcGspRmControlV03_00>()),
+        ("OFF:rpc_gsp_rm_control_v03_00.cmd", offset_of!(b::RpcGspRmControlV03_00, cmd)),
+        ("OFF:rpc_gsp_rm_control_v03_00.status", offset_of!(b::RpcGspRmControlV03_00, status)),
+        ("OFF:rpc_gsp_rm_control_v03_00.paramsSize", offset_of!(b::RpcGspRmControlV03_00, paramsSize)),
+        ("OFF:rpc_gsp_rm_control_v03_00.reserved0", offset_of!(b::RpcGspRmControlV03_00, reserved0)),
+
+        ("SIZE:rpc_free_v03_00", size_of::<b::RpcFreeV03_00>()),
+        ("SIZE:NV_MEMORY_DESC_PARAMS_v18_01", size_of::<b::NvMemoryDescParams>()),
+        ("OFF:NV_MEMORY_DESC_PARAMS_v18_01.size", offset_of!(b::NvMemoryDescParams, size)),
+        ("OFF:NV_MEMORY_DESC_PARAMS_v18_01.addressSpace", offset_of!(b::NvMemoryDescParams, addressSpace)),
+        ("OFF:NV_MEMORY_DESC_PARAMS_v18_01.cacheAttrib", offset_of!(b::NvMemoryDescParams, cacheAttrib)),
+
+        ("SIZE:NV_CHANNEL_ALLOC_PARAMS", size_of::<b::NvChannelAllocParams>()),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.gpFifoOffset", offset_of!(b::NvChannelAllocParams, gpFifoOffset)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.hVASpace", offset_of!(b::NvChannelAllocParams, hVASpace)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.hUserdMemory", offset_of!(b::NvChannelAllocParams, hUserdMemory)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.userdOffset", offset_of!(b::NvChannelAllocParams, userdOffset)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.engineType", offset_of!(b::NvChannelAllocParams, engineType)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.cid", offset_of!(b::NvChannelAllocParams, cid)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.instanceMem", offset_of!(b::NvChannelAllocParams, instanceMem)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.userdMem", offset_of!(b::NvChannelAllocParams, userdMem)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.ramfcMem", offset_of!(b::NvChannelAllocParams, ramfcMem)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.mthdbufMem", offset_of!(b::NvChannelAllocParams, mthdbufMem)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.hPhysChannelGroup", offset_of!(b::NvChannelAllocParams, hPhysChannelGroup)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.internalFlags", offset_of!(b::NvChannelAllocParams, internalFlags)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS.errorNotifierMem", offset_of!(b::NvChannelAllocParams, errorNotifierMem)),
+
+        ("SIZE:NV_CHANNEL_ALLOC_PARAMS_v1F_04", size_of::<b::NvChannelAllocParamsV1F_04>()),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.gpFifoOffset", offset_of!(b::NvChannelAllocParamsV1F_04, gpFifoOffset)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.hVASpace", offset_of!(b::NvChannelAllocParamsV1F_04, hVASpace)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.userdOffset", offset_of!(b::NvChannelAllocParamsV1F_04, userdOffset)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.engineType", offset_of!(b::NvChannelAllocParamsV1F_04, engineType)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.instanceMem", offset_of!(b::NvChannelAllocParamsV1F_04, instanceMem)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.ramfcMem", offset_of!(b::NvChannelAllocParamsV1F_04, ramfcMem)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.userdMem", offset_of!(b::NvChannelAllocParamsV1F_04, userdMem)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.mthdbufMem", offset_of!(b::NvChannelAllocParamsV1F_04, mthdbufMem)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.hPhysChannelGroup", offset_of!(b::NvChannelAllocParamsV1F_04, hPhysChannelGroup)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.internalFlags", offset_of!(b::NvChannelAllocParamsV1F_04, internalFlags)),
+        ("OFF:NV_CHANNEL_ALLOC_PARAMS_v1F_04.errorNotifierMem", offset_of!(b::NvChannelAllocParamsV1F_04, errorNotifierMem)),
+
+        ("SIZE:rpc_alloc_channel_dma_v1F_04", size_of::<b::RpcAllocChannelDmaV1F_04>()),
+        ("OFF:rpc_alloc_channel_dma_v1F_04.hClass", offset_of!(b::RpcAllocChannelDmaV1F_04, hClass)),
+        ("OFF:rpc_alloc_channel_dma_v1F_04.params", offset_of!(b::RpcAllocChannelDmaV1F_04, params)),
+        ("OFF:rpc_alloc_channel_dma_v1F_04.chid", offset_of!(b::RpcAllocChannelDmaV1F_04, chid)),
+
+        ("SIZE:NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05", size_of::<b::Nv0080CtrlDmaSetPageDirectoryParams>()),
+        ("OFF:NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05.physAddress", offset_of!(b::Nv0080CtrlDmaSetPageDirectoryParams, physAddress)),
+        ("OFF:NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05.numEntries", offset_of!(b::Nv0080CtrlDmaSetPageDirectoryParams, numEntries)),
+        ("OFF:NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05.flags", offset_of!(b::Nv0080CtrlDmaSetPageDirectoryParams, flags)),
+        ("OFF:NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS_v1E_05.hVASpace", offset_of!(b::Nv0080CtrlDmaSetPageDirectoryParams, hVASpace)),
+
+        ("SIZE:rpc_set_page_directory_v1E_05", size_of::<b::RpcSetPageDirectoryV1E_05>()),
+        ("OFF:rpc_set_page_directory_v1E_05.pasid", offset_of!(b::RpcSetPageDirectoryV1E_05, pasid)),
+        ("OFF:rpc_set_page_directory_v1E_05.params", offset_of!(b::RpcSetPageDirectoryV1E_05, params)),
+
+        ("SIZE:rpc_rc_triggered_v17_02", size_of::<b::RpcRcTriggeredV17_02>()),
+        ("OFF:rpc_rc_triggered_v17_02.nv2080EngineType", offset_of!(b::RpcRcTriggeredV17_02, nv2080EngineType)),
+        ("OFF:rpc_rc_triggered_v17_02.chid", offset_of!(b::RpcRcTriggeredV17_02, chid)),
+        ("OFF:rpc_rc_triggered_v17_02.exceptType", offset_of!(b::RpcRcTriggeredV17_02, exceptType)),
+        ("OFF:rpc_rc_triggered_v17_02.partitionAttributionId", offset_of!(b::RpcRcTriggeredV17_02, partitionAttributionId)),
+        ("OFF:rpc_rc_triggered_v17_02.mmuFaultAddrLo", offset_of!(b::RpcRcTriggeredV17_02, mmuFaultAddrLo)),
+        ("OFF:rpc_rc_triggered_v17_02.mmuFaultAddrHi", offset_of!(b::RpcRcTriggeredV17_02, mmuFaultAddrHi)),
+        ("OFF:rpc_rc_triggered_v17_02.mmuFaultType", offset_of!(b::RpcRcTriggeredV17_02, mmuFaultType)),
+        ("OFF:rpc_rc_triggered_v17_02.rcJournalBufferSize", offset_of!(b::RpcRcTriggeredV17_02, rcJournalBufferSize)),
+
+        ("SIZE:rpc_os_error_log_v17_00", size_of::<b::RpcOsErrorLogV17_00>()),
+        ("OFF:rpc_os_error_log_v17_00.exceptType", offset_of!(b::RpcOsErrorLogV17_00, exceptType)),
+        ("OFF:rpc_os_error_log_v17_00.runlistId", offset_of!(b::RpcOsErrorLogV17_00, runlistId)),
+        ("OFF:rpc_os_error_log_v17_00.chid", offset_of!(b::RpcOsErrorLogV17_00, chid)),
+        ("OFF:rpc_os_error_log_v17_00.errString", offset_of!(b::RpcOsErrorLogV17_00, errString)),
+
+        ("SIZE:NV0000_ALLOC_PARAMETERS", size_of::<b::Nv0000AllocParameters>()),
+        ("OFF:NV0000_ALLOC_PARAMETERS.processName", offset_of!(b::Nv0000AllocParameters, processName)),
+        ("OFF:NV0000_ALLOC_PARAMETERS.pOsPidInfo", offset_of!(b::Nv0000AllocParameters, pOsPidInfo)),
+
+        ("SIZE:NV0080_ALLOC_PARAMETERS", size_of::<b::Nv0080AllocParameters>()),
+        ("OFF:NV0080_ALLOC_PARAMETERS.vaSpaceSize", offset_of!(b::Nv0080AllocParameters, vaSpaceSize)),
+        ("OFF:NV0080_ALLOC_PARAMETERS.vaMode", offset_of!(b::Nv0080AllocParameters, vaMode)),
+        ("SIZE:NV2080_ALLOC_PARAMETERS", size_of::<b::Nv2080AllocParameters>()),
+        ("SIZE:NV_VASPACE_ALLOCATION_PARAMETERS", size_of::<b::NvVaspaceAllocationParameters>()),
+        ("OFF:NV_VASPACE_ALLOCATION_PARAMETERS.vaSize", offset_of!(b::NvVaspaceAllocationParameters, vaSize)),
+        ("OFF:NV_VASPACE_ALLOCATION_PARAMETERS.bigPageSize", offset_of!(b::NvVaspaceAllocationParameters, bigPageSize)),
+        ("OFF:NV_VASPACE_ALLOCATION_PARAMETERS.vaBase", offset_of!(b::NvVaspaceAllocationParameters, vaBase)),
+        ("OFF:NV_VASPACE_ALLOCATION_PARAMETERS.pasid", offset_of!(b::NvVaspaceAllocationParameters, pasid)),
+        ("SIZE:NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS", size_of::<b::NvChannelGroupAllocationParameters>()),
+        ("OFF:NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS.hVASpace", offset_of!(b::NvChannelGroupAllocationParameters, hVASpace)),
+        ("OFF:NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS.engineType", offset_of!(b::NvChannelGroupAllocationParameters, engineType)),
+        ("SIZE:NV_MEMORY_ALLOCATION_PARAMS", size_of::<b::NvMemoryAllocationParams>()),
+        ("OFF:NV_MEMORY_ALLOCATION_PARAMS.rangeLo", offset_of!(b::NvMemoryAllocationParams, rangeLo)),
+        ("OFF:NV_MEMORY_ALLOCATION_PARAMS.size", offset_of!(b::NvMemoryAllocationParams, size)),
+        ("OFF:NV_MEMORY_ALLOCATION_PARAMS.offset", offset_of!(b::NvMemoryAllocationParams, offset)),
+        ("OFF:NV_MEMORY_ALLOCATION_PARAMS.hVASpace", offset_of!(b::NvMemoryAllocationParams, hVASpace)),
+        ("OFF:NV_MEMORY_ALLOCATION_PARAMS.numaNode", offset_of!(b::NvMemoryAllocationParams, numaNode)),
+        ("SIZE:NVB0B5_ALLOCATION_PARAMETERS", size_of::<b::NvB0B5AllocationParameters>()),
+        ("SIZE:NV_GR_ALLOCATION_PARAMETERS", size_of::<b::NvGrAllocationParameters>()),
+        ("SIZE:NVA06C_CTRL_GPFIFO_SCHEDULE_PARAMS", size_of::<b::NvA06cCtrlGpfifoScheduleParams>()),
+        ("SIZE:NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS", size_of::<b::NvC36fCtrlGpfifoGetWorkSubmitTokenParams>()),
+        ("SIZE:NV2080_CTRL_CE_GET_FAULT_METHOD_BUFFER_SIZE_PARAMS", size_of::<b::Nv2080CtrlCeGetFaultMethodBufferSizeParams>()),
+        ("SIZE:NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY", size_of::<b::Nv2080CtrlGpuPromoteCtxBufferEntry>()),
+        ("OFF:NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY.physAttr", offset_of!(b::Nv2080CtrlGpuPromoteCtxBufferEntry, physAttr)),
+        ("OFF:NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY.bufferId", offset_of!(b::Nv2080CtrlGpuPromoteCtxBufferEntry, bufferId)),
+        ("OFF:NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY.bInitialize", offset_of!(b::Nv2080CtrlGpuPromoteCtxBufferEntry, bInitialize)),
+        ("OFF:NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ENTRY.bNonmapped", offset_of!(b::Nv2080CtrlGpuPromoteCtxBufferEntry, bNonmapped)),
+        ("SIZE:NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS", size_of::<b::Nv2080CtrlGpuPromoteCtxParams>()),
+        ("OFF:NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS.virtAddress", offset_of!(b::Nv2080CtrlGpuPromoteCtxParams, virtAddress)),
+        ("OFF:NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS.entryCount", offset_of!(b::Nv2080CtrlGpuPromoteCtxParams, entryCount)),
+        ("OFF:NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS.promoteEntry", offset_of!(b::Nv2080CtrlGpuPromoteCtxParams, promoteEntry)),
+        ("SIZE:NV2080_CTRL_INTERNAL_STATIC_GR_GET_CONTEXT_BUFFERS_INFO_PARAMS", size_of::<b::Nv2080CtrlInternalStaticGrGetContextBuffersInfoParams>()),
+        ("SIZE:NV2080_CTRL_GR_CTX_BUFFER_INFO", size_of::<b::Nv2080CtrlGrCtxBufferInfo>()),
+        ("OFF:NV2080_CTRL_GR_CTX_BUFFER_INFO.physAddr", offset_of!(b::Nv2080CtrlGrCtxBufferInfo, physAddr)),
+        ("OFF:NV2080_CTRL_GR_CTX_BUFFER_INFO.bufferType", offset_of!(b::Nv2080CtrlGrCtxBufferInfo, bufferType)),
+        ("OFF:NV2080_CTRL_GR_CTX_BUFFER_INFO.aperture", offset_of!(b::Nv2080CtrlGrCtxBufferInfo, aperture)),
+        ("OFF:NV2080_CTRL_GR_CTX_BUFFER_INFO.bIsContigous", offset_of!(b::Nv2080CtrlGrCtxBufferInfo, bIsContigous)),
+        ("OFF:NV2080_CTRL_GR_CTX_BUFFER_INFO.uuid", offset_of!(b::Nv2080CtrlGrCtxBufferInfo, uuid)),
+        ("SIZE:NV2080_CTRL_GR_GET_CTX_BUFFER_INFO_PARAMS", size_of::<b::Nv2080CtrlGrGetCtxBufferInfoParams>()),
+        ("OFF:NV2080_CTRL_GR_GET_CTX_BUFFER_INFO_PARAMS.bufferCount", offset_of!(b::Nv2080CtrlGrGetCtxBufferInfoParams, bufferCount)),
+        ("OFF:NV2080_CTRL_GR_GET_CTX_BUFFER_INFO_PARAMS.ctxBufferInfo", offset_of!(b::Nv2080CtrlGrGetCtxBufferInfoParams, ctxBufferInfo)),
+        ("SIZE:NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS", size_of::<b::Nv906fCtrlGetClassEngineidParams>()),
+        ("OFF:NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS.classEngineID", offset_of!(b::Nv906fCtrlGetClassEngineidParams, classEngineID)),
+        ("SIZE:NV2080_CTRL_DMA_INVALIDATE_TLB_PARAMS", size_of::<b::Nv2080CtrlDmaInvalidateTlbParams>()),
+        ("OFF:NV2080_CTRL_DMA_INVALIDATE_TLB_PARAMS.hVASpace", offset_of!(b::Nv2080CtrlDmaInvalidateTlbParams, hVASpace)),
+        ("SIZE:Nvca6fControl", size_of::<b::Nvca6fControl>()),
+        ("OFF:Nvca6fControl.GPPut", offset_of!(b::Nvca6fControl, GPPut)),
     ];
 
     let mut details = Vec::with_capacity(expected.len());
