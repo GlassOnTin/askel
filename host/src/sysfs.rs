@@ -529,6 +529,35 @@ pub fn read_upstream_bridges(bdf: &str) -> Result<Vec<PciBridgeInfo>, String> {
     Ok(bridges)
 }
 
+/// Returns true if `bdf` exists in sysfs, is a PCI-to-PCI bridge (`0x0604xx`),
+/// and has zero child PCI devices beneath it.
+pub fn is_empty_pci_bridge(bdf: &str) -> bool {
+    let norm = match normalize_bdf(bdf) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let dev_dir = Path::new(SYS_PCI_DEVICES).join(&norm);
+    let class = read_trimmed(&dev_dir.join("class")).unwrap_or_default();
+    if !class.starts_with("0x0604") {
+        return false;
+    }
+    let canon = match fs::canonicalize(&dev_dir) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let entries = match fs::read_dir(&canon) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if normalize_bdf(&name).is_ok() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns direct child PCI bridge BDFs under a parent bridge BDF (excluding `exclude_bdf`).
 pub fn read_sibling_bridges(
     parent_bridge_bdf: &str,

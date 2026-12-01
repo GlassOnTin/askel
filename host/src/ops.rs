@@ -13,8 +13,8 @@ use crate::nvidia::{
 };
 use crate::rebar::{build_live_rebar_plan, RebarPlan};
 use crate::sysfs::{
-    format_bytes, normalize_bdf, read_device_info, read_drm_connectors_by_bdf, rebar_gib_to_shift,
-    SYS_PCI_DEVICES,
+    format_bytes, is_empty_pci_bridge, normalize_bdf, read_device_info, read_drm_connectors_by_bdf,
+    rebar_gib_to_shift, SYS_PCI_DEVICES,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -203,6 +203,9 @@ trait PciBindOps {
     fn ensure_vfio_pci_loaded(&mut self) -> Result<(), String>;
     fn current_driver(&self, bdf: &str) -> Option<String>;
     fn unbind_from_driver(&mut self, bdf: &str, driver: &str) -> Result<(), String>;
+    fn is_empty_pci_bridge(&self, bdf: &str) -> bool;
+    fn remove_pci_device(&mut self, bdf: &str) -> Result<(), String>;
+    fn rescan_pci_bridge(&mut self, bdf: &str) -> Result<(), String>;
     fn write_resource1_resize(&mut self, bdf: &str, shift: u32) -> Result<(), io::Error>;
     fn read_bar1_size(&self, bdf: &str) -> Result<u64, String>;
     fn bind_to_vfio_pci(&mut self, bdf: &str) -> Result<(), String>;
@@ -237,6 +240,20 @@ impl PciBindOps for RealPciBindOps {
             .join(driver)
             .join("unbind");
         sysfs_write(&unbind_path, bdf)
+    }
+
+    fn is_empty_pci_bridge(&self, bdf: &str) -> bool {
+        is_empty_pci_bridge(bdf)
+    }
+
+    fn remove_pci_device(&mut self, bdf: &str) -> Result<(), String> {
+        let remove_path = Path::new(SYS_PCI_DEVICES).join(bdf).join("remove");
+        sysfs_write(&remove_path, "1\n")
+    }
+
+    fn rescan_pci_bridge(&mut self, bdf: &str) -> Result<(), String> {
+        let rescan_path = Path::new(SYS_PCI_DEVICES).join(bdf).join("rescan");
+        sysfs_write(&rescan_path, "1\n")
     }
 
     fn write_resource1_resize(&mut self, bdf: &str, shift: u32) -> Result<(), io::Error> {
@@ -352,6 +369,8 @@ fn execute_bind_sequence<O: PciBindOps>(
     let mut executed = Vec::new();
     let mut notes = Vec::new();
     let mut rebar_enospc = false;
+    let mut removed_siblings: Vec<String> = Vec::new();
+    let mut rescan_upstream: Option<String> = None;
 
     // Step 1: Unbind all target functions before any resize or vfio-pci handoff.
     for func in targets {
@@ -370,6 +389,9 @@ fn execute_bind_sequence<O: PciBindOps>(
     }
 
     // Step 2: Execute ReBAR resize strictly while NO driver is bound.
+    // On nested JHL9480 USB4 switches, empty sibling hotplug downstream ports (e.g. 48:01..03)
+    // hold small pre-reserved windows that stop Linux from releasing the upstream switch bridge
+    // (e.g. 47:00.0). Safely remove verified-empty sibling ports first, resize, then rescan.
     if let Some(plan) = rebar_plan {
         if plan.already_at_target {
             let cur_bar1 = ops.read_bar1_size(primary_bdf)?;
@@ -385,7 +407,29 @@ fn execute_bind_sequence<O: PciBindOps>(
                 format_bytes(cur_bar1)
             ));
         } else {
-            match ops.write_resource1_resize(primary_bdf, plan.target_resize_shift) {
+            if let Some(ref sw) = plan.planned_upstream_switch {
+                for sib in &plan.planned_sibling_ports {
+                    if ops.is_empty_pci_bridge(&sib.label) {
+                        ops.remove_pci_device(&sib.label)?;
+                        removed_siblings.push(sib.label.clone());
+                        executed.push(format!(
+                            "{}: removed empty sibling hotplug port to free {} window",
+                            sib.label, sw.label
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "Kept sibling bridge {} attached (non-empty or not a bridge).",
+                            sib.label
+                        ));
+                    }
+                }
+                if !removed_siblings.is_empty() {
+                    rescan_upstream = Some(sw.label.clone());
+                }
+            }
+
+            let resize_res = ops.write_resource1_resize(primary_bdf, plan.target_resize_shift);
+            match resize_res {
                 Ok(()) => {
                     executed.push(format!(
                         "{primary_bdf}: wrote shift {} to resource1_resize while unbound",
@@ -393,6 +437,9 @@ fn execute_bind_sequence<O: PciBindOps>(
                     ));
                     let new_bar1 = ops.read_bar1_size(primary_bdf)?;
                     if new_bar1 != plan.target_bar1_bytes {
+                        if let Some(ref sw_bdf) = rescan_upstream {
+                            let _ = ops.rescan_pci_bridge(sw_bdf);
+                        }
                         return Err(format!(
                             "{primary_bdf}: BAR1 size after resize is {} (expected {} GiB)",
                             format_bytes(new_bar1),
@@ -418,6 +465,9 @@ fn execute_bind_sequence<O: PciBindOps>(
                     notes.push(diag);
                 }
                 Err(e) => {
+                    if let Some(ref sw_bdf) = rescan_upstream {
+                        let _ = ops.rescan_pci_bridge(sw_bdf);
+                    }
                     return Err(format!(
                         "failed to write '{}' to /sys/bus/pci/devices/{primary_bdf}/resource1_resize: {e}",
                         plan.target_resize_shift
@@ -435,6 +485,15 @@ fn execute_bind_sequence<O: PciBindOps>(
         }
         ops.bind_to_vfio_pci(func)?;
         executed.push(format!("{func}: bound to vfio-pci"));
+    }
+
+    // Step 4: Rescan upstream switch after vfio-pci bind so removed empty hotplug ports return.
+    if let Some(sw_bdf) = rescan_upstream {
+        ops.rescan_pci_bridge(&sw_bdf)?;
+        executed.push(format!(
+            "{sw_bdf}: rescanned upstream switch to re-enumerate {} sibling hotplug port(s)",
+            removed_siblings.len()
+        ));
     }
 
     let status = if rebar_enospc {
@@ -492,7 +551,7 @@ pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
     if let Some(gib) = opts.rebar_gib {
         let shift = rebar_gib_to_shift(gib)?;
         planned_steps.push(format!(
-            "while unbound, validate ReBAR plan for {norm} -> write '{shift}' to /sys/bus/pci/devices/{norm}/resource1_resize ({gib} GiB)"
+            "while unbound, detach any verified-empty sibling hotplug bridges under upstream switch, then write '{shift}' to /sys/bus/pci/devices/{norm}/resource1_resize ({gib} GiB)"
         ));
         planned_steps.push(format!(
             "verify /sys/bus/pci/devices/{norm}/resource BAR1 == {gib} GiB (or emit nested bridge ENOSPC diagnostic cleanly)"
@@ -501,6 +560,11 @@ pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
     planned_steps.push("modprobe vfio-pci (if not already loaded)".to_string());
     for func in &targets {
         planned_steps.push(format!("set driver_override=vfio-pci and probe {func}"));
+    }
+    if opts.rebar_gib.is_some() {
+        planned_steps.push(
+            "rescan upstream switch if empty sibling hotplug ports were detached".to_string(),
+        );
     }
 
     if !tenancy.is_idle() && !(opts.dry_run && opts.simulate_idle) {
@@ -783,14 +847,49 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
     let mut rebar_enospc_diag: Option<String> = None;
 
     for cycle in 1..=opts.cycles {
-        let bind_rep = run_crucible_bind(&BindOptions {
+        let mut bind_rep = run_crucible_bind(&BindOptions {
             bdf: norm.clone(),
             rebar_gib: opts.rebar_gib,
             dry_run: false,
             simulate_idle: false,
         })?;
+        // Between cycles (> 1), nvidia-persistenced or udev can transiently hold /dev/nvidia<minor>
+        // for tens of milliseconds right after nvidia rebind. Retry briefly only when there are
+        // zero compute VRAM allocations; persistent holders or compute jobs still refuse cleanly.
+        if cycle > 1 && bind_rep.exit_code == EXIT_REFUSED_BUSY {
+            let has_compute_app = bind_rep
+                .tenancy
+                .as_ref()
+                .map(|t| {
+                    t.blocking_tenants
+                        .iter()
+                        .any(|b| b.used_memory_mib.is_some())
+                })
+                .unwrap_or(true);
+            if !has_compute_app {
+                for _attempt in 0..8 {
+                    thread::sleep(Duration::from_millis(250));
+                    bind_rep = run_crucible_bind(&BindOptions {
+                        bdf: norm.clone(),
+                        rebar_gib: opts.rebar_gib,
+                        dry_run: false,
+                        simulate_idle: false,
+                    })?;
+                    if bind_rep.exit_code == EXIT_OK {
+                        break;
+                    }
+                }
+            }
+        }
         if bind_rep.exit_code != EXIT_OK {
-            return Err(format!("cycle {cycle}: crucible-bind refused or failed"));
+            let detail = if bind_rep.notes.is_empty() {
+                bind_rep.status.clone()
+            } else {
+                bind_rep.notes.join("; ")
+            };
+            return Err(format!(
+                "cycle {cycle}: crucible-bind refused or failed ({detail})"
+            ));
         }
         let cycle_rebar_enospc = bind_rep.status == "bound_vfio_pci_rebar_enospc";
         if cycle_rebar_enospc {
@@ -902,6 +1001,7 @@ mod tests {
 
     struct MockPciBindOps {
         drivers: BTreeMap<String, Option<String>>,
+        empty_bridges: Vec<String>,
         bar1_bytes: u64,
         resize_error: Option<i32>,
         events: Vec<String>,
@@ -916,6 +1016,7 @@ mod tests {
             }
             Self {
                 drivers,
+                empty_bridges: Vec::new(),
                 bar1_bytes,
                 resize_error: None,
                 events: Vec::new(),
@@ -938,6 +1039,20 @@ mod tests {
         fn unbind_from_driver(&mut self, bdf: &str, driver: &str) -> Result<(), String> {
             self.events.push(format!("unbind:{bdf}:{driver}"));
             self.drivers.insert(bdf.to_string(), None);
+            Ok(())
+        }
+
+        fn is_empty_pci_bridge(&self, bdf: &str) -> bool {
+            self.empty_bridges.iter().any(|b| b == bdf)
+        }
+
+        fn remove_pci_device(&mut self, bdf: &str) -> Result<(), String> {
+            self.events.push(format!("remove:{bdf}"));
+            Ok(())
+        }
+
+        fn rescan_pci_bridge(&mut self, bdf: &str) -> Result<(), String> {
+            self.events.push(format!("rescan:{bdf}"));
             Ok(())
         }
 
@@ -1004,7 +1119,6 @@ mod tests {
 
         let res = execute_bind_sequence(&mut ops, "0000:49:00.0", &targets, Some(&plan)).unwrap();
         assert_eq!(res.status, "bound_vfio_pci");
-        assert!(res.notes.is_empty());
         assert_eq!(ops.bar1_bytes, 32 * GIB);
         assert_eq!(ops.current_driver("0000:49:00.0").as_deref(), Some("vfio-pci"));
         assert_eq!(ops.current_driver("0000:49:00.1").as_deref(), Some("vfio-pci"));
@@ -1019,6 +1133,69 @@ mod tests {
                 "bind_vfio:0000:49:00.0",
             ]
         );
+    }
+
+    #[test]
+    fn bind_rebar_detaches_empty_siblings_resizes_binds_vfio_then_rescans() {
+        let mut ops = MockPciBindOps::new(
+            &[
+                ("0000:49:00.1", Some("snd_hda_intel")),
+                ("0000:49:00.0", Some("nvidia")),
+            ],
+            256 * MIB,
+        );
+        ops.empty_bridges = vec![
+            "0000:48:01.0".to_string(),
+            "0000:48:02.0".to_string(),
+            "0000:48:03.0".to_string(),
+        ];
+        let plan = sample_49_plan(256 * MIB);
+        let targets = vec!["0000:49:00.1".to_string(), "0000:49:00.0".to_string()];
+
+        let res = execute_bind_sequence(&mut ops, "0000:49:00.0", &targets, Some(&plan)).unwrap();
+        assert_eq!(res.status, "bound_vfio_pci");
+        assert!(res.notes.is_empty());
+        assert_eq!(ops.bar1_bytes, 32 * GIB);
+        assert_eq!(
+            ops.events,
+            vec![
+                "unbind:0000:49:00.1:snd_hda_intel",
+                "unbind:0000:49:00.0:nvidia",
+                "remove:0000:48:01.0",
+                "remove:0000:48:02.0",
+                "remove:0000:48:03.0",
+                "resize:0000:49:00.0:15",
+                "ensure_vfio_pci_loaded",
+                "bind_vfio:0000:49:00.1",
+                "bind_vfio:0000:49:00.0",
+                "rescan:0000:47:00.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_rebar_never_removes_occupied_sibling_bridge() {
+        let mut ops = MockPciBindOps::new(
+            &[
+                ("0000:49:00.1", Some("snd_hda_intel")),
+                ("0000:49:00.0", Some("nvidia")),
+            ],
+            256 * MIB,
+        );
+        // Only 48:02.0 and 48:03.0 are empty; 48:01.0 is occupied and must not be removed.
+        ops.empty_bridges = vec!["0000:48:02.0".to_string(), "0000:48:03.0".to_string()];
+        let plan = sample_49_plan(256 * MIB);
+        let targets = vec!["0000:49:00.1".to_string(), "0000:49:00.0".to_string()];
+
+        let res = execute_bind_sequence(&mut ops, "0000:49:00.0", &targets, Some(&plan)).unwrap();
+        assert_eq!(res.status, "bound_vfio_pci");
+        assert!(!ops.events.iter().any(|e| e == "remove:0000:48:01.0"));
+        assert!(ops.events.iter().any(|e| e == "remove:0000:48:02.0"));
+        assert!(ops.events.iter().any(|e| e == "remove:0000:48:03.0"));
+        assert!(res
+            .notes
+            .iter()
+            .any(|n| n.contains("0000:48:01.0") && n.contains("Kept sibling")));
     }
 
     #[test]
@@ -1058,6 +1235,11 @@ mod tests {
             ],
             256 * MIB,
         );
+        ops.empty_bridges = vec![
+            "0000:48:01.0".to_string(),
+            "0000:48:02.0".to_string(),
+            "0000:48:03.0".to_string(),
+        ];
         ops.resize_error = Some(ERRNO_ENOSPC);
         let plan = sample_49_plan(256 * MIB);
         let targets = vec!["0000:49:00.1".to_string(), "0000:49:00.0".to_string()];
@@ -1074,7 +1256,7 @@ mod tests {
         assert!(diag.contains("0000:12:01.0"));
         assert!(diag.contains("128 GiB"));
         assert!(diag.contains("256 MiB"));
-        // Even after ENOSPC, both functions must end up bound to vfio-pci.
+        // Even after ENOSPC, both functions must end up bound to vfio-pci and switch rescanned.
         assert_eq!(ops.current_driver("0000:49:00.0").as_deref(), Some("vfio-pci"));
         assert_eq!(ops.current_driver("0000:49:00.1").as_deref(), Some("vfio-pci"));
         assert_eq!(
@@ -1082,10 +1264,14 @@ mod tests {
             vec![
                 "unbind:0000:49:00.1:snd_hda_intel",
                 "unbind:0000:49:00.0:nvidia",
+                "remove:0000:48:01.0",
+                "remove:0000:48:02.0",
+                "remove:0000:48:03.0",
                 "resize:0000:49:00.0:15",
                 "ensure_vfio_pci_loaded",
                 "bind_vfio:0000:49:00.1",
                 "bind_vfio:0000:49:00.0",
+                "rescan:0000:47:00.0",
             ]
         );
     }
