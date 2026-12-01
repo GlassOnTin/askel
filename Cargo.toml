@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "host",
     "bindgen",
+    "crucible/gb202",
     "forge/trajectories",
 ]
 exclude = [

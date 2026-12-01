@@ -3,19 +3,32 @@ use std::path::PathBuf;
 use std::process;
 
 use crucible_bindgen::{
-    extract_rpc_bindings, verify_local_pin, HORIZON2_REQUIRED_HEADER_DIRS, LOCAL_DKMS_SOURCE_DIR,
-    PINNED_CHIP_FAMILY, PINNED_DRIVER_VERSION, PINNED_GSP_FIRMWARE_BYTES, PINNED_GSP_FIRMWARE_PATH,
-    PINNED_GSP_FIRMWARE_SHA256, PINNED_PCI_DEVICE_ID,
+    extract_rpc_bindings, layout_check, pack, verify_local_pin, HORIZON2_REQUIRED_HEADER_DIRS,
+    LOCAL_DKMS_SOURCE_DIR, PINNED_CHIP_FAMILY, PINNED_DRIVER_VERSION, PINNED_GSP_FIRMWARE_BYTES,
+    PINNED_GSP_FIRMWARE_PATH, PINNED_GSP_FIRMWARE_SHA256, PINNED_PCI_DEVICE_ID,
 };
 
 fn usage() {
     eprintln!(
-        "crucible-bindgen — Version-pinned GB202 GSP firmware & Horizon 2 RPC header verifier
+        "crucible-bindgen — Version-pinned GB202 595.99.02 firmware & binding toolchain
 
 USAGE:
   crucible-bindgen verify-pin [--open-gpu-src <DIR>]
-  crucible-bindgen extract --open-gpu-src <DIR> --out <DIR>   (Horizon 2; unimplemented in Horizon 0)"
+  crucible-bindgen extract --open-gpu-src <DIR> --out <FILE>
+  crucible-bindgen pack-fw --open-gpu-src <DIR> [--gsp-bin <FILE>] --out <BUNDLE>
+  crucible-bindgen verify-layout --open-gpu-src <DIR>"
     );
+}
+
+fn parse_flag(args: &[String], flag: &str) -> Option<PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).map(PathBuf::from);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn main() {
@@ -27,21 +40,7 @@ fn main() {
 
     match args[1].as_str() {
         "verify-pin" => {
-            let mut open_gpu_src: Option<PathBuf> = None;
-            let mut i = 2;
-            while i < args.len() {
-                if args[i] == "--open-gpu-src" {
-                    i += 1;
-                    if let Some(p) = args.get(i) {
-                        open_gpu_src = Some(PathBuf::from(p));
-                    } else {
-                        eprintln!("error: missing path after --open-gpu-src");
-                        process::exit(1);
-                    }
-                }
-                i += 1;
-            }
-
+            let open_gpu_src = parse_flag(&args[2..], "--open-gpu-src");
             let v = verify_local_pin(open_gpu_src.as_deref());
             println!("=== Crucible Bindgen Pin Verification ===");
             println!("Target driver:   {PINNED_DRIVER_VERSION}");
@@ -83,7 +82,70 @@ fn main() {
             }
         }
         "extract" => {
-            extract_rpc_bindings(PathBuf::new().as_path(), PathBuf::new().as_path());
+            let Some(src) = parse_flag(&args[2..], "--open-gpu-src") else {
+                eprintln!("error: --open-gpu-src <DIR> is required");
+                process::exit(1);
+            };
+            let Some(out) = parse_flag(&args[2..], "--out") else {
+                eprintln!("error: --out <FILE> is required");
+                process::exit(1);
+            };
+            match extract_rpc_bindings(&src, &out) {
+                Ok(n) => {
+                    println!(
+                        "PASS: extracted {n} pinned {PINNED_DRIVER_VERSION} constants + #[repr(C)] bindings -> {}",
+                        out.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("FAIL: {e}");
+                    process::exit(2);
+                }
+            }
+        }
+        "pack-fw" => {
+            let Some(src) = parse_flag(&args[2..], "--open-gpu-src") else {
+                eprintln!("error: --open-gpu-src <DIR> is required");
+                process::exit(1);
+            };
+            let gsp_bin = parse_flag(&args[2..], "--gsp-bin")
+                .unwrap_or_else(|| PathBuf::from(PINNED_GSP_FIRMWARE_PATH));
+            let Some(out) = parse_flag(&args[2..], "--out") else {
+                eprintln!("error: --out <BUNDLE> is required");
+                process::exit(1);
+            };
+            match pack::pack_gb202_firmware_bundle(&src, &gsp_bin, &out) {
+                Ok(s) => {
+                    println!("PASS: packed GB202 {PINNED_DRIVER_VERSION} firmware bundle -> {}", s.out_path);
+                    println!("  total:        {} bytes", s.total_bytes);
+                    println!("  .fwimage:     {} bytes", s.gsp_fw_elf_len);
+                    println!("  .fwsig_gb20x: {} bytes", s.gsp_fw_sig_len);
+                    println!("  fmc_img:      {} bytes (hash={} sig={} pkey={})", s.gsp_fmc_img_len, s.gsp_fmc_hash_len, s.gsp_fmc_sig_len, s.gsp_fmc_pkey_len);
+                    println!("  boot_img:     {} bytes (desc={})", s.gsp_boot_img_len, s.gsp_boot_desc_len);
+                }
+                Err(e) => {
+                    eprintln!("FAIL: {e}");
+                    process::exit(2);
+                }
+            }
+        }
+        "verify-layout" => {
+            let Some(src) = parse_flag(&args[2..], "--open-gpu-src") else {
+                eprintln!("error: --open-gpu-src <DIR> is required");
+                process::exit(1);
+            };
+            match layout_check::verify_c_vs_rust_layout(&src) {
+                Ok(r) => {
+                    println!(
+                        "PASS: {}/{} C(clang) vs Rust ABI layout checks matched ({})",
+                        r.checks_passed, r.checks_passed, r.clang_version
+                    );
+                }
+                Err(e) => {
+                    eprintln!("FAIL: {e}");
+                    process::exit(2);
+                }
+            }
         }
         "-h" | "--help" | "help" => {
             usage();

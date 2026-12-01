@@ -1,5 +1,6 @@
 target/
 /scratch/
+/.cache/
 *.cwasm
 *.cubin
 *.ptx.o

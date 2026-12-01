@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "crucible-gb202"
+version = "0.1.0"
+
+[[package]]
 name = "crucible-kernel"
 version = "0.1.0"
+dependencies = [
+ "crucible-gb202",
+]

@@ -3,7 +3,10 @@ name = "crucible-bindgen"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Version-pinned NVIDIA 595.99.02 GB202 GSP firmware verifier and Horizon 2 RPC header extractor scaffold"
+description = "Version-pinned NVIDIA 595.99.02 GB202 GSP firmware verifier, binding extractor, and C-vs-Rust layout checker"
+
+[dependencies]
+crucible-gb202 = { path = "../crucible/gb202" }
 
 [[bin]]
 name = "crucible-bindgen"

@@ -1,3 +1,6 @@
+pub mod extract;
+pub mod layout_check;
+pub mod pack;
 pub mod sha256;
 
 use std::fs;
@@ -97,12 +100,10 @@ pub fn verify_local_pin(open_gpu_src_dir: Option<&Path>) -> PinVerification {
     }
 }
 
-/// Horizon 2 entrypoint: extract Rust FFI structs from pinned `open-gpu-kernel-modules` `595.99.02`.
-/// Intentionally unimplemented in Horizon 0 until the Horizon 2 source tree is vendored/fetched.
-pub fn extract_rpc_bindings(_open_gpu_src_dir: &Path, _out_dir: &Path) -> ! {
-    unimplemented!(
-        "Horizon 2 RPC header extraction not yet implemented; requires NVIDIA/open-gpu-kernel-modules @ {PINNED_DRIVER_VERSION}"
-    )
+/// Extract pinned `595.99.02` register constants and `#[repr(C)]` FSP/GSP/RPC
+/// bindings into `out_file`.
+pub fn extract_rpc_bindings(open_gpu_src_dir: &Path, out_file: &Path) -> Result<usize, String> {
+    extract::generate_bindings(open_gpu_src_dir, out_file)
 }
 
 #[cfg(test)]
@@ -117,5 +118,25 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_hexdigit()));
         assert!(!HORIZON2_REQUIRED_HEADER_DIRS.is_empty());
+    }
+
+    #[test]
+    fn clang_c_vs_rust_abi_layout_matches_595_99_02() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let open_gpu_src = manifest_dir
+            .parent()
+            .unwrap()
+            .join(".cache/open-gpu-kernel-modules");
+        if !open_gpu_src.is_dir() {
+            // Skip only if optional upstream cache isn't cloned in a clean checkout.
+            return;
+        }
+        let report = layout_check::verify_c_vs_rust_layout(&open_gpu_src)
+            .expect("C(clang) vs Rust ABI layout check must pass");
+        assert!(
+            report.checks_passed >= 80,
+            "expected >= 80 layout checks, got {}",
+            report.checks_passed
+        );
     }
 }

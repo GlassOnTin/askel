@@ -35,7 +35,7 @@ USAGE:
   crucible-host crucible-bind [--bdf <0000:49:00.0>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
   crucible-host crucible-release [--bdf <0000:49:00.0>] [--dry-run] [--json]
   crucible-host flr-gate [--bdf <0000:49:00.0>] [--cycles <20>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
-  crucible-host kvm-run [--kernel <ELF>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--json]
+  crucible-host kvm-run [--kernel <ELF>] [--initrd <BUNDLE>] [--mem-mb <MB>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--require-gsp] [--json]
 
 SAFETY:
   crucible-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
@@ -542,6 +542,14 @@ fn print_kvm_report(report: &KvmRunReport, as_json: bool) {
         let tag = if *ok { "PASS" } else { "FAIL" };
         println!("    [{tag}] {name}: {detail}");
     }
+    for raw in &report.raw_json_events {
+        if raw.contains("\"event\":\"gb202_regs\"")
+            || raw.contains("\"event\":\"gb202_gsp_boot\"")
+            || raw.contains("\"event\":\"fw_bundle\"")
+        {
+            println!("  Telemetry: {raw}");
+        }
+    }
 }
 
 fn parse_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -569,9 +577,12 @@ fn run() -> Result<i32, String> {
     let mut dry_run = false;
     let mut simulate_idle = false;
     let mut kernel_path: Option<PathBuf> = None;
+    let mut initrd_path: Option<PathBuf> = None;
+    let mut mem_mb: Option<u32> = None;
     let mut machine = "q35".to_string();
     let mut vfio_bdf: Option<String> = None;
     let mut require_gpu = false;
+    let mut require_gsp = false;
 
     let mut i = 0;
     while i < rest.len() {
@@ -580,8 +591,14 @@ fn run() -> Result<i32, String> {
             "--dry-run" => dry_run = true,
             "--simulate-idle" => simulate_idle = true,
             "--require-gpu" => require_gpu = true,
+            "--require-gsp" => require_gsp = true,
             "--bdf" => bdf = Some(parse_flag_value(rest, &mut i, "--bdf")?),
             "--kernel" => kernel_path = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--kernel")?)),
+            "--initrd" => initrd_path = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--initrd")?)),
+            "--mem-mb" => {
+                let v = parse_flag_value(rest, &mut i, "--mem-mb")?;
+                mem_mb = Some(v.parse().map_err(|_| format!("invalid --mem-mb '{v}'"))?);
+            }
             "--machine" => machine = parse_flag_value(rest, &mut i, "--machine")?,
             "--vfio-bdf" => vfio_bdf = Some(parse_flag_value(rest, &mut i, "--vfio-bdf")?),
             "--target-gib" => {
@@ -645,12 +662,15 @@ fn run() -> Result<i32, String> {
             Ok(report.exit_code)
         }
         "kvm-run" => {
+            let default_mem = if initrd_path.is_some() { 512 } else { 256 };
             let report = run_kvm_crucible(&KvmRunOptions {
                 kernel: kernel_path.unwrap_or_else(|| PathBuf::from(DEFAULT_KERNEL_ELF)),
+                initrd: initrd_path,
                 machine,
                 vfio_bdf,
                 require_gpu,
-                mem_mb: 256,
+                require_gsp,
+                mem_mb: mem_mb.unwrap_or(default_mem),
             })?;
             print_kvm_report(&report, as_json);
             Ok(if report.gate_passed { EXIT_OK } else { EXIT_ERROR })

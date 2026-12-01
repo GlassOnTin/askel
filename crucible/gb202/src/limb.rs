@@ -1,0 +1,169 @@
+//! Vendor-neutral `ComputeLimb` abstraction (VISION.md §5 & §6).
+//!
+//! Higher Crucible layers interact with hardware compute limbs through this
+//! trait rather than coupling directly to NVIDIA Blackwell register maps or
+//! GSP-RM wire formats. `Gb202Limb` is the first concrete implementation.
+
+/// Low-level MMIO register transport implemented by the bare-metal kernel
+/// (direct volatile reads/writes to mapped BAR0/BAR1 virtual addresses) or by
+/// unit-test mocks.
+pub trait MmioBus {
+    /// Read a 32-bit little-endian register from `bar0_base + offset`.
+    fn read32(&self, offset: u32) -> u32;
+
+    /// Write a 32-bit little-endian register at `bar0_base + offset`.
+    fn write32(&self, offset: u32, val: u32);
+
+    /// Read a 64-bit little-endian word from the BAR1 aperture at `offset`.
+    /// Returns `None` if BAR1 is not mapped or `offset` is outside the mapped window.
+    fn bar1_read64(&self, offset: u64) -> Option<u64>;
+
+    /// Write a 64-bit little-endian word to the BAR1 aperture at `offset`.
+    /// Returns `false` if BAR1 is not mapped or `offset` is outside the mapped window.
+    fn bar1_write64(&self, offset: u64, val: u64) -> bool;
+
+    /// Monotonic microsecond timestamp (e.g. from calibrated TSC / PTIMER).
+    fn now_us(&self) -> u64;
+
+    /// Short spin-wait hint for polling loops.
+    fn spin_hint(&self) {
+        core::hint::spin_loop();
+    }
+}
+
+/// Hardware identity reported by a probed compute limb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareIdentity {
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub subsystem_vendor_id: u16,
+    pub subsystem_device_id: u16,
+    pub revision_id: u8,
+    pub pci_bus: u8,
+    pub pci_dev: u8,
+    pub pci_func: u8,
+    pub boot_id_0: u32,
+    pub boot_id_42: u32,
+    pub arch_code: u16,
+    pub impl_code: u8,
+    pub rev_major: u8,
+    pub rev_minor: u8,
+    pub bar0_phys: u64,
+    pub bar1_phys: u64,
+    pub bar1_size_bytes: u64,
+    pub vram_bytes: u64,
+}
+
+/// High-level lifecycle milestone reached during limb firmware cold-boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LimbBootStage {
+    Unprobed = 0,
+    BarMapped = 1,
+    FspBootComplete = 2,
+    Wpr2VerifiedDown = 3,
+    CotPayloadSent = 4,
+    FspAckReceived = 5,
+    GspTargetMaskReleased = 6,
+    InitRpcsQueued = 7,
+    GspLockdownReleased = 8,
+    GspRiscvActive = 9,
+    GspInitDone = 10,
+    StaticInfoReceived = 11,
+}
+
+impl LimbBootStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unprobed => "unprobed",
+            Self::BarMapped => "bar_mapped",
+            Self::FspBootComplete => "fsp_boot_complete",
+            Self::Wpr2VerifiedDown => "wpr2_verified_down",
+            Self::CotPayloadSent => "cot_payload_sent",
+            Self::FspAckReceived => "fsp_ack_received",
+            Self::GspTargetMaskReleased => "gsp_target_mask_released",
+            Self::InitRpcsQueued => "init_rpcs_queued",
+            Self::GspLockdownReleased => "gsp_lockdown_released",
+            Self::GspRiscvActive => "gsp_riscv_active",
+            Self::GspInitDone => "gsp_init_done",
+            Self::StaticInfoReceived => "static_info_received",
+        }
+    }
+}
+
+/// Vendor-neutral error surfaced by a compute limb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimbError {
+    InvalidHardwareId { got: u32 },
+    InvalidFirmwareBundle(&'static str),
+    InsufficientDmaMemory { needed: usize, available: usize },
+    FspNotReady { scratch: u32 },
+    Wpr2AlreadyUp { lo: u64, hi: u64 },
+    FspEmemTimeout,
+    FspEmemOffsetMismatch { expected: u32, actual: u32 },
+    FspResponseTimeout,
+    FspError { fsp_status: u32 },
+    GspTargetMaskTimeout { last_hwcfg2: u32, fmc_err: u32 },
+    GspLockdownTimeout { last_hwcfg2: u32, mailbox0: u32, fmc_err: u32 },
+    GspFmcError { mailbox0: u32, fmc_err: u32 },
+    GspRiscvNotActive { cpuctl: u32 },
+    MsgqSendFailed(&'static str),
+    GspInitDoneTimeout { last_event: u32, rx_count: u32 },
+    GspInitDoneFailed { rpc_result: u32 },
+}
+
+impl LimbError {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::InvalidHardwareId { .. } => "invalid_hardware_id",
+            Self::InvalidFirmwareBundle(_) => "invalid_firmware_bundle",
+            Self::InsufficientDmaMemory { .. } => "insufficient_dma_memory",
+            Self::FspNotReady { .. } => "fsp_not_ready",
+            Self::Wpr2AlreadyUp { .. } => "wpr2_already_up",
+            Self::FspEmemTimeout => "fsp_emem_timeout",
+            Self::FspEmemOffsetMismatch { .. } => "fsp_emem_offset_mismatch",
+            Self::FspResponseTimeout => "fsp_response_timeout",
+            Self::FspError { .. } => "fsp_error",
+            Self::GspTargetMaskTimeout { .. } => "gsp_target_mask_timeout",
+            Self::GspLockdownTimeout { .. } => "gsp_lockdown_timeout",
+            Self::GspFmcError { .. } => "gsp_fmc_error",
+            Self::GspRiscvNotActive { .. } => "gsp_riscv_not_active",
+            Self::MsgqSendFailed(_) => "msgq_send_failed",
+            Self::GspInitDoneTimeout { .. } => "gsp_init_done_timeout",
+            Self::GspInitDoneFailed { .. } => "gsp_init_done_failed",
+        }
+    }
+}
+
+/// Snapshot of limb health and control-processor status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimbHealth {
+    pub fsp_boot_scratch: u32,
+    pub fsp_boot_complete: bool,
+    pub wpr2_lo_bytes: u64,
+    pub wpr2_hi_bytes: u64,
+    pub wpr2_up: bool,
+    pub gsp_hwcfg2: u32,
+    pub gsp_mailbox0: u32,
+    pub gsp_mailbox1: u32,
+    pub gsp_riscv_cpuctl: u32,
+    pub gsp_riscv_active: bool,
+    pub sec2_hwcfg2: u32,
+    pub sec2_riscv_cpuctl: u32,
+    pub fmc_scratch_err: u32,
+}
+
+/// Vendor-neutral compute limb contract.
+pub trait ComputeLimb {
+    /// Human-readable backend kind (e.g., `"nvidia-gb202"`).
+    fn backend_kind(&self) -> &'static str;
+
+    /// Probe silicon identity and local memory capacity.
+    fn probe(&mut self) -> Result<HardwareIdentity, LimbError>;
+
+    /// Snapshot control-processor and memory-protection state.
+    fn health_snapshot(&self) -> LimbHealth;
+
+    /// Reported local device memory capacity in bytes.
+    fn vram_bytes(&self) -> u64;
+}

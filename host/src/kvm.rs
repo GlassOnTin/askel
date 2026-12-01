@@ -12,9 +12,11 @@ pub const DEFAULT_KERNEL_ELF: &str =
 #[derive(Debug, Clone)]
 pub struct KvmRunOptions {
     pub kernel: PathBuf,
+    pub initrd: Option<PathBuf>,
     pub machine: String,
     pub vfio_bdf: Option<String>,
     pub require_gpu: bool,
+    pub require_gsp: bool,
     pub mem_mb: u32,
 }
 
@@ -73,16 +75,57 @@ impl ParsedGb202 {
 }
 
 #[derive(Debug, Clone)]
+pub struct ParsedGspBoot {
+    pub last_stage: String,
+    pub error: String,
+    pub vram_bytes: u64,
+    pub fsp_resp_err: String,
+    pub gsp_init_done_us: u64,
+    pub total_boot_us: u64,
+    pub init_done_rpc_result: String,
+    pub post_wpr2_lo: String,
+    pub post_wpr2_hi: String,
+    pub post_wpr2_up: bool,
+    pub post_gsp_riscv_active: bool,
+    pub static_gpu_name: String,
+    pub static_fb_length: u64,
+    pub static_bar1_pde_base: String,
+}
+
+impl ParsedGspBoot {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("last_stage", self.last_stage.clone().into()),
+            ("error", self.error.clone().into()),
+            ("vram_bytes", self.vram_bytes.into()),
+            ("fsp_resp_err", self.fsp_resp_err.clone().into()),
+            ("gsp_init_done_us", self.gsp_init_done_us.into()),
+            ("total_boot_us", self.total_boot_us.into()),
+            ("init_done_rpc_result", self.init_done_rpc_result.clone().into()),
+            ("post_wpr2_lo", self.post_wpr2_lo.clone().into()),
+            ("post_wpr2_hi", self.post_wpr2_hi.clone().into()),
+            ("post_wpr2_up", self.post_wpr2_up.into()),
+            ("post_gsp_riscv_active", self.post_gsp_riscv_active.into()),
+            ("static_gpu_name", self.static_gpu_name.clone().into()),
+            ("static_fb_length", self.static_fb_length.into()),
+            ("static_bar1_pde_base", self.static_bar1_pde_base.clone().into()),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct KvmRunReport {
     pub kernel: String,
     pub machine: String,
     pub vfio_bdf: Option<String>,
     pub qemu_exit_code: i32,
     pub boot_to_banner_ms: Option<f64>,
+    pub teardown_ms: Option<f64>,
     pub total_ms: f64,
     pub idt_loaded: bool,
     pub traps: Vec<ParsedTrap>,
     pub gb202: Option<ParsedGb202>,
+    pub gsp_boot: Option<ParsedGspBoot>,
     pub kernel_status: Option<String>,
     pub raw_json_events: Vec<String>,
     pub gate_passed: bool,
@@ -97,6 +140,7 @@ impl KvmRunReport {
             ("vfio_bdf", self.vfio_bdf.clone().into()),
             ("qemu_exit_code", (self.qemu_exit_code as i64).into()),
             ("boot_to_banner_ms", self.boot_to_banner_ms.into()),
+            ("teardown_ms", self.teardown_ms.into()),
             ("total_ms", self.total_ms.into()),
             ("idt_loaded", self.idt_loaded.into()),
             (
@@ -110,7 +154,23 @@ impl KvmRunReport {
                     .map(ParsedGb202::to_json)
                     .unwrap_or(JsonValue::Null),
             ),
+            (
+                "gsp_boot",
+                self.gsp_boot
+                    .as_ref()
+                    .map(ParsedGspBoot::to_json)
+                    .unwrap_or(JsonValue::Null),
+            ),
             ("kernel_status", self.kernel_status.clone().into()),
+            (
+                "raw_json_events",
+                JsonValue::Array(
+                    self.raw_json_events
+                        .iter()
+                        .map(|s| s.clone().into())
+                        .collect(),
+                ),
+            ),
             ("gate_passed", self.gate_passed.into()),
             (
                 "gate_checks",
@@ -155,10 +215,17 @@ fn extract_json_bare(line: &str, key: &str) -> Option<String> {
 
 pub fn parse_kernel_events(
     lines: &[String],
-) -> (bool, Vec<ParsedTrap>, Option<ParsedGb202>, Option<String>) {
+) -> (
+    bool,
+    Vec<ParsedTrap>,
+    Option<ParsedGb202>,
+    Option<ParsedGspBoot>,
+    Option<String>,
+) {
     let mut idt_loaded = false;
     let mut traps = Vec::new();
     let mut gb202 = None;
+    let mut gsp_boot = None;
     let mut status = None;
 
     for line in lines {
@@ -210,6 +277,37 @@ pub fn parse_kernel_events(
                     minor_rev: extract_json_str(obj, "minor_rev").unwrap_or_default(),
                 });
             }
+            "gb202_gsp_boot" => {
+                gsp_boot = Some(ParsedGspBoot {
+                    last_stage: extract_json_str(obj, "last_stage").unwrap_or_default(),
+                    error: extract_json_str(obj, "error").unwrap_or_default(),
+                    vram_bytes: extract_json_bare(obj, "vram_bytes")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    fsp_resp_err: extract_json_str(obj, "fsp_resp_err").unwrap_or_default(),
+                    gsp_init_done_us: extract_json_bare(obj, "gsp_init_done_us")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    total_boot_us: extract_json_bare(obj, "total_boot_us")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    init_done_rpc_result: extract_json_str(obj, "init_done_rpc_result")
+                        .unwrap_or_default(),
+                    post_wpr2_lo: extract_json_str(obj, "post_wpr2_lo").unwrap_or_default(),
+                    post_wpr2_hi: extract_json_str(obj, "post_wpr2_hi").unwrap_or_default(),
+                    post_wpr2_up: extract_json_bare(obj, "post_wpr2_up").as_deref()
+                        == Some("true"),
+                    post_gsp_riscv_active: extract_json_bare(obj, "post_gsp_riscv_active")
+                        .as_deref()
+                        == Some("true"),
+                    static_gpu_name: extract_json_str(obj, "static_gpu_name").unwrap_or_default(),
+                    static_fb_length: extract_json_bare(obj, "static_fb_length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    static_bar1_pde_base: extract_json_str(obj, "static_bar1_pde_base")
+                        .unwrap_or_default(),
+                });
+            }
             "done" => {
                 status = extract_json_str(obj, "status");
             }
@@ -217,7 +315,7 @@ pub fn parse_kernel_events(
         }
     }
 
-    (idt_loaded, traps, gb202, status)
+    (idt_loaded, traps, gb202, gsp_boot, status)
 }
 
 pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
@@ -262,10 +360,21 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
     ]);
     cmd.arg(&opts.kernel);
 
-    let append = if opts.require_gpu || vfio_bdf_norm.is_some() {
-        "require_gpu"
-    } else {
-        "selftest"
+    if let Some(ref initrd) = opts.initrd {
+        if !initrd.is_file() {
+            return Err(format!(
+                "initrd firmware bundle not found at '{}'; build with `crucible-bindgen pack-fw`",
+                initrd.display()
+            ));
+        }
+        cmd.arg("-initrd").arg(initrd);
+    }
+
+    let append = match (opts.require_gpu || vfio_bdf_norm.is_some(), opts.require_gsp) {
+        (true, true) => "require_gpu require_gsp",
+        (true, false) => "require_gpu",
+        (false, true) => "require_gsp",
+        (false, false) => "selftest",
     };
     cmd.args(["-append", append]);
 
@@ -294,6 +403,7 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
     let reader = BufReader::new(stdout);
 
     let mut boot_to_banner_ms: Option<f64> = None;
+    let mut done_event_ms: Option<f64> = None;
     let mut raw_json_events = Vec::new();
     let mut all_lines = Vec::new();
 
@@ -301,6 +411,9 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         let line = line_res.map_err(|e| format!("error reading QEMU serial output: {e}"))?;
         if boot_to_banner_ms.is_none() && line.contains("\"event\":\"boot\"") {
             boot_to_banner_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        if done_event_ms.is_none() && line.contains("\"event\":\"done\"") {
+            done_event_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
         }
         if let Some(pos) = line.find('{') {
             raw_json_events.push(line[pos..].to_string());
@@ -312,6 +425,7 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         .wait_with_output()
         .map_err(|e| format!("failed waiting for QEMU: {e}"))?;
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let teardown_ms = done_event_ms.map(|d| (total_ms - d).max(0.0));
     let exit_code = output_status.status.code().unwrap_or(-1);
 
     let stderr_str = String::from_utf8_lossy(&output_status.stderr);
@@ -322,16 +436,18 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         ));
     }
 
-    let (idt_loaded, traps, gb202, kernel_status) = parse_kernel_events(&all_lines);
+    let (idt_loaded, traps, gb202, gsp_boot, kernel_status) = parse_kernel_events(&all_lines);
 
     // Evaluate Horizon 1 exit gate checks
     let mut gate_checks = Vec::new();
     let has_vfio = vfio_bdf_norm.is_some();
     if has_vfio {
         let banner_ok = boot_to_banner_ms.is_some();
-        let post_boot_ms = boot_to_banner_ms
-            .map(|b| (total_ms - b).max(0.0))
-            .unwrap_or(total_ms);
+        let vm_teardown_ms = teardown_ms.unwrap_or_else(|| {
+            boot_to_banner_ms
+                .map(|b| (total_ms - b).max(0.0))
+                .unwrap_or(total_ms)
+        });
         gate_checks.push((
             "vfio_boot_and_init".into(),
             banner_ok,
@@ -342,12 +458,12 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
                     .unwrap_or_else(|| "missing".into())
             ),
         ));
-        let reset_ok = post_boot_ms < 1000.0 && exit_code == 1;
+        let reset_ok = vm_teardown_ms < 1000.0 && exit_code == 1;
         gate_checks.push((
             "vfio_teardown_under_1s".into(),
             reset_ok,
             format!(
-                "guest_and_teardown={post_boot_ms:.2} ms (total={total_ms:.2} ms), isa-debug-exit={exit_code} (expected 1)"
+                "teardown={vm_teardown_ms:.2} ms (total={total_ms:.2} ms), isa-debug-exit={exit_code} (expected 1)"
             ),
         ));
     } else {
@@ -407,6 +523,35 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         ));
     }
 
+    if opts.require_gsp {
+        let gsp_ok = gsp_boot
+            .as_ref()
+            .map(|g| {
+                g.error == "none"
+                    && g.init_done_rpc_result == "0x0"
+                    && g.post_wpr2_up
+                    && g.post_gsp_riscv_active
+            })
+            .unwrap_or(false);
+        gate_checks.push((
+            "gb202_gsp_init_done".into(),
+            gsp_ok,
+            match &gsp_boot {
+                Some(g) => format!(
+                    "stage={} err={} rpc_result={} wpr2={}..{} gpu='{}' init_done={:.2} ms",
+                    g.last_stage,
+                    g.error,
+                    g.init_done_rpc_result,
+                    g.post_wpr2_lo,
+                    g.post_wpr2_hi,
+                    g.static_gpu_name,
+                    (g.gsp_init_done_us as f64) / 1000.0
+                ),
+                None => "no gb202_gsp_boot telemetry observed".into(),
+            },
+        ));
+    }
+
     let gate_passed = gate_checks.iter().all(|(_, ok, _)| *ok)
         && kernel_status.as_deref() == Some("ok");
 
@@ -416,10 +561,12 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         vfio_bdf: vfio_bdf_norm,
         qemu_exit_code: exit_code,
         boot_to_banner_ms,
+        teardown_ms,
         total_ms,
         idt_loaded,
         traps,
         gb202,
+        gsp_boot,
         kernel_status,
         raw_json_events,
         gate_passed,
@@ -444,7 +591,7 @@ mod tests {
             r#"{"event":"done","traps_caught":3,"gb202_found":true,"status":"ok"}"#.to_string(),
         ];
 
-        let (idt, traps, gb202, status) = parse_kernel_events(&lines);
+        let (idt, traps, gb202, _gsp_boot, status) = parse_kernel_events(&lines);
         assert!(idt);
         assert_eq!(traps.len(), 3);
         assert_eq!(traps[0].vector, 0);
