@@ -1,0 +1,10 @@
+[package]
+name = "crucible-trajectories"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Contract #4 verified multi-turn trajectory schema, secret scrubber, <=8 KiB tool symbolizer, and promotion gate validator"
+
+[[bin]]
+name = "crucible-traj"
+path = "src/main.rs"

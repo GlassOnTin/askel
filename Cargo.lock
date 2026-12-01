@@ -9,3 +9,7 @@ version = "0.1.0"
 [[package]]
 name = "crucible-host"
 version = "0.1.0"
+
+[[package]]
+name = "crucible-trajectories"
+version = "0.1.0"
