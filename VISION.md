@@ -82,40 +82,64 @@ Stand up productive daily synthesis on Plane C alongside automated bare-metal bo
 Eliminate Python, `libcuda.so`, and runtime ioctl overhead on the Crucible GPU.
 * Generate version-pinned Rust RPC structures directly from a single locked `open-gpu-kernel-modules` tag and matching signed `GB202` GSP firmware digest (`tinygrad` `NV` pattern: never hand-maintain drifting GSP headers).
 * Boot `GB202` GSP-RM over `BAR0`/`BAR1` inside `crucible/`, construct `GMMU` virtual page tables, and allocate user-mode compute channels (`GPFIFO` + `QMD` + doorbell).
-* Dispatch pre-assembled `sm_120` (`BF16` / `FP8` / `NVFP4`) GEMM and FlashAttention cubins directly from user-mode rings, plus pinned-hugepage-to-`BAR1` DMA staged to respect `01:00.0` (`~64 GB/s`) vs `19:00.0`/`49:00.0` (`~3.8 GB/s`) link rates.
-* **Exit Gate:** `< 1.0 µs` median host-to-doorbell kernel launch latency; bit-exact output parity (or pre-declared ULP bound for reduced precision) on transformer block forward passes against Plane C; `< 1.0 s` automated recovery from an injected out-of-bounds `GMMU` address fault.
+* Build a **model-agnostic `sm_120` tensor execution primitive set** rather than one hardcoded dense loop: grouped MoE GEMM (`Q4_K` / `Q5_1` / `Q8_0` / `FP8` / Blackwell `NVFP4`), FlashAttention, hybrid SSM recurrent scan, optional low-rank `LoRA` (`+ B·A·x`) deltas, and pinned-hugepage-to-`BAR1` DMA staged to respect `01:00.0` (`~64 GB/s`) vs `19:00.0`/`49:00.0` (`~3.8 GB/s`) link rates.
+* Validate bring-up on a single `< 32 GiB` hybrid-SSM/MoE test checkpoint on `49:00.0` alone before multi-GPU scale-out.
+* **Exit Gate:** `< 1.0 µs` median host-to-doorbell kernel launch latency; bit-exact output parity (or pre-declared ULP bound for reduced precision) on hybrid-SSM + MoE transformer blocks against Plane C; `< 1.0 s` automated recovery from an injected out-of-bounds `GMMU` address fault.
 
-### Horizon 3: Content-Addressed KV-Cache Trees & Ephemeral `WASIp2` Synthesis
+### Horizon 3: Content-Addressed Hybrid State Trees ("KV-Cache Apps") & Ephemeral `WASIp2` Synthesis
 Turn the raw GPU queue engine into a stateful reasoning and synthesis appliance.
-* Implement content-addressed, copy-on-write KV-cache block trees tiered across `32 GiB` GDDR7 and `128 GiB` pinned `1 GiB` DDR5 hugepages, supporting `< 5 ms` branch/fork/undo for parallel tree search and multi-agent rollouts, backed asynchronously to NVMe via `io_uring`.
-* Embed AVX-512 tokenization + constrained decoding (`llm.asm` / `no_std` Rust) and an AOT `W^X` `WASIp2` micro-sandbox inside the resident process so synthesized tools execute in-memory within microseconds with zero filesystem or network authority unless explicitly granted via `MCP` capabilities.
-* Expose a native Streamable HTTP `MCP` endpoint directly from the resident runtime.
-* **Exit Gate:** Live multi-branch agent task executing end-to-end against Plane D's native `MCP` endpoint with `< 5 ms` KV-tree fork latency, `< 100 µs` `WASIp2` tool cold start, and zero Python or CUDA user-space libraries loaded in the Plane D address space.
+* Implement content-addressed, copy-on-write **hybrid state trees** covering both attention KV pages and recurrent SSM hidden-state tensors, tiered across `32 GiB` GDDR7 and `128 GiB` pinned `1 GiB` DDR5 hugepages, supporting `< 5 ms` branch/fork/rollback for parallel tree search and multi-agent rollouts, backed asynchronously to NVMe via `io_uring`.
+* Model persistent workspaces ("KV-cache apps" such as `app/fieldsmith`, `app/esp138d`, `app/darter`) as **two linked layers** to prevent checkpoint lock-in:
+  1. **Canonical Replay Ledger (source of truth):** Model-independent curated history of schemas, measurements, and promoted branch conclusions stored durably on disk.
+  2. **Compiled Hybrid KV+SSM Slab Cache (hot binary):** Content-addressed slab tree keyed by `(model_sha256, ledger_hash)` in DDR5 hugepages / NVMe for `< 5–50 ms` instant wake, automatically recompiled in the background whenever the base checkpoint upgrades.
+* Support **oracle-gated offline consolidation** during idle cycles (strictly append-only raw ledgers; zero unverified self-modification):
+  1. **Tree pruning & canary-verified ledger compaction:** Garbage-collect unpromoted forks and verbose logs, distill recurring invariants, and swap the hot KV+SSM head only if a held-out domain canary suite passes with zero regression.
+  2. **Oracle-gated cross-domain exploration:** Run speculative overnight branches across pre-warmed domain apps against deterministic verifiers (`WASIp2`, `KVM`, `fieldsmith` `@assert`, `cargo test`), discarding failing branches immediately and surfacing only verified candidates.
+* Embed pure `no_std` Rust + inline AVX-512 tokenization, typed multimodal/slab input spans (`mmproj` vision and raw binary handles), grammar-constrained decoding, and an AOT `W^X` `WASIp2` micro-sandbox inside the resident process so synthesized tools and single-file HTML/WebGPU views execute on demand with zero filesystem or network authority unless explicitly granted via `MCP` capabilities (and unmap on exit unless promoted to `artifacts/`).
+* Expose a native Streamable HTTP `MCP` endpoint and capability-based router (`reflex`, `synth`, `verify`, `escalate`) directly from the resident runtime.
+* **Exit Gate:** Live multi-branch agent task executing end-to-end against Plane D's native `MCP` endpoint with `< 5 ms` hybrid SSM+KV tree fork latency, verified ledger-to-slab rebuild across a checkpoint swap, `< 100 µs` `WASIp2` tool cold start, and zero Python or CUDA user-space libraries loaded in the Plane D address space.
 
-### Horizon 4: Unified `96 GiB` Resident Fabric & Portable Unikernel Image
-Scale the verified Plane D engine across the full workstation GPU pool without breaking workstation coexistence.
-* Promote the native tensor engine to drive 2 or all 3 `GB202` GPUs (`64-96 GiB` GDDR7 + `128+ GiB` DDR5 hugepages) using pipeline/sharded scheduling matched to internal Gen 5 ×16 (`01:00.0`) and external USB4/TB5 (`19:00.0`, `49:00.0`) link rates.
+### Horizon 4: Unified `96 GiB` Resident Fabric & `Qwen3.8-Flash-Next` Parity
+Scale the verified Plane D engine across all three RTX 5090s (`96 GiB` GDDR7 + `256 GiB` DDR5 hugepages) without breaking workstation coexistence.
+* Consume open-weight checkpoints (`safetensors` / `GGUF`) as upstream commodities (no base-model pre-training required). Support **episodic-to-procedural consolidation** on idle `96 GiB` GDDR7: optionally distill verifier-passed `(input, tool_trace, pass_report)` trajectories from `forge/` into compact hot-swappable domain `LoRA` deltas (`+ B·A·x`) or speculative draft heads, promoted only if `(base + LoRA + compact KV)` matches or beats `(base + full KV)` on `V1..Vn` regression suites.
+* Target **`Qwen3.8-Flash-Next` (`125B` Hybrid SSM+Attention MoE, `512` experts / `10` active, `12/48` KV layers + `36/48` recurrent SSM layers, `~103.7 GiB` weights, confidence-gated `MTP` draft head, `mmproj-BF16` vision)** as the concrete North-Star reference workload:
+  * Layer-pipeline split across all 3 GPUs (`01:00.0`, `19:00.0`, `49:00.0`) so USB4/TB5 tunnels only carry small activations.
+  * All RAM-spilled MoE experts (`blk.5..12`, `~12 GiB` in pinned `1 GiB` DDR5 hugepages) and the unified GPU LRU expert cache pinned exclusively to `GPU 0` (`01:00.0`, PCIe Gen 5 ×16 @ ~64 GB/s).
+  * Native `< 5 ms` copy-on-write branching of all `12` KV layers and `36` recurrent SSM state tensors (unlocking tree search and context rollback that `llama_memory_hybrid_idx` cannot perform).
 * Maintain two deployment targets from the same `crucible/` workspace:
   1. **Supervised Mode (Default on `msi-z790`):** Runs under Thin Linux (`Plane B`) via `vfio-pci` / user-mode queues so Linux continues managing USB4 tunnels, NVMe `HMB`, 10GbE, and sibling organs (`fieldsmith`, `Haven`, `mutiny`, `radio-translator`, `darter`, `esp138d`).
   2. **Standalone UEFI Mode (For Dedicated Internal-PCIe Nodes):** Links `smoltcp` + `rustls` + minimal NVMe queue driver to boot directly from UEFI on dedicated headless tensor boxes.
-* **Exit Gate:** Sustained 72-hour soak running production `agy` coding and synthesis workloads on the native runtime at equal or higher tok/s than `llama-server` across `96 GiB`, zero unrecovered GPU or USB4 tunnel faults, and full `MCP` compatibility with Plane A clients.
+* **Exit Gate:** Sustained 72-hour soak running production `agy` coding and synthesis workloads on `Qwen3.8-Flash-Next` (or successor open checkpoint) matching or exceeding the local `llama-server` `code16k` baseline (**`2,084–2,379 tok/s` prefill**, **`109–154 tok/s` decode** with `MTP`), verified `< 5 ms` hybrid SSM+KV tree branching, zero unrecovered GPU or USB4 tunnel faults, and full `MCP` compatibility with Plane A clients.
 
 ---
 
-## 5. Immutable Contracts Across Every Horizon
+## 5. Growth Seams Baked Into Horizons 1–4
+
+To keep future base-model jumps a clean checkpoint swap rather than a runtime rewrite:
+1. **Pure `no_std` Rust + targeted inline AVX-512 ASM:** Inspired by `llm.asm`'s zero-bloat ethos without coupling to its pure-NASM CPU codebase.
+2. **Model-agnostic `sm_120` execution:** Grouped MoE, hybrid SSM/attention, `NVFP4`/`FP8`/`Q4_K` quant primitives, and `MTP` speculative heads as composable ops.
+3. **First-class hybrid state trees:** Content-addressed copy-on-write snapshots across both attention KV blocks and recurrent SSM states.
+4. **In-loop deterministic verifiers:** Constrained decoding + `< 100 µs` `WASIp2` execution + `< 1 s` `KVM` fault traps as siblings inside the generation loop.
+5. **Typed multimodal & slab inputs:** Prompt streams carry token spans, vision/audio patch tensors (`mmproj`), or hugepage binary handles rather than UTF-8-only strings.
+6. **Capability routing & hot `LoRA` deltas:** Route across local fast/deep models and optional remote escalation behind the same `MCP`/`HTTPS` wire contract, with zero-copy low-rank adapter hooks and verified trajectory logging in `forge/`.
+
+---
+
+## 6. Immutable Contracts Across Every Horizon
 
 1. **The Wire Contract (`MCP` + `HTTPS`):** Plane A clients and sibling workshop organs talk to the substrate strictly over versioned `MCP` JSON-RPC and `HTTPS`. Swapping `llama-server` (Horizon 1) for the native `crucible` runtime (Horizon 3/4) requires zero client changes.
 2. **The Artifact Contract (`WASIp2` + WebGPU + Open Weights + AGPL-3.0):** Persistent utilities, simulations, and UIs exported by the substrate run unmodified on standard Linux, macOS, Windows, Android (`Haven`), and browser runtimes.
 3. **The Hardware Isolation Contract:** Headless `GB202` operation (local display stays on `79:00.0`), independent PSU budgets respected (`3 × 575 W` stock envelopes safe with external eGPU PSUs), `MemoryMax`-bounded host builds, hardware `W^X` enforcement on all synthesized code pages, and tested `FLR` + USB4 tunnel stability remain active in every horizon.
+4. **The Verified Trajectory Contract (`forge/trajectories/`):** All training/distillation logs are captured from day one in one canonical multi-turn JSONL schema (`system` -> `user` -> `assistant(reasoning + tool_calls)` -> `tool(symbolized, <= 8 KiB)` -> `assistant`) stamped with a machine-written `oracle` verdict (`verifier`, `passed`, `metrics`, `git_rev`, `artifact_sha256`), capturing both verified `(error -> diagnosis -> fix)` recoveries and `(rejected_fork, accepted_fork)` preference pairs with secrets scrubbed at write time. Unverified outputs and flattened single-turn Q&A summaries never enter `LoRA` or draft-head training sets.
 
 ---
 
-## 6. Repository Layout
+## 7. Repository Layout
 
 ```text
 host/        # Thin Linux supervisor scripts: USB4/TB5 ReBAR resize, tenancy masks, vfio-pci & FLR harness
 bindgen/     # Pinned open-gpu-kernel-modules + GB202 GSP-RM header extractor (single locked version)
-crucible/    # Core no_std Rust + AVX-512 (llm.asm) engine: GSP init, GPFIFO/QMD, KV-tree, WASIp2 host
+crucible/    # Core no_std Rust + inline AVX-512 engine: GSP init, GPFIFO/QMD, hybrid state tree, WASIp2 host
 forge/       # Plane C serving configs, sm_120 kernel pipelines, and bit-exact parity harnesses (V1..Vn)
 artifacts/   # Validated portable outputs: WASIp2 .wasm tools, standalone WebGPU bundles, MCP schemas
 ```

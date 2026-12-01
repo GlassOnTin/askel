@@ -1,0 +1,11 @@
+[package]
+name = "kv-stats"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Portable WASIp2 data-transform micro-tool for Crucible telemetry/KV stats and sandbox capability probes"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

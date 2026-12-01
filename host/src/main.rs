@@ -1,13 +1,16 @@
 mod json;
+mod kvm;
 mod nvidia;
 mod ops;
 mod rebar;
 mod sysfs;
 
 use std::env;
+use std::path::PathBuf;
 use std::process;
 
 use json::JsonValue;
+use kvm::{run_kvm_crucible, KvmRunOptions, KvmRunReport, DEFAULT_KERNEL_ELF};
 use nvidia::{
     merge_tenants, query_compute_apps, query_nvidia_gpus, scan_dev_nvidia_holders, GpuTenant,
     NvidiaGpuStatus,
@@ -24,7 +27,7 @@ use sysfs::{
 
 fn usage() {
     eprintln!(
-        "crucible-host — Horizon 0 supervisor CLI (read-only audit, ReBAR planner, tenancy-guarded vfio-pci & FLR gate)
+        "crucible-host — Horizon 0/1 supervisor CLI (audit, ReBAR planner, vfio-pci/FLR gate, KVM Crucible runner)
 
 USAGE:
   crucible-host audit [--json]
@@ -32,6 +35,7 @@ USAGE:
   crucible-host crucible-bind [--bdf <0000:49:00.0>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
   crucible-host crucible-release [--bdf <0000:49:00.0>] [--dry-run] [--json]
   crucible-host flr-gate [--bdf <0000:49:00.0>] [--cycles <20>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
+  crucible-host kvm-run [--kernel <ELF>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--json]
 
 SAFETY:
   crucible-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
@@ -485,6 +489,61 @@ fn print_op_report(report: &OpReport, as_json: bool) {
     }
 }
 
+fn print_kvm_report(report: &KvmRunReport, as_json: bool) {
+    if as_json {
+        println!("{}", report.to_json().to_pretty_string());
+        return;
+    }
+    println!(
+        "=== Crucible KVM Run [machine={} vfio={}] -> gate_passed={} ===",
+        report.machine,
+        report.vfio_bdf.as_deref().unwrap_or("none"),
+        report.gate_passed
+    );
+    println!(
+        "  Boot-to-banner: {} | Total: {:.2} ms | QEMU exit: {} | Kernel status: {}",
+        report
+            .boot_to_banner_ms
+            .map(|m| format!("{m:.2} ms"))
+            .unwrap_or_else(|| "missing".into()),
+        report.total_ms,
+        report.qemu_exit_code,
+        report.kernel_status.as_deref().unwrap_or("unknown")
+    );
+    if !report.traps.is_empty() {
+        println!("  Traps captured ({}):", report.traps.len());
+        for t in &report.traps {
+            println!(
+                "    vec={:<2} {:<3} err={} cr2={} rip={} rsp={} recovered={}",
+                t.vector, t.name, t.error_code, t.cr2, t.rip, t.rsp, t.recovered
+            );
+        }
+    }
+    if let Some(ref g) = report.gb202 {
+        println!(
+            "  GB202 BAR0 MMIO: bdf={} bar0={} NV_PMC_BOOT_0={} NV_PMC_BOOT_42={} (chip_id={} arch={} impl={} rev={}.{})",
+            g.bdf,
+            g.bar0_phys,
+            g.nv_pmc_boot_0,
+            g.nv_pmc_boot_42,
+            g.chip_id,
+            g.arch,
+            g.imp,
+            g.major_rev,
+            g.minor_rev
+        );
+    }
+    println!("  Raw JSON events ({}):", report.raw_json_events.len());
+    for ev in &report.raw_json_events {
+        println!("    {ev}");
+    }
+    println!("  Gate checks:");
+    for (name, ok, detail) in &report.gate_checks {
+        let tag = if *ok { "PASS" } else { "FAIL" };
+        println!("    [{tag}] {name}: {detail}");
+    }
+}
+
 fn parse_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
     *idx += 1;
     args.get(*idx)
@@ -509,6 +568,10 @@ fn run() -> Result<i32, String> {
     let mut cycles: u32 = 20;
     let mut dry_run = false;
     let mut simulate_idle = false;
+    let mut kernel_path: Option<PathBuf> = None;
+    let mut machine = "q35".to_string();
+    let mut vfio_bdf: Option<String> = None;
+    let mut require_gpu = false;
 
     let mut i = 0;
     while i < rest.len() {
@@ -516,7 +579,11 @@ fn run() -> Result<i32, String> {
             "--json" => as_json = true,
             "--dry-run" => dry_run = true,
             "--simulate-idle" => simulate_idle = true,
+            "--require-gpu" => require_gpu = true,
             "--bdf" => bdf = Some(parse_flag_value(rest, &mut i, "--bdf")?),
+            "--kernel" => kernel_path = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--kernel")?)),
+            "--machine" => machine = parse_flag_value(rest, &mut i, "--machine")?,
+            "--vfio-bdf" => vfio_bdf = Some(parse_flag_value(rest, &mut i, "--vfio-bdf")?),
             "--target-gib" => {
                 let v = parse_flag_value(rest, &mut i, "--target-gib")?;
                 target_gib = v
@@ -576,6 +643,17 @@ fn run() -> Result<i32, String> {
             })?;
             print_op_report(&report, as_json);
             Ok(report.exit_code)
+        }
+        "kvm-run" => {
+            let report = run_kvm_crucible(&KvmRunOptions {
+                kernel: kernel_path.unwrap_or_else(|| PathBuf::from(DEFAULT_KERNEL_ELF)),
+                machine,
+                vfio_bdf,
+                require_gpu,
+                mem_mb: 256,
+            })?;
+            print_kvm_report(&report, as_json);
+            Ok(if report.gate_passed { EXIT_OK } else { EXIT_ERROR })
         }
         "-h" | "--help" | "help" => {
             usage();

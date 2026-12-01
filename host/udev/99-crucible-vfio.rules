@@ -1,0 +1,3 @@
+# Grant group `kvm` read/write access to VFIO IOMMU group nodes so unprivileged
+# `qemu-system-x86_64 -enable-kvm -device vfio-pci,host=0000:49:00.0` runs without root.
+SUBSYSTEM=="vfio", GROUP="kvm", MODE="0660"

@@ -4,6 +4,11 @@ members = [
     "host",
     "bindgen",
 ]
+exclude = [
+    "crucible/kernel",
+    "forge/wasip2-guest",
+    "forge/wasip2-host",
+]
 
 [workspace.package]
 version = "0.1.0"
