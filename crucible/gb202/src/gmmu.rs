@@ -90,6 +90,7 @@ pub struct GmmuV3Space {
     /// in host unit tests).
     pa_to_va_delta: isize,
     mapped_pages: usize,
+    mapped_pages_2m: usize,
     table_pages_alloc: usize,
 }
 
@@ -102,6 +103,7 @@ impl GmmuV3Space {
             pd4_phys: phys,
             pa_to_va_delta: delta,
             mapped_pages: 0,
+            mapped_pages_2m: 0,
             table_pages_alloc: 1,
         })
     }
@@ -117,6 +119,10 @@ impl GmmuV3Space {
 
     pub const fn mapped_pages(&self) -> usize {
         self.mapped_pages
+    }
+
+    pub const fn mapped_pages_2m(&self) -> usize {
+        self.mapped_pages_2m
     }
 
     pub const fn table_pages_alloc(&self) -> usize {
@@ -239,6 +245,53 @@ impl GmmuV3Space {
                 cached,
                 privileged,
             )?;
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Map a single `2 MiB`-aligned large leaf page directly in `PD0`
+    /// (`NV_MMU_VER3_DUAL_PDE_IS_PTE_TRUE = 1`, `lo = Ver3PTE`, `hi = 0`).
+    pub fn map_page_2m(
+        &mut self,
+        arena: &mut DmaArena,
+        va: u64,
+        pa: u64,
+        aperture: GmmuAperture,
+        cached: bool,
+    ) -> Result<(), LimbError> {
+        debug_assert!(va & 0x1F_FFFF == 0, "2 MiB VA must be 2 MiB aligned");
+        debug_assert!(pa & 0x1F_FFFF == 0, "2 MiB PA must be 2 MiB aligned");
+        let (i4, i3, i2, i1, i0, _ipt) = va_indices_57(va);
+        let pd3 = self.ensure_pde_child(arena, self.pd4_ptr, i4)?;
+        let pd2 = self.ensure_pde_child(arena, pd3, i3)?;
+        let pd1 = self.ensure_pde_child(arena, pd2, i2)?;
+        let pd0 = self.ensure_pde_child(arena, pd1, i1)?;
+        let pte = (encode_ver3_pte(pa & !0x1F_FFFFu64, aperture, cached) & !1u64)
+            | NV_MMU_VER3_DUAL_PDE_IS_PTE_TRUE;
+        unsafe {
+            write_volatile(pd0.add(i0 * 2), pte);
+            write_volatile(pd0.add(i0 * 2 + 1), 0u64);
+        }
+        self.mapped_pages_2m += 1;
+        Ok(())
+    }
+
+    /// Map a `2 MiB`-aligned contiguous range using Blackwell `GMMU` V3 `2 MiB` large leaf PTEs.
+    pub fn map_range_2m(
+        &mut self,
+        arena: &mut DmaArena,
+        va_start: u64,
+        pa_start: u64,
+        len_bytes: u64,
+        aperture: GmmuAperture,
+        cached: bool,
+    ) -> Result<(), LimbError> {
+        const PAGE_2M: u64 = 2 * 1024 * 1024;
+        let pages = len_bytes.div_ceil(PAGE_2M);
+        for p in 0..pages {
+            let off = p * PAGE_2M;
+            self.map_page_2m(arena, va_start + off, pa_start + off, aperture, cached)?;
         }
         fence(Ordering::SeqCst);
         Ok(())

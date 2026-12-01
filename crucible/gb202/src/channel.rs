@@ -259,6 +259,61 @@ impl GpfifoChannel {
         self.wait_sem(bus, stage, seq, 2_000_000)
     }
 
+    /// Submit a single bulk 2D-pitched DMA transfer (`len_bytes` multiple of `64 KiB`, e.g. `>= 16 MiB`)
+    /// in one uninterrupted `LAUNCH_DMA` via `BLACKWELL_DMA_COPY_B` (`0xCAB5`), returning hardware
+    /// `NV_PTIMER` elapsed nanoseconds.
+    pub fn copy_dma_bulk_ns<M: MmioBus>(
+        &mut self,
+        bus: &M,
+        src_va: u64,
+        dst_va: u64,
+        len_bytes: u32,
+        stage: &'static str,
+    ) -> Result<u64, LimbError> {
+        let (pitch, lines) = if len_bytes >= 65536 && (len_bytes % 65536) == 0 {
+            (65536u32, len_bytes / 65536)
+        } else {
+            (len_bytes, 1u32)
+        };
+        let seq = self.next_sem_value();
+        let mut pb = [0u32; 24];
+        let mut n = 0;
+
+        pb[n] = method_incr(SUBCH_COPY, NVCAB5_OFFSET_IN_UPPER, 8);
+        pb[n + 1] = (src_va >> 32) as u32;
+        pb[n + 2] = src_va as u32;
+        pb[n + 3] = (dst_va >> 32) as u32;
+        pb[n + 4] = dst_va as u32;
+        pb[n + 5] = pitch;
+        pb[n + 6] = pitch;
+        pb[n + 7] = pitch;
+        pb[n + 8] = lines;
+        n += 9;
+
+        pb[n] = method_incr(SUBCH_COPY, NVCAB5_SET_SEMAPHORE_A, 3);
+        pb[n + 1] = (self.sem_va >> 32) as u32;
+        pb[n + 2] = self.sem_va as u32;
+        pb[n + 3] = seq;
+        n += 4;
+
+        let multi_line = if lines > 1 { 1u32 << 9 } else { 0u32 };
+        let launch_flags = NVCAB5_LAUNCH_DMA_DATA_TRANSFER_TYPE_NON_PIPELINED
+            | (NVCAB5_LAUNCH_DMA_FLUSH_ENABLE_TRUE << 2)
+            | (NVCAB5_LAUNCH_DMA_SEMAPHORE_TYPE_RELEASE_ONE_WORD_SEMAPHORE << 3)
+            | (NVCAB5_LAUNCH_DMA_SRC_MEMORY_LAYOUT_PITCH << 7)
+            | (NVCAB5_LAUNCH_DMA_DST_MEMORY_LAYOUT_PITCH << 8)
+            | multi_line;
+        pb[n] = method_incr(SUBCH_COPY, NVCAB5_LAUNCH_DMA, 1);
+        pb[n + 1] = launch_flags;
+        n += 2;
+
+        let t0 = read_ptimer_ns(bus);
+        self.submit(bus, &pb[..n]);
+        self.wait_sem(bus, stage, seq, 5_000_000)?;
+        let t1 = read_ptimer_ns(bus);
+        Ok(t1.saturating_sub(t0))
+    }
+
     /// Initialize `BLACKWELL_COMPUTE_B` (`0xCEC0`) on `SUBCH_COMPUTE` (1):
     /// `SET_OBJECT`, `SET_SPA_VERSION (12.0)`, shared/local memory windows,
     /// valid span overflow area, and `SET_CWD_SLOT_COUNT`.

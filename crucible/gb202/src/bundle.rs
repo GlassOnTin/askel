@@ -6,7 +6,34 @@
 //! `open-gpu-kernel-modules` bindata archives by `crucible-bindgen pack-fw`.
 
 pub const FW_BUNDLE_MAGIC: [u8; 8] = *b"CRUCFW01";
-pub const FW_BUNDLE_VERSION: u32 = 2;
+pub const FW_BUNDLE_VERSION: u32 = 3;
+pub const STAGE_C_KERNEL_COUNT: usize = 8;
+
+/// Index of each Horizon 2 Stage C (`V7`) `sm_120` primitive kernel inside
+/// `FwBundleHeader::stage_c_kernels`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum StageCKernel {
+    RmsNormRope = 0,
+    MatMulBf16MmaLora = 1,
+    MatMulFp8E4m3 = 2,
+    MatMulQ4Lora = 3,
+    MoeRouterTopK = 4,
+    MoeSwigluCombine = 5,
+    PagedCausalAttn = 6,
+    SsmRecurrentStep = 7,
+}
+
+pub const STAGE_C_KERNEL_NAMES: [&str; STAGE_C_KERNEL_COUNT] = [
+    "crucible_rmsnorm_rope",
+    "crucible_matmul_bf16_mma_lora",
+    "crucible_matmul_fp8_e4m3",
+    "crucible_matmul_q4_0_lora",
+    "crucible_moe_router_topk",
+    "crucible_moe_swiglu_combine",
+    "crucible_paged_causal_attn",
+    "crucible_ssm_recurrent_step",
+];
 
 /// Metadata for a host-assembled `sm_120` SASS kernel packed into the guest
 /// initrd bundle (zero `libcuda.so` inside the guest).
@@ -72,10 +99,12 @@ pub struct FwBundleHeader {
     pub kernel_axpy: SassKernelDesc,
     pub kernel_gemm: SassKernelDesc,
     pub kernel_fault: SassKernelDesc,
+    /// Stage C (`V7`) model-agnostic `sm_120` primitive suite (8 kernels).
+    pub stage_c_kernels: [SassKernelDesc; STAGE_C_KERNEL_COUNT],
 }
 
 const _: () = assert!(core::mem::size_of::<SassKernelDesc>() == 32);
-const _: () = assert!(core::mem::size_of::<FwBundleHeader>() == 248);
+const _: () = assert!(core::mem::size_of::<FwBundleHeader>() == 248 + STAGE_C_KERNEL_COUNT * 32);
 
 /// Validated view over a firmware bundle residing at guest physical address `base_phys`.
 #[derive(Debug, Clone, Copy)]
@@ -127,6 +156,18 @@ impl<'a> FwBundleView<'a> {
             }
             if (base_phys + off) & 0xFFF != 0 {
                 return Err("component not 4 KiB aligned");
+            }
+        }
+        for k in &header.stage_c_kernels {
+            if k.code_len == 0 {
+                return Err("empty stage C kernel");
+            }
+            let end = k.code_off.checked_add(k.code_len).ok_or("offset overflow")?;
+            if (end as usize) > bytes.len() {
+                return Err("stage C kernel out of bounds");
+            }
+            if (base_phys + k.code_off) & 0xFFF != 0 {
+                return Err("stage C kernel not 4 KiB aligned");
             }
         }
         Ok(Self {
@@ -191,5 +232,14 @@ impl<'a> FwBundleView<'a> {
     pub fn kernel_fault(&self) -> (SassKernelDesc, &'a [u8], u64) {
         let d = self.header.kernel_fault;
         (d, self.slice(d.code_off, d.code_len), self.phys(d.code_off))
+    }
+
+    pub fn stage_c_kernel(&self, which: StageCKernel) -> (SassKernelDesc, &'a [u8], u64) {
+        let d = self.header.stage_c_kernels[which as usize];
+        (d, self.slice(d.code_off, d.code_len), self.phys(d.code_off))
+    }
+
+    pub fn has_stage_c_kernels(&self) -> bool {
+        self.header.stage_c_kernels[0].code_len > 0
     }
 }

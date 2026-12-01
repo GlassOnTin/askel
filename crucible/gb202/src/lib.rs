@@ -10,6 +10,7 @@ pub mod limb;
 pub mod msgq;
 pub mod rm;
 pub mod stage_b;
+pub mod stage_c;
 
 #[cfg(test)]
 mod tests {
@@ -154,5 +155,63 @@ mod tests {
         assert_eq!(q.words[14] & 0xFF, 0xC0);
         // Constant buffer 0 valid bit 1856 -> word 58 bit 0 == 1
         assert_eq!(q.words[58] & 1, 1);
+
+        // Verify 2 MiB large leaf PTE mapping directly in PD0 (IS_PTE = 1, hi = 0)
+        gmmu.map_range_2m(
+            &mut arena,
+            0x0000_0002_0000_0000,
+            0x4000_0000,
+            16 * 1024 * 1024,
+            GmmuAperture::VidMem,
+            true,
+        )
+        .expect("map 16 MiB via 2 MiB pages");
+        assert_eq!(gmmu.mapped_pages_2m(), 8);
+    }
+
+    #[test]
+    fn stage_c_nostd_math_and_rope_tables_match_std() {
+        use crate::stage_c::{
+            build_e4m3_lut, exp_f64, f64_to_e4m3, fill_rope_tables, sincos_f64, sqrt_f64,
+            HEAD_DIM, TOTAL_TOKENS,
+        };
+        for &x in &[0.0001f64, 0.25, 1.0, 2.0, 10.0, 128.0, 10000.0] {
+            assert!((sqrt_f64(x) - x.sqrt()).abs() <= 1e-12 * x.sqrt().max(1.0));
+        }
+        for &x in &[-8.0f64, -1.5, -0.1, 0.0, 0.35, 1.7, 5.5] {
+            let e = x.exp();
+            assert!((exp_f64(x) - e).abs() <= 1e-13 * e.max(1.0));
+        }
+        for &x in &[-10.0f64, -3.14, -0.5, 0.0, 0.7, 2.9, 12.34] {
+            let (s, c) = sincos_f64(x);
+            assert!((s - x.sin()).abs() < 1e-13);
+            assert!((c - x.cos()).abs() < 1e-13);
+        }
+        // Verify bit-exact f32 RoPE tables against std::f64 powf/cos/sin
+        let half = HEAD_DIM / 2;
+        let mut cos_tab = [0.0f32; TOTAL_TOKENS * (HEAD_DIM / 2)];
+        let mut sin_tab = [0.0f32; TOTAL_TOKENS * (HEAD_DIM / 2)];
+        fill_rope_tables(TOTAL_TOKENS, HEAD_DIM, &mut cos_tab, &mut sin_tab);
+        for pos in 0..TOTAL_TOKENS {
+            for i in 0..half {
+                let freq = 1.0f64 / 10000.0f64.powf((2.0 * i as f64) / (HEAD_DIM as f64));
+                let ang = (pos as f64) * freq;
+                assert_eq!(
+                    cos_tab[pos * half + i].to_bits(),
+                    (ang.cos() as f32).to_bits(),
+                    "cos mismatch at pos={pos}, i={i}"
+                );
+                assert_eq!(
+                    sin_tab[pos * half + i].to_bits(),
+                    (ang.sin() as f32).to_bits(),
+                    "sin mismatch at pos={pos}, i={i}"
+                );
+            }
+        }
+        // Spot-check E4M3FN round-trip for exact representable values
+        let lut = build_e4m3_lut();
+        assert_eq!(lut[f64_to_e4m3(0.0, &lut) as usize], 0.0);
+        assert_eq!(lut[f64_to_e4m3(1.5, &lut) as usize], 1.5);
+        assert_eq!(lut[f64_to_e4m3(-448.0, &lut) as usize], -448.0);
     }
 }

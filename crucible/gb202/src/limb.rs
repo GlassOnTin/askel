@@ -175,6 +175,94 @@ pub struct LimbHealth {
     pub fmc_scratch_err: u32,
 }
 
+/// Persistent VRAM KV-cache page handle exposed by `ComputeLimb` for Horizon 3
+/// Copy-on-Write Hybrid State Tree snapshotting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvPageHandle {
+    pub page_index: u32,
+    pub gpu_va: u64,
+    pub vram_phys: u64,
+    pub bytes: u32,
+    pub fnv1a64: u64,
+}
+
+impl KvPageHandle {
+    pub const fn empty() -> Self {
+        Self {
+            page_index: 0,
+            gpu_va: 0,
+            vram_phys: 0,
+            bytes: 0,
+            fnv1a64: 0,
+        }
+    }
+}
+
+/// Explicit paged KV-cache table handle over VRAM KV blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvPageTableHandle {
+    pub page_table_va: u64,
+    pub page_tokens: u32,
+    pub num_pages: u32,
+    pub pages: [KvPageHandle; 4],
+}
+
+impl KvPageTableHandle {
+    pub const fn empty() -> Self {
+        Self {
+            page_table_va: 0,
+            page_tokens: 0,
+            num_pages: 0,
+            pages: [KvPageHandle::empty(); 4],
+        }
+    }
+}
+
+/// Persistent VRAM recurrent SSM state tensor handle exposed by `ComputeLimb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SsmStateHandle {
+    pub gpu_va: u64,
+    pub vram_phys: u64,
+    pub bytes: u32,
+    pub n_heads: u32,
+    pub state_dim: u32,
+    pub head_dim: u32,
+    pub fnv1a64: u64,
+}
+
+impl SsmStateHandle {
+    pub const fn empty() -> Self {
+        Self {
+            gpu_va: 0,
+            vram_phys: 0,
+            bytes: 0,
+            n_heads: 0,
+            state_dim: 0,
+            head_dim: 0,
+            fnv1a64: 0,
+        }
+    }
+}
+
+/// Combined persistent hybrid state descriptor (KV pages + SSM recurrent state)
+/// cleanly separated from transient scratch activations for Horizon 3 CoW trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HybridStateSnapshot {
+    pub kv_pages: KvPageTableHandle,
+    pub ssm_state: SsmStateHandle,
+    pub tokens_committed: u32,
+}
+
+impl HybridStateSnapshot {
+    pub const fn empty() -> Self {
+        Self {
+            kv_pages: KvPageTableHandle::empty(),
+            ssm_state: SsmStateHandle::empty(),
+            tokens_committed: 0,
+        }
+    }
+}
+
 /// Vendor-neutral compute limb contract.
 pub trait ComputeLimb {
     /// Human-readable backend kind (e.g., `"nvidia-gb202"`).

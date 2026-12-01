@@ -341,6 +341,7 @@ pub fn generate_bindings(open_gpu_src: &Path, out_rs_file: &Path) -> Result<usiz
         ("NV_MMU_VER3_PDE_APERTURE_SYSTEM_COHERENT_MEMORY", "src/common/inc/swref/published/hopper/gh100/dev_mmu.h", "NV_MMU_VER3_PDE_APERTURE_SYSTEM_COHERENT_MEMORY", "u64"),
         ("NV_MMU_VER3_PDE_PCF_VALID_CACHED_ATS_NOT_ALLOWED", "src/common/inc/swref/published/hopper/gh100/dev_mmu.h", "NV_MMU_VER3_PDE_PCF_VALID_CACHED_ATS_NOT_ALLOWED", "u64"),
         ("NV_MMU_VER3_PDE_PCF_VALID_UNCACHED_ATS_NOT_ALLOWED", "src/common/inc/swref/published/hopper/gh100/dev_mmu.h", "NV_MMU_VER3_PDE_PCF_VALID_UNCACHED_ATS_NOT_ALLOWED", "u64"),
+        ("NV_MMU_VER3_DUAL_PDE_IS_PTE_TRUE", "src/common/inc/swref/published/hopper/gh100/dev_mmu.h", "NV_MMU_VER3_DUAL_PDE_IS_PTE_TRUE", "u64"),
         ("NV_MMU_VER3_DUAL_PDE_APERTURE_SMALL_SYSTEM_COHERENT_MEMORY", "src/common/inc/swref/published/hopper/gh100/dev_mmu.h", "NV_MMU_VER3_DUAL_PDE_APERTURE_SMALL_SYSTEM_COHERENT_MEMORY", "u64"),
         ("NV_MMU_VER3_DUAL_PDE_PCF_SMALL_VALID_CACHED_ATS_NOT_ALLOWED", "src/common/inc/swref/published/hopper/gh100/dev_mmu.h", "NV_MMU_VER3_DUAL_PDE_PCF_SMALL_VALID_CACHED_ATS_NOT_ALLOWED", "u64"),
         ("NV_MMU_VER3_DUAL_PDE_PCF_SMALL_VALID_UNCACHED_ATS_NOT_ALLOWED", "src/common/inc/swref/published/hopper/gh100/dev_mmu.h", "NV_MMU_VER3_DUAL_PDE_PCF_SMALL_VALID_UNCACHED_ATS_NOT_ALLOWED", "u64"),

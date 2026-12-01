@@ -18,6 +18,7 @@ pub struct KvmRunOptions {
     pub require_gpu: bool,
     pub require_gsp: bool,
     pub require_v6: bool,
+    pub require_v7: bool,
     pub mem_mb: u32,
 }
 
@@ -206,6 +207,85 @@ impl ParsedStageB {
 }
 
 #[derive(Debug, Clone)]
+pub struct ParsedStageC {
+    pub all_passed: bool,
+    pub last_stage: String,
+    pub error: String,
+    pub bulk_dma_bytes: u64,
+    pub gmmu_2m_pages: u64,
+    pub bulk_src_fnv1a64: String,
+    pub bulk_dst_fnv1a64: String,
+    pub bulk_bit_exact: bool,
+    pub bulk_h2d_ns: u64,
+    pub bulk_d2h_ns: u64,
+    pub bulk_h2d_mb_s: u64,
+    pub bulk_d2h_mb_s: u64,
+    pub rmsnorm_rope_fnv1a64: String,
+    pub rmsnorm_rope_rel_l2_err: f64,
+    pub bf16_mma_lora_fnv1a64: String,
+    pub bf16_mma_lora_rel_l2_err: f64,
+    pub fp8_e4m3_fnv1a64: String,
+    pub fp8_e4m3_rel_l2_err: f64,
+    pub q4_0_lora_fnv1a64: String,
+    pub q4_0_lora_rel_l2_err: f64,
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub hybrid_total_us: u64,
+    pub final_hidden_fnv1a64: String,
+    pub final_hidden_rel_l2_err: f64,
+    pub ssm_state_fnv1a64: String,
+    pub ssm_state_rel_l2_err: f64,
+    pub kv_pages_fnv1a64: String,
+    pub kv_page0_fnv1a64: String,
+    pub kv_page1_fnv1a64: String,
+    pub kv_pages_rel_l2_err: f64,
+    pub router_exact_match: bool,
+    pub tokens_committed: u64,
+    pub kv_num_pages: u64,
+}
+
+impl ParsedStageC {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("all_passed", self.all_passed.into()),
+            ("last_stage", self.last_stage.clone().into()),
+            ("error", self.error.clone().into()),
+            ("bulk_dma_bytes", self.bulk_dma_bytes.into()),
+            ("gmmu_2m_pages", self.gmmu_2m_pages.into()),
+            ("bulk_src_fnv1a64", self.bulk_src_fnv1a64.clone().into()),
+            ("bulk_dst_fnv1a64", self.bulk_dst_fnv1a64.clone().into()),
+            ("bulk_bit_exact", self.bulk_bit_exact.into()),
+            ("bulk_h2d_ns", self.bulk_h2d_ns.into()),
+            ("bulk_d2h_ns", self.bulk_d2h_ns.into()),
+            ("bulk_h2d_mb_s", self.bulk_h2d_mb_s.into()),
+            ("bulk_d2h_mb_s", self.bulk_d2h_mb_s.into()),
+            ("rmsnorm_rope_fnv1a64", self.rmsnorm_rope_fnv1a64.clone().into()),
+            ("rmsnorm_rope_rel_l2_err", self.rmsnorm_rope_rel_l2_err.into()),
+            ("bf16_mma_lora_fnv1a64", self.bf16_mma_lora_fnv1a64.clone().into()),
+            ("bf16_mma_lora_rel_l2_err", self.bf16_mma_lora_rel_l2_err.into()),
+            ("fp8_e4m3_fnv1a64", self.fp8_e4m3_fnv1a64.clone().into()),
+            ("fp8_e4m3_rel_l2_err", self.fp8_e4m3_rel_l2_err.into()),
+            ("q4_0_lora_fnv1a64", self.q4_0_lora_fnv1a64.clone().into()),
+            ("q4_0_lora_rel_l2_err", self.q4_0_lora_rel_l2_err.into()),
+            ("prefill_tokens", self.prefill_tokens.into()),
+            ("decode_tokens", self.decode_tokens.into()),
+            ("hybrid_total_us", self.hybrid_total_us.into()),
+            ("final_hidden_fnv1a64", self.final_hidden_fnv1a64.clone().into()),
+            ("final_hidden_rel_l2_err", self.final_hidden_rel_l2_err.into()),
+            ("ssm_state_fnv1a64", self.ssm_state_fnv1a64.clone().into()),
+            ("ssm_state_rel_l2_err", self.ssm_state_rel_l2_err.into()),
+            ("kv_pages_fnv1a64", self.kv_pages_fnv1a64.clone().into()),
+            ("kv_page0_fnv1a64", self.kv_page0_fnv1a64.clone().into()),
+            ("kv_page1_fnv1a64", self.kv_page1_fnv1a64.clone().into()),
+            ("kv_pages_rel_l2_err", self.kv_pages_rel_l2_err.into()),
+            ("router_exact_match", self.router_exact_match.into()),
+            ("tokens_committed", self.tokens_committed.into()),
+            ("kv_num_pages", self.kv_num_pages.into()),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct KvmRunReport {
     pub kernel: String,
     pub machine: String,
@@ -219,6 +299,7 @@ pub struct KvmRunReport {
     pub gb202: Option<ParsedGb202>,
     pub gsp_boot: Option<ParsedGspBoot>,
     pub stage_b: Option<ParsedStageB>,
+    pub stage_c: Option<ParsedStageC>,
     pub kernel_status: Option<String>,
     pub raw_json_events: Vec<String>,
     pub gate_passed: bool,
@@ -259,6 +340,13 @@ impl KvmRunReport {
                 self.stage_b
                     .as_ref()
                     .map(ParsedStageB::to_json)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "stage_c",
+                self.stage_c
+                    .as_ref()
+                    .map(ParsedStageC::to_json)
                     .unwrap_or(JsonValue::Null),
             ),
             ("kernel_status", self.kernel_status.clone().into()),
@@ -321,6 +409,7 @@ pub fn parse_kernel_events(
     Option<ParsedGb202>,
     Option<ParsedGspBoot>,
     Option<ParsedStageB>,
+    Option<ParsedStageC>,
     Option<String>,
 ) {
     let mut idt_loaded = false;
@@ -328,6 +417,7 @@ pub fn parse_kernel_events(
     let mut gb202 = None;
     let mut gsp_boot = None;
     let mut stage_b = None;
+    let mut stage_c = None;
     let mut status = None;
 
     for line in lines {
@@ -461,6 +551,56 @@ pub fn parse_kernel_events(
                     recovery_bit_exact: b("recovery_bit_exact"),
                 });
             }
+            "gb202_stage_c" => {
+                let u = |k: &str| {
+                    extract_json_bare(obj, k)
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                };
+                let f = |k: &str| {
+                    extract_json_bare(obj, k)
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .unwrap_or(1.0)
+                };
+                let b = |k: &str| extract_json_bare(obj, k).as_deref() == Some("true");
+                let s = |k: &str| extract_json_str(obj, k).unwrap_or_default();
+                stage_c = Some(ParsedStageC {
+                    all_passed: b("all_passed"),
+                    last_stage: s("last_stage"),
+                    error: s("error"),
+                    bulk_dma_bytes: u("bulk_dma_bytes"),
+                    gmmu_2m_pages: u("gmmu_2m_pages"),
+                    bulk_src_fnv1a64: s("bulk_src_fnv1a64"),
+                    bulk_dst_fnv1a64: s("bulk_dst_fnv1a64"),
+                    bulk_bit_exact: b("bulk_bit_exact"),
+                    bulk_h2d_ns: u("bulk_h2d_ns"),
+                    bulk_d2h_ns: u("bulk_d2h_ns"),
+                    bulk_h2d_mb_s: u("bulk_h2d_mb_s"),
+                    bulk_d2h_mb_s: u("bulk_d2h_mb_s"),
+                    rmsnorm_rope_fnv1a64: s("rmsnorm_rope_fnv1a64"),
+                    rmsnorm_rope_rel_l2_err: f("rmsnorm_rope_rel_l2_err"),
+                    bf16_mma_lora_fnv1a64: s("bf16_mma_lora_fnv1a64"),
+                    bf16_mma_lora_rel_l2_err: f("bf16_mma_lora_rel_l2_err"),
+                    fp8_e4m3_fnv1a64: s("fp8_e4m3_fnv1a64"),
+                    fp8_e4m3_rel_l2_err: f("fp8_e4m3_rel_l2_err"),
+                    q4_0_lora_fnv1a64: s("q4_0_lora_fnv1a64"),
+                    q4_0_lora_rel_l2_err: f("q4_0_lora_rel_l2_err"),
+                    prefill_tokens: u("prefill_tokens"),
+                    decode_tokens: u("decode_tokens"),
+                    hybrid_total_us: u("hybrid_total_us"),
+                    final_hidden_fnv1a64: s("final_hidden_fnv1a64"),
+                    final_hidden_rel_l2_err: f("final_hidden_rel_l2_err"),
+                    ssm_state_fnv1a64: s("ssm_state_fnv1a64"),
+                    ssm_state_rel_l2_err: f("ssm_state_rel_l2_err"),
+                    kv_pages_fnv1a64: s("kv_pages_fnv1a64"),
+                    kv_page0_fnv1a64: s("kv_page0_fnv1a64"),
+                    kv_page1_fnv1a64: s("kv_page1_fnv1a64"),
+                    kv_pages_rel_l2_err: f("kv_pages_rel_l2_err"),
+                    router_exact_match: b("router_exact_match"),
+                    tokens_committed: u("tokens_committed"),
+                    kv_num_pages: u("kv_num_pages"),
+                });
+            }
             "done" => {
                 status = extract_json_str(obj, "status");
             }
@@ -468,7 +608,7 @@ pub fn parse_kernel_events(
         }
     }
 
-    (idt_loaded, traps, gb202, gsp_boot, stage_b, status)
+    (idt_loaded, traps, gb202, gsp_boot, stage_b, stage_c, status)
 }
 
 pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
@@ -589,7 +729,8 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         ));
     }
 
-    let (idt_loaded, traps, gb202, gsp_boot, stage_b, kernel_status) = parse_kernel_events(&all_lines);
+    let (idt_loaded, traps, gb202, gsp_boot, stage_b, stage_c, kernel_status) =
+        parse_kernel_events(&all_lines);
 
     // Evaluate Horizon 1 exit gate checks
     let mut gate_checks = Vec::new();
@@ -750,6 +891,55 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         ));
     }
 
+    if opts.require_v7 {
+        let v7_ok = stage_c
+            .as_ref()
+            .map(|s| {
+                s.all_passed
+                    && s.error == "none"
+                    && s.last_stage == "stage_c_complete"
+                    && s.bulk_dma_bytes >= 16 * 1024 * 1024
+                    && s.gmmu_2m_pages >= 24
+                    && s.bulk_bit_exact
+                    && s.bulk_h2d_ns > 0
+                    && s.bulk_d2h_ns > 0
+                    && s.rmsnorm_rope_rel_l2_err < 1e-5
+                    && s.bf16_mma_lora_rel_l2_err < 1e-5
+                    && s.fp8_e4m3_rel_l2_err < 1e-5
+                    && s.q4_0_lora_rel_l2_err < 1e-5
+                    && s.router_exact_match
+                    && s.final_hidden_rel_l2_err < 1e-4
+                    && s.ssm_state_rel_l2_err < 1e-4
+                    && s.kv_pages_rel_l2_err < 1e-4
+                    && s.tokens_committed == 8
+                    && s.kv_num_pages == 2
+            })
+            .unwrap_or(false);
+        gate_checks.push((
+            "gb202_stage_c_v7".into(),
+            v7_ok,
+            match &stage_c {
+                Some(s) => format!(
+                    "stage={} err={} bulk={}MiB(2M_pages={} exact={} h2d={}MB/s d2h={}MB/s) hybrid={}+{}tok(hidden={} ssm={} kv={} router={})",
+                    s.last_stage,
+                    s.error,
+                    s.bulk_dma_bytes / (1024 * 1024),
+                    s.gmmu_2m_pages,
+                    s.bulk_bit_exact,
+                    s.bulk_h2d_mb_s,
+                    s.bulk_d2h_mb_s,
+                    s.prefill_tokens,
+                    s.decode_tokens,
+                    s.final_hidden_fnv1a64,
+                    s.ssm_state_fnv1a64,
+                    s.kv_pages_fnv1a64,
+                    s.router_exact_match
+                ),
+                None => "no gb202_stage_c telemetry observed".into(),
+            },
+        ));
+    }
+
     let gate_passed = gate_checks.iter().all(|(_, ok, _)| *ok)
         && kernel_status.as_deref() == Some("ok");
 
@@ -766,6 +956,7 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         gb202,
         gsp_boot,
         stage_b,
+        stage_c,
         kernel_status,
         raw_json_events,
         gate_passed,
@@ -790,7 +981,8 @@ mod tests {
             r#"{"event":"done","traps_caught":3,"gb202_found":true,"status":"ok"}"#.to_string(),
         ];
 
-        let (idt, traps, gb202, _gsp_boot, _stage_b, status) = parse_kernel_events(&lines);
+        let (idt, traps, gb202, _gsp_boot, _stage_b, _stage_c, status) =
+            parse_kernel_events(&lines);
         assert!(idt);
         assert_eq!(traps.len(), 3);
         assert_eq!(traps[0].vector, 0);

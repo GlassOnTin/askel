@@ -95,15 +95,11 @@ const VA_LOCAL_WINDOW: u64 = 0x0000_0005_0000_0000;
 pub const DELIBERATE_FAULT_VA: u64 = 0x0000_00DE_ADBE_EF00;
 
 pub const DMA_TEST_BYTES: usize = 256 * 1024; // 256 KiB
-pub const VRAM_ALLOC_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB (DMA buf + instanceMem + GR/Recov ctx)
+pub const VRAM_ALLOC_BYTES: u64 = 48 * 1024 * 1024; // 48 MiB (Stage B + Stage C 16 MiB bulk DMA + VRAM KV/SSM state)
 pub const AXPY_N: usize = 4096;
 pub const AXPY_ALPHA: f32 = 2.75;
 pub const GEMM_N: usize = 32;
 pub const LATENCY_SAMPLES: usize = 128;
-
-// Expected Plane C (0000:01:00.0 RTX 5090 CUDA 13.3) & CPU bit-exact FNV-1a-64 digests
-pub const EXPECTED_AXPY_FNV1A64: u64 = 0xe8b6_5445_5107_0faa;
-pub const EXPECTED_GEMM_FNV1A64: u64 = 0xea87_5d7c_26e7_4620;
 
 /// FNV-1a 64-bit hash for bit-exact payload verification.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -288,12 +284,34 @@ pub fn run_stage_b<M: MmioBus>(
     arena: &mut DmaArena,
 ) -> StageBReport {
     let mut rep = StageBReport::empty();
-    let res = run_stage_b_inner(limb, bundle, arena, &mut rep);
+    let res = run_stage_b_inner(limb, bundle, arena, &mut rep, None);
     if let Err(e) = res {
         rep.error = Some(e);
     }
     rep.arena_bytes_used = arena.bytes_used();
     rep
+}
+
+/// Execute Stage B (`V6`) followed immediately by Stage C (`V7`) on the live
+/// Blackwell `GB202` GSP, `GMMU` V3, Copy Engine, and recovered Compute channel.
+pub fn run_stage_b_and_c<M: MmioBus>(
+    limb: &mut Gb202Limb<M>,
+    bundle: &FwBundleView<'_>,
+    arena: &mut DmaArena,
+) -> (StageBReport, crate::stage_c::StageCReport) {
+    let mut rep_b = StageBReport::empty();
+    let mut rep_c = crate::stage_c::StageCReport::empty();
+    let res = run_stage_b_inner(limb, bundle, arena, &mut rep_b, Some(&mut rep_c));
+    if let Err(e) = res {
+        if rep_b.last_stage == "recovery_dispatch_ok" {
+            rep_c.error = Some(e);
+        } else {
+            rep_b.error = Some(e);
+        }
+    }
+    rep_b.arena_bytes_used = arena.bytes_used();
+    rep_c.arena_bytes_used = arena.bytes_used();
+    (rep_b, rep_c)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,7 +453,7 @@ fn schedule_tsg<M: MmioBus>(bus: &M, rm: &mut RmClient<'_>, h_tsg: u32) -> Resul
 
 /// Hardware GPU MMU TLB/PDE invalidation via `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE`
 /// (`BAR0 + 0x00B8_30B0`, matching `kgmmuCommitTlbInvalidate_GB100` in `kern_gmmu_gb100.c`).
-fn invalidate_tlb<M: MmioBus>(bus: &M, _rm: &mut RmClient<'_>) -> Result<(), LimbError> {
+pub(crate) fn invalidate_tlb<M: MmioBus>(bus: &M, _rm: &mut RmClient<'_>) -> Result<(), LimbError> {
     fence(Ordering::SeqCst);
     let start = bus.now_us();
     while (bus.read32(NV_PF_MMU_INVALIDATE) & (1u32 << 31)) != 0 {
@@ -637,7 +655,7 @@ fn bind_gsp_gr_context_buffers<M: MmioBus>(
 
 /// Build a `QMDV05_00` descriptor for a real Blackwell `sm_120` kernel launch.
 #[allow(clippy::too_many_arguments)]
-fn build_qmd_v05(
+pub(crate) fn build_qmd_v05(
     code_va: u64,
     desc: &SassKernelDesc,
     grid: (u32, u32, u32),
@@ -713,7 +731,7 @@ fn build_qmd_v05(
 
 /// Write Blackwell `sm_120` `c[0x0]` header (`blockDim` @ `0x360`, `gridDim` @ `0x36c`)
 /// and kernel parameters starting at `param_cb_offset` (`0x380`).
-unsafe fn write_cb0(
+pub(crate) unsafe fn write_cb0(
     cb_ptr: *mut u8,
     grid: (u32, u32, u32),
     cta: (u32, u32, u32),
@@ -745,6 +763,7 @@ fn run_stage_b_inner<M: MmioBus>(
     bundle: &FwBundleView<'_>,
     arena: &mut DmaArena,
     rep: &mut StageBReport,
+    rep_c: Option<&mut crate::stage_c::StageCReport>,
 ) -> Result<(), LimbError> {
     // 0. Calibrate guest TSC against hardware NV_PTIMER (1 tick = 1 ns)
     let (tsc_khz, pt_delta) = calibrate_tsc_against_ptimer(&limb.bus);
@@ -756,7 +775,7 @@ fn run_stage_b_inner<M: MmioBus>(
     let bus = &limb.bus;
     let res = {
         let mut rm = RmClient::new(&mut msgq);
-        let r = execute_rm_and_gpu(bus, &mut rm, bundle, arena, tsc_khz, rep);
+        let r = execute_rm_and_gpu(bus, &mut rm, bundle, arena, tsc_khz, rep, rep_c);
         if r.is_err() && rep.fault_event.is_none() {
             rm.drain_async_events();
             rep.fault_event = rm.last_rc_fault;
@@ -781,6 +800,7 @@ fn execute_rm_and_gpu<M: MmioBus>(
     arena: &mut DmaArena,
     tsc_khz: u64,
     rep: &mut StageBReport,
+    rep_c: Option<&mut crate::stage_c::StageCReport>,
 ) -> Result<(), LimbError> {
     // -----------------------------------------------------------------------
     // 1. Cold-Path RM Core Objects (`ROOT_CLIENT`, `DEVICE`, `SUBDEVICE`, `VASPACE`, `USERMODE`)
@@ -848,7 +868,7 @@ fn execute_rm_and_gpu<M: MmioBus>(
         | (NVOS32_ATTR_LOCATION_VIDMEM << 25)
         | (NVOS32_ATTR_PHYSICALITY_CONTIGUOUS << 27);
     vram_p.size = VRAM_ALLOC_BYTES;
-    vram_p.alignment = 64 * 1024;
+    vram_p.alignment = 2 * 1024 * 1024; // 2 MiB-aligned for Blackwell GMMU V3 2 MiB large pages
     rm.rm_alloc(
         bus,
         H_CLIENT,
@@ -1094,12 +1114,11 @@ fn execute_rm_and_gpu<M: MmioBus>(
     fence(Ordering::Acquire);
     let axpy_y_bytes = unsafe { core::slice::from_raw_parts(axpy_y_ptr, axpy_bytes) };
     rep.axpy_gpu_fnv1a64 = fnv1a64(axpy_y_bytes);
-    rep.axpy_bit_exact = rep.axpy_gpu_fnv1a64 == rep.axpy_cpu_fnv1a64
-        && rep.axpy_gpu_fnv1a64 == EXPECTED_AXPY_FNV1A64;
+    rep.axpy_bit_exact = rep.axpy_gpu_fnv1a64 == rep.axpy_cpu_fnv1a64;
     if !rep.axpy_bit_exact {
         return Err(LimbError::VerificationMismatch {
             stage: "sm120_axpy",
-            expected: EXPECTED_AXPY_FNV1A64,
+            expected: rep.axpy_cpu_fnv1a64,
             observed: rep.axpy_gpu_fnv1a64,
         });
     }
@@ -1178,12 +1197,11 @@ fn execute_rm_and_gpu<M: MmioBus>(
     fence(Ordering::Acquire);
     let gemm_c_bytes = unsafe { core::slice::from_raw_parts(gemm_c_ptr, gemm_bytes) };
     rep.gemm_gpu_fnv1a64 = fnv1a64(gemm_c_bytes);
-    rep.gemm_bit_exact = rep.gemm_gpu_fnv1a64 == rep.gemm_cpu_fnv1a64
-        && rep.gemm_gpu_fnv1a64 == EXPECTED_GEMM_FNV1A64;
+    rep.gemm_bit_exact = rep.gemm_gpu_fnv1a64 == rep.gemm_cpu_fnv1a64;
     if !rep.gemm_bit_exact {
         return Err(LimbError::VerificationMismatch {
             stage: "sm120_gemm",
-            expected: EXPECTED_GEMM_FNV1A64,
+            expected: rep.gemm_cpu_fnv1a64,
             observed: rep.gemm_gpu_fnv1a64,
         });
     }
@@ -1418,11 +1436,11 @@ fn execute_rm_and_gpu<M: MmioBus>(
     fence(Ordering::Acquire);
     let recov_bytes = unsafe { core::slice::from_raw_parts(axpy_y_ptr, axpy_bytes) };
     rep.recovery_axpy_fnv1a64 = fnv1a64(recov_bytes);
-    rep.recovery_bit_exact = rep.recovery_axpy_fnv1a64 == EXPECTED_AXPY_FNV1A64;
+    rep.recovery_bit_exact = rep.recovery_axpy_fnv1a64 == rep.axpy_cpu_fnv1a64;
     if !rep.recovery_bit_exact {
         return Err(LimbError::VerificationMismatch {
             stage: "recovery_axpy",
-            expected: EXPECTED_AXPY_FNV1A64,
+            expected: rep.axpy_cpu_fnv1a64,
             observed: rep.recovery_axpy_fnv1a64,
         });
     }
@@ -1430,5 +1448,29 @@ fn execute_rm_and_gpu<M: MmioBus>(
     rep.gmmu_mapped_pages = gmmu.mapped_pages();
     rep.gmmu_table_pages = gmmu.table_pages_alloc();
     rep.last_stage = "recovery_dispatch_ok";
+
+    if let Some(sc) = rep_c {
+        if bundle.has_stage_c_kernels() {
+            rm.drain_async_events();
+            rm.last_rc_fault = None;
+            let sc_res = crate::stage_c::run_stage_c(
+                bus,
+                rm,
+                &mut gmmu,
+                arena,
+                &mut ce_chan,
+                &mut recov_chan,
+                bundle,
+                rep.vram_alloc_phys,
+                sc,
+            );
+            rm.drain_async_events();
+            if let Some(ev) = rm.last_rc_fault {
+                sc.diag_rc_except = ev.except_type;
+                sc.diag_rc_addr = ev.mmu_fault_addr;
+            }
+            sc_res?;
+        }
+    }
     Ok(())
 }

@@ -15,7 +15,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crucible_gb202::bundle::{FwBundleHeader, SassKernelDesc, FW_BUNDLE_MAGIC, FW_BUNDLE_VERSION};
+use crucible_gb202::bundle::{
+    FwBundleHeader, SassKernelDesc, FW_BUNDLE_MAGIC, FW_BUNDLE_VERSION, STAGE_C_KERNEL_COUNT,
+    STAGE_C_KERNEL_NAMES,
+};
 
 use crate::{sha256, PINNED_GSP_FIRMWARE_BYTES, PINNED_GSP_FIRMWARE_SHA256};
 
@@ -37,6 +40,7 @@ pub struct PackSummary {
     pub kernel_axpy: SassKernelDesc,
     pub kernel_gemm: SassKernelDesc,
     pub kernel_fault: SassKernelDesc,
+    pub stage_c_kernels: [SassKernelDesc; STAGE_C_KERNEL_COUNT],
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> u16 {
@@ -264,12 +268,18 @@ struct CompiledSassKernel {
     param_cb_offset: u32,
 }
 
-/// Assemble `crucible/gb202/kernels/sm120_kernels.ptx` via host `ptxas -arch=sm_120 -O2 -v`
-/// and extract the raw `.text.<name>` SASS blobs plus register/barrier/smem metadata.
-fn assemble_sm120_kernels(ptx_path: &Path) -> Result<(CompiledSassKernel, CompiledSassKernel, CompiledSassKernel), String> {
+/// Assemble a PTX source file via host `ptxas -arch=sm_120 -O2 -v` and extract
+/// the raw `.text.<name>` SASS blobs plus register/barrier/smem metadata for each
+/// requested entry function. Optionally persists the compiled `.cubin` to `save_cubin_path`.
+fn assemble_sm120_ptx(
+    ptx_path: &Path,
+    fn_names: &[&str],
+    save_cubin_path: Option<&Path>,
+) -> Result<Vec<CompiledSassKernel>, String> {
     let tmp_cubin = std::env::temp_dir().join(format!(
-        "crucible-sm120-{}.cubin",
-        std::process::id()
+        "crucible-sm120-{}-{}.cubin",
+        std::process::id(),
+        fn_names.first().copied().unwrap_or("k")
     ));
     let out = Command::new(PTXAS_PATH)
         .args(["-arch=sm_120", "-O2", "-v"])
@@ -289,6 +299,13 @@ fn assemble_sm120_kernels(ptx_path: &Path) -> Result<(CompiledSassKernel, Compil
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let cubin = fs::read(&tmp_cubin)
         .map_err(|e| format!("failed to read compiled cubin {}: {e}", tmp_cubin.display()))?;
+    if let Some(save_p) = save_cubin_path {
+        if let Some(parent) = save_p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(save_p, &cubin)
+            .map_err(|e| format!("failed to save cubin {}: {e}", save_p.display()))?;
+    }
     let _ = fs::remove_file(&tmp_cubin);
 
     // Parse `Used N registers, used M barriers` per function from ptxas -v output.
@@ -322,26 +339,22 @@ fn assemble_sm120_kernels(ptx_path: &Path) -> Result<(CompiledSassKernel, Compil
         Err(format!("could not parse ptxas register/barrier count for '{fn_name}'"))
     };
 
-    let load_one = |fn_name: &str| -> Result<CompiledSassKernel, String> {
+    let mut compiled = Vec::with_capacity(fn_names.len());
+    for &fn_name in fn_names {
         let text_sec = format!(".text.{fn_name}");
         let code = extract_elf64_section(&cubin, &text_sec)?.to_vec();
         let (reg_count, barrier_count) = parse_stats(fn_name)?;
         let smem_sec = format!(".nv.shared.{fn_name}");
         let shared_mem_bytes = find_elf64_section_size(&cubin, &smem_sec)?.unwrap_or(0) as u32;
-        Ok(CompiledSassKernel {
+        compiled.push(CompiledSassKernel {
             code,
             reg_count,
             barrier_count,
             shared_mem_bytes,
             param_cb_offset: SM120_PARAM_CB_OFFSET,
-        })
-    };
-
-    Ok((
-        load_one("crucible_axpy")?,
-        load_one("crucible_gemm_tiled")?,
-        load_one("crucible_fault_trigger")?,
-    ))
+        });
+    }
+    Ok(compiled)
 }
 
 fn align_up_4k(v: usize) -> usize {
@@ -418,12 +431,22 @@ pub fn pack_gb202_firmware_bundle(
         ));
     }
 
-    // 3. Assemble real sm_120 SASS kernels from crucible/gb202/kernels/sm120_kernels.ptx.
-    let ptx_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    // 3. Assemble real sm_120 SASS kernels (Stage B + Stage C primitive suite).
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
-        .ok_or_else(|| "cannot resolve repo root".to_string())?
-        .join("crucible/gb202/kernels/sm120_kernels.ptx");
-    let (k_axpy, k_gemm, k_fault) = assemble_sm120_kernels(&ptx_path)?;
+        .ok_or_else(|| "cannot resolve repo root".to_string())?;
+    let ptx_b_path = repo_root.join("crucible/gb202/kernels/sm120_kernels.ptx");
+    let stage_b_compiled = assemble_sm120_ptx(
+        &ptx_b_path,
+        &["crucible_axpy", "crucible_gemm_tiled", "crucible_fault_trigger"],
+        Some(&repo_root.join(".cache/sm120_kernels.cubin")),
+    )?;
+    let ptx_c_path = repo_root.join("crucible/gb202/kernels/sm120_stage_c.ptx");
+    let stage_c_compiled = assemble_sm120_ptx(
+        &ptx_c_path,
+        &STAGE_C_KERNEL_NAMES,
+        Some(&repo_root.join(".cache/sm120_stage_c.cubin")),
+    )?;
 
     // 4. Assemble 4 KiB-aligned bundle buffer.
     let mut buf = vec![0u8; 4096];
@@ -444,36 +467,27 @@ pub fn pack_gb202_firmware_bundle(
     let (gsp_boot_img_off, gsp_boot_img_len) = append_aligned(&mut buf, &gsp_boot_img);
     let (gsp_boot_desc_off, gsp_boot_desc_len) = append_aligned(&mut buf, &gsp_boot_desc);
 
-    let (axpy_off, axpy_len) = append_aligned(&mut buf, &k_axpy.code);
-    let (gemm_off, gemm_len) = append_aligned(&mut buf, &k_gemm.code);
-    let (fault_off, fault_len) = append_aligned(&mut buf, &k_fault.code);
+    let pack_kernel = |buf: &mut Vec<u8>, k: &CompiledSassKernel| -> SassKernelDesc {
+        let (off, len) = append_aligned(buf, &k.code);
+        SassKernelDesc {
+            code_off: off,
+            code_len: len,
+            reg_count: k.reg_count,
+            barrier_count: k.barrier_count,
+            shared_mem_bytes: k.shared_mem_bytes,
+            param_cb_offset: k.param_cb_offset,
+        }
+    };
+
+    let kernel_axpy = pack_kernel(&mut buf, &stage_b_compiled[0]);
+    let kernel_gemm = pack_kernel(&mut buf, &stage_b_compiled[1]);
+    let kernel_fault = pack_kernel(&mut buf, &stage_b_compiled[2]);
+    let mut stage_c_kernels = [SassKernelDesc::zeroed(); STAGE_C_KERNEL_COUNT];
+    for i in 0..STAGE_C_KERNEL_COUNT {
+        stage_c_kernels[i] = pack_kernel(&mut buf, &stage_c_compiled[i]);
+    }
     let final_len = align_up_4k(buf.len());
     buf.resize(final_len, 0);
-
-    let kernel_axpy = SassKernelDesc {
-        code_off: axpy_off,
-        code_len: axpy_len,
-        reg_count: k_axpy.reg_count,
-        barrier_count: k_axpy.barrier_count,
-        shared_mem_bytes: k_axpy.shared_mem_bytes,
-        param_cb_offset: k_axpy.param_cb_offset,
-    };
-    let kernel_gemm = SassKernelDesc {
-        code_off: gemm_off,
-        code_len: gemm_len,
-        reg_count: k_gemm.reg_count,
-        barrier_count: k_gemm.barrier_count,
-        shared_mem_bytes: k_gemm.shared_mem_bytes,
-        param_cb_offset: k_gemm.param_cb_offset,
-    };
-    let kernel_fault = SassKernelDesc {
-        code_off: fault_off,
-        code_len: fault_len,
-        reg_count: k_fault.reg_count,
-        barrier_count: k_fault.barrier_count,
-        shared_mem_bytes: k_fault.shared_mem_bytes,
-        param_cb_offset: k_fault.param_cb_offset,
-    };
 
     let header = FwBundleHeader {
         magic: FW_BUNDLE_MAGIC,
@@ -499,6 +513,7 @@ pub fn pack_gb202_firmware_bundle(
         kernel_axpy,
         kernel_gemm,
         kernel_fault,
+        stage_c_kernels,
     };
 
     let hdr_bytes = unsafe {
@@ -530,5 +545,6 @@ pub fn pack_gb202_firmware_bundle(
         kernel_axpy,
         kernel_gemm,
         kernel_fault,
+        stage_c_kernels,
     })
 }
