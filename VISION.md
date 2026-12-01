@@ -113,19 +113,49 @@ Scale the verified Plane D engine across all three RTX 5090s (`96 GiB` GDDR7 + `
 
 ---
 
-## 5. Growth Seams Baked Into Horizons 1–4
+## 5. Coupling Into the Environment: Limbs, Bridges, Shared Presence & Consent
 
-To keep future base-model jumps a clean checkpoint swap rather than a runtime rewrite:
-1. **Pure `no_std` Rust + targeted inline AVX-512 ASM:** Inspired by `llm.asm`'s zero-bloat ethos without coupling to its pure-NASM CPU codebase.
-2. **Model-agnostic `sm_120` execution:** Grouped MoE, hybrid SSM/attention, `NVFP4`/`FP8`/`Q4_K` quant primitives, and `MTP` speculative heads as composable ops.
-3. **First-class hybrid state trees:** Content-addressed copy-on-write snapshots across both attention KV blocks and recurrent SSM states.
-4. **In-loop deterministic verifiers:** Constrained decoding + `< 100 µs` `WASIp2` execution + `< 1 s` `KVM` fault traps as siblings inside the generation loop.
-5. **Typed multimodal & slab inputs:** Prompt streams carry token spans, vision/audio patch tensors (`mmproj`), or hugepage binary handles rather than UTF-8-only strings.
-6. **Capability routing & hot `LoRA` deltas:** Route across local fast/deep models and optional remote escalation behind the same `MCP`/`HTTPS` wire contract, with zero-copy low-rank adapter hooks and verified trajectory logging in `forge/`.
+A tensor runtime isolated from its environment is just a benchmark box. Following the architectural pattern proven in Haven (`VISION.md`) and `meta` (`VISION.md`), `crucible` treats **composition with external hardware and peer organs** as a first-class design principle rather than an afterthought:
+
+### Build vs Delegate
+* **Build inside `crucible`:** Anything on the sub-millisecond inner composition loop (direct accelerator command rings, hybrid KV+SSM state trees, zero-copy hugepage slabs, `W^X` `WASIp2` sandboxing, constrained decoding, and verified trajectory capture).
+* **Delegate across Bridges:** Hardware housekeeping (thin Linux supervisor), mobile presence and phone-brokered physical sensors (`Haven`), desktop terminal presence (`mutiny`), multiphysics CAD/FEA/RF verification (`fieldsmith-mcp`), authenticated web browsing, and bench/flashing toolchains.
+
+### Uniform Limb & Bridge Registry (`list_bridges`)
+Just as we decouple the core from any single model checkpoint (`Qwen3.8` -> `Qwen4`), we decouple it from any single accelerator or peripheral by exposing two uniform registries:
+1. **Compute Limbs (Swappable Accelerators & Peer Nodes):** `GB202` `GPFIFO` is the first concrete backend, behind a clean tensor-execution trait so future accelerators (next-gen NVIDIA, AMD RDNA/CDNA, ARM/Apple NPUs, remote LAN/WireGuard compute peers, or cloud escalation endpoints) attach as peer Compute Limbs without rewriting the hybrid state tree, `WASIp2` sandbox, or `MCP` layer.
+2. **Environment Bridges (Senses & Actuators):** External capabilities attach as typed `source -> hugepage slab / MCP stream -> sink` Bridges behind one inspectable registry and one consent rail:
+   * **Mobile & Physical Senses (`Haven`):** Camera frames, GPS, IMU, clipboard, USB/IP hardware keys (`YubiKey`), and mobile consent sheets.
+   * **Engineering & Bench Organs:** `fieldsmith-mcp` (63-tool physics/CAD/RF verifier), SDR IQ/waterfall streams (`esp138d`, `sdr`, `radio-translator`), flight telemetry (`darter`, `lr2021`), CNC controllers, OpenWrt routers, and Victron power buses.
+   * One new Bridge immediately lights up every KV-cache app branch (`app/fieldsmith`, `app/darter`, `app/esp138d`), and one new app branch immediately inherits every registered Bridge.
+
+### Shared Observable Presence (No Black-Box Brain)
+Human and agent operate on the same observable ground truth:
+* Every active app branch, live speculative fork, hugepage slab allocation, attached Bridge, and overnight consolidation candidate is exposed as an addressable, inspectable resource to `mutiny`, `Haven`, and any `MCP` client.
+* Each app's **Canonical Replay Ledger** is its human-readable, human-editable **constitution**; editing or reverting an entry immediately recompiles the derived KV+SSM slab cache rather than hiding state inside opaque binary tensors.
+
+### Four-Tier Consent Ladder
+Trust is a property of the verb, enforced uniformly across both `crucible` and peer organs (`Haven` / `mutiny`):
+* **Tier 1 (Observe):** Read-only inspection of state trees, `BAR0` telemetry, slab metrics, and Bridges. Free, no prompt.
+* **Tier 2 (Ephemeral & Reversible):** Sandboxed `W^X` `WASIp2` execution (`0` ambient authority), speculative KV forks, and bounded read-only simulations. Auto-allowed inside `MemoryMax` and timeout envelopes.
+* **Tier 3 (Standing Policy):** Scoped, rate-limited, expiring grants (e.g., `crucible-host flr-gate` on `49:00.0`, overnight Tier 1–3 oracle-gated consolidation, bounded `fieldsmith-mcp` sweeps) with a live kill-switch and full audit trail.
+* **Tier 4 (Irreversible, Physical, or Constitutional):** Promoting a distilled `LoRA`, modifying a named app's Canonical Replay Ledger constitution, changing host `/etc`/udev/bootloader config, flashing device firmware, or actuating physical machines (CNC, drones, power). Always explicit per-action human approval, surfaced on desktop (`mutiny`) or mobile (`Haven` consent sheet).
 
 ---
 
-## 6. Immutable Contracts Across Every Horizon
+## 6. Growth Seams Baked Into Horizons 1–4
+
+To keep future base-model and hardware jumps a clean swap rather than a runtime rewrite:
+1. **Pure `no_std` Rust + targeted inline AVX-512 ASM:** Inspired by `llm.asm`'s zero-bloat ethos without coupling to its pure-NASM CPU codebase.
+2. **Backend- and model-agnostic tensor execution:** Grouped MoE, hybrid SSM/attention, `NVFP4`/`FP8`/`Q4_K` quant primitives, and `MTP` speculative heads expressed over a swappable Compute Limb trait (`GB202` `sm_120` first, other accelerators/peers behind the same contract).
+3. **First-class hybrid state trees:** Content-addressed copy-on-write snapshots across both attention KV blocks and recurrent SSM states.
+4. **In-loop deterministic verifiers:** Constrained decoding + `< 100 µs` `WASIp2` execution + `< 1 s` `KVM` fault traps as siblings inside the generation loop.
+5. **Typed multimodal & slab inputs:** Prompt streams carry token spans, vision/audio patch tensors (`mmproj`), or hugepage binary handles fed from any registered Bridge rather than UTF-8-only strings.
+6. **Capability routing & hot `LoRA` deltas:** Route across local fast/deep models, peer compute limbs, and optional remote escalation behind the same `MCP`/`HTTPS` wire contract, with zero-copy low-rank adapter hooks and verified trajectory logging in `forge/`.
+
+---
+
+## 7. Immutable Contracts Across Every Horizon
 
 1. **The Wire Contract (`MCP` + `HTTPS`):** Plane A clients and sibling workshop organs talk to the substrate strictly over versioned `MCP` JSON-RPC and `HTTPS`. Swapping `llama-server` (Horizon 1) for the native `crucible` runtime (Horizon 3/4) requires zero client changes.
 2. **The Artifact Contract (`WASIp2` + WebGPU + Open Weights + AGPL-3.0):** Persistent utilities, simulations, and UIs exported by the substrate run unmodified on standard Linux, macOS, Windows, Android (`Haven`), and browser runtimes.
@@ -134,7 +164,7 @@ To keep future base-model jumps a clean checkpoint swap rather than a runtime re
 
 ---
 
-## 7. Repository Layout
+## 8. Repository Layout
 
 ```text
 host/        # Thin Linux supervisor scripts: USB4/TB5 ReBAR resize, tenancy masks, vfio-pci & FLR harness
