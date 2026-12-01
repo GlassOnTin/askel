@@ -1,0 +1,8 @@
+/target/
+/scratch/
+*.cubin
+*.ptx.o
+*.gguf
+*.safetensors
+*.bin
+*.img
