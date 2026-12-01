@@ -314,7 +314,7 @@ pub fn compute_rebar_plan(input: &RebarPlanInput) -> Result<RebarPlan, String> {
             input.gpu_bdf
         ));
         sysfs_steps.push(format!(
-            "2. Unbind {} (and companion audio function) from nvidia/snd_hda_intel -> bind vfio-pci",
+            "2. Unbind {} (and companion audio function) from any bound driver (including vfio-pci) so NO driver is bound",
             input.gpu_bdf
         ));
         if let Some(ref sw) = planned_upstream_switch {
@@ -330,7 +330,7 @@ pub fn compute_rebar_plan(input: &RebarPlanInput) -> Result<RebarPlan, String> {
             ));
         }
         sysfs_steps.push(format!(
-            "4. Write '{shift}' to /sys/bus/pci/devices/{}/resource1_resize (Linux 7.0 pci_resize_resource expands {} & {} windows inside {})",
+            "4. While unbound, write '{shift}' to /sys/bus/pci/devices/{}/resource1_resize (Linux 7.0 pci_resize_resource attempts to expand {} & {} windows inside {})",
             input.gpu_bdf,
             planned_downstream_bridge.label,
             input
@@ -340,11 +340,12 @@ pub fn compute_rebar_plan(input: &RebarPlanInput) -> Result<RebarPlan, String> {
             host_aperture.label,
         ));
         sysfs_steps.push(format!(
-            "5. Verify /sys/bus/pci/devices/{}/resource line 1 reports size {} (0x{:x}) and start aligned to 0x{:x}",
+            "5. Verify /sys/bus/pci/devices/{}/resource line 1 reports size {} (0x{:x}) aligned to 0x{:x} (or inspect nested bridge ENOSPC diagnostic), then bind {} and companion function to vfio-pci",
             input.gpu_bdf,
             format_bytes(target_bar1_bytes),
             target_bar1_bytes,
-            target_bar1_bytes
+            target_bar1_bytes,
+            input.gpu_bdf
         ));
     }
 

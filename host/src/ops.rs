@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -10,15 +11,16 @@ use crate::nvidia::{
     merge_tenants, query_compute_apps, query_nvidia_gpus, read_proc_nvidia_info,
     scan_dev_nvidia_holders, GpuTenant,
 };
-use crate::rebar::build_live_rebar_plan;
+use crate::rebar::{build_live_rebar_plan, RebarPlan};
 use crate::sysfs::{
     format_bytes, normalize_bdf, read_device_info, read_drm_connectors_by_bdf, rebar_gib_to_shift,
-    GIB, SYS_PCI_DEVICES,
+    SYS_PCI_DEVICES,
 };
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERROR: i32 = 1;
 pub const EXIT_REFUSED_BUSY: i32 = 2;
+const ERRNO_ENOSPC: i32 = 28;
 
 #[derive(Debug, Clone)]
 pub struct TenancyCheck {
@@ -197,41 +199,255 @@ fn sysfs_write(path: &Path, value: &str) -> Result<(), String> {
         .map_err(|e| format!("failed to write '{}' to {}: {e}", value.trim(), path.display()))
 }
 
-fn ensure_vfio_pci_loaded() -> Result<(), String> {
-    if Path::new("/sys/bus/pci/drivers/vfio-pci").exists() {
-        return Ok(());
-    }
-    let status = Command::new("modprobe")
-        .arg("vfio-pci")
-        .status()
-        .map_err(|e| format!("failed to run modprobe vfio-pci: {e}"))?;
-    if !status.success() {
-        return Err(format!("modprobe vfio-pci failed with status {status}"));
-    }
-    Ok(())
+trait PciBindOps {
+    fn ensure_vfio_pci_loaded(&mut self) -> Result<(), String>;
+    fn current_driver(&self, bdf: &str) -> Option<String>;
+    fn unbind_from_driver(&mut self, bdf: &str, driver: &str) -> Result<(), String>;
+    fn write_resource1_resize(&mut self, bdf: &str, shift: u32) -> Result<(), io::Error>;
+    fn read_bar1_size(&self, bdf: &str) -> Result<u64, String>;
+    fn bind_to_vfio_pci(&mut self, bdf: &str) -> Result<(), String>;
 }
 
-fn bind_function_to_vfio(bdf: &str, executed: &mut Vec<String>) -> Result<(), String> {
-    let dev_dir = Path::new(SYS_PCI_DEVICES).join(bdf);
-    let current_driver = fs::read_link(dev_dir.join("driver"))
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+struct RealPciBindOps;
 
-    if current_driver.as_deref() == Some("vfio-pci") {
-        executed.push(format!("{bdf}: already bound to vfio-pci"));
-        return Ok(());
+impl PciBindOps for RealPciBindOps {
+    fn ensure_vfio_pci_loaded(&mut self) -> Result<(), String> {
+        if Path::new("/sys/bus/pci/drivers/vfio-pci").exists() {
+            return Ok(());
+        }
+        let status = Command::new("modprobe")
+            .arg("vfio-pci")
+            .status()
+            .map_err(|e| format!("failed to run modprobe vfio-pci: {e}"))?;
+        if !status.success() {
+            return Err(format!("modprobe vfio-pci failed with status {status}"));
+        }
+        Ok(())
     }
 
-    if let Some(drv) = current_driver {
-        let unbind_path = Path::new("/sys/bus/pci/drivers").join(&drv).join("unbind");
-        sysfs_write(&unbind_path, bdf)?;
-        executed.push(format!("{bdf}: unbound from {drv}"));
+    fn current_driver(&self, bdf: &str) -> Option<String> {
+        let dev_dir = Path::new(SYS_PCI_DEVICES).join(bdf);
+        fs::read_link(dev_dir.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
     }
 
-    sysfs_write(&dev_dir.join("driver_override"), "vfio-pci\n")?;
-    sysfs_write(Path::new("/sys/bus/pci/drivers_probe"), bdf)?;
-    executed.push(format!("{bdf}: bound to vfio-pci"));
-    Ok(())
+    fn unbind_from_driver(&mut self, bdf: &str, driver: &str) -> Result<(), String> {
+        let unbind_path = Path::new("/sys/bus/pci/drivers")
+            .join(driver)
+            .join("unbind");
+        sysfs_write(&unbind_path, bdf)
+    }
+
+    fn write_resource1_resize(&mut self, bdf: &str, shift: u32) -> Result<(), io::Error> {
+        let resize_path = Path::new(SYS_PCI_DEVICES)
+            .join(bdf)
+            .join("resource1_resize");
+        fs::write(&resize_path, format!("{shift}\n"))
+    }
+
+    fn read_bar1_size(&self, bdf: &str) -> Result<u64, String> {
+        let refreshed = read_device_info(bdf, &BTreeMap::new())?;
+        Ok(refreshed.bar1.as_ref().map(|r| r.size()).unwrap_or(0))
+    }
+
+    fn bind_to_vfio_pci(&mut self, bdf: &str) -> Result<(), String> {
+        let dev_dir = Path::new(SYS_PCI_DEVICES).join(bdf);
+        sysfs_write(&dev_dir.join("driver_override"), "vfio-pci\n")?;
+        sysfs_write(Path::new("/sys/bus/pci/drivers_probe"), bdf)?;
+        match self.current_driver(bdf).as_deref() {
+            Some("vfio-pci") => Ok(()),
+            other => Err(format!(
+                "{bdf}: expected driver vfio-pci after drivers_probe, observed '{}'",
+                other.unwrap_or("none")
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BindExecution {
+    status: String,
+    executed_steps: Vec<String>,
+    notes: Vec<String>,
+}
+
+fn format_rebar_enospc_diagnostic(plan: &RebarPlan, observed_bar1_bytes: u64) -> String {
+    let ds_cur = plan
+        .current_downstream_bridge
+        .as_ref()
+        .map(|w| {
+            format!(
+                "{} currently {} (0x{:x}–0x{:x}), needs {}",
+                w.label,
+                format_bytes(w.size()),
+                w.start,
+                w.end,
+                format_bytes(plan.planned_downstream_bridge.size())
+            )
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "{} needs {}",
+                plan.planned_downstream_bridge.label,
+                format_bytes(plan.planned_downstream_bridge.size())
+            )
+        });
+
+    let sw_part = match (&plan.current_upstream_switch, &plan.planned_upstream_switch) {
+        (Some(cur), Some(planned)) => format!(
+            "; upstream switch {} currently {} (0x{:x}–0x{:x}), needs {}",
+            cur.label,
+            format_bytes(cur.size()),
+            cur.start,
+            cur.end,
+            format_bytes(planned.size())
+        ),
+        (None, Some(planned)) => format!(
+            "; upstream switch {} needs {}",
+            planned.label,
+            format_bytes(planned.size())
+        ),
+        _ => String::new(),
+    };
+
+    format!(
+        "ReBAR ENOSPC (os error 28) on {}: writing shift {} ({} GiB) to resource1_resize while unbound could not expand nested bridge windows — downstream bridge {}{}; host aperture {} provides {} (0x{:x}–0x{:x}, {} headroom). BAR1 remains {}; proceeding with vfio-pci bind.",
+        plan.gpu_bdf,
+        plan.target_resize_shift,
+        plan.target_gib,
+        ds_cur,
+        sw_part,
+        plan.host_aperture.label,
+        format_bytes(plan.host_aperture.size()),
+        plan.host_aperture.start,
+        plan.host_aperture.end,
+        format_bytes(plan.headroom_bytes),
+        format_bytes(observed_bar1_bytes),
+    )
+}
+
+/// Core Horizon 0 bind ordering enforced by Linux `pci-sysfs` `resource_resize_store`:
+/// 1. Unbind all target functions (including `vfio-pci` if a ReBAR resize is required).
+/// 2. Perform `resource1_resize` while NO driver is bound and verify resulting `BAR1`
+///    (reporting nested-bridge `ENOSPC` window diagnostics cleanly without aborting bind).
+/// 3. Load `vfio-pci` if needed and bind all target functions to `vfio-pci`.
+fn execute_bind_sequence<O: PciBindOps>(
+    ops: &mut O,
+    primary_bdf: &str,
+    targets: &[String],
+    rebar_plan: Option<&RebarPlan>,
+) -> Result<BindExecution, String> {
+    if let Some(plan) = rebar_plan {
+        if !plan.feasible {
+            return Err(format!(
+                "ReBAR {} GiB plan infeasible for {primary_bdf}: {}",
+                plan.target_gib,
+                plan.reasons.join("; ")
+            ));
+        }
+    }
+
+    let needs_resize = rebar_plan.map(|p| !p.already_at_target).unwrap_or(false);
+    let mut executed = Vec::new();
+    let mut notes = Vec::new();
+    let mut rebar_enospc = false;
+
+    // Step 1: Unbind all target functions before any resize or vfio-pci handoff.
+    for func in targets {
+        match ops.current_driver(func) {
+            Some(drv) if drv == "vfio-pci" && !needs_resize => {
+                executed.push(format!("{func}: already bound to vfio-pci"));
+            }
+            Some(drv) => {
+                ops.unbind_from_driver(func, &drv)?;
+                executed.push(format!("{func}: unbound from {drv}"));
+            }
+            None => {
+                executed.push(format!("{func}: already unbound"));
+            }
+        }
+    }
+
+    // Step 2: Execute ReBAR resize strictly while NO driver is bound.
+    if let Some(plan) = rebar_plan {
+        if plan.already_at_target {
+            let cur_bar1 = ops.read_bar1_size(primary_bdf)?;
+            if cur_bar1 != plan.target_bar1_bytes {
+                return Err(format!(
+                    "{primary_bdf}: expected BAR1 == {}, observed {}",
+                    format_bytes(plan.target_bar1_bytes),
+                    format_bytes(cur_bar1)
+                ));
+            }
+            executed.push(format!(
+                "{primary_bdf}: BAR1 already {} (no resize required)",
+                format_bytes(cur_bar1)
+            ));
+        } else {
+            match ops.write_resource1_resize(primary_bdf, plan.target_resize_shift) {
+                Ok(()) => {
+                    executed.push(format!(
+                        "{primary_bdf}: wrote shift {} to resource1_resize while unbound",
+                        plan.target_resize_shift
+                    ));
+                    let new_bar1 = ops.read_bar1_size(primary_bdf)?;
+                    if new_bar1 != plan.target_bar1_bytes {
+                        return Err(format!(
+                            "{primary_bdf}: BAR1 size after resize is {} (expected {} GiB)",
+                            format_bytes(new_bar1),
+                            plan.target_gib
+                        ));
+                    }
+                    executed.push(format!(
+                        "{primary_bdf}: verified BAR1 == {}",
+                        format_bytes(new_bar1)
+                    ));
+                }
+                Err(e) if e.raw_os_error() == Some(ERRNO_ENOSPC) => {
+                    rebar_enospc = true;
+                    let cur_bar1 = ops
+                        .read_bar1_size(primary_bdf)
+                        .unwrap_or(plan.current_bar1_bytes);
+                    let diag = format_rebar_enospc_diagnostic(plan, cur_bar1);
+                    executed.push(format!(
+                        "{primary_bdf}: resource1_resize shift {} returned ENOSPC (os error 28); BAR1 remains {}",
+                        plan.target_resize_shift,
+                        format_bytes(cur_bar1)
+                    ));
+                    notes.push(diag);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "failed to write '{}' to /sys/bus/pci/devices/{primary_bdf}/resource1_resize: {e}",
+                        plan.target_resize_shift
+                    ));
+                }
+            }
+        }
+    }
+
+    // Step 3: Bind all target functions to vfio-pci.
+    ops.ensure_vfio_pci_loaded()?;
+    for func in targets {
+        if ops.current_driver(func).as_deref() == Some("vfio-pci") {
+            continue;
+        }
+        ops.bind_to_vfio_pci(func)?;
+        executed.push(format!("{func}: bound to vfio-pci"));
+    }
+
+    let status = if rebar_enospc {
+        "bound_vfio_pci_rebar_enospc".to_string()
+    } else {
+        "bound_vfio_pci".to_string()
+    };
+
+    Ok(BindExecution {
+        status,
+        executed_steps: executed,
+        notes,
+    })
 }
 
 fn release_function_from_vfio(bdf: &str, executed: &mut Vec<String>) -> Result<(), String> {
@@ -264,18 +480,27 @@ pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
     targets.push(norm.clone());
 
     let mut planned_steps = Vec::new();
-    planned_steps.push("modprobe vfio-pci (if not already loaded)".to_string());
     for func in &targets {
-        planned_steps.push(format!("unbind {func} from host driver -> set driver_override=vfio-pci -> probe"));
+        if opts.rebar_gib.is_some() {
+            planned_steps.push(format!(
+                "unbind {func} from any bound driver (including vfio-pci) so NO driver is bound"
+            ));
+        } else {
+            planned_steps.push(format!("unbind {func} from host driver (if not already vfio-pci)"));
+        }
     }
     if let Some(gib) = opts.rebar_gib {
         let shift = rebar_gib_to_shift(gib)?;
         planned_steps.push(format!(
-            "validate ReBAR plan for {norm} -> write '{shift}' to /sys/bus/pci/devices/{norm}/resource1_resize ({gib} GiB)"
+            "while unbound, validate ReBAR plan for {norm} -> write '{shift}' to /sys/bus/pci/devices/{norm}/resource1_resize ({gib} GiB)"
         ));
         planned_steps.push(format!(
-            "verify /sys/bus/pci/devices/{norm}/resource BAR1 == {gib} GiB"
+            "verify /sys/bus/pci/devices/{norm}/resource BAR1 == {gib} GiB (or emit nested bridge ENOSPC diagnostic cleanly)"
         ));
+    }
+    planned_steps.push("modprobe vfio-pci (if not already loaded)".to_string());
+    for func in &targets {
+        planned_steps.push(format!("set driver_override=vfio-pci and probe {func}"));
     }
 
     if !tenancy.is_idle() && !(opts.dry_run && opts.simulate_idle) {
@@ -348,55 +573,25 @@ pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
         return Err("live crucible-bind requires root privileges (euid 0)".to_string());
     }
 
-    let mut executed = Vec::new();
-    ensure_vfio_pci_loaded()?;
-    for func in &targets {
-        bind_function_to_vfio(func, &mut executed)?;
-    }
+    let rebar_plan = match opts.rebar_gib {
+        Some(gib) => Some(build_live_rebar_plan(&norm, gib)?),
+        None => None,
+    };
 
-    if let Some(gib) = opts.rebar_gib {
-        let plan = build_live_rebar_plan(&norm, gib)?;
-        if !plan.feasible {
-            return Err(format!(
-                "ReBAR {gib} GiB plan infeasible for {norm}: {}",
-                plan.reasons.join("; ")
-            ));
-        }
-        if !plan.already_at_target {
-            let resize_path = Path::new(SYS_PCI_DEVICES)
-                .join(&norm)
-                .join("resource1_resize");
-            sysfs_write(&resize_path, &format!("{}\n", plan.target_resize_shift))?;
-            executed.push(format!(
-                "{norm}: wrote shift {} to resource1_resize",
-                plan.target_resize_shift
-            ));
-        }
-        let refreshed = read_device_info(&norm, &BTreeMap::new())?;
-        let new_bar1 = refreshed.bar1.as_ref().map(|r| r.size()).unwrap_or(0);
-        if new_bar1 != gib * GIB {
-            return Err(format!(
-                "{norm}: BAR1 size after resize is {} (expected {gib} GiB)",
-                format_bytes(new_bar1)
-            ));
-        }
-        executed.push(format!(
-            "{norm}: verified BAR1 == {}",
-            format_bytes(new_bar1)
-        ));
-    }
+    let mut ops = RealPciBindOps;
+    let outcome = execute_bind_sequence(&mut ops, &norm, &targets, rebar_plan.as_ref())?;
 
     Ok(OpReport {
         action: "crucible-bind".to_string(),
         bdf: norm,
-        status: "bound_vfio_pci".to_string(),
+        status: outcome.status,
         exit_code: EXIT_OK,
         dry_run: false,
         simulate_idle: false,
         tenancy: Some(tenancy),
         planned_steps,
-        executed_steps: executed,
-        notes: Vec::new(),
+        executed_steps: outcome.executed_steps,
+        notes: outcome.notes,
     })
 }
 
@@ -584,6 +779,8 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
 
     let mut executed = Vec::new();
     let mut flr_durations_ms = Vec::new();
+    let mut rebar_enospc_cycles = 0u32;
+    let mut rebar_enospc_diag: Option<String> = None;
 
     for cycle in 1..=opts.cycles {
         let bind_rep = run_crucible_bind(&BindOptions {
@@ -594,6 +791,13 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
         })?;
         if bind_rep.exit_code != EXIT_OK {
             return Err(format!("cycle {cycle}: crucible-bind refused or failed"));
+        }
+        let cycle_rebar_enospc = bind_rep.status == "bound_vfio_pci_rebar_enospc";
+        if cycle_rebar_enospc {
+            rebar_enospc_cycles += 1;
+            if rebar_enospc_diag.is_none() {
+                rebar_enospc_diag = bind_rep.notes.first().cloned();
+            }
         }
 
         // Execute PCIe FLR via sysfs reset
@@ -610,6 +814,11 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
                 "cycle {cycle}: PCIe link dropped after FLR on {norm}"
             ));
         }
+        let bar1_str = after_flr
+            .bar1
+            .as_ref()
+            .map(|r| format_bytes(r.size()))
+            .unwrap_or_else(|| "none".into());
 
         let rel_rep = run_crucible_release(&ReleaseOptions {
             bdf: norm.clone(),
@@ -640,8 +849,13 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
             }
         }
 
+        let rebar_tag = if cycle_rebar_enospc {
+            format!("BAR1={bar1_str} [ReBAR ENOSPC]")
+        } else {
+            format!("BAR1={bar1_str}")
+        };
         executed.push(format!(
-            "cycle {cycle}/{}: vfio-pci -> FLR ({flr_ms} ms, link {} x{}) -> nvidia OK; Plane C intact",
+            "cycle {cycle}/{}: vfio-pci ({rebar_tag}) -> FLR ({flr_ms} ms, link {} ×{}) -> nvidia OK; Plane C intact",
             opts.cycles,
             after_flr.current_link_speed.as_deref().unwrap_or("?"),
             after_flr.current_link_width.unwrap_or(0),
@@ -650,15 +864,26 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
 
     let max_ms = flr_durations_ms.iter().copied().max().unwrap_or(0);
     let min_ms = flr_durations_ms.iter().copied().min().unwrap_or(0);
-    let notes = vec![format!(
+    let mut notes = vec![format!(
         "PASS: {}/{} FLR cycles completed (min {min_ms} ms, max {max_ms} ms), zero Plane C interruptions.",
         opts.cycles, opts.cycles
     )];
+    if let Some(diag) = rebar_enospc_diag {
+        notes.push(format!(
+            "ReBAR ENOSPC occurred on {rebar_enospc_cycles}/{} cycle(s): {diag}",
+            opts.cycles
+        ));
+    }
+    let status = if rebar_enospc_cycles > 0 {
+        "passed_rebar_enospc".to_string()
+    } else {
+        "passed".to_string()
+    };
 
     Ok(OpReport {
         action: "flr-gate".to_string(),
         bdf: norm,
-        status: "passed".to_string(),
+        status,
         exit_code: EXIT_OK,
         dry_run: false,
         simulate_idle: false,
@@ -672,6 +897,231 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rebar::{compute_rebar_plan, RebarPlanInput};
+    use crate::sysfs::{GIB, MIB};
+
+    struct MockPciBindOps {
+        drivers: BTreeMap<String, Option<String>>,
+        bar1_bytes: u64,
+        resize_error: Option<i32>,
+        events: Vec<String>,
+        vfio_loaded: bool,
+    }
+
+    impl MockPciBindOps {
+        fn new(initial_drivers: &[(&str, Option<&str>)], bar1_bytes: u64) -> Self {
+            let mut drivers = BTreeMap::new();
+            for (bdf, drv) in initial_drivers {
+                drivers.insert((*bdf).to_string(), drv.map(ToString::to_string));
+            }
+            Self {
+                drivers,
+                bar1_bytes,
+                resize_error: None,
+                events: Vec::new(),
+                vfio_loaded: false,
+            }
+        }
+    }
+
+    impl PciBindOps for MockPciBindOps {
+        fn ensure_vfio_pci_loaded(&mut self) -> Result<(), String> {
+            self.vfio_loaded = true;
+            self.events.push("ensure_vfio_pci_loaded".to_string());
+            Ok(())
+        }
+
+        fn current_driver(&self, bdf: &str) -> Option<String> {
+            self.drivers.get(bdf).cloned().flatten()
+        }
+
+        fn unbind_from_driver(&mut self, bdf: &str, driver: &str) -> Result<(), String> {
+            self.events.push(format!("unbind:{bdf}:{driver}"));
+            self.drivers.insert(bdf.to_string(), None);
+            Ok(())
+        }
+
+        fn write_resource1_resize(&mut self, bdf: &str, shift: u32) -> Result<(), io::Error> {
+            // Mirror Linux drivers/pci/pci-sysfs.c resource_resize_store: -EBUSY if any driver is bound.
+            if self.current_driver(bdf).is_some() {
+                self.events.push(format!("resize_ebusy:{bdf}:{shift}"));
+                return Err(io::Error::from_raw_os_error(16));
+            }
+            self.events.push(format!("resize:{bdf}:{shift}"));
+            if let Some(errno) = self.resize_error {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            self.bar1_bytes = MIB << shift;
+            Ok(())
+        }
+
+        fn read_bar1_size(&self, _bdf: &str) -> Result<u64, String> {
+            Ok(self.bar1_bytes)
+        }
+
+        fn bind_to_vfio_pci(&mut self, bdf: &str) -> Result<(), String> {
+            self.events.push(format!("bind_vfio:{bdf}"));
+            self.drivers
+                .insert(bdf.to_string(), Some("vfio-pci".to_string()));
+            Ok(())
+        }
+    }
+
+    fn sample_49_plan(current_bar1_bytes: u64) -> RebarPlan {
+        compute_rebar_plan(&RebarPlanInput {
+            gpu_bdf: "0000:49:00.0".to_string(),
+            current_bar1_size: current_bar1_bytes,
+            bar3_size: 32 * MIB,
+            rebar_mask: 0xffc0,
+            target_gib: 32,
+            downstream_bridge_bdf: "0000:48:00.0".to_string(),
+            downstream_current_pref64: Some((0x0000_00d0_0000_0000, 0x0000_00d0_240f_ffff)),
+            upstream_switch_bdf: Some("0000:47:00.0".to_string()),
+            upstream_switch_current_pref64: Some((0x0000_00d0_0000_0000, 0x0000_00d0_246f_ffff)),
+            host_aperture_bdf: "0000:12:01.0".to_string(),
+            host_aperture_start: 0x0000_00d0_0000_0000,
+            host_aperture_end: 0x0000_00ef_ffff_ffff,
+            sibling_hotplug_ports: vec![
+                ("0000:48:01.0".to_string(), 2 * MIB),
+                ("0000:48:02.0".to_string(), 2 * MIB),
+                ("0000:48:03.0".to_string(), 2 * MIB),
+            ],
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn bind_ordering_unbinds_then_resizes_then_binds_vfio() {
+        let mut ops = MockPciBindOps::new(
+            &[
+                ("0000:49:00.1", Some("snd_hda_intel")),
+                ("0000:49:00.0", Some("nvidia")),
+            ],
+            256 * MIB,
+        );
+        let plan = sample_49_plan(256 * MIB);
+        let targets = vec!["0000:49:00.1".to_string(), "0000:49:00.0".to_string()];
+
+        let res = execute_bind_sequence(&mut ops, "0000:49:00.0", &targets, Some(&plan)).unwrap();
+        assert_eq!(res.status, "bound_vfio_pci");
+        assert!(res.notes.is_empty());
+        assert_eq!(ops.bar1_bytes, 32 * GIB);
+        assert_eq!(ops.current_driver("0000:49:00.0").as_deref(), Some("vfio-pci"));
+        assert_eq!(ops.current_driver("0000:49:00.1").as_deref(), Some("vfio-pci"));
+        assert_eq!(
+            ops.events,
+            vec![
+                "unbind:0000:49:00.1:snd_hda_intel",
+                "unbind:0000:49:00.0:nvidia",
+                "resize:0000:49:00.0:15",
+                "ensure_vfio_pci_loaded",
+                "bind_vfio:0000:49:00.1",
+                "bind_vfio:0000:49:00.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_rebar_unbinds_existing_vfio_before_resize() {
+        let mut ops = MockPciBindOps::new(
+            &[
+                ("0000:49:00.1", Some("vfio-pci")),
+                ("0000:49:00.0", Some("vfio-pci")),
+            ],
+            256 * MIB,
+        );
+        let plan = sample_49_plan(256 * MIB);
+        let targets = vec!["0000:49:00.1".to_string(), "0000:49:00.0".to_string()];
+
+        let res = execute_bind_sequence(&mut ops, "0000:49:00.0", &targets, Some(&plan)).unwrap();
+        assert_eq!(res.status, "bound_vfio_pci");
+        assert_eq!(ops.bar1_bytes, 32 * GIB);
+        assert_eq!(
+            ops.events,
+            vec![
+                "unbind:0000:49:00.1:vfio-pci",
+                "unbind:0000:49:00.0:vfio-pci",
+                "resize:0000:49:00.0:15",
+                "ensure_vfio_pci_loaded",
+                "bind_vfio:0000:49:00.1",
+                "bind_vfio:0000:49:00.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_rebar_enospc_reports_bridge_diagnostic_and_still_binds_vfio() {
+        let mut ops = MockPciBindOps::new(
+            &[
+                ("0000:49:00.1", Some("snd_hda_intel")),
+                ("0000:49:00.0", Some("nvidia")),
+            ],
+            256 * MIB,
+        );
+        ops.resize_error = Some(ERRNO_ENOSPC);
+        let plan = sample_49_plan(256 * MIB);
+        let targets = vec!["0000:49:00.1".to_string(), "0000:49:00.0".to_string()];
+
+        let res = execute_bind_sequence(&mut ops, "0000:49:00.0", &targets, Some(&plan)).unwrap();
+        assert_eq!(res.status, "bound_vfio_pci_rebar_enospc");
+        assert_eq!(res.notes.len(), 1);
+        let diag = &res.notes[0];
+        assert!(diag.contains("ENOSPC"));
+        assert!(diag.contains("0000:48:00.0"));
+        assert!(diag.contains("577 MiB"));
+        assert!(diag.contains("0000:47:00.0"));
+        assert!(diag.contains("583 MiB"));
+        assert!(diag.contains("0000:12:01.0"));
+        assert!(diag.contains("128 GiB"));
+        assert!(diag.contains("256 MiB"));
+        // Even after ENOSPC, both functions must end up bound to vfio-pci.
+        assert_eq!(ops.current_driver("0000:49:00.0").as_deref(), Some("vfio-pci"));
+        assert_eq!(ops.current_driver("0000:49:00.1").as_deref(), Some("vfio-pci"));
+        assert_eq!(
+            ops.events,
+            vec![
+                "unbind:0000:49:00.1:snd_hda_intel",
+                "unbind:0000:49:00.0:nvidia",
+                "resize:0000:49:00.0:15",
+                "ensure_vfio_pci_loaded",
+                "bind_vfio:0000:49:00.1",
+                "bind_vfio:0000:49:00.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn bind_rebar_non_enospc_error_still_fails() {
+        let mut ops = MockPciBindOps::new(
+            &[
+                ("0000:49:00.1", Some("snd_hda_intel")),
+                ("0000:49:00.0", Some("nvidia")),
+            ],
+            256 * MIB,
+        );
+        ops.resize_error = Some(13); // EACCES
+        let plan = sample_49_plan(256 * MIB);
+        let targets = vec!["0000:49:00.1".to_string(), "0000:49:00.0".to_string()];
+
+        let err = execute_bind_sequence(&mut ops, "0000:49:00.0", &targets, Some(&plan)).unwrap_err();
+        assert!(err.contains("resource1_resize"));
+    }
+
+    #[test]
+    fn bind_without_rebar_preserves_already_bound_vfio() {
+        let mut ops = MockPciBindOps::new(
+            &[
+                ("0000:49:00.1", Some("vfio-pci")),
+                ("0000:49:00.0", Some("vfio-pci")),
+            ],
+            256 * MIB,
+        );
+        let targets = vec!["0000:49:00.1".to_string(), "0000:49:00.0".to_string()];
+
+        let res = execute_bind_sequence(&mut ops, "0000:49:00.0", &targets, None).unwrap();
+        assert_eq!(res.status, "bound_vfio_pci");
+        assert_eq!(ops.events, vec!["ensure_vfio_pci_loaded"]);
+    }
 
     #[test]
     fn simulate_idle_is_rejected_without_dry_run() {
