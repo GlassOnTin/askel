@@ -1,0 +1,10 @@
+[package]
+name = "crucible-bindgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Version-pinned NVIDIA 595.99.02 GB202 GSP firmware verifier and Horizon 2 RPC header extractor scaffold"
+
+[[bin]]
+name = "crucible-bindgen"
+path = "src/main.rs"

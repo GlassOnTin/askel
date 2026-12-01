@@ -1,0 +1,596 @@
+mod json;
+mod nvidia;
+mod ops;
+mod rebar;
+mod sysfs;
+
+use std::env;
+use std::process;
+
+use json::JsonValue;
+use nvidia::{
+    merge_tenants, query_compute_apps, query_nvidia_gpus, scan_dev_nvidia_holders, GpuTenant,
+    NvidiaGpuStatus,
+};
+use ops::{
+    run_crucible_bind, run_crucible_release, run_flr_gate, BindOptions, FlrGateOptions, OpReport,
+    ReleaseOptions, EXIT_ERROR, EXIT_OK,
+};
+use rebar::{build_live_rebar_plan, RebarPlan};
+use sysfs::{
+    discover_gpu_bdfs, format_bytes, read_device_info, read_drm_connectors_by_bdf,
+    read_host_kernel_status, PciDeviceInfo,
+};
+
+fn usage() {
+    eprintln!(
+        "crucible-host — Horizon 0 supervisor CLI (read-only audit, ReBAR planner, tenancy-guarded vfio-pci & FLR gate)
+
+USAGE:
+  crucible-host audit [--json]
+  crucible-host rebar-plan [--bdf <BDF>] [--target-gib <32>] [--json]
+  crucible-host crucible-bind [--bdf <0000:49:00.0>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
+  crucible-host crucible-release [--bdf <0000:49:00.0>] [--dry-run] [--json]
+  crucible-host flr-gate [--bdf <0000:49:00.0>] [--cycles <20>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
+
+SAFETY:
+  crucible-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
+  whenever active compute apps, /dev/nvidia* holders, or connected displays occupy the target GPU.
+  --simulate-idle is only valid together with --dry-run."
+    );
+}
+
+fn cmd_audit(as_json: bool) -> Result<i32, String> {
+    let kernel = read_host_kernel_status();
+    let drm_map = read_drm_connectors_by_bdf();
+    let gpu_bdfs = discover_gpu_bdfs();
+
+    let mut devices: Vec<PciDeviceInfo> = Vec::new();
+    for bdf in &gpu_bdfs {
+        if let Ok(info) = read_device_info(bdf, &drm_map) {
+            devices.push(info);
+        }
+    }
+
+    let nvidia_gpus: Vec<NvidiaGpuStatus> = query_nvidia_gpus().unwrap_or_default();
+    let compute_apps: Vec<GpuTenant> = query_compute_apps().unwrap_or_default();
+    let mut all_tenants: Vec<GpuTenant> = Vec::new();
+    for g in &nvidia_gpus {
+        let gpu_compute: Vec<GpuTenant> = compute_apps
+            .iter()
+            .filter(|t| t.bdf == g.bdf)
+            .cloned()
+            .collect();
+        let gpu_fds = g
+            .device_minor
+            .map(|m| scan_dev_nvidia_holders(&g.bdf, m))
+            .unwrap_or_default();
+        all_tenants.extend(merge_tenants(gpu_compute, gpu_fds));
+    }
+
+    // Build readiness checks
+    let mut findings: Vec<(String, bool, String)> = Vec::new();
+    findings.push((
+        "kernel_iommu_pt".into(),
+        kernel.iommu_pt,
+        format!("iommu=pt in /proc/cmdline (kernel {})", kernel.uname_release),
+    ));
+    findings.push((
+        "vfio_pci_available".into(),
+        kernel.vfio_pci_available,
+        format!(
+            "vfio-pci loaded={}, module available={}",
+            kernel.vfio_pci_loaded, kernel.vfio_pci_available
+        ),
+    ));
+
+    for dev in &devices {
+        if dev.vendor == "0x10de" {
+            let has_flr = dev.reset_methods.iter().any(|m| m == "flr");
+            let rebar_32g = dev
+                .resource1_resize_mask
+                .map(|m| (m & (1u64 << 15)) != 0)
+                .unwrap_or(false);
+            let bar1_sz = dev.bar1.as_ref().map(|r| r.size()).unwrap_or(0);
+            let nv = nvidia_gpus.iter().find(|g| g.bdf == dev.bdf);
+            let power_ok = nv.map(|g| g.power_limit_w >= 575.0).unwrap_or(false);
+            findings.push((
+                format!("gpu_{}_envelope", dev.bdf),
+                has_flr && rebar_32g && power_ok,
+                format!(
+                    "BAR1={}, rebar_32GiB={}, flr={}, power={} W, headless={}",
+                    format_bytes(bar1_sz),
+                    rebar_32g,
+                    has_flr,
+                    nv.map(|g| format!("{:.0}", g.power_limit_w))
+                        .unwrap_or_else(|| "N/A".into()),
+                    dev.connected_displays().is_empty()
+                ),
+            ));
+        }
+    }
+
+    // Check Granite Ridge iGPU display isolation empirically
+    let igpu = devices.iter().find(|d| d.vendor == "0x1002");
+    let display_owners: Vec<String> = devices
+        .iter()
+        .filter(|d| !d.connected_displays().is_empty())
+        .map(|d| {
+            let names: Vec<&str> = d
+                .connected_displays()
+                .into_iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            format!("{} ({})", d.bdf, names.join(", "))
+        })
+        .collect();
+    let igpu_drives_display = igpu
+        .map(|d| !d.connected_displays().is_empty())
+        .unwrap_or(false);
+    findings.push((
+        "display_isolation_79_00_0".into(),
+        igpu_drives_display,
+        if let Some(d) = igpu {
+            format!(
+                "iGPU {} (driver={}, IOMMU group {}) connected={}; active display owners: [{}]",
+                d.bdf,
+                d.driver.as_deref().unwrap_or("none"),
+                d.iommu_group
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "none".into()),
+                d.connected_displays().len(),
+                display_owners.join("; ")
+            )
+        } else {
+            "AMD iGPU not found in sysfs".to_string()
+        },
+    ));
+
+    if as_json {
+        let report = JsonValue::obj(vec![
+            ("kernel", kernel.to_json()),
+            (
+                "pci_gpus",
+                JsonValue::Array(devices.iter().map(PciDeviceInfo::to_json).collect()),
+            ),
+            (
+                "nvidia_gpus",
+                JsonValue::Array(nvidia_gpus.iter().map(NvidiaGpuStatus::to_json).collect()),
+            ),
+            (
+                "compute_tenants",
+                JsonValue::Array(compute_apps.iter().map(GpuTenant::to_json).collect()),
+            ),
+            (
+                "device_tenants",
+                JsonValue::Array(all_tenants.iter().map(GpuTenant::to_json).collect()),
+            ),
+            (
+                "readiness_checks",
+                JsonValue::Array(
+                    findings
+                        .iter()
+                        .map(|(name, ok, detail)| {
+                            JsonValue::obj(vec![
+                                ("check", name.clone().into()),
+                                ("ok", (*ok).into()),
+                                ("detail", detail.clone().into()),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]);
+        println!("{}", report.to_pretty_string());
+    } else {
+        println!("=== Crucible Horizon 0 Host Audit ===");
+        println!(
+            "Kernel: {} | iommu=pt: {} | preempt=full: {} | rcu_nocbs=all: {} | vfio-pci: loaded={} avail={}",
+            kernel.uname_release,
+            kernel.iommu_pt,
+            kernel.preempt_full,
+            kernel.rcu_nocbs_all,
+            kernel.vfio_pci_loaded,
+            kernel.vfio_pci_available
+        );
+        println!();
+        for dev in &devices {
+            let nv = nvidia_gpus.iter().find(|g| g.bdf == dev.bdf);
+            let tenants: Vec<&GpuTenant> =
+                all_tenants.iter().filter(|t| t.bdf == dev.bdf).collect();
+            let bar1_str = dev
+                .bar1
+                .as_ref()
+                .map(|r| {
+                    format!(
+                        "{} (0x{:x}–0x{:x})",
+                        format_bytes(r.size()),
+                        r.start,
+                        r.end
+                    )
+                })
+                .unwrap_or_else(|| "none".into());
+            let bar3_str = dev
+                .bar3
+                .as_ref()
+                .map(|r| format_bytes(r.size()))
+                .unwrap_or_else(|| "none".into());
+            let rebar_str = dev
+                .resource1_resize_mask
+                .map(|m| format!("0x{m:04x}"))
+                .unwrap_or_else(|| "N/A".into());
+
+            println!(
+                "PCI {} [{}:{}] driver={} IOMMU={} link={} ×{} (max {} ×{})",
+                dev.bdf,
+                dev.vendor,
+                dev.device,
+                dev.driver.as_deref().unwrap_or("none"),
+                dev.iommu_group
+                    .map(|g| g.to_string())
+                    .unwrap_or_else(|| "none".into()),
+                dev.current_link_speed.as_deref().unwrap_or("?"),
+                dev.current_link_width.unwrap_or(0),
+                dev.max_link_speed.as_deref().unwrap_or("?"),
+                dev.max_link_width.unwrap_or(0),
+            );
+            println!(
+                "  BAR1: {bar1_str} | BAR3: {bar3_str} | rebar={rebar_str} | reset={:?}",
+                dev.reset_methods
+            );
+            if let Some(g) = nv {
+                println!(
+                    "  NVIDIA GPU {} ({}, drv {}): power {:.0}/{:.0} W (max {:.0} W) | VRAM {} / {} MiB | display_active={}",
+                    g.index,
+                    g.name,
+                    g.driver_version,
+                    g.power_limit_w,
+                    g.power_default_limit_w,
+                    g.power_max_limit_w,
+                    g.memory_used_mib,
+                    g.memory_total_mib,
+                    g.display_active
+                );
+            }
+            let connected: Vec<&str> = dev
+                .connected_displays()
+                .into_iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            println!(
+                "  Displays: {}",
+                if connected.is_empty() {
+                    "headless (0 connected)".to_string()
+                } else {
+                    format!("CONNECTED [{}]", connected.join(", "))
+                }
+            );
+            if !dev.upstream_bridges.is_empty() {
+                let chain: Vec<String> = dev
+                    .upstream_bridges
+                    .iter()
+                    .map(|b| {
+                        let win = b
+                            .pref64_window
+                            .as_ref()
+                            .map(|w| {
+                                format!(
+                                    "{} (0x{:x}–0x{:x})",
+                                    format_bytes(w.size()),
+                                    w.start,
+                                    w.end
+                                )
+                            })
+                            .unwrap_or_else(|| "no pref64".into());
+                        format!("{}[{}]", b.bdf, win)
+                    })
+                    .collect();
+                println!("  Upstream: {}", chain.join(" -> "));
+            }
+            if !tenants.is_empty() {
+                println!("  Active tenants ({}):", tenants.len());
+                for t in tenants {
+                    println!(
+                        "    PID {:<8} {:>6} MiB  [{}]  {}",
+                        t.pid,
+                        t.used_memory_mib
+                            .map(|m| m.to_string())
+                            .unwrap_or_else(|| "?".into()),
+                        t.source,
+                        t.process_name
+                    );
+                }
+            }
+            println!();
+        }
+
+        println!("=== Readiness Checks ===");
+        for (name, ok, detail) in &findings {
+            let tag = if *ok { "PASS" } else { "WARN" };
+            println!("  [{tag}] {name}: {detail}");
+        }
+    }
+
+    Ok(EXIT_OK)
+}
+
+fn print_rebar_plan_human(plan: &RebarPlan) {
+    println!(
+        "=== ReBAR Plan: {} -> {} GiB (shift {}) ===",
+        plan.gpu_bdf, plan.target_gib, plan.target_resize_shift
+    );
+    println!(
+        "  Feasible: {} | Current BAR1: {} | Already at target: {} | ReBAR bit supported: {}",
+        plan.feasible,
+        format_bytes(plan.current_bar1_bytes),
+        plan.already_at_target,
+        plan.rebar_bit_supported
+    );
+    println!(
+        "  Host aperture ({}): 0x{:016x}–0x{:016x} ({})",
+        plan.host_aperture.label,
+        plan.host_aperture.start,
+        plan.host_aperture.end,
+        format_bytes(plan.host_aperture.size())
+    );
+    if let Some(ref cur_sw) = plan.current_upstream_switch {
+        println!(
+            "  Current upstream ({}): 0x{:016x}–0x{:016x} ({})",
+            cur_sw.label,
+            cur_sw.start,
+            cur_sw.end,
+            format_bytes(cur_sw.size())
+        );
+    }
+    if let Some(ref cur_ds) = plan.current_downstream_bridge {
+        println!(
+            "  Current downstream ({}): 0x{:016x}–0x{:016x} ({})",
+            cur_ds.label,
+            cur_ds.start,
+            cur_ds.end,
+            format_bytes(cur_ds.size())
+        );
+    }
+    println!(
+        "  Planned BAR1:      0x{:016x}–0x{:016x} ({}, aligned={})",
+        plan.planned_bar1.start,
+        plan.planned_bar1.end,
+        format_bytes(plan.planned_bar1.size()),
+        plan.bar1_naturally_aligned
+    );
+    println!(
+        "  Planned BAR3:      0x{:016x}–0x{:016x} ({}, aligned={})",
+        plan.planned_bar3.start,
+        plan.planned_bar3.end,
+        format_bytes(plan.planned_bar3.size()),
+        plan.bar3_naturally_aligned
+    );
+    println!(
+        "  Downstream bridge ({}): 0x{:016x}–0x{:016x} ({})",
+        plan.planned_downstream_bridge.label,
+        plan.planned_downstream_bridge.start,
+        plan.planned_downstream_bridge.end,
+        format_bytes(plan.planned_downstream_bridge.size())
+    );
+    for sib in &plan.planned_sibling_ports {
+        println!(
+            "  Sibling port ({}):      0x{:016x}–0x{:016x} ({})",
+            sib.label,
+            sib.start,
+            sib.end,
+            format_bytes(sib.size())
+        );
+    }
+    if let Some(ref sw) = plan.planned_upstream_switch {
+        println!(
+            "  Upstream switch ({}):   0x{:016x}–0x{:016x} ({})",
+            sw.label,
+            sw.start,
+            sw.end,
+            format_bytes(sw.size())
+        );
+    }
+    println!(
+        "  Total required: {} ({:.2}% of host aperture) | Headroom: {} | Non-overlapping: {} | Fits: {}",
+        format_bytes(plan.required_total_bytes),
+        plan.utilization_pct,
+        format_bytes(plan.headroom_bytes),
+        plan.non_overlapping,
+        plan.fits_host_aperture
+    );
+    if !plan.reasons.is_empty() {
+        println!("  Blockers:");
+        for r in &plan.reasons {
+            println!("    - {r}");
+        }
+    }
+    println!("  Sysfs sequence:");
+    for s in &plan.sysfs_steps {
+        println!("    {s}");
+    }
+    println!();
+}
+
+fn cmd_rebar_plan(bdf: Option<String>, target_gib: u64, as_json: bool) -> Result<i32, String> {
+    let bdfs = match bdf {
+        Some(b) => vec![b],
+        None => vec!["0000:49:00.0".to_string(), "0000:19:00.0".to_string()],
+    };
+    let mut plans = Vec::new();
+    for b in bdfs {
+        plans.push(build_live_rebar_plan(&b, target_gib)?);
+    }
+    let all_feasible = plans.iter().all(|p| p.feasible);
+
+    if as_json {
+        let doc = JsonValue::obj(vec![
+            ("target_gib", target_gib.into()),
+            ("all_feasible", all_feasible.into()),
+            (
+                "plans",
+                JsonValue::Array(plans.iter().map(RebarPlan::to_json).collect()),
+            ),
+        ]);
+        println!("{}", doc.to_pretty_string());
+    } else {
+        for p in &plans {
+            print_rebar_plan_human(p);
+        }
+    }
+    Ok(if all_feasible { EXIT_OK } else { EXIT_ERROR })
+}
+
+fn print_op_report(report: &OpReport, as_json: bool) {
+    if as_json {
+        println!("{}", report.to_json().to_pretty_string());
+        return;
+    }
+    println!(
+        "=== {} [{}] -> status={} (exit {}) ===",
+        report.action, report.bdf, report.status, report.exit_code
+    );
+    if let Some(ref t) = report.tenancy {
+        println!(
+            "  Tenancy: driver={} idle={} display_active={} blocking_tenants={}",
+            t.current_driver.as_deref().unwrap_or("none"),
+            t.is_idle(),
+            t.display_active,
+            t.blocking_tenants.len()
+        );
+        for bt in &t.blocking_tenants {
+            println!(
+                "    BLOCKER PID {:<8} {:>6} MiB  [{}]  {}",
+                bt.pid,
+                bt.used_memory_mib
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                bt.source,
+                bt.process_name
+            );
+        }
+    }
+    for note in &report.notes {
+        println!("  Note: {note}");
+    }
+    if !report.executed_steps.is_empty() {
+        println!("  Executed:");
+        for s in &report.executed_steps {
+            println!("    - {s}");
+        }
+    } else if !report.planned_steps.is_empty() {
+        println!("  Planned sequence:");
+        for s in &report.planned_steps {
+            println!("    - {s}");
+        }
+    }
+}
+
+fn parse_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn run() -> Result<i32, String> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        usage();
+        return Ok(EXIT_ERROR);
+    }
+
+    let subcmd = args[1].as_str();
+    let rest = &args[2..];
+
+    let mut as_json = false;
+    let mut bdf: Option<String> = None;
+    let mut target_gib: u64 = 32;
+    let mut rebar_gib: Option<u64> = None;
+    let mut cycles: u32 = 20;
+    let mut dry_run = false;
+    let mut simulate_idle = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--json" => as_json = true,
+            "--dry-run" => dry_run = true,
+            "--simulate-idle" => simulate_idle = true,
+            "--bdf" => bdf = Some(parse_flag_value(rest, &mut i, "--bdf")?),
+            "--target-gib" => {
+                let v = parse_flag_value(rest, &mut i, "--target-gib")?;
+                target_gib = v
+                    .parse()
+                    .map_err(|_| format!("invalid --target-gib '{v}'"))?;
+            }
+            "--rebar-gib" => {
+                let v = parse_flag_value(rest, &mut i, "--rebar-gib")?;
+                rebar_gib = Some(
+                    v.parse()
+                        .map_err(|_| format!("invalid --rebar-gib '{v}'"))?,
+                );
+            }
+            "--cycles" => {
+                let v = parse_flag_value(rest, &mut i, "--cycles")?;
+                cycles = v
+                    .parse()
+                    .map_err(|_| format!("invalid --cycles '{v}'"))?;
+            }
+            "-h" | "--help" => {
+                usage();
+                return Ok(EXIT_OK);
+            }
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    match subcmd {
+        "audit" => cmd_audit(as_json),
+        "rebar-plan" => cmd_rebar_plan(bdf, target_gib, as_json),
+        "crucible-bind" => {
+            let report = run_crucible_bind(&BindOptions {
+                bdf: bdf.unwrap_or_else(|| "0000:49:00.0".to_string()),
+                rebar_gib,
+                dry_run,
+                simulate_idle,
+            })?;
+            print_op_report(&report, as_json);
+            Ok(report.exit_code)
+        }
+        "crucible-release" => {
+            let report = run_crucible_release(&ReleaseOptions {
+                bdf: bdf.unwrap_or_else(|| "0000:49:00.0".to_string()),
+                dry_run,
+            })?;
+            print_op_report(&report, as_json);
+            Ok(report.exit_code)
+        }
+        "flr-gate" => {
+            let report = run_flr_gate(&FlrGateOptions {
+                bdf: bdf.unwrap_or_else(|| "0000:49:00.0".to_string()),
+                cycles,
+                rebar_gib,
+                dry_run,
+                simulate_idle,
+            })?;
+            print_op_report(&report, as_json);
+            Ok(report.exit_code)
+        }
+        "-h" | "--help" | "help" => {
+            usage();
+            Ok(EXIT_OK)
+        }
+        other => Err(format!("unknown subcommand '{other}'")),
+    }
+}
+
+fn main() {
+    match run() {
+        Ok(code) => process::exit(code),
+        Err(err) => {
+            eprintln!("error: {err}");
+            process::exit(EXIT_ERROR);
+        }
+    }
+}
