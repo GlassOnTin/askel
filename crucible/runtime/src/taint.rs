@@ -23,12 +23,16 @@ pub enum TaintLabel {
     /// Content originated outside the operator's trusted prompt boundary (e.g. inbound email,
     /// external web/document payload, untrusted tool output).
     UntrustedExternal,
+    /// Sensitive local financial data (e.g. exported bank CSV/OFX statements) that MUST stay
+    /// strictly on-device and never egress to any remote upstream API without explicit Tier 4 approval.
+    PrivateFinancial,
 }
 
 impl TaintLabel {
     pub const fn as_str(self) -> &'static str {
         match self {
             TaintLabel::UntrustedExternal => "untrusted_external",
+            TaintLabel::PrivateFinancial => "private_financial",
         }
     }
 }
@@ -45,6 +49,18 @@ impl TaintTag {
     pub fn untrusted(source: &str, entry_id: &str) -> Self {
         Self {
             label: TaintLabel::UntrustedExternal,
+            source: source.to_string(),
+            entry_id: entry_id.to_string(),
+            timestamp_s: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        }
+    }
+
+    pub fn private_financial(source: &str, entry_id: &str) -> Self {
+        Self {
+            label: TaintLabel::PrivateFinancial,
             source: source.to_string(),
             entry_id: entry_id.to_string(),
             timestamp_s: SystemTime::now()
@@ -81,6 +97,17 @@ pub fn email_send_digest(recipient: &str, subject: &str, body: &str) -> String {
 pub fn has_untrusted_taint(tags: &[TaintTag]) -> bool {
     tags.iter()
         .any(|t| t.label == TaintLabel::UntrustedExternal)
+}
+
+/// Returns true if the branch carries any `PrivateFinancial` or `UntrustedExternal` tag that
+/// must never egress to a remote upstream API without an explicit Tier 4 `remote_egress` token.
+pub fn has_egress_restricted_taint(tags: &[TaintTag]) -> bool {
+    tags.iter().any(|t| {
+        matches!(
+            t.label,
+            TaintLabel::UntrustedExternal | TaintLabel::PrivateFinancial
+        )
+    })
 }
 
 /// Structural taint escalation check:

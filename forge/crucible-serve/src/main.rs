@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
+use crucible_runtime::studio_ui::StudioEngine;
 use serde_json::{json, Value};
 
 use crate::cuda_driver::CudaContext;
@@ -552,6 +553,10 @@ fn main() -> Result<(), String> {
     };
 
     let mut prefix_cache = CowPrefixCache::new(MAX_CACHED_PREFIXES);
+    let mut studio = StudioEngine::new(
+        format!("crucible-serve 125B Qwen3.8-Flash-Next sm_120 (gpus={})", cfg.gpus),
+        None,
+    )?;
     let mut requests_served: u64 = 0;
     let mut history: Vec<TurnTelemetry> = Vec::new();
 
@@ -589,6 +594,17 @@ fn main() -> Result<(), String> {
             Ok(r) => r,
             Err(_) => continue,
         };
+
+        if let Some((st, ct, bytes)) = studio.handle_http(&req.method, &req.path, &cfg.bind, &req.body) {
+            let reason = match st {
+                200 => "OK",
+                400 => "Bad Request",
+                404 => "Not Found",
+                _ => "Internal Server Error",
+            };
+            let _ = write_http_response(&mut stream, st, reason, ct, &[], &bytes);
+            continue;
+        }
 
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") => {

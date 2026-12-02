@@ -1,0 +1,17 @@
+# GPU container template for rented cloud GPUs (RunPod, Vast.ai, Lambda) running crucible-serve.
+FROM nvidia/cuda:13.0.0-devel-ubuntu24.04 AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends curl build-essential pkg-config && rm -rf /var/lib/apt/lists/*
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+ENV PATH="/root/.cargo/bin:${PATH}"
+WORKDIR /src
+COPY . .
+RUN nvcc -arch=sm_120 -O3 -cubin crucible/gb202/kernels/qwen4_sm120.cu -o target/qwen4_sm120.cubin \
+ && cargo build --release -p crucible-serve
+
+FROM nvidia/cuda:13.0.0-runtime-ubuntu24.04
+WORKDIR /app
+COPY --from=builder /src/target/release/crucible-serve /usr/local/bin/crucible-serve
+COPY --from=builder /src/target/qwen4_sm120.cubin /app/target/qwen4_sm120.cubin
+COPY artifacts/statement-parse.wasm /app/artifacts/statement-parse.wasm
+EXPOSE 18790
+ENTRYPOINT ["crucible-serve", "--bind", "0.0.0.0:18790", "--gpus", "0,1", "--max-ctx", "4096"]

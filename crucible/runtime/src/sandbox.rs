@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store, Trap};
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, Module, PoolingAllocationConfig, Store, Trap};
 use wasmtime_wasi::p2::bindings::sync::CommandPre;
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
@@ -28,6 +28,17 @@ impl WasiView for SandboxState {
             table: &mut self.table,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct WasmStaticInspection {
+    pub kind: String, // "wasip2_component" | "core_wasm_module"
+    pub byte_len: usize,
+    pub sha256: String,
+    pub imports: Vec<String>,
+    pub exports: Vec<String>,
+    pub network_imports: Vec<String>,
+    pub filesystem_imports: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +206,75 @@ impl Wasip2Sandbox {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Statically inspect a WASIp2 component or core Wasm module's actual imports and exports via
+    /// Wasmtime (`Component::component_type` / `Module::imports`) WITHOUT executing or instantiating
+    /// a single instruction.
+    pub fn inspect_binary_imports_exports(&self, wasm_bytes: &[u8]) -> Result<WasmStaticInspection, String> {
+        use crate::sha256::{digest_to_hex, sha256_bytes};
+        if wasm_bytes.len() < 8 || wasm_bytes[0..4] != [0x00, 0x61, 0x73, 0x6d] {
+            return Err("ManifestMismatch: embedded binary is not valid WebAssembly".into());
+        }
+        let sha256 = digest_to_hex(&sha256_bytes(wasm_bytes));
+        let (kind, imports, exports) = if wasm_bytes[4..8] == [0x0d, 0x00, 0x01, 0x00] {
+            let comp = Component::new(&self.engine, wasm_bytes)
+                .map_err(|e| format!("ManifestMismatch: invalid WASIp2 component: {e}"))?;
+            let ty = comp.component_type();
+            let mut imps: Vec<String> = ty
+                .imports(&self.engine)
+                .map(|(name, _)| name.to_string())
+                .collect();
+            let mut exps: Vec<String> = ty
+                .exports(&self.engine)
+                .map(|(name, _)| name.to_string())
+                .collect();
+            imps.sort();
+            exps.sort();
+            ("wasip2_component".to_string(), imps, exps)
+        } else {
+            let module = Module::new(&self.engine, wasm_bytes)
+                .map_err(|e| format!("ManifestMismatch: invalid core Wasm module: {e}"))?;
+            let mut imps: Vec<String> = module
+                .imports()
+                .map(|i| format!("{}::{}", i.module(), i.name()))
+                .collect();
+            let mut exps: Vec<String> = module
+                .exports()
+                .map(|e| e.name().to_string())
+                .collect();
+            imps.sort();
+            exps.sort();
+            ("core_wasm_module".to_string(), imps, exps)
+        };
+
+        let mut network_imports = Vec::new();
+        let mut filesystem_imports = Vec::new();
+        for imp in &imports {
+            let lc = imp.to_ascii_lowercase();
+            if lc.contains("sockets")
+                || lc.contains("wasi:http")
+                || lc.contains("tcp")
+                || lc.contains("udp")
+                || lc.contains("dns")
+                || lc.contains("fetch")
+            {
+                network_imports.push(imp.clone());
+            }
+            if lc.contains("filesystem") || lc.contains("preopens") || lc.contains("path_open") {
+                filesystem_imports.push(imp.clone());
+            }
+        }
+
+        Ok(WasmStaticInspection {
+            kind,
+            byte_len: wasm_bytes.len(),
+            sha256,
+            imports,
+            exports,
+            network_imports,
+            filesystem_imports,
+        })
     }
 
     /// Instantiate and execute a precompiled WASIp2 component with strictly zero ambient FS/net/env

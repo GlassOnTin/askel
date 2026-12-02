@@ -38,6 +38,7 @@ use crate::qwen_engine::{
 use crate::sandbox::{inspect_proc_self_maps, Wasip2Sandbox};
 use crate::sha256::{digest_to_hex, sha256_bytes, Sha256};
 use crate::simd_tok::BpeTokenizer;
+use crate::studio_ui::StudioEngine;
 use crate::state_tree::{DomainCanary, HybridStateTree, LedgerEntry, LedgerEntryKind};
 
 /// Telemetry returned when attaching a real GGUF neural backend to [`CrucibleRuntime`].
@@ -89,10 +90,11 @@ pub struct RuntimeInner {
     pub next_session_seq: u64,
 }
 
-/// Shared resident runtime state served over native Streamable HTTP `MCP`.
+/// Shared resident runtime state served over native Streamable HTTP `MCP` + Studio UI (`GET /`).
 pub struct CrucibleRuntime {
     pub inner: Mutex<RuntimeInner>,
     pub sandbox: Arc<Wasip2Sandbox>,
+    pub studio: Mutex<StudioEngine>,
 }
 
 /// Render an app's active Canonical Replay Ledger deterministically into neural prompt text.
@@ -119,6 +121,8 @@ impl CrucibleRuntime {
         bridges: BridgeRegistry,
         sandbox: Arc<Wasip2Sandbox>,
     ) -> Self {
+        let studio = StudioEngine::new("crucible-runtime (local CPU / W^X WASIp2)", None)
+            .expect("StudioEngine init");
         Self {
             inner: Mutex::new(RuntimeInner {
                 tree,
@@ -130,6 +134,13 @@ impl CrucibleRuntime {
                 next_session_seq: 1,
             }),
             sandbox,
+            studio: Mutex::new(studio),
+        }
+    }
+
+    pub fn set_studio_backend_label(&self, label: impl Into<String>) {
+        if let Ok(mut s) = self.studio.lock() {
+            s.backend_label = label.into();
         }
     }
 
@@ -2478,10 +2489,18 @@ fn handle_http_connection(
             .map_err(|e| format!("read body failed: {e}"))?;
     }
     let sid_hdr = headers.get("mcp-session-id").map(String::as_str);
+    let host_hdr = headers.get("host").map(String::as_str).unwrap_or("127.0.0.1:18790");
+    let clean_path = path.split('?').next().unwrap_or(path);
 
     counter.fetch_add(1, Ordering::Relaxed);
 
-    if method == "GET" && path == "/healthz" {
+    if let Ok(mut studio) = runtime.studio.lock() {
+        if let Some((st, ct, bytes)) = studio.handle_http(method, clean_path, host_hdr, &body_buf) {
+            return write_raw_http_response(&mut stream, st, ct, &bytes);
+        }
+    }
+
+    if method == "GET" && (clean_path == "/healthz" || clean_path == "/health") {
         let maps = inspect_proc_self_maps().ok();
         let mut out = BTreeMap::new();
         out.insert("status".into(), Json::Str("ok".into()));
@@ -2542,6 +2561,31 @@ fn handle_http_connection(
     }
 
     write_http_response(&mut stream, 404, None, Some(r#"{"error":"not found"}"#))
+}
+
+fn write_raw_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), String> {
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Internal Server Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .and_then(|_| stream.write_all(body))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("write raw HTTP response failed: {e}"))
 }
 
 fn write_http_response(

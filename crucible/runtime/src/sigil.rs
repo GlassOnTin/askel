@@ -1,0 +1,1766 @@
+//! Living Sigil PNG Codec, Capability Capsules, GF(2^8) RS(48,32) Visual ECC Ring & Standard QR SVG
+//! (`VISION.md` / V19 Deliverable 1).
+//!
+//! Pure Rust, zero external C libraries:
+//! - `CapabilityCapsule`: self-contained shareable micro-app bundle (`capability_manifest`,
+//!   plain-language `canonical_ledger`, standalone `html_app`, optional `wasm_bytes`,
+//!   `content_sha256`, and keyed `hmac-sha256-v1` integrity seal).
+//! - `encode_sigil_png` / `decode_sigil_png`:
+//!   - Renders a deterministic `512 × 512` abstract geometric Living Sigil PNG colored by
+//!     capability tier (cool teal/cyan for `network: none` pure math, warm amber for local
+//!     read-only file parsing, crimson warning ring for elevated tiers).
+//!   - **Layer A (`crCb` PNG ancillary chunk):** embeds the full `CapabilityCapsule` losslessly
+//!     inside the `.png` so dragging the image onto Crucible wakes the app 100% offline.
+//!   - **Layer B (Visual GF(2^8) RS(48, 32) ECC Ring):** bakes the `32`-byte `content_sha256` +
+//!     `16`-byte Reed-Solomon parity (`384` bits across 4 concentric 96-tile astrolabe rings,
+//!     correcting up to 8 full symbol byte errors) directly into the artwork pixels so even
+//!     lossy JPEG quality-75 recompression (which strips all PNG chunks) recovers the exact
+//!     `32`-byte `content_sha256` with `0` bit errors.
+//! - `generate_qr_svg`: pure-Rust ISO/IEC 18004 QR Code (Byte mode, ECC Level M, Versions 1–6)
+//!   generating crisp standalone SVG fallback codes for standard browser `/share/<sha256>` links.
+
+use serde_json::{json, Value};
+
+use crate::sha256::{digest_to_hex, sha256_bytes, Sha256};
+
+pub const SIGIL_DIM: usize = 512;
+pub const SIGIL_CHUNK_TYPE: [u8; 4] = *b"crCb";
+pub const CAPSULE_SEAL_SCHEME: &str = "hmac-sha256-v1";
+const DEFAULT_SEAL_KEY: &[u8] = b"crucible-living-sigil-capsule-v1-seal";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputeEnvelope {
+    pub max_fuel: u64,
+    pub max_memory_mib: u32,
+    pub max_wall_ms: u32,
+    pub llm_calls: u32,
+}
+
+impl Default for ComputeEnvelope {
+    fn default() -> Self {
+        Self {
+            max_fuel: 10_000_000,
+            max_memory_mib: 16,
+            max_wall_ms: 500,
+            llm_calls: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityManifest {
+    pub network: String, // "none" | "loopback" | "scoped"
+    pub fs: String,      // "none" | "read_only_local" | "scoped"
+    pub tier: u8,        // 1..=4
+    pub wasm_sha256: Option<String>,
+    pub compute_envelope: ComputeEnvelope,
+}
+
+impl CapabilityManifest {
+    pub fn zero_network_wasm(wasm_sha256: Option<String>) -> Self {
+        Self {
+            network: "none".into(),
+            fs: "none".into(),
+            tier: 2,
+            wasm_sha256,
+            compute_envelope: ComputeEnvelope::default(),
+        }
+    }
+
+    pub fn local_readonly_statement(wasm_sha256: Option<String>) -> Self {
+        Self {
+            network: "none".into(),
+            fs: "read_only_local".into(),
+            tier: 2,
+            wasm_sha256,
+            compute_envelope: ComputeEnvelope::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityCapsule {
+    pub version: u32,
+    pub title: String,
+    pub summary: String,
+    pub capability_manifest: CapabilityManifest,
+    pub canonical_ledger: String,
+    pub html_app: String,
+    pub wasm_bytes: Option<Vec<u8>>,
+    pub content_sha256: String,
+    pub seal_scheme: String,
+    pub seal_hex: String,
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    let ih = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&ih);
+    outer.finalize()
+}
+
+fn compute_capsule_content_sha256(
+    version: u32,
+    title: &str,
+    summary: &str,
+    manifest: &CapabilityManifest,
+    canonical_ledger: &str,
+    html_app: &str,
+    wasm_bytes: Option<&[u8]>,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(&version.to_le_bytes());
+    h.update(&[0]);
+    h.update(title.as_bytes());
+    h.update(&[0]);
+    h.update(summary.as_bytes());
+    h.update(&[0]);
+    h.update(manifest.network.as_bytes());
+    h.update(&[0]);
+    h.update(manifest.fs.as_bytes());
+    h.update(&[0, manifest.tier]);
+    if let Some(ref ws) = manifest.wasm_sha256 {
+        h.update(ws.as_bytes());
+    }
+    h.update(&[0]);
+    h.update(canonical_ledger.as_bytes());
+    h.update(&[0]);
+    h.update(html_app.as_bytes());
+    h.update(&[0]);
+    if let Some(wb) = wasm_bytes {
+        h.update(&(wb.len() as u64).to_le_bytes());
+        h.update(wb);
+    }
+    h.finalize()
+}
+
+fn compute_capsule_seal(content_sha256: &str, manifest: &CapabilityManifest) -> String {
+    let payload = format!(
+        "{}:{}:{}:{}:{}",
+        content_sha256,
+        manifest.network,
+        manifest.fs,
+        manifest.tier,
+        manifest.wasm_sha256.as_deref().unwrap_or("")
+    );
+    digest_to_hex(&hmac_sha256(DEFAULT_SEAL_KEY, payload.as_bytes()))
+}
+
+impl CapabilityCapsule {
+    pub fn build(
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        capability_manifest: CapabilityManifest,
+        canonical_ledger: impl Into<String>,
+        html_app: impl Into<String>,
+        wasm_bytes: Option<Vec<u8>>,
+    ) -> Self {
+        let version = 1u32;
+        let title = title.into();
+        let summary = summary.into();
+        let canonical_ledger = canonical_ledger.into();
+        let html_app = html_app.into();
+        let digest = compute_capsule_content_sha256(
+            version,
+            &title,
+            &summary,
+            &capability_manifest,
+            &canonical_ledger,
+            &html_app,
+            wasm_bytes.as_deref(),
+        );
+        let content_sha256 = digest_to_hex(&digest);
+        let seal_hex = compute_capsule_seal(&content_sha256, &capability_manifest);
+        Self {
+            version,
+            title,
+            summary,
+            capability_manifest,
+            canonical_ledger,
+            html_app,
+            wasm_bytes,
+            content_sha256,
+            seal_scheme: CAPSULE_SEAL_SCHEME.into(),
+            seal_hex,
+        }
+    }
+
+    pub fn verify_integrity(&self) -> Result<[u8; 32], String> {
+        let recomputed = compute_capsule_content_sha256(
+            self.version,
+            &self.title,
+            &self.summary,
+            &self.capability_manifest,
+            &self.canonical_ledger,
+            &self.html_app,
+            self.wasm_bytes.as_deref(),
+        );
+        let hex = digest_to_hex(&recomputed);
+        if hex != self.content_sha256 {
+            return Err(format!(
+                "SigilIntegrityError: capsule content_sha256 mismatch (expected {}, got {hex})",
+                self.content_sha256
+            ));
+        }
+        let expected_seal = compute_capsule_seal(&self.content_sha256, &self.capability_manifest);
+        if expected_seal != self.seal_hex {
+            return Err(format!(
+                "SigilIntegrityError: capsule seal verification failed (scheme={})",
+                self.seal_scheme
+            ));
+        }
+        Ok(recomputed)
+    }
+
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        let wasm_b64 = self.wasm_bytes.as_deref().map(b64_encode);
+        let v = json!({
+            "version": self.version,
+            "title": self.title,
+            "summary": self.summary,
+            "capability_manifest": {
+                "network": self.capability_manifest.network,
+                "fs": self.capability_manifest.fs,
+                "tier": self.capability_manifest.tier,
+                "wasm_sha256": self.capability_manifest.wasm_sha256,
+                "compute_envelope": {
+                    "max_fuel": self.capability_manifest.compute_envelope.max_fuel,
+                    "max_memory_mib": self.capability_manifest.compute_envelope.max_memory_mib,
+                    "max_wall_ms": self.capability_manifest.compute_envelope.max_wall_ms,
+                    "llm_calls": self.capability_manifest.compute_envelope.llm_calls,
+                },
+            },
+            "canonical_ledger": self.canonical_ledger,
+            "html_app": self.html_app,
+            "wasm_b64": wasm_b64,
+            "content_sha256": self.content_sha256,
+            "seal_scheme": self.seal_scheme,
+            "seal_hex": self.seal_hex,
+        });
+        v.to_string().into_bytes()
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let v: Value = serde_json::from_slice(bytes)
+            .map_err(|e| format!("SigilIntegrityError: malformed capsule JSON: {e}"))?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "SigilIntegrityError: capsule root not JSON object".to_string())?;
+        let version = obj.get("version").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or("SigilIntegrityError: missing title")?
+            .to_string();
+        let summary = obj
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let m_obj = obj
+            .get("capability_manifest")
+            .and_then(Value::as_object)
+            .ok_or("SigilIntegrityError: missing capability_manifest")?;
+        let env_obj = m_obj.get("compute_envelope").and_then(Value::as_object);
+        let def_env = ComputeEnvelope::default();
+        let compute_envelope = ComputeEnvelope {
+            max_fuel: env_obj
+                .and_then(|e| e.get("max_fuel"))
+                .and_then(Value::as_u64)
+                .unwrap_or(def_env.max_fuel),
+            max_memory_mib: env_obj
+                .and_then(|e| e.get("max_memory_mib"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or(def_env.max_memory_mib),
+            max_wall_ms: env_obj
+                .and_then(|e| e.get("max_wall_ms"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or(def_env.max_wall_ms),
+            llm_calls: env_obj
+                .and_then(|e| e.get("llm_calls"))
+                .and_then(Value::as_u64)
+                .map(|v| v as u32)
+                .unwrap_or(def_env.llm_calls),
+        };
+        let capability_manifest = CapabilityManifest {
+            network: m_obj
+                .get("network")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_string(),
+            fs: m_obj
+                .get("fs")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_string(),
+            tier: m_obj.get("tier").and_then(Value::as_u64).unwrap_or(2) as u8,
+            wasm_sha256: m_obj
+                .get("wasm_sha256")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            compute_envelope,
+        };
+        let canonical_ledger = obj
+            .get("canonical_ledger")
+            .and_then(Value::as_str)
+            .ok_or("SigilIntegrityError: missing canonical_ledger")?
+            .to_string();
+        let html_app = obj
+            .get("html_app")
+            .and_then(Value::as_str)
+            .ok_or("SigilIntegrityError: missing html_app")?
+            .to_string();
+        let wasm_bytes = match obj.get("wasm_b64").and_then(Value::as_str) {
+            Some(s) => Some(b64_decode(s)?),
+            None => None,
+        };
+        let content_sha256 = obj
+            .get("content_sha256")
+            .and_then(Value::as_str)
+            .ok_or("SigilIntegrityError: missing content_sha256")?
+            .to_string();
+        let seal_scheme = obj
+            .get("seal_scheme")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let seal_hex = obj
+            .get("seal_hex")
+            .and_then(Value::as_str)
+            .ok_or("SigilIntegrityError: missing seal_hex")?
+            .to_string();
+        let cap = Self {
+            version,
+            title,
+            summary,
+            capability_manifest,
+            canonical_ledger,
+            html_app,
+            wasm_bytes,
+            content_sha256,
+            seal_scheme,
+            seal_hex,
+        };
+        cap.verify_integrity()?;
+        Ok(cap)
+    }
+}
+
+// ============================================================================
+// Pure-Rust Base64 (for optional wasm_bytes inside capsule JSON)
+// ============================================================================
+
+const B64_TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TBL[((n >> 18) & 63) as usize] as char);
+        out.push(B64_TBL[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64_TBL[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_TBL[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut val = [0u8; 4];
+    let mut out = Vec::with_capacity((s.len() / 4) * 3);
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.len() % 4 != 0 {
+        return Err("SigilIntegrityError: invalid base64 length".into());
+    }
+    for chunk in bytes.chunks_exact(4) {
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            val[i] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => {
+                    pad += 1;
+                    0
+                }
+                _ => return Err("SigilIntegrityError: invalid base64 char".into()),
+            };
+        }
+        let n = ((val[0] as u32) << 18)
+            | ((val[1] as u32) << 12)
+            | ((val[2] as u32) << 6)
+            | (val[3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        if pad < 2 {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if pad < 1 {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Pure-Rust GF(2^8) Reed-Solomon RS(48, 32) Codec (poly 0x11D, corrects <= 8 bytes!)
+// ============================================================================
+
+struct Gf256 {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+impl Gf256 {
+    const fn new() -> Self {
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        let mut x: u16 = 1;
+        let mut i = 0usize;
+        while i < 255 {
+            exp[i] = x as u8;
+            log[x as usize] = i as u8;
+            x <<= 1;
+            if x & 0x100 != 0 {
+                x ^= 0x11D;
+            }
+            i += 1;
+        }
+        let mut j = 255usize;
+        while j < 512 {
+            exp[j] = exp[j - 255];
+            j += 1;
+        }
+        Self { exp, log }
+    }
+
+    #[inline]
+    fn mul(&self, a: u8, b: u8) -> u8 {
+        if a == 0 || b == 0 {
+            0
+        } else {
+            self.exp[self.log[a as usize] as usize + self.log[b as usize] as usize]
+        }
+    }
+
+    #[inline]
+    fn div(&self, a: u8, b: u8) -> u8 {
+        if a == 0 {
+            0
+        } else {
+            let diff = self.log[a as usize] as usize + 255 - self.log[b as usize] as usize;
+            self.exp[diff % 255]
+        }
+    }
+
+    #[inline]
+    fn pow(&self, a: u8, p: i32) -> u8 {
+        if a == 0 {
+            return 0;
+        }
+        let la = self.log[a as usize] as i32;
+        let idx = ((la * p) % 255 + 255) % 255;
+        self.exp[idx as usize]
+    }
+
+    fn poly_mul(&self, p: &[u8], q: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; p.len() + q.len() - 1];
+        for (i, &a) in p.iter().enumerate() {
+            for (j, &b) in q.iter().enumerate() {
+                out[i + j] ^= self.mul(a, b);
+            }
+        }
+        out
+    }
+
+    fn poly_eval(&self, poly: &[u8], x: u8) -> u8 {
+        let mut acc = 0u8;
+        for &c in poly {
+            acc = self.mul(acc, x) ^ c;
+        }
+        acc
+    }
+
+    fn generator_poly(&self, nsym: usize) -> Vec<u8> {
+        let mut g = vec![1u8];
+        for i in 0..nsym {
+            g = self.poly_mul(&g, &[1u8, self.exp[i]]);
+        }
+        g
+    }
+
+    /// Systematic Reed-Solomon encode: returns `data || parity` of length `data.len() + nsym`.
+    fn rs_encode(&self, data: &[u8], nsym: usize) -> Vec<u8> {
+        let g = self.generator_poly(nsym);
+        let mut buf = vec![0u8; data.len() + nsym];
+        buf[..data.len()].copy_from_slice(data);
+        for i in 0..data.len() {
+            let coef = buf[i];
+            if coef != 0 {
+                for j in 1..g.len() {
+                    buf[i + j] ^= self.mul(g[j], coef);
+                }
+            }
+        }
+        buf[..data.len()].copy_from_slice(data);
+        buf
+    }
+
+    /// Full Berlekamp-Massey + Chien search + Forney Reed-Solomon decoder (corrects up to `nsym / 2` byte errors!).
+    fn rs_decode(&self, codeword: &[u8], nsym: usize) -> Result<(Vec<u8>, usize), String> {
+        let n = codeword.len();
+        if n <= nsym {
+            return Err("RS codeword too short".into());
+        }
+        let mut msg = codeword.to_vec();
+
+        // 1. Compute syndromes S_j = msg(alpha^j) for j = 0..nsym
+        let mut synd = vec![0u8; nsym];
+        let mut any_err = false;
+        for j in 0..nsym {
+            let s = self.poly_eval(&msg, self.exp[j]);
+            synd[j] = s;
+            if s != 0 {
+                any_err = true;
+            }
+        }
+        if !any_err {
+            return Ok((msg[..n - nsym].to_vec(), 0));
+        }
+
+        // 2. Berlekamp-Massey for error locator polynomial Lambda(x) (ascending powers: lam[0] = 1)
+        let mut lam = vec![1u8];
+        let mut old_lam = vec![1u8];
+        for i in 0..nsym {
+            let mut delta = synd[i];
+            for j in 1..lam.len() {
+                delta ^= self.mul(lam[j], synd[i - j]);
+            }
+            old_lam.insert(0, 0);
+            if delta != 0 {
+                if old_lam.len() > lam.len() {
+                    let mut new_lam = vec![0u8; old_lam.len()];
+                    for (k, &v) in old_lam.iter().enumerate() {
+                        new_lam[k] = self.mul(v, delta);
+                    }
+                    let inv_d = self.div(1, delta);
+                    old_lam = lam.iter().map(|&v| self.mul(v, inv_d)).collect();
+                    lam = new_lam;
+                }
+                for (k, &v) in old_lam.iter().enumerate() {
+                    if k < lam.len() {
+                        lam[k] ^= self.mul(delta, v);
+                    }
+                }
+            }
+        }
+
+        while lam.len() > 1 && *lam.last().unwrap() == 0 {
+            lam.pop();
+        }
+        let n_err = lam.len() - 1;
+        if n_err == 0 || n_err * 2 > nsym {
+            return Err(format!("RS uncorrectable errors (degree={n_err}, max={})", nsym / 2));
+        }
+
+        // 3. Chien search: find error positions p in 0..n where Lambda(alpha^{-(n-1-p)}) == 0
+        //    Note: codeword[p] is coefficient of x^{n-1-p}, so X_k = alpha^{n-1-p} and X_k^{-1} = alpha^{-(n-1-p)}.
+        let mut err_pos = Vec::with_capacity(n_err);
+        let mut err_x = Vec::with_capacity(n_err);
+        for p in 0..n {
+            let power = (n - 1 - p) as i32;
+            let x_inv = self.pow(2, -power);
+            let mut eval = 0u8;
+            let mut x_pow = 1u8;
+            for &c in &lam {
+                eval ^= self.mul(c, x_pow);
+                x_pow = self.mul(x_pow, x_inv);
+            }
+            if eval == 0 {
+                err_pos.push(p);
+                err_x.push(self.pow(2, power));
+            }
+        }
+        if err_pos.len() != n_err {
+            return Err(format!(
+                "RS Chien search mismatch (found {} roots, expected {n_err})",
+                err_pos.len()
+            ));
+        }
+
+        // 4. Error evaluator polynomial Omega(x) = (S(x) * Lambda(x)) mod x^nsym (ascending powers)
+        let mut omega = vec![0u8; nsym];
+        for i in 0..nsym {
+            let mut acc = 0u8;
+            for j in 0..lam.len() {
+                if i >= j {
+                    acc ^= self.mul(lam[j], synd[i - j]);
+                }
+            }
+            omega[i] = acc;
+        }
+
+        // 5. Formal derivative Lambda'(x) in GF(2^8): odd terms shift down by 1
+        let mut lam_prime = vec![0u8; lam.len().saturating_sub(1)];
+        for j in (1..lam.len()).step_by(2) {
+            lam_prime[j - 1] = lam[j];
+        }
+
+        // 6. Forney formula: e_k = X_k * Omega(X_k^{-1}) / Lambda'(X_k^{-1}) (for first root alpha^0 = 1)
+        for (&p, &xk) in err_pos.iter().zip(err_x.iter()) {
+            let xk_inv = self.div(1, xk);
+            let mut num = 0u8;
+            let mut xp = 1u8;
+            for &c in &omega {
+                num ^= self.mul(c, xp);
+                xp = self.mul(xp, xk_inv);
+            }
+            let mut den = 0u8;
+            let mut xp2 = 1u8;
+            for &c in &lam_prime {
+                den ^= self.mul(c, xp2);
+                xp2 = self.mul(xp2, xk_inv);
+            }
+            if den == 0 {
+                return Err("RS Forney zero denominator".into());
+            }
+            let mag = self.mul(xk, self.div(num, den));
+            msg[p] ^= mag;
+        }
+
+        // 7. Re-verify zero syndromes after correction!
+        for j in 0..nsym {
+            if self.poly_eval(&msg, self.exp[j]) != 0 {
+                return Err("RS post-correction syndrome non-zero".into());
+            }
+        }
+        Ok((msg[..n - nsym].to_vec(), n_err))
+    }
+}
+
+static GF: Gf256 = Gf256::new();
+
+pub fn rs48_32_encode(hash32: &[u8; 32]) -> [u8; 48] {
+    let cw = GF.rs_encode(hash32, 16);
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&cw);
+    out
+}
+
+pub fn rs48_32_decode(codeword: &[u8; 48]) -> Result<([u8; 32], usize), String> {
+    let (data, corrected) = GF.rs_decode(codeword, 16)?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&data);
+    Ok((out, corrected))
+}
+
+// ============================================================================
+// Living Sigil Geometric Renderer & Visual Ring Decoder (`512 × 512` RGB)
+// ============================================================================
+
+/// 4 concentric astrolabe rings × 96 radial arc tiles = 384 bits = 48 RS(48,32) bytes!
+/// Each tile spans `3.75°` (~11–15 px wide) × `14 px` radial height -> survives JPEG Q75 cleanly!
+const RING_RADII: [(f32, f32); 4] = [
+    (160.0, 174.0),
+    (180.0, 194.0),
+    (200.0, 214.0),
+    (220.0, 234.0),
+];
+const TILES_PER_RING: usize = 96;
+
+#[derive(Clone, Copy)]
+struct SigilPalette {
+    bg_center: [f32; 3],
+    bg_edge: [f32; 3],
+    primary: [f32; 3],
+    secondary: [f32; 3],
+    tile_on: [f32; 3],
+    tile_off: [f32; 3],
+    halo: [f32; 3],
+}
+
+fn palette_for_manifest(m: &CapabilityManifest) -> SigilPalette {
+    if m.tier >= 3 || m.network != "none" {
+        // Elevated / networked tier: crimson warning halo
+        SigilPalette {
+            bg_center: [26.0, 14.0, 20.0],
+            bg_edge: [12.0, 8.0, 12.0],
+            primary: [244.0, 88.0, 108.0],
+            secondary: [255.0, 172.0, 128.0],
+            tile_on: [255.0, 215.0, 220.0],
+            tile_off: [26.0, 14.0, 18.0],
+            halo: [235.0, 64.0, 88.0],
+        }
+    } else if m.fs == "read_only_local" {
+        // Local read-only file parser (e.g. bank CSV): warm amber/gold
+        SigilPalette {
+            bg_center: [24.0, 20.0, 14.0],
+            bg_edge: [11.0, 10.0, 9.0],
+            primary: [245.0, 178.0, 66.0],
+            secondary: [255.0, 220.0, 130.0],
+            tile_on: [255.0, 232.0, 172.0],
+            tile_off: [22.0, 18.0, 12.0],
+            halo: [238.0, 162.0, 44.0],
+        }
+    } else {
+        // Pure zero-network, zero-FS math/UI capsule: cool teal/cyan
+        SigilPalette {
+            bg_center: [12.0, 26.0, 34.0],
+            bg_edge: [7.0, 13.0, 20.0],
+            primary: [48.0, 214.0, 208.0],
+            secondary: [130.0, 236.0, 255.0],
+            tile_on: [204.0, 252.0, 250.0],
+            tile_off: [12.0, 22.0, 28.0],
+            halo: [34.0, 200.0, 196.0],
+        }
+    }
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-6 {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let t = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
+    let qx = ax + t * dx;
+    let qy = ay + t * dy;
+    ((px - qx).powi(2) + (py - qy).powi(2)).sqrt()
+}
+
+/// Render the deterministic `512 × 512` RGB Living Sigil pixel buffer with the `RS(48,32)`
+/// visual hash ring baked into the outer geometric astrolabe tiles.
+pub fn render_sigil_rgb(hash32: &[u8; 32], manifest: &CapabilityManifest) -> Vec<u8> {
+    let pal = palette_for_manifest(manifest);
+    let cw = rs48_32_encode(hash32);
+    let cx = (SIGIL_DIM as f32) * 0.5;
+    let cy = (SIGIL_DIM as f32) * 0.5;
+
+    // Deterministic sacred-geometry centerpiece parameters derived from `hash32`
+    let n_outer_pts = 6 + ((hash32[0] % 5) as usize); // 6..10 vertices
+    let star_step = 2 + ((hash32[1] % 2) as usize);
+    let rot_offset = ((hash32[2] as f32) / 255.0) * std::f32::consts::TAU / (n_outer_pts as f32);
+    let n_inner_pts = 5 + ((hash32[3] % 4) as usize);
+    let inner_rot = ((hash32[4] as f32) / 255.0) * std::f32::consts::TAU;
+
+    // Precompute centerpiece line segments for crisp vector anti-aliasing
+    let mut segs: Vec<(f32, f32, f32, f32, f32, bool)> = Vec::new();
+    let r_big = 122.0f32;
+    let r_mid = 76.0f32;
+    let r_core = 34.0f32;
+    for i in 0..n_outer_pts {
+        let a0 = rot_offset + (i as f32) * std::f32::consts::TAU / (n_outer_pts as f32);
+        let a1 = rot_offset
+            + (((i + star_step) % n_outer_pts) as f32) * std::f32::consts::TAU
+                / (n_outer_pts as f32);
+        let a_next = rot_offset
+            + (((i + 1) % n_outer_pts) as f32) * std::f32::consts::TAU / (n_outer_pts as f32);
+        segs.push((
+            cx + r_big * a0.cos(),
+            cy + r_big * a0.sin(),
+            cx + r_big * a1.cos(),
+            cy + r_big * a1.sin(),
+            2.4,
+            false,
+        ));
+        segs.push((
+            cx + r_big * a0.cos(),
+            cy + r_big * a0.sin(),
+            cx + r_big * a_next.cos(),
+            cy + r_big * a_next.sin(),
+            1.6,
+            true,
+        ));
+        // Spoke from mid to outer vertex
+        if (hash32[5 + (i % 8)] & 1) == 1 {
+            segs.push((
+                cx + r_mid * a0.cos(),
+                cy + r_mid * a0.sin(),
+                cx + r_big * a0.cos(),
+                cy + r_big * a0.sin(),
+                1.5,
+                true,
+            ));
+        }
+    }
+    for i in 0..n_inner_pts {
+        let a0 = inner_rot + (i as f32) * std::f32::consts::TAU / (n_inner_pts as f32);
+        let a1 = inner_rot
+            + (((i + 2) % n_inner_pts) as f32) * std::f32::consts::TAU / (n_inner_pts as f32);
+        segs.push((
+            cx + r_mid * a0.cos(),
+            cy + r_mid * a0.sin(),
+            cx + r_mid * a1.cos(),
+            cy + r_mid * a1.sin(),
+            2.0,
+            true,
+        ));
+    }
+
+    let mut rgb = vec![0u8; SIGIL_DIM * SIGIL_DIM * 3];
+    for y in 0..SIGIL_DIM {
+        for x in 0..SIGIL_DIM {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = fx - cx;
+            let dy = fy - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            let mut ang = dy.atan2(dx);
+            if ang < 0.0 {
+                ang += std::f32::consts::TAU;
+            }
+
+            // Smooth radial dark obsidian background
+            let mut col = lerp3(pal.bg_center, pal.bg_edge, (r / 256.0).min(1.0));
+
+            // Subtle decorative concentric hairline orbits
+            for &orb_r in &[r_core, r_mid, r_big, 146.0f32] {
+                let d = (r - orb_r).abs();
+                if d < 2.2 {
+                    let alpha = (1.0 - d / 2.2).powi(2) * 0.65;
+                    col = lerp3(col, pal.primary, alpha);
+                }
+            }
+
+            // Centerpiece sacred geometry motif (`r < 146`)
+            if r < 146.0 {
+                // Soft inner glow
+                let glow = (1.0 - (r / 146.0)).powi(3) * 0.25;
+                col = lerp3(col, pal.primary, glow);
+
+                // Deterministic inner petal harmonic waves
+                let harmonic = ((ang * (n_outer_pts as f32) + rot_offset).cos() * 0.5 + 0.5)
+                    * (1.0 - ((r - 96.0).abs() / 22.0).min(1.0));
+                if harmonic > 0.01 {
+                    col = lerp3(col, pal.primary, harmonic * 0.22);
+                }
+
+                // Crisp vector polygon star lines
+                for &(ax, ay, bx, by, thick, is_sec) in &segs {
+                    let d = dist_to_segment(fx, fy, ax, ay, bx, by);
+                    if d < thick + 1.2 {
+                        let a = ((thick + 1.2 - d) / 1.8).clamp(0.0, 1.0);
+                        let lc = if is_sec { pal.secondary } else { pal.primary };
+                        col = lerp3(col, lc, a * 0.92);
+                    }
+                }
+
+                // Luminous core jewel
+                if r < 14.0 {
+                    let t = (1.0 - r / 14.0).clamp(0.0, 1.0);
+                    col = lerp3(col, pal.secondary, t * 0.95);
+                }
+            }
+
+            // Layer B: 4 concentric RS(48, 32) ECC astrolabe tile rings (`r = 160..234`)
+            let tile_step = std::f32::consts::TAU / (TILES_PER_RING as f32);
+            for (ring_i, &(r0, r1)) in RING_RADII.iter().enumerate() {
+                if r >= r0 - 2.0 && r <= r1 + 2.0 {
+                    // Clean dark track trough for contrast isolation
+                    col = pal.tile_off;
+                    if r >= r0 && r <= r1 {
+                        let tile_pos = ang / tile_step;
+                        let tile_idx = (tile_pos.floor() as usize) % TILES_PER_RING;
+                        let frac = tile_pos - tile_pos.floor();
+                        let bit_idx = ring_i * TILES_PER_RING + tile_idx;
+                        let byte_v = cw[bit_idx >> 3];
+                        let bit_on = ((byte_v >> (7 - (bit_idx & 7))) & 1) == 1;
+                        // Small 6% angular margin between tiles for crisp geometric aesthetic
+                        // while leaving > 88% solid center area for rock-solid JPEG Q75 decoding
+                        if bit_on && frac > 0.06 && frac < 0.94 {
+                            col = pal.tile_on;
+                        }
+                    }
+                }
+            }
+
+            // Outer capability-tier halo ring (`r = 242..249`)
+            if r >= 241.0 && r <= 250.0 {
+                let d = (r - 245.5).abs();
+                let a = (1.0 - (d / 4.5).min(1.0)).powf(0.7);
+                col = lerp3(col, pal.halo, a * 0.95);
+            }
+
+            let base = (y * SIGIL_DIM + x) * 3;
+            rgb[base] = col[0].round().clamp(0.0, 255.0) as u8;
+            rgb[base + 1] = col[1].round().clamp(0.0, 255.0) as u8;
+            rgb[base + 2] = col[2].round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    rgb
+}
+
+/// Recover the exact `32`-byte `content_sha256` directly from the visual geometric ECC ring of
+/// ANY decoded `512 × 512` RGB image (including lossy JPEG Q75 recompressed copies where ALL
+/// PNG chunks have been stripped!). Returns `(hash32, rs_corrected_bytes)`.
+pub fn decode_sigil_visual_hash_rgb(rgb: &[u8], width: usize, height: usize) -> Result<([u8; 32], usize), String> {
+    if width == 0 || height == 0 || rgb.len() != width * height * 3 {
+        return Err(format!(
+            "invalid RGB buffer: {} bytes for {width}x{height}",
+            rgb.len()
+        ));
+    }
+    let scale_x = (width as f32) / (SIGIL_DIM as f32);
+    let scale_y = (height as f32) / (SIGIL_DIM as f32);
+    let cx = (width as f32) * 0.5;
+    let cy = (height as f32) * 0.5;
+    let tile_step = std::f32::consts::TAU / (TILES_PER_RING as f32);
+
+    let mut lumas = [0.0f32; 384];
+    let mut min_l = f32::MAX;
+    let mut max_l = f32::MIN;
+
+    for (ring_i, &(r0, r1)) in RING_RADII.iter().enumerate() {
+        let r_mid = 0.5 * (r0 + r1);
+        for tile_idx in 0..TILES_PER_RING {
+            let ang_mid = ((tile_idx as f32) + 0.5) * tile_step;
+            // Average a 3x3 sample patch in the interior of each tile for maximum noise/JPEG immunity
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for dr in [-3.0f32, 0.0, 3.0] {
+                for da in [-0.22f32, 0.0, 0.22] {
+                    let r = r_mid + dr;
+                    let a = ang_mid + da * tile_step;
+                    let px = (cx + r * a.cos() * scale_x).round() as isize;
+                    let py = (cy + r * a.sin() * scale_y).round() as isize;
+                    if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
+                        let off = ((py as usize) * width + (px as usize)) * 3;
+                        let lum = 0.299 * (rgb[off] as f32)
+                            + 0.587 * (rgb[off + 1] as f32)
+                            + 0.114 * (rgb[off + 2] as f32);
+                        sum += lum;
+                        cnt += 1;
+                    }
+                }
+            }
+            let avg = if cnt > 0 { sum / (cnt as f32) } else { 0.0 };
+            let bit_idx = ring_i * TILES_PER_RING + tile_idx;
+            lumas[bit_idx] = avg;
+            min_l = min_l.min(avg);
+            max_l = max_l.max(avg);
+        }
+    }
+
+    let thresh = 0.5 * (min_l + max_l);
+    let mut cw = [0u8; 48];
+    for (bit_idx, &lum) in lumas.iter().enumerate() {
+        if lum >= thresh {
+            cw[bit_idx >> 3] |= 1u8 << (7 - (bit_idx & 7));
+        }
+    }
+    rs48_32_decode(&cw)
+}
+
+// ============================================================================
+// Pure-Rust PNG Encoder & Decoder (CRC32 + Zlib Stored/RLE Deflate + `crCb`)
+// ============================================================================
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            let mask = (c & 1).wrapping_neg();
+            c = (c >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !c
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + (b as u32)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+/// Pure-Rust zlib fixed-Huffman LZ77 encoder (compact, valid RFC 1950 + RFC 1951 stream).
+fn zlib_compress(input: &[u8]) -> Vec<u8> {
+    struct BitWriter {
+        bytes: Vec<u8>,
+        cur: u32,
+        nbits: u32,
+    }
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                cur: 0,
+                nbits: 0,
+            }
+        }
+        #[inline]
+        fn push_bits(&mut self, val: u32, count: u32) {
+            self.cur |= val << self.nbits;
+            self.nbits += count;
+            while self.nbits >= 8 {
+                self.bytes.push((self.cur & 0xFF) as u8);
+                self.cur >>= 8;
+                self.nbits -= 8;
+            }
+        }
+        #[inline]
+        fn push_rev_bits(&mut self, val: u32, count: u32) {
+            let mut r = 0u32;
+            for i in 0..count {
+                if (val >> (count - 1 - i)) & 1 != 0 {
+                    r |= 1 << i;
+                }
+            }
+            self.push_bits(r, count);
+        }
+        fn push_lit(&mut self, sym: u16) {
+            if sym <= 143 {
+                self.push_rev_bits(0x30 + sym as u32, 8);
+            } else if sym <= 255 {
+                self.push_rev_bits(0x190 + (sym as u32 - 144), 9);
+            } else if sym <= 279 {
+                self.push_rev_bits(sym as u32 - 256, 7);
+            } else {
+                self.push_rev_bits(0xC0 + (sym as u32 - 280), 8);
+            }
+        }
+        fn push_len_dist(&mut self, len: usize, dist: usize) {
+            const LEN_BASE: [usize; 29] = [
+                3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83,
+                99, 115, 131, 163, 195, 227, 258,
+            ];
+            const LEN_EX: [u32; 29] = [
+                0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5,
+                0,
+            ];
+            const DIST_BASE: [usize; 30] = [
+                1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
+                1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+            ];
+            const DIST_EX: [u32; 30] = [
+                0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+                12, 12, 13, 13,
+            ];
+            let mut li = 28usize;
+            for k in 0..28 {
+                if len < LEN_BASE[k + 1] {
+                    li = k;
+                    break;
+                }
+            }
+            self.push_lit(257 + li as u16);
+            if LEN_EX[li] > 0 {
+                self.push_bits((len - LEN_BASE[li]) as u32, LEN_EX[li]);
+            }
+            let mut di = 29usize;
+            for k in 0..29 {
+                if dist < DIST_BASE[k + 1] {
+                    di = k;
+                    break;
+                }
+            }
+            self.push_rev_bits(di as u32, 5);
+            if DIST_EX[di] > 0 {
+                self.push_bits((dist - DIST_BASE[di]) as u32, DIST_EX[di]);
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.nbits > 0 {
+                self.bytes.push((self.cur & 0xFF) as u8);
+            }
+            self.bytes
+        }
+    }
+
+    let mut bw = BitWriter::new();
+    // Single final fixed-Huffman block: BFINAL=1, BTYPE=01
+    bw.push_bits(1, 1);
+    bw.push_bits(1, 2);
+
+    const HASH_SZ: usize = 1 << 14;
+    let mut head = vec![u32::MAX; HASH_SZ];
+    let n = input.len();
+    let mut i = 0usize;
+    while i < n {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 3 <= n {
+            let h = (((input[i] as usize) << 8)
+                ^ ((input[i + 1] as usize) << 4)
+                ^ (input[i + 2] as usize))
+                & (HASH_SZ - 1);
+            let prev = head[h];
+            head[h] = i as u32;
+            if prev != u32::MAX {
+                let p = prev as usize;
+                let dist = i - p;
+                if dist <= 32768 {
+                    let max_l = (n - i).min(258);
+                    let mut l = 0usize;
+                    while l < max_l && input[p + l] == input[i + l] {
+                        l += 1;
+                    }
+                    if l >= 3 {
+                        best_len = l;
+                        best_dist = dist;
+                    }
+                }
+            }
+        }
+        if best_len >= 3 {
+            bw.push_len_dist(best_len, best_dist);
+            i += best_len;
+        } else {
+            bw.push_lit(input[i] as u16);
+            i += 1;
+        }
+    }
+    bw.push_lit(256); // End of block
+    let deflate = bw.finish();
+
+    let mut out = Vec::with_capacity(deflate.len() + 6);
+    out.push(0x78);
+    out.push(0x01);
+    out.extend_from_slice(&deflate);
+    out.extend_from_slice(&adler32(input).to_be_bytes());
+    out
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let c = crc32(&out[start..]);
+    out.extend_from_slice(&c.to_be_bytes());
+}
+
+/// Encode a `CapabilityCapsule` into a crisp `512 × 512` Living Sigil `.png` carrying BOTH:
+/// - Layer A: lossless embedded capsule in ancillary `crCb` chunk, AND
+/// - Layer B: `GF(2^8)` `RS(48, 32)` visual hash ring baked into the geometric artwork.
+pub fn encode_sigil_png(capsule: &CapabilityCapsule) -> Result<Vec<u8>, String> {
+    let hash32 = capsule.verify_integrity()?;
+    let rgb = render_sigil_rgb(&hash32, &capsule.capability_manifest);
+
+    // PNG scanlines with Sub filter (type 1) for compact geometric compression
+    let row_bytes = SIGIL_DIM * 3;
+    let mut raw = Vec::with_capacity(SIGIL_DIM * (row_bytes + 1));
+    for y in 0..SIGIL_DIM {
+        raw.push(1u8); // Sub filter
+        let row = &rgb[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..row_bytes {
+            let left = if x >= 3 { row[x - 3] } else { 0 };
+            raw.push(row[x].wrapping_sub(left));
+        }
+    }
+    let idat = zlib_compress(&raw);
+
+    let mut png = Vec::with_capacity(idat.len() + 4096);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(SIGIL_DIM as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(SIGIL_DIM as u32).to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB
+    ihdr[10] = 0; // deflate
+    ihdr[11] = 0; // filter
+    ihdr[12] = 0; // non-interlaced
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+
+    // Layer A: `crCb` ancillary chunk containing the serialized CapabilityCapsule JSON
+    let cap_bytes = capsule.to_json_bytes();
+    push_png_chunk(&mut png, SIGIL_CHUNK_TYPE, &cap_bytes);
+
+    push_png_chunk(&mut png, *b"IDAT", &idat);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    Ok(png)
+}
+
+/// Decode and cryptographically verify a Living Sigil `.png`'s embedded `crCb` `CapabilityCapsule`.
+/// Rejects any 1-byte tamper in `crCb`, CRC32, `content_sha256`, or seal with `SigilIntegrityError`.
+pub fn decode_sigil_png(png_bytes: &[u8]) -> Result<CapabilityCapsule, String> {
+    if png_bytes.len() < 8 || png_bytes[0..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Err("SigilIntegrityError: invalid PNG signature".into());
+    }
+    let mut pos = 8usize;
+    let mut found_capsule: Option<Vec<u8>> = None;
+    while pos + 12 <= png_bytes.len() {
+        let len = u32::from_be_bytes(png_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let ctype: [u8; 4] = png_bytes[pos + 4..pos + 8].try_into().unwrap();
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or("SigilIntegrityError: chunk length overflow")?;
+        if data_end + 4 > png_bytes.len() {
+            return Err("SigilIntegrityError: truncated PNG chunk".into());
+        }
+        let stored_crc = u32::from_be_bytes(png_bytes[data_end..data_end + 4].try_into().unwrap());
+        let actual_crc = crc32(&png_bytes[pos + 4..data_end]);
+        if stored_crc != actual_crc {
+            return Err(format!(
+                "SigilIntegrityError: CRC32 mismatch in chunk {:?} (stored={stored_crc:#010x}, actual={actual_crc:#010x})",
+                String::from_utf8_lossy(&ctype)
+            ));
+        }
+        if ctype == SIGIL_CHUNK_TYPE {
+            found_capsule = Some(png_bytes[data_start..data_end].to_vec());
+        }
+        pos = data_end + 4;
+        if ctype == *b"IEND" {
+            break;
+        }
+    }
+    let payload = found_capsule
+        .ok_or_else(|| "SigilIntegrityError: PNG does not contain a crCb capsule chunk".to_string())?;
+    CapabilityCapsule::from_json_bytes(&payload)
+}
+
+#[derive(Debug, Clone)]
+pub struct PngChunkSummary {
+    pub chunk_type: String,
+    pub byte_len: usize,
+    pub crc_ok: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HtmlCspAudit {
+    pub byte_len: usize,
+    pub has_strict_csp: bool,
+    pub forbidden_patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SigilStaticReport {
+    pub safe_to_wake: bool,
+    pub verdict: String, // "SAFE" | "ManifestMismatch" | "SigilIntegrityError"
+    pub violations: Vec<String>,
+    pub png_bytes: usize,
+    pub png_chunks: Vec<PngChunkSummary>,
+    pub capsule: CapabilityCapsule,
+    pub wasm_inspection: Option<crate::sandbox::WasmStaticInspection>,
+    pub html_audit: HtmlCspAudit,
+}
+
+impl SigilStaticReport {
+    pub fn to_json(&self) -> Value {
+        let chunks: Vec<Value> = self
+            .png_chunks
+            .iter()
+            .map(|c| {
+                json!({
+                    "type": c.chunk_type,
+                    "bytes": c.byte_len,
+                    "crc_ok": c.crc_ok,
+                })
+            })
+            .collect();
+        let wasm_j = match &self.wasm_inspection {
+            Some(w) => json!({
+                "present": true,
+                "kind": w.kind,
+                "bytes": w.byte_len,
+                "sha256": w.sha256,
+                "imports": w.imports,
+                "exports": w.exports,
+                "network_imports": w.network_imports,
+                "filesystem_imports": w.filesystem_imports,
+            }),
+            None => json!({
+                "present": false,
+                "imports": [],
+                "exports": [],
+                "network_imports": [],
+                "filesystem_imports": [],
+            }),
+        };
+        let m = &self.capsule.capability_manifest;
+        json!({
+            "safe_to_wake": self.safe_to_wake,
+            "verdict": self.verdict,
+            "violations": self.violations,
+            "executed_instructions": 0,
+            "png": {
+                "total_bytes": self.png_bytes,
+                "chunks": chunks,
+            },
+            "seal": {
+                "content_sha256": self.capsule.content_sha256,
+                "scheme": self.capsule.seal_scheme,
+                "seal_hex_prefix": &self.capsule.seal_hex[..16.min(self.capsule.seal_hex.len())],
+                "integrity_verified": true,
+            },
+            "metadata": {
+                "version": self.capsule.version,
+                "title": self.capsule.title,
+                "summary": self.capsule.summary,
+            },
+            "capability_manifest": {
+                "network": m.network,
+                "fs": m.fs,
+                "tier": m.tier,
+                "wasm_sha256": m.wasm_sha256,
+                "compute_envelope": {
+                    "max_fuel": m.compute_envelope.max_fuel,
+                    "max_memory_mib": m.compute_envelope.max_memory_mib,
+                    "max_wall_ms": m.compute_envelope.max_wall_ms,
+                    "llm_calls": m.compute_envelope.llm_calls,
+                },
+            },
+            "wasm_binary": wasm_j,
+            "canonical_ledger": self.capsule.canonical_ledger,
+            "html_bundle": {
+                "bytes": self.html_audit.byte_len,
+                "has_strict_csp": self.html_audit.has_strict_csp,
+                "forbidden_patterns": self.html_audit.forbidden_patterns,
+            },
+        })
+    }
+}
+
+/// Statically inspect a Living Sigil `.png` BEFORE executing a single Wasm or HTML instruction:
+/// audits PNG chunks & CRC32, `crCb` cryptographic seal, declared capability manifest + compute
+/// envelope, actual embedded WASIp2 binary imports/exports via Wasmtime, Canonical Replay Ledger,
+/// and HTML CSP enforcement. Flags any mismatch between declared capabilities and actual binary
+/// imports or HTML network calls as `ManifestMismatch` (`safe_to_wake = false`).
+pub fn inspect_sigil_png_static(
+    png_bytes: &[u8],
+    sandbox: &crate::sandbox::Wasip2Sandbox,
+) -> Result<SigilStaticReport, String> {
+    if png_bytes.len() < 8 || png_bytes[0..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Err("SigilIntegrityError: invalid PNG signature".into());
+    }
+    let mut pos = 8usize;
+    let mut png_chunks = Vec::new();
+    let mut found_capsule: Option<Vec<u8>> = None;
+    while pos + 12 <= png_bytes.len() {
+        let len = u32::from_be_bytes(png_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let ctype: [u8; 4] = png_bytes[pos + 4..pos + 8].try_into().unwrap();
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or("SigilIntegrityError: chunk length overflow")?;
+        if data_end + 4 > png_bytes.len() {
+            return Err("SigilIntegrityError: truncated PNG chunk".into());
+        }
+        let stored_crc = u32::from_be_bytes(png_bytes[data_end..data_end + 4].try_into().unwrap());
+        let actual_crc = crc32(&png_bytes[pos + 4..data_end]);
+        let crc_ok = stored_crc == actual_crc;
+        png_chunks.push(PngChunkSummary {
+            chunk_type: String::from_utf8_lossy(&ctype).to_string(),
+            byte_len: len,
+            crc_ok,
+        });
+        if !crc_ok {
+            return Err(format!(
+                "SigilIntegrityError: CRC32 mismatch in chunk {:?}",
+                String::from_utf8_lossy(&ctype)
+            ));
+        }
+        if ctype == SIGIL_CHUNK_TYPE {
+            found_capsule = Some(png_bytes[data_start..data_end].to_vec());
+        }
+        pos = data_end + 4;
+        if ctype == *b"IEND" {
+            break;
+        }
+    }
+    let payload = found_capsule
+        .ok_or_else(|| "SigilIntegrityError: PNG does not contain a crCb capsule chunk".to_string())?;
+    let capsule = CapabilityCapsule::from_json_bytes(&payload)?;
+
+    let mut violations = Vec::new();
+    let manifest = &capsule.capability_manifest;
+
+    // Static WASIp2 / core Wasm binary inspection (0 instructions executed!)
+    let wasm_inspection = if let Some(ref wb) = capsule.wasm_bytes {
+        match sandbox.inspect_binary_imports_exports(wb) {
+            Ok(insp) => {
+                if let Some(ref declared_sha) = manifest.wasm_sha256 {
+                    if declared_sha != &insp.sha256 {
+                        violations.push(format!(
+                            "ManifestMismatch: declared wasm_sha256 ({declared_sha}) does not match embedded Wasm binary sha256 ({})",
+                            insp.sha256
+                        ));
+                    }
+                }
+                if manifest.network == "none" && !insp.network_imports.is_empty() {
+                    violations.push(format!(
+                        "ManifestMismatch: manifest claims network=\"none\" but embedded Wasm imports forbidden network interfaces: {:?}",
+                        insp.network_imports
+                    ));
+                }
+                if manifest.fs == "none" && !insp.filesystem_imports.is_empty() {
+                    violations.push(format!(
+                        "ManifestMismatch: manifest claims fs=\"none\" but embedded Wasm imports forbidden filesystem interfaces: {:?}",
+                        insp.filesystem_imports
+                    ));
+                }
+                Some(insp)
+            }
+            Err(e) => {
+                violations.push(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Static CSP-locked HTML bundle audit
+    let html_lc = capsule.html_app.to_ascii_lowercase();
+    let has_strict_csp = html_lc.contains("content-security-policy")
+        && html_lc.contains("default-src 'none'");
+    let mut forbidden_patterns = Vec::new();
+    if manifest.network == "none" {
+        if !has_strict_csp {
+            forbidden_patterns.push("missing strict CSP (default-src 'none')".to_string());
+        }
+        for pat in ["fetch(", "xmlhttprequest", "new websocket(", "<script src=", "navigator.sendbeacon"] {
+            if html_lc.contains(pat) {
+                forbidden_patterns.push(format!("forbidden HTML network primitive '{pat}'"));
+            }
+        }
+    }
+    if !forbidden_patterns.is_empty() {
+        violations.push(format!(
+            "ManifestMismatch: HTML bundle violates network=\"none\" policy: {:?}",
+            forbidden_patterns
+        ));
+    }
+
+    let safe_to_wake = violations.is_empty();
+    let verdict = if safe_to_wake {
+        "SAFE".to_string()
+    } else {
+        "ManifestMismatch".to_string()
+    };
+
+    let html_byte_len = capsule.html_app.len();
+    Ok(SigilStaticReport {
+        safe_to_wake,
+        verdict,
+        violations,
+        png_bytes: png_bytes.len(),
+        png_chunks,
+        capsule,
+        wasm_inspection,
+        html_audit: HtmlCspAudit {
+            byte_len: html_byte_len,
+            has_strict_csp,
+            forbidden_patterns,
+        },
+    })
+}
+
+// ============================================================================
+// Pure-Rust Standard ISO/IEC 18004 QR Code SVG Generator (Versions 1–6, ECC-M)
+// ============================================================================
+
+struct QrVersionSpec {
+    size: usize,
+    data_cw: usize,
+    ec_cw_per_block: usize,
+    blocks: usize,
+    align_pos: usize,
+}
+
+const QR_SPECS_M: [QrVersionSpec; 6] = [
+    QrVersionSpec { size: 21, data_cw: 16, ec_cw_per_block: 10, blocks: 1, align_pos: 0 },
+    QrVersionSpec { size: 25, data_cw: 28, ec_cw_per_block: 16, blocks: 1, align_pos: 18 },
+    QrVersionSpec { size: 29, data_cw: 44, ec_cw_per_block: 26, blocks: 1, align_pos: 22 },
+    QrVersionSpec { size: 33, data_cw: 64, ec_cw_per_block: 18, blocks: 2, align_pos: 26 },
+    QrVersionSpec { size: 37, data_cw: 86, ec_cw_per_block: 24, blocks: 2, align_pos: 30 },
+    QrVersionSpec { size: 41, data_cw: 108, ec_cw_per_block: 16, blocks: 4, align_pos: 34 },
+];
+
+/// Generate a crisp standalone ISO/IEC 18004 QR Code SVG (ECC Level M, Byte mode) for standard
+/// browser fallback links (supports URLs up to 106 bytes, e.g. `http://127.0.0.1:18790/share/<sha256>`).
+pub fn generate_qr_svg(url: &str) -> String {
+    let bytes = url.as_bytes();
+    let spec = QR_SPECS_M
+        .iter()
+        .find(|s| bytes.len() + 2 <= s.data_cw)
+        .unwrap_or(&QR_SPECS_M[5]);
+    let take_len = bytes.len().min(spec.data_cw - 2);
+    let data = &bytes[..take_len];
+
+    // 1. Build Byte-mode bit stream: mode(0100) + len(8 bits) + data + terminator + pad bytes
+    let mut bits = Vec::with_capacity(spec.data_cw * 8);
+    let push_b = |buf: &mut Vec<bool>, v: u32, n: usize| {
+        for i in (0..n).rev() {
+            buf.push(((v >> i) & 1) != 0);
+        }
+    };
+    push_b(&mut bits, 0b0100, 4);
+    push_b(&mut bits, data.len() as u32, 8);
+    for &b in data {
+        push_b(&mut bits, b as u32, 8);
+    }
+    let cap_bits = spec.data_cw * 8;
+    let term = (cap_bits - bits.len()).min(4);
+    push_b(&mut bits, 0, term);
+    while bits.len() % 8 != 0 {
+        bits.push(false);
+    }
+    let mut cw = Vec::with_capacity(spec.data_cw);
+    for ch in bits.chunks_exact(8) {
+        let mut b = 0u8;
+        for &bit in ch {
+            b = (b << 1) | (bit as u8);
+        }
+        cw.push(b);
+    }
+    let mut pad_idx = 0usize;
+    while cw.len() < spec.data_cw {
+        cw.push(if pad_idx % 2 == 0 { 0xEC } else { 0x11 });
+        pad_idx += 1;
+    }
+
+    // 2. Split into blocks, compute GF(2^8) RS ECC per block, and interleave
+    let blk_data_len = spec.data_cw / spec.blocks;
+    let mut data_blocks = Vec::with_capacity(spec.blocks);
+    let mut ec_blocks = Vec::with_capacity(spec.blocks);
+    for b in 0..spec.blocks {
+        let slice = &cw[b * blk_data_len..(b + 1) * blk_data_len];
+        let enc = GF.rs_encode(slice, spec.ec_cw_per_block);
+        data_blocks.push(slice.to_vec());
+        ec_blocks.push(enc[blk_data_len..].to_vec());
+    }
+    let mut final_cw = Vec::with_capacity(spec.data_cw + spec.blocks * spec.ec_cw_per_block);
+    for i in 0..blk_data_len {
+        for blk in &data_blocks {
+            final_cw.push(blk[i]);
+        }
+    }
+    for i in 0..spec.ec_cw_per_block {
+        for blk in &ec_blocks {
+            final_cw.push(blk[i]);
+        }
+    }
+
+    // 3. Place function patterns (finders, timing, alignment, dark module)
+    let sz = spec.size;
+    let mut grid = vec![vec![false; sz]; sz];
+    let mut reserved = vec![vec![false; sz]; sz];
+
+    let set_fn = |g: &mut Vec<Vec<bool>>, r: &mut Vec<Vec<bool>>, x: usize, y: usize, v: bool| {
+        g[y][x] = v;
+        r[y][x] = true;
+    };
+
+    // Finder patterns + separators
+    for &(fx, fy) in &[(0isize, 0isize), (sz as isize - 7, 0), (0, sz as isize - 7)] {
+        for dy in -1..=7 {
+            for dx in -1..=7 {
+                let x = fx + dx;
+                let y = fy + dy;
+                if x >= 0 && y >= 0 && (x as usize) < sz && (y as usize) < sz {
+                    let on = dx >= 0
+                        && dy >= 0
+                        && dx <= 6
+                        && dy <= 6
+                        && (dx == 0
+                            || dx == 6
+                            || dy == 0
+                            || dy == 6
+                            || (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4));
+                    set_fn(&mut grid, &mut reserved, x as usize, y as usize, on);
+                }
+            }
+        }
+    }
+    // Timing patterns
+    for i in 8..sz - 8 {
+        let on = i % 2 == 0;
+        set_fn(&mut grid, &mut reserved, i, 6, on);
+        set_fn(&mut grid, &mut reserved, 6, i, on);
+    }
+    // Alignment pattern (Versions 2–6)
+    if spec.align_pos > 0 {
+        let a = spec.align_pos as isize;
+        for dy in -2isize..=2 {
+            for dx in -2isize..=2 {
+                let on = dx.abs().max(dy.abs()) != 1;
+                set_fn(&mut grid, &mut reserved, (a + dx) as usize, (a + dy) as usize, on);
+            }
+        }
+    }
+    // Reserve format info strips + dark module
+    for i in 0..9 {
+        if i != 6 {
+            reserved[8][i] = true;
+            reserved[i][8] = true;
+        }
+    }
+    for i in 0..8 {
+        reserved[8][sz - 1 - i] = true;
+        reserved[sz - 1 - i][8] = true;
+    }
+    set_fn(&mut grid, &mut reserved, 8, sz - 8, true);
+
+    // 4. Zigzag data placement with Mask 0 (`(y + x) % 2 == 0`)
+    let mut bit_idx = 0usize;
+    let total_bits = final_cw.len() * 8;
+    let mut x = sz as isize - 1;
+    let mut upward = true;
+    while x > 0 {
+        if x == 6 {
+            x -= 1;
+        }
+        for step in 0..sz {
+            let y = if upward { sz - 1 - step } else { step };
+            for dx in 0..2 {
+                let cx = (x - dx) as usize;
+                if !reserved[y][cx] {
+                    let bit = if bit_idx < total_bits {
+                        ((final_cw[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1) != 0
+                    } else {
+                        false
+                    };
+                    bit_idx += 1;
+                    let masked = bit ^ ((y + cx) % 2 == 0);
+                    grid[y][cx] = masked;
+                }
+            }
+        }
+        x -= 2;
+        upward = !upward;
+    }
+
+    // 5. Write BCH-encoded format info for ECC-M (`00`) + Mask 0 (`000`) -> `0b00000` -> `0x5412`
+    const FMT_M_MASK0: u16 = 0x5412;
+    let mut fmt_bits = [false; 15];
+    for i in 0..15 {
+        fmt_bits[i] = ((FMT_M_MASK0 >> i) & 1) != 0;
+    }
+    let coords1 = [
+        (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+        (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+    ];
+    for (i, &(cx, cy)) in coords1.iter().enumerate() {
+        grid[cy][cx] = fmt_bits[14 - i];
+    }
+    for i in 0..8 {
+        grid[8][sz - 1 - i] = fmt_bits[i];
+    }
+    for i in 0..7 {
+        grid[sz - 7 + i][8] = fmt_bits[14 - i];
+    }
+
+    // 6. Emit crisp SVG with 2-module quiet zone
+    let quiet = 2usize;
+    let vb = sz + quiet * 2;
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {vb} {vb}\" shape-rendering=\"crispEdges\" width=\"180\" height=\"180\"><rect width=\"{vb}\" height=\"{vb}\" fill=\"#ffffff\"/><path fill=\"#0f172a\" d=\""
+    );
+    for y in 0..sz {
+        for x in 0..sz {
+            if grid[y][x] {
+                svg.push_str(&format!("M{} {}h1v1h-1z", x + quiet, y + quiet));
+            }
+        }
+    }
+    svg.push_str("\"/></svg>");
+    svg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rs48_32_corrects_up_to_8_corrupted_bytes() {
+        let mut h = [0u8; 32];
+        for (i, b) in h.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        let mut cw = rs48_32_encode(&h);
+        // Corrupt 8 arbitrary bytes across both data and parity!
+        for &pos in &[0usize, 5, 11, 19, 27, 31, 38, 47] {
+            cw[pos] ^= 0xA5;
+        }
+        let (dec, n_corr) = rs48_32_decode(&cw).expect("RS decode 8 errors");
+        assert_eq!(dec, h);
+        assert_eq!(n_corr, 8);
+    }
+
+    #[test]
+    fn sigil_png_roundtrip_visual_hash_and_1byte_tamper_rejection() {
+        let cap = CapabilityCapsule::build(
+            "Private Bank CSV Budget Explorer",
+            "Offline category chart parsed via W^X WASIp2.",
+            CapabilityManifest::local_readonly_statement(Some("deadbeef".into())),
+            "Intent: visualize monthly bank statement CSV offline with zero network egress.",
+            "<!doctype html><html><body><h1>Budget Explorer</h1></body></html>",
+            None,
+        );
+        let png = encode_sigil_png(&cap).expect("encode sigil png");
+        assert!(png.len() > 4096);
+
+        // Layer A lossless decode
+        let decoded = decode_sigil_png(&png).expect("decode sigil png");
+        assert_eq!(decoded, cap);
+
+        // Layer B visual ECC ring decode directly from pixels
+        let hash32 = cap.verify_integrity().unwrap();
+        let rgb = render_sigil_rgb(&hash32, &cap.capability_manifest);
+        let (vis_hash, n_corr) = decode_sigil_visual_hash_rgb(&rgb, SIGIL_DIM, SIGIL_DIM).unwrap();
+        assert_eq!(vis_hash, hash32);
+        assert_eq!(n_corr, 0);
+
+        // Negative test: flip 1 byte inside `crCb` chunk -> MUST fail with SigilIntegrityError
+        let mut tampered = png.clone();
+        let marker_pos = tampered
+            .windows(4)
+            .position(|w| w == &SIGIL_CHUNK_TYPE)
+            .expect("crCb chunk present");
+        tampered[marker_pos + 12] ^= 0x01;
+        let err = decode_sigil_png(&tampered).unwrap_err();
+        assert!(err.contains("SigilIntegrityError"), "got: {err}");
+
+        // Standard QR SVG fallback
+        let qr = generate_qr_svg("http://127.0.0.1:18790/share/abcdef0123456789");
+        assert!(qr.starts_with("<svg") && qr.contains("<path") && qr.ends_with("</svg>"));
+    }
+}

@@ -21,9 +21,11 @@ use crucible_runtime::slab::{SlabKind, SlabStore};
 use crucible_runtime::state_tree::{
     DomainCanary, HybridModelProfile, HybridStateTree, LedgerEntryKind,
 };
+use crucible_runtime::remote_limb::{RemoteApiLimb, UpstreamConfig, UpstreamFormat};
 use crucible_runtime::v10_verify::cmd_verify_v10;
 use crucible_runtime::v11_verify::cmd_verify_v11;
 use crucible_runtime::v18_verify::cmd_verify_v18;
+use crucible_runtime::v19_verify::cmd_verify_v19;
 use crucible_runtime::v9_verify::{
     cmd_cold_compile, cmd_cold_wake, cmd_verify_v9, DEFAULT_LLAMA_BIN_DIR, DEFAULT_MODEL_05B,
     DEFAULT_MODEL_106G, DEFAULT_MODEL_15B,
@@ -39,12 +41,13 @@ fn usage() {
         "crucible-runtime — Horizon 3 resident tensor substrate (CoW Hybrid KV+SSM State Trees, AVX-512 PDA grammar masker, in-loop W^X WASIp2, native Streamable HTTP MCP)
 
 USAGE:
-  crucible-runtime serve [--bind 127.0.0.1:18790] [--model <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--bridge-extra id=url] [--slab-dir .cache/runtime-slabs] [--grant-policy id:action:target:max_calls] [--issue-tier4 action:target]
+  crucible-runtime serve [--bind 127.0.0.1:18790] [--model <GGUF>] [--upstream-url <URL>] [--upstream-format openai|anthropic] [--upstream-model <NAME>] [--upstream-api-key-env <ENV>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--bridge-extra id=url] [--slab-dir .cache/runtime-slabs] [--grant-policy id:action:target:max_calls] [--issue-tier4 action:target]
   crucible-runtime verify-v8 [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v8-slabs] [--trajectory-out forge/trajectories/horizon3-v8.jsonl]
   crucible-runtime verify-v9 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--slab-dir .cache/v9-cold-slabs] [--trajectory-out forge/trajectories/horizon3-v9.jsonl]
   crucible-runtime verify-v10 [--model-05b <GGUF>] [--model-106g <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v10-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v10.jsonl]
   crucible-runtime verify-v11 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--slab-dir .cache/v11-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v11.jsonl]
   crucible-runtime verify-v18 [--wasm artifacts/statement-parse.wasm]
+  crucible-runtime verify-v19 [--wasm artifacts/statement-parse.wasm]
   crucible-runtime cold-compile --model <GGUF> --slab-dir <DIR> [--app app/bench]
   crucible-runtime cold-wake --model <GGUF> --slab-dir <DIR> [--app app/bench]"
     );
@@ -83,10 +86,11 @@ fn current_exe_sha256() -> String {
         .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"crucible-runtime")))
 }
 
-fn build_runtime(
+fn build_runtime_with_probe_mode(
     wasm_path: &Path,
     fieldsmith_endpoint: &str,
     slab_dir: Option<PathBuf>,
+    require_fieldsmith: bool,
 ) -> Result<(Arc<CrucibleRuntime>, (usize, usize, f64), (String, usize)), String> {
     let slabs = Arc::new(SlabStore::new(32 * 1024 * 1024, slab_dir)?);
     let mut tree = HybridStateTree::new(Arc::clone(&slabs));
@@ -99,7 +103,11 @@ fn build_runtime(
     )?;
 
     let sandbox = Arc::new(Wasip2Sandbox::new()?);
-    let wasm_meta = sandbox.load_component_file("kv-stats", wasm_path)?;
+    let wasm_meta = if wasm_path.is_file() {
+        sandbox.load_component_file("kv-stats", wasm_path)?
+    } else {
+        (0, 0, 0.0)
+    };
 
     let mut bridges = BridgeRegistry::new();
     bridges.register(BridgeDescriptor {
@@ -116,17 +124,32 @@ fn build_runtime(
         discovered_tools: None,
         server_name: None,
     });
-    let probe_info = bridges.probe_bridge("fieldsmith-mcp")?;
+    let probe_info = if require_fieldsmith {
+        bridges.probe_bridge("fieldsmith-mcp")?
+    } else {
+        bridges
+            .probe_bridge("fieldsmith-mcp")
+            .unwrap_or_else(|_| ("offline".into(), 0))
+    };
 
     let consent = ConsentEnforcer::new();
     let runtime = Arc::new(CrucibleRuntime::new(tree, consent, bridges, sandbox));
     Ok((runtime, wasm_meta, probe_info))
 }
 
+fn build_runtime(
+    wasm_path: &Path,
+    fieldsmith_endpoint: &str,
+    slab_dir: Option<PathBuf>,
+) -> Result<(Arc<CrucibleRuntime>, (usize, usize, f64), (String, usize)), String> {
+    build_runtime_with_probe_mode(wasm_path, fieldsmith_endpoint, slab_dir, true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     bind_addr: &str,
     model_opt: Option<&Path>,
+    upstream_cfg: Option<UpstreamConfig>,
     wasm_path: &Path,
     fieldsmith_endpoint: &str,
     haven_endpoint_opt: Option<&str>,
@@ -137,7 +160,16 @@ fn cmd_serve(
 ) -> Result<(), String> {
     use std::io::Write;
     let (runtime, (w_len, cw_len, aot_ms), (srv_name, tool_cnt)) =
-        build_runtime(wasm_path, fieldsmith_endpoint, slab_dir.clone())?;
+        build_runtime_with_probe_mode(wasm_path, fieldsmith_endpoint, slab_dir.clone(), false)?;
+    if let Some(ref ucfg) = upstream_cfg {
+        // Validate upstream URL against banking origin deny-list before serving!
+        let _ = RemoteApiLimb::new(ucfg.clone())?;
+        runtime.set_studio_backend_label(format!(
+            "RemoteApiLimb ({} {}, privacy egress guard active)",
+            ucfg.format.as_str(),
+            ucfg.model
+        ));
+    }
 
     // Register optional Haven dual-bridge and any extra bridges (non-fatal probe!)
     {
@@ -1054,6 +1086,10 @@ fn main() {
     let mut traj_out: Option<PathBuf> = None;
     let mut model_path = PathBuf::from(DEFAULT_MODEL_05B);
     let mut serve_model_opt: Option<PathBuf> = None;
+    let mut upstream_url_opt: Option<String> = None;
+    let mut upstream_format_str = "openai".to_string();
+    let mut upstream_model = "gpt-4o-mini".to_string();
+    let mut upstream_api_key_env: Option<String> = None;
     let mut grant_policies: Vec<String> = Vec::new();
     let mut issue_tier4: Vec<String> = Vec::new();
     let mut model_05b = PathBuf::from(DEFAULT_MODEL_05B);
@@ -1112,6 +1148,30 @@ fn main() {
                     serve_model_opt = Some(PathBuf::from(v));
                 }
             }
+            "--upstream-url" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    upstream_url_opt = Some(v.clone());
+                }
+            }
+            "--upstream-format" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    upstream_format_str = v.clone();
+                }
+            }
+            "--upstream-model" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    upstream_model = v.clone();
+                }
+            }
+            "--upstream-api-key-env" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    upstream_api_key_env = Some(v.clone());
+                }
+            }
             "--grant-policy" => {
                 i += 1;
                 if let Some(v) = rest.get(i) {
@@ -1167,17 +1227,35 @@ fn main() {
     }
 
     let res = match sub {
-        "serve" => cmd_serve(
-            &bind_addr,
-            serve_model_opt.as_deref(),
-            &wasm_path,
-            &fieldsmith_url,
-            haven_url_opt.as_deref(),
-            &extra_bridges,
-            Some(slab_dir),
-            &grant_policies,
-            &issue_tier4,
-        ),
+        "serve" => {
+            let upstream_cfg = match upstream_url_opt {
+                Some(url) => match UpstreamFormat::parse(&upstream_format_str) {
+                    Ok(fmt) => Some(UpstreamConfig::new(
+                        url,
+                        fmt,
+                        upstream_model,
+                        upstream_api_key_env,
+                    )),
+                    Err(e) => {
+                        eprintln!("FAIL: {e}");
+                        process::exit(2);
+                    }
+                },
+                None => None,
+            };
+            cmd_serve(
+                &bind_addr,
+                serve_model_opt.as_deref(),
+                upstream_cfg,
+                &wasm_path,
+                &fieldsmith_url,
+                haven_url_opt.as_deref(),
+                &extra_bridges,
+                Some(slab_dir),
+                &grant_policies,
+                &issue_tier4,
+            )
+        }
         "verify-v8" => cmd_verify_v8(&wasm_path, &fieldsmith_url, slab_dir, traj_out),
         "verify-v9" => cmd_verify_v9(
             &model_05b,
@@ -1220,6 +1298,14 @@ fn main() {
                 wasm_path
             };
             cmd_verify_v18(&stmt_wasm)
+        }
+        "verify-v19" => {
+            let stmt_wasm = if wasm_path == PathBuf::from("artifacts/kv-stats.wasm") {
+                PathBuf::from("artifacts/statement-parse.wasm")
+            } else {
+                wasm_path
+            };
+            cmd_verify_v19(&stmt_wasm)
         }
         "cold-compile" => cmd_cold_compile(&model_path, &slab_dir, &app_name),
         "cold-wake" => cmd_cold_wake(&model_path, &slab_dir, &app_name),
