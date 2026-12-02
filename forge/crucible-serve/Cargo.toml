@@ -21,6 +21,10 @@ path = "src/agent_main.rs"
 name = "crucible-mux"
 path = "src/mux_main.rs"
 
+[[bin]]
+name = "crucible-bwrap-test"
+path = "src/bwrap_test_main.rs"
+
 [dependencies]
 crucible-engine = { path = "../crucible-engine" }
 crucible-runtime = { path = "../../crucible/runtime" }

@@ -31,15 +31,17 @@ One thin native floor owns the hardware. Everything above it moves into KV+SSM s
 - Crucible is not a `llama-server` clone built behind external Node.js harnesses.
 - Background workspaces park to host DDR5 and hold `0 MiB` of GPU KV/SSM slabs.
 - Switching repositories restores exact `248,320`-logit state in milliseconds instead of re-prefilling.
-- Every `cargo test` runs offline inside unprivileged `bwrap` with read-only `tests/` and `Cargo.toml`.
+- Workspace `cargo test --offline` runs inside unprivileged `bwrap` with read-only `tests/`, `Cargo.toml`, `Cargo.lock`, and `build.rs` — the same `run_contained_cargo_test` domain the agent harness uses; humans invoke it directly as `crucible-bwrap-test --ws <dir>`.
+- `crucible-bwrap-test --selfcheck` re-runs the whole workspace with the session bus scrubbed (`DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` removed) and rejects toolchains older than the `rust-toolchain.toml` pin, so no test silently depends on a desktop session or a stale `PATH` toolchain.
 
 ## Quickstart (CPU Laptop, `0 MiB` GPU VRAM)
 
-Runs on any x86_64 Linux machine with Rust, `bwrap`, and a `Qwen2.5` `Q8_0` GGUF (`0.5B`-`7B`).
+Runs on any x86_64 Linux machine with rustup, `bwrap`, and a `Qwen2.5` `Q8_0` GGUF (`0.5B`-`7B`). The toolchain is pinned in `rust-toolchain.toml` (`wasmtime 51` requires `rustc >= 1.97.0`).
 
 ```bash
 cargo build --release --workspace
 cargo test --workspace
+./target/release/crucible-bwrap-test --selfcheck
 
 export CRUCIBLE_MODEL=/path/to/qwen2.5-0.5b-instruct-q8_0.gguf
 ./target/release/crucible-mux --backend cpu --auto-save /tmp/crucible-sessions
