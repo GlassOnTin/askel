@@ -2385,3 +2385,169 @@ extern "C" __global__ void adamw_step_sm120(
     param[i] = p;
     grad[i] = 0.0f;
 }
+
+// ===========================================================================
+// V16: Zero-Sync 48-Layer Atomic Miss Accumulator + Multi-Layer GQA/RoPE Bwd
+// ===========================================================================
+
+// 64. GPU-Resident HotExpertCache Lookup with Atomic Total-Miss Accumulator
+//     Enables single-sync 48-layer speculative fast-path (`0` inter-layer host syncs!).
+//     Launch: `grid = 1`, `block = 32` (1 warp)
+extern "C" __global__ void moe_lookup_slots_accum_sm120(
+    const int32_t* __restrict__ top_ids,           // [top_k]
+    const int32_t* __restrict__ layer_slot_table,  // [512], -1 on miss
+    int32_t* __restrict__ out_slots,               // [top_k]
+    int32_t* __restrict__ out_total_misses,        // [1] atomically incremented on miss
+    int top_k
+) {
+    const int lane = threadIdx.x;
+    int is_miss = 0;
+    if (lane < top_k) {
+        int eid = top_ids[lane];
+        int slot = layer_slot_table[eid];
+        out_slots[lane] = slot;
+        is_miss = (slot < 0) ? 1 : 0;
+    }
+    unsigned mask = __ballot_sync(0xFFFFFFFFu, is_miss != 0);
+    if (lane == 0) {
+        int nm = __popc(mask);
+        if (nm > 0) {
+            atomicAdd(out_total_misses, nm);
+        }
+    }
+}
+
+// 65. Exact Analytical Causal GQA Attention Backward (`sm_120`, `seq_len <= 256`)
+//     Launch: `grid = [n_head, 1, 1]`, `block = [head_dim, 1, 1]` (e.g. `14` blocks × `64` threads)
+extern "C" __global__ void gqa_bwd_sm120(
+    const float* __restrict__ q_t,         // [n_head * head_dim] (post-RoPE query at pos t)
+    const float* __restrict__ k_cache,     // [seq_len * n_head_kv * head_dim] (post-RoPE keys)
+    const float* __restrict__ v_cache,     // [seq_len * n_head_kv * head_dim]
+    const float* __restrict__ d_out_t,     // [n_head * head_dim]
+    float* __restrict__ d_q_t,             // [n_head * head_dim] (written directly)
+    float* __restrict__ d_k_cache,         // [seq_len * n_head_kv * head_dim] (atomicAdd)
+    float* __restrict__ d_v_cache,         // [seq_len * n_head_kv * head_dim] (atomicAdd)
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int seq_len
+) {
+    const int h = blockIdx.x;
+    if (h >= n_head) return;
+    const int tid = threadIdx.x;
+    const int kv_group = n_head / n_head_kv;
+    const int kv_h = h / kv_group;
+    const int kv_stride = n_head_kv * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+
+    __shared__ float s_scores[256];
+    __shared__ float s_dp[256];
+    __shared__ float s_red0[8];
+    __shared__ float s_red1[8];
+
+    const float q_val = (tid < head_dim) ? q_t[(size_t)h * (size_t)head_dim + (size_t)tid] : 0.0f;
+    const float do_val = (tid < head_dim) ? d_out_t[(size_t)h * (size_t)head_dim + (size_t)tid] : 0.0f;
+    const int n_warps = blockDim.x >> 5;
+
+    for (int s = 0; s < seq_len; ++s) {
+        const size_t kv_off = (size_t)s * (size_t)kv_stride + (size_t)kv_h * (size_t)head_dim + (size_t)tid;
+        float pq = (tid < head_dim) ? (q_val * k_cache[kv_off]) : 0.0f;
+        float pd = (tid < head_dim) ? (do_val * v_cache[kv_off]) : 0.0f;
+        float wq = warp_reduce_sum(pq);
+        float wd = warp_reduce_sum(pd);
+        if ((tid & 31) == 0) {
+            s_red0[tid >> 5] = wq;
+            s_red1[tid >> 5] = wd;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float sc = 0.0f;
+            float dp = 0.0f;
+            for (int w = 0; w < n_warps; ++w) {
+                sc += s_red0[w];
+                dp += s_red1[w];
+            }
+            s_scores[s] = sc * scale;
+            s_dp[s] = dp;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        double mx = -1e30;
+        for (int s = 0; s < seq_len; ++s) {
+            if ((double)s_scores[s] > mx) mx = (double)s_scores[s];
+        }
+        double sum_exp = 0.0;
+        for (int s = 0; s < seq_len; ++s) {
+            sum_exp += exp((double)s_scores[s] - mx);
+        }
+        double dot_p_dp = 0.0;
+        for (int s = 0; s < seq_len; ++s) {
+            double p = exp((double)s_scores[s] - mx) / sum_exp;
+            s_scores[s] = (float)p;
+            dot_p_dp += p * (double)s_dp[s];
+        }
+        s_red0[0] = (float)dot_p_dp;
+    }
+    __syncthreads();
+    const float dot_p_dp = s_red0[0];
+
+    float dq_acc = 0.0f;
+    if (tid < head_dim) {
+        for (int s = 0; s < seq_len; ++s) {
+            const float p = s_scores[s];
+            const float d_sc = p * (s_dp[s] - dot_p_dp) * scale;
+            const size_t kv_off = (size_t)s * (size_t)kv_stride + (size_t)kv_h * (size_t)head_dim + (size_t)tid;
+            dq_acc += d_sc * k_cache[kv_off];
+            atomicAdd(&d_k_cache[kv_off], d_sc * q_val);
+            atomicAdd(&d_v_cache[kv_off], p * do_val);
+        }
+        d_q_t[(size_t)h * (size_t)head_dim + (size_t)tid] = dq_acc;
+    }
+}
+
+// 66. Exact Analytical Inverse NeoX Split-Half RoPE Backward (in-place on `d_q` and `d_k`)
+//     Forward: `y0 = x0*c - x1*s, y1 = x0*s + x1*c` => Backward: `dx0 = dy0*c + dy1*s, dx1 = -dy0*s + dy1*c`
+extern "C" __global__ void rope_neox_bwd_sm120(
+    float* __restrict__ d_q,
+    float* __restrict__ d_k,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int pos,
+    float freq_base
+) {
+    const int half = head_dim >> 1;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total_q_pairs = n_head * half;
+    const int total_kv_pairs = n_head_kv * half;
+
+    if (idx < total_q_pairs) {
+        const int h = idx / half;
+        const int i = idx % half;
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)i) / (double)head_dim);
+        double ang = (double)pos * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        const int base = h * head_dim;
+        float g0 = d_q[base + i];
+        float g1 = d_q[base + i + half];
+        d_q[base + i] = g0 * c + g1 * s;
+        d_q[base + i + half] = -g0 * s + g1 * c;
+    }
+
+    if (idx < total_kv_pairs) {
+        const int h = idx / half;
+        const int i = idx % half;
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)i) / (double)head_dim);
+        double ang = (double)pos * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        const int base = h * head_dim;
+        float g0 = d_k[base + i];
+        float g1 = d_k[base + i + half];
+        d_k[base + i] = g0 * c + g1 * s;
+        d_k[base + i + half] = -g0 * s + g1 * c;
+    }
+}

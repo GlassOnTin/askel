@@ -1,0 +1,11 @@
+[package]
+name = "crucible-v16-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Horizon 4/5 Pre-Flight (V16): Zero-sync 48-layer fast-path on 125B, live dual-5090 pipeline-parallel 125B (48 GiB cache), and 4-layer pure-SASS LoRA DPO+NLL consolidation"
+
+[dependencies]
+crucible-gb202 = { path = "../../crucible/gb202" }
+crucible-runtime = { path = "../../crucible/runtime" }
+crucible-trajectories = { path = "../trajectories" }
+serde_json = "1"

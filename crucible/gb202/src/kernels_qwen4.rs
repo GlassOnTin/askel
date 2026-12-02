@@ -175,6 +175,13 @@ pub const QWEN4_V15_KERNEL_NAMES: [&str; 17] = [
     "adamw_step_sm120",
 ];
 
+/// V16 zero-sync atomic miss-counter lookup & exact multi-layer causal GQA/RoPE backward kernels (`sm_120`).
+pub const QWEN4_V16_KERNEL_NAMES: [&str; 3] = [
+    "moe_lookup_slots_accum_sm120",
+    "gqa_bwd_sm120",
+    "rope_neox_bwd_sm120",
+];
+
 /// Constant-bank parameter slot decoded from `EIATTR_KPARAM_INFO`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sm120KernelParam {
