@@ -1,0 +1,4 @@
+# wasmtime 51 (crucible-runtime WASIp2 host) requires rustc >= 1.97.0;
+# the distro toolchain (/usr/bin/rustc 1.93.1) fails at dependency resolution.
+[toolchain]
+channel = "1.97.1"

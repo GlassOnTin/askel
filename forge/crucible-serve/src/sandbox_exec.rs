@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -304,6 +305,56 @@ fn read_capped<R: Read>(mut r: R, cap: usize) -> (Vec<u8>, bool) {
     (buf, truncated)
 }
 
+/// A reachable user-session bus for `systemd-run --user --scope` containment wrappers.
+#[derive(Debug, Clone)]
+struct UserSessionBus {
+    addr: String,
+    xdg_runtime_dir: Option<String>,
+}
+
+/// Resolve the user-session bus by direct socket test, in preference order:
+/// inherited `DBUS_SESSION_BUS_ADDRESS`, `$XDG_RUNTIME_DIR/bus`, then
+/// `/run/user/<uid>/bus` (uid from the owner of `/proc/self`, so no libc dep).
+/// Returns `None` when no socket exists — headless shells, plain `bwrap` then
+/// carries containment alone (no `MemoryMax` cgroup, no transient unit).
+fn resolve_user_session_bus() -> Option<UserSessionBus> {
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        if !addr.trim().is_empty() {
+            return Some(UserSessionBus {
+                addr,
+                xdg_runtime_dir: std::env::var("XDG_RUNTIME_DIR").ok(),
+            });
+        }
+    }
+    let (addr, xdg_runtime_dir) = if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        (format!("{xdg}/bus"), Some(xdg))
+    } else {
+        let uid = std::fs::metadata("/proc/self").ok()?.uid();
+        let xdg = format!("/run/user/{uid}");
+        (format!("{xdg}/bus"), Some(xdg))
+    };
+    std::fs::metadata(&addr).ok()?;
+    Some(UserSessionBus {
+        addr,
+        xdg_runtime_dir,
+    })
+}
+
+impl UserSessionBus {
+    /// Inject the resolved bus coordinates into a child only when the caller
+    /// environment does not already carry them.
+    fn apply_inherited(&self, cmd: &mut Command) {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            cmd.env("DBUS_SESSION_BUS_ADDRESS", &self.addr);
+        }
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            if let Some(xdg) = &self.xdg_runtime_dir {
+                cmd.env("XDG_RUNTIME_DIR", xdg);
+            }
+        }
+    }
+}
+
 /// Execute `cargo test --offline` inside an unprivileged `/usr/bin/bwrap` namespace wrapped in a
 /// per-invocation `systemd-run --user --scope -p MemoryMax=16G -p TasksMax=256` cgroup.
 ///
@@ -387,16 +438,22 @@ pub fn run_contained_cargo_test(
     }
     bwrap_args.extend(["--".into(), "--nocapture".into()]);
 
-    let use_systemd = Command::new("systemd-run")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
+    let use_systemd = resolve_user_session_bus()
+        .map(|bus| {
+            let version_ok = Command::new("systemd-run")
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            version_ok.then_some(bus)
+        })
+        .unwrap_or(None);
 
-    let mut cmd = if use_systemd {
+    let mut cmd = if let Some(bus) = use_systemd.as_ref() {
         let mut c = Command::new("systemd-run");
+        bus.apply_inherited(&mut c);
         c.args([
             "--user",
             "--scope",
@@ -440,8 +497,10 @@ pub fn run_contained_cargo_test(
                     timed_out = true;
                     let _ = child.kill();
                     // Also stop the transient systemd scope so every descendant is reaped!
-                    if use_systemd {
-                        let _ = Command::new("systemctl")
+                    if let Some(bus) = use_systemd.as_ref() {
+                        let mut stop = Command::new("systemctl");
+                        bus.apply_inherited(&mut stop);
+                        let _ = stop
                             .args(["--user", "stop", &format!("{unit_name}.scope")])
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
