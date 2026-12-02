@@ -127,6 +127,8 @@ pub enum ArenaKind {
     CowKvSlabPool,
     ScratchActivations,
     PcieMoeBounce,
+    HotExpertCache,
+    HotCacheSlotTable,
     FirmwareReserve,
 }
 
@@ -142,6 +144,8 @@ impl ArenaKind {
             Self::CowKvSlabPool => "cow_kv_slab_pool",
             Self::ScratchActivations => "scratch_activations",
             Self::PcieMoeBounce => "pcie_moe_bounce",
+            Self::HotExpertCache => "hot_expert_cache",
+            Self::HotCacheSlotTable => "hot_cache_slot_table",
             Self::FirmwareReserve => "gsp_rm_fw_reserve",
         }
     }
@@ -196,6 +200,7 @@ pub enum DispatchPlanError {
     InvalidKernelSpec { kernel_idx: usize, reason: &'static str },
     InvalidQmd { op_idx: usize, reason: &'static str },
     CapacityExceeded { count: usize, max: usize },
+    InvalidSplit { split_layer: usize, n_layers: usize },
 }
 
 pub struct Qwen4Bar1Plan {
@@ -590,6 +595,340 @@ pub fn plan_qwen4_bar1_dispatch(
     })
 }
 
+// ===========================================================================
+// V15 Deliverable 3: `#![no_std]` Dual-RTX-5090 `64 GiB` `BAR1` Planner
+// ===========================================================================
+
+pub const HOT_EXPERT_SLOT_BYTES: u64 = 4u64 * 1024 * 1024; // 4 MiB per (gate, up, down) slot
+
+#[derive(Debug, Clone, Copy)]
+pub struct DualGpuConfig {
+    pub base: Qwen4Bar1Config,
+    /// Layer index where pipeline splits: GPU A owns `0..split_layer`, GPU B owns `split_layer..48` + LM head + MTP.
+    pub split_layer: usize,
+    /// Per-GPU VRAM budget (default `32 GiB` each = `64 GiB` combined `BAR1`).
+    pub gpu_a_budget_bytes: u64,
+    pub gpu_b_budget_bytes: u64,
+    /// Provisioned `4 MiB` `HotExpertCache` slots on GPU A and GPU B.
+    pub gpu_a_hot_slots: u32,
+    pub gpu_b_hot_slots: u32,
+    /// Live measured inter-GPU `40 KiB` activation handoff latency (`µs` × 10 for `#![no_std]` integer math).
+    pub measured_handoff_us_x10: u32,
+}
+
+impl DualGpuConfig {
+    /// Production dual-RTX-5090 (`0000:19:00.0` + `0000:49:00.0`, `64 GiB` combined `BAR1`) split:
+    /// - GPU A (`layers 0..24`): `6,144` × `4 MiB` = `24.0 GiB` `HotExpertCache`
+    /// - GPU B (`layers 24..48` + LM + MTP): `6,144` × `4 MiB` = `24.0 GiB` `HotExpertCache`
+    /// - Combined: `48.0 GiB` (`12,288` slots = `50.0%` of all `24,576` experts resident in GDDR7!)
+    pub const fn dual_5090_64gib(measured_handoff_us_x10: u32) -> Self {
+        Self {
+            base: Qwen4Bar1Config::qwen38_flash_next_32gib(),
+            split_layer: 24,
+            gpu_a_budget_bytes: BAR1_32GIB_BYTES,
+            gpu_b_budget_bytes: BAR1_32GIB_BYTES,
+            gpu_a_hot_slots: 6144,
+            gpu_b_hot_slots: 6144,
+            measured_handoff_us_x10,
+        }
+    }
+}
+
+pub struct DualGpuStagePlan {
+    pub gpu_index: u8,
+    pub layer_start: usize,
+    pub layer_end: usize,
+    pub has_lm_head_and_mtp: bool,
+    pub arenas: [Bar1Arena; MAX_ARENAS],
+    pub arena_count: usize,
+    pub total_mapped_bytes: u64,
+    pub headroom_bytes: u64,
+    pub hot_cache_slots: u32,
+    pub hot_cache_bytes: u64,
+    pub ssm_slabs: u32,
+    pub kv_pages: u32,
+    pub qmd_ops: usize,
+    pub qmd_checksum: u64,
+}
+
+impl DualGpuStagePlan {
+    pub fn arenas_slice(&self) -> &[Bar1Arena] {
+        &self.arenas[..self.arena_count]
+    }
+}
+
+pub struct DualGpuDispatchPlan {
+    pub gpu_a: DualGpuStagePlan,
+    pub gpu_b: DualGpuStagePlan,
+    pub combined_budget_bytes: u64,
+    pub combined_mapped_bytes: u64,
+    pub combined_headroom_bytes: u64,
+    pub combined_hot_slots: u32,
+    pub combined_hot_cache_bytes: u64,
+    pub total_layers_covered: usize,
+    pub total_qmd_ops: usize,
+    /// Size of single `res_hc` activation handoff between layer `split-1` (GPU A) and layer `split` (GPU B):
+    /// `4 × 2,560 × 4 B = 40,960 B` (`40 KiB`).
+    pub activation_handoff_bytes: u64,
+    pub projected_handoff_us_x10: u32,
+}
+
+fn plan_single_stage(
+    gpu_index: u8,
+    dcfg: &DualGpuConfig,
+    layer_start: usize,
+    layer_end: usize,
+    has_lm_and_mtp: bool,
+    budget: u64,
+    hot_slots: u32,
+    specs: &[Sm120KernelSpec; NUM_KERNELS],
+) -> Result<DualGpuStagePlan, DispatchPlanError> {
+    let cfg = &dcfg.base;
+    if (cfg.gpu_va_base % GMMU_LARGE_PAGE) != 0 {
+        return Err(DispatchPlanError::UnalignedRegion {
+            kind: ArenaKind::CubinText,
+            addr: cfg.gpu_va_base,
+            required_align: GMMU_LARGE_PAGE,
+        });
+    }
+
+    let mut text_cursor = 0u64;
+    let mut rel_code_offs = [0u64; NUM_KERNELS];
+    for (idx, sp) in specs.iter().enumerate() {
+        if sp.text_len == 0 {
+            return Err(DispatchPlanError::InvalidKernelSpec {
+                kernel_idx: idx,
+                reason: "empty SASS text section",
+            });
+        }
+        rel_code_offs[idx] = text_cursor;
+        text_cursor = align_up(text_cursor + sp.text_len, QMD_ALIGN);
+    }
+
+    let stage_layers = layer_end - layer_start;
+    let mut stage_ssm = 0usize;
+    let mut stage_kv = 0usize;
+    for il in layer_start..layer_end {
+        if (il + 1) % cfg.full_attn_interval != 0 {
+            stage_ssm += 1;
+        } else {
+            stage_kv += 1;
+        }
+    }
+    if has_lm_and_mtp {
+        stage_kv += 1; // dedicated blk.48 MTP KV slot
+    }
+
+    let stage_dense_bytes =
+        (cfg.trunk_dense_bytes * (stage_layers as u64)) / (cfg.n_trunk_layers as u64);
+    let ssm_slabs = (stage_ssm as u32) * cfg.cow_ssm_branches;
+    let kv_pages = (stage_kv as u32) * cfg.cow_kv_pages_per_layer;
+    let ple_bytes = if layer_start <= cfg.ple_layer_idx && cfg.ple_layer_idx < layer_end {
+        (cfg.cow_ssm_branches as u64) * 9 * (cfg.hc_mult as u64) * (cfg.n_embd as u64) * 4
+    } else {
+        0
+    };
+    let ssm_pool_raw = (ssm_slabs as u64) * cfg.ssm_slab_bytes() + ple_bytes;
+    let kv_pool_raw = (kv_pages as u64) * cfg.kv_page_bytes();
+    let hot_cache_bytes = (hot_slots as u64) * HOT_EXPERT_SLOT_BYTES;
+    let slot_table_raw = ((stage_layers + if has_lm_and_mtp { 1 } else { 0 }) as u64)
+        * (cfg.expert_count as u64)
+        * 4;
+    let cb0_pool_raw = (MAX_DISPATCH_OPS as u64) * CB0_STRIDE_BYTES;
+
+    let empty_arena = Bar1Arena {
+        kind: ArenaKind::CubinText,
+        gpu_va: 0,
+        raw_bytes: 0,
+        mapped_bytes: 0,
+        align_bytes: GMMU_LARGE_PAGE,
+    };
+    let mut arenas = [empty_arena; MAX_ARENAS];
+    let mut count = 0usize;
+    let mut cursor_va = cfg.gpu_va_base;
+
+    let mut push_arena = |kind: ArenaKind, raw_b: u64| {
+        let mapped = align_up(raw_b.max(GMMU_LARGE_PAGE), GMMU_LARGE_PAGE);
+        arenas[count] = Bar1Arena {
+            kind,
+            gpu_va: cursor_va,
+            raw_bytes: raw_b,
+            mapped_bytes: mapped,
+            align_bytes: GMMU_LARGE_PAGE,
+        };
+        cursor_va += mapped;
+        count += 1;
+    };
+
+    push_arena(ArenaKind::CubinText, text_cursor);
+    push_arena(ArenaKind::ConstantBankPool, cb0_pool_raw);
+    push_arena(ArenaKind::TrunkDenseWeights, stage_dense_bytes);
+    if has_lm_and_mtp {
+        push_arena(ArenaKind::LmHeadWeights, cfg.lm_head_bytes);
+        push_arena(ArenaKind::MtpDenseWeights, cfg.mtp_dense_bytes);
+    }
+    push_arena(ArenaKind::CowSsmSlabPool, ssm_pool_raw);
+    push_arena(ArenaKind::CowKvSlabPool, kv_pool_raw);
+    push_arena(ArenaKind::HotExpertCache, hot_cache_bytes);
+    push_arena(ArenaKind::HotCacheSlotTable, slot_table_raw);
+    push_arena(ArenaKind::ScratchActivations, 16 * 1024 * 1024);
+    push_arena(ArenaKind::PcieMoeBounce, 2 * 1024 * 1024);
+    push_arena(ArenaKind::FirmwareReserve, cfg.firmware_reserve_bytes);
+
+    let total_mapped_bytes = validate_arenas(&arenas[..count], cfg.gpu_va_base, budget)?;
+    let headroom_bytes = budget - total_mapped_bytes;
+
+    let code_base_va = arenas[0].gpu_va;
+    let cb0_base_va = arenas[1].gpu_va;
+    let mut kernel_code_vas = [0u64; NUM_KERNELS];
+    for i in 0..NUM_KERNELS {
+        kernel_code_vas[i] = code_base_va + rel_code_offs[i];
+    }
+
+    // Validate QMDV05_00 descriptors for this GPU's assigned layer slice
+    let mut qmd_ops = 0usize;
+    let mut qmd_checksum = 0u64;
+    let mut emit = |k_idx: usize, grid: [u32; 3], block: [u32; 3]| -> Result<(), DispatchPlanError> {
+        if qmd_ops >= MAX_DISPATCH_OPS {
+            return Err(DispatchPlanError::CapacityExceeded {
+                count: qmd_ops + 1,
+                max: MAX_DISPATCH_OPS,
+            });
+        }
+        let qmd = build_qwen4_qmd_v05(
+            &specs[k_idx],
+            kernel_code_vas[k_idx],
+            cb0_base_va + (qmd_ops as u64) * CB0_STRIDE_BYTES,
+            grid,
+            block,
+        )
+        .map_err(|reason| DispatchPlanError::InvalidQmd { op_idx: qmd_ops, reason })?;
+        for &w in &qmd.words {
+            qmd_checksum = qmd_checksum.rotate_left(7) ^ (w as u64);
+        }
+        qmd_ops += 1;
+        Ok(())
+    };
+
+    let hc_dim = cfg.hc_mult * cfg.n_embd;
+    let qkv_dim = 2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size;
+    let q_dim = cfg.n_head * cfg.head_dim;
+    let kv_dim = cfg.n_head_kv * cfg.head_dim;
+
+    if layer_start == 0 {
+        emit(K_HC_BCAST, [hc_dim.div_ceil(256), 1, 1], [256, 1, 1])?;
+    }
+    for il in layer_start..layer_end {
+        if il == cfg.ple_layer_idx {
+            emit(K_PLE_GATE, [cfg.hc_mult, 1, 1], [256, 1, 1])?;
+            emit(K_PLE_CONV, [hc_dim.div_ceil(256), 1, 1], [256, 1, 1])?;
+        }
+        emit(K_HC_NORM, [cfg.hc_mult, 1, 1], [256, 1, 1])?;
+        emit(K_GEMV_Q8_0, [cfg.hc_low_rank.div_ceil(4), 1, 1], [128, 1, 1])?;
+        emit(K_HC_MIX, [cfg.n_embd.div_ceil(256), 1, 1], [256, 1, 1])?;
+        if (il + 1) % cfg.full_attn_interval != 0 {
+            emit(K_GEMV_Q8_0, [qkv_dim.div_ceil(4), 1, 1], [128, 1, 1])?;
+            emit(K_SSM_CONV, [qkv_dim.div_ceil(256), 1, 1], [256, 1, 1])?;
+            emit(K_GDN_REC, [cfg.ssm_time_step_rank, 1, 1], [cfg.ssm_state_size, 1, 1])?;
+            emit(K_GEMV_Q8_0, [cfg.n_embd.div_ceil(4), 1, 1], [128, 1, 1])?;
+        } else {
+            emit(K_GEMV_Q8_0, [(q_dim * 2).div_ceil(4), 1, 1], [128, 1, 1])?;
+            emit(K_KV_APPEND, [kv_dim.div_ceil(256), 1, 1], [256, 1, 1])?;
+            emit(K_QSA_GQA, [cfg.n_head, 1, 1], [cfg.head_dim, 1, 1])?;
+            emit(K_GEMV_Q8_0, [cfg.n_embd.div_ceil(4), 1, 1], [128, 1, 1])?;
+        }
+        emit(K_HC_COMBINE, [cfg.n_embd.div_ceil(256), 1, 1], [256, 1, 1])?;
+        emit(K_GEMV_F32, [cfg.expert_count.div_ceil(4), 1, 1], [128, 1, 1])?;
+        emit(K_MOE_ROUTER, [1, 1, 1], [256, 1, 1])?;
+        emit(K_SHEXP_ADD, [1, 1, 1], [256, 1, 1])?;
+        emit(K_HC_COMBINE, [cfg.n_embd.div_ceil(256), 1, 1], [256, 1, 1])?;
+    }
+    if has_lm_and_mtp {
+        emit(K_GEMV_Q8_0, [cfg.vocab_size.div_ceil(4), 1, 1], [128, 1, 1])?;
+        emit(K_ARGMAX1, [256, 1, 1], [256, 1, 1])?;
+        emit(K_ARGMAX2, [1, 1, 1], [256, 1, 1])?;
+        emit(K_MTP_CAT, [cfg.n_embd.div_ceil(256), 1, 1], [256, 1, 1])?;
+        emit(K_GEMV_Q4_K, [cfg.n_embd.div_ceil(4), 1, 1], [128, 1, 1])?;
+    }
+
+    Ok(DualGpuStagePlan {
+        gpu_index,
+        layer_start,
+        layer_end,
+        has_lm_head_and_mtp: has_lm_and_mtp,
+        arenas,
+        arena_count: count,
+        total_mapped_bytes,
+        headroom_bytes,
+        hot_cache_slots: hot_slots,
+        hot_cache_bytes,
+        ssm_slabs,
+        kv_pages,
+        qmd_ops,
+        qmd_checksum,
+    })
+}
+
+/// Plan a `64 GiB` (`2 × 32 GiB` `BAR1`) pipeline-parallel deployment across two RTX 5090s
+/// (`0000:19:00.0` + `0000:49:00.0`), validating zero overlaps, `2 MiB` alignment, full `0..48`
+/// layer coverage, and valid `QMDV05_00` descriptors on both GPUs.
+pub fn plan_qwen4_dual_gpu_64gib(
+    dcfg: &DualGpuConfig,
+    specs: &[Sm120KernelSpec; NUM_KERNELS],
+) -> Result<DualGpuDispatchPlan, DispatchPlanError> {
+    let n_layers = dcfg.base.n_trunk_layers;
+    if dcfg.split_layer == 0 || dcfg.split_layer >= n_layers {
+        return Err(DispatchPlanError::InvalidSplit {
+            split_layer: dcfg.split_layer,
+            n_layers,
+        });
+    }
+
+    let gpu_a = plan_single_stage(
+        0,
+        dcfg,
+        0,
+        dcfg.split_layer,
+        false,
+        dcfg.gpu_a_budget_bytes,
+        dcfg.gpu_a_hot_slots,
+        specs,
+    )?;
+    let gpu_b = plan_single_stage(
+        1,
+        dcfg,
+        dcfg.split_layer,
+        n_layers,
+        true,
+        dcfg.gpu_b_budget_bytes,
+        dcfg.gpu_b_hot_slots,
+        specs,
+    )?;
+
+    let combined_budget_bytes = dcfg.gpu_a_budget_bytes + dcfg.gpu_b_budget_bytes;
+    let combined_mapped_bytes = gpu_a.total_mapped_bytes + gpu_b.total_mapped_bytes;
+    let combined_headroom_bytes = gpu_a.headroom_bytes + gpu_b.headroom_bytes;
+    let combined_hot_slots = gpu_a.hot_cache_slots + gpu_b.hot_cache_slots;
+    let combined_hot_cache_bytes = gpu_a.hot_cache_bytes + gpu_b.hot_cache_bytes;
+    let total_layers_covered = (gpu_a.layer_end - gpu_a.layer_start) + (gpu_b.layer_end - gpu_b.layer_start);
+    let total_qmd_ops = gpu_a.qmd_ops + gpu_b.qmd_ops;
+    let activation_handoff_bytes = (dcfg.base.hc_mult as u64) * (dcfg.base.n_embd as u64) * 4;
+
+    Ok(DualGpuDispatchPlan {
+        gpu_a,
+        gpu_b,
+        combined_budget_bytes,
+        combined_mapped_bytes,
+        combined_headroom_bytes,
+        combined_hot_slots,
+        combined_hot_cache_bytes,
+        total_layers_covered,
+        total_qmd_ops,
+        activation_handoff_bytes,
+        projected_handoff_us_x10: dcfg.measured_handoff_us_x10,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +1014,52 @@ mod tests {
         assert!(matches!(
             validate_arenas(&[bad_align], DEFAULT_GPU_VA_BASE, BAR1_32GIB_BYTES),
             Err(DispatchPlanError::UnalignedRegion { kind: ArenaKind::LmHeadWeights, .. })
+        ));
+    }
+
+    #[test]
+    fn dual_5090_64gib_planner_covers_48_layers_with_48gib_hot_cache() {
+        let dcfg = DualGpuConfig::dual_5090_64gib(350); // 35.0 us sample handoff
+        let specs = synthetic_specs();
+        let plan = plan_qwen4_dual_gpu_64gib(&dcfg, &specs).expect("64 GiB dual-GPU plan must succeed");
+
+        assert_eq!(plan.total_layers_covered, 48);
+        assert_eq!(plan.gpu_a.layer_start, 0);
+        assert_eq!(plan.gpu_a.layer_end, 24);
+        assert_eq!(plan.gpu_b.layer_start, 24);
+        assert_eq!(plan.gpu_b.layer_end, 48);
+        assert!(!plan.gpu_a.has_lm_head_and_mtp);
+        assert!(plan.gpu_b.has_lm_head_and_mtp);
+        assert!(plan.combined_hot_slots >= 11_500);
+        assert_eq!(plan.combined_hot_cache_bytes, 48u64 * 1024 * 1024 * 1024);
+        assert_eq!(plan.activation_handoff_bytes, 40_960);
+        assert!(plan.gpu_a.total_mapped_bytes < BAR1_32GIB_BYTES);
+        assert!(plan.gpu_b.total_mapped_bytes < BAR1_32GIB_BYTES);
+        for a in plan.gpu_a.arenas_slice().iter().chain(plan.gpu_b.arenas_slice().iter()) {
+            assert_eq!(a.gpu_va % GMMU_LARGE_PAGE, 0);
+            assert_eq!(a.mapped_bytes % GMMU_LARGE_PAGE, 0);
+        }
+        assert!(plan.total_qmd_ops > 500);
+    }
+
+    #[test]
+    fn dual_5090_planner_rejects_bad_split_and_hot_cache_overflow() {
+        let specs = synthetic_specs();
+
+        // Invalid split_layer = 0 rejected
+        let mut bad_split = DualGpuConfig::dual_5090_64gib(350);
+        bad_split.split_layer = 0;
+        assert!(matches!(
+            plan_qwen4_dual_gpu_64gib(&bad_split, &specs),
+            Err(DispatchPlanError::InvalidSplit { split_layer: 0, n_layers: 48 })
+        ));
+
+        // Overflowing HotExpertCache on GPU B (> 32 GiB) rejected cleanly
+        let mut overflow = DualGpuConfig::dual_5090_64gib(350);
+        overflow.gpu_b_hot_slots = 8000; // 32 GiB cache alone + dense weights > 32 GiB!
+        assert!(matches!(
+            plan_qwen4_dual_gpu_64gib(&overflow, &specs),
+            Err(DispatchPlanError::ExceedsVramBudget { .. })
         ));
     }
 }

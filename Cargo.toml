@@ -9,6 +9,7 @@ members = [
     "forge/v12-verify",
     "forge/v13-verify",
     "forge/v14-verify",
+    "forge/v15-verify",
 ]
 exclude = [
     "crucible/kernel",

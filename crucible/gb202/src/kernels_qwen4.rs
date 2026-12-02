@@ -154,6 +154,27 @@ pub const QWEN4_V14_K2_KERNEL_NAMES: [&str; 9] = [
     "moe_merge_shexp_sm120",
 ];
 
+/// V15 GPU-resident indirect cached-MoE & pure-SASS Rank-16 `LoRA` DPO kernels (`sm_120`).
+pub const QWEN4_V15_KERNEL_NAMES: [&str; 17] = [
+    "moe_lookup_slots_sm120",
+    "moe_indirect_gate_up_swiglu_q4_k_sm120",
+    "moe_indirect_gate_up_swiglu_q5_k_sm120",
+    "moe_indirect_down_reduce_q5_1_sm120",
+    "moe_indirect_down_reduce_q8_0_sm120",
+    "lora_fwd_a_sm120",
+    "lora_fwd_b_add_sm120",
+    "softmax_logprob_stats_sm120",
+    "softmax_dpo_grad_sm120",
+    "gemv_q8_0_t_sm120",
+    "rmsnorm_bwd_sm120",
+    "swiglu_bwd_sm120",
+    "lora_bwd_b_sm120",
+    "lora_bwd_dmid_sm120",
+    "lora_bwd_a_sm120",
+    "lora_bwd_dx_add_sm120",
+    "adamw_step_sm120",
+];
+
 /// Constant-bank parameter slot decoded from `EIATTR_KPARAM_INFO`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sm120KernelParam {

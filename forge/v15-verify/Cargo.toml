@@ -1,0 +1,11 @@
+[package]
+name = "crucible-v15-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Horizon 4 Throughput + Horizon 5 Pre-Flight (V15): GPU-resident HotExpertCache, zero-penalty K=2 MTP, pure-SASS Rank-16 LoRA DPO, and live dual-5090 64 GiB BAR1 characterization"
+
+[dependencies]
+crucible-gb202 = { path = "../../crucible/gb202" }
+crucible-runtime = { path = "../../crucible/runtime" }
+crucible-trajectories = { path = "../trajectories" }
+serde_json = "1"

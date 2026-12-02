@@ -1797,3 +1797,591 @@ extern "C" __global__ void moe_merge_shexp_sm120(
         out[i] = v;
     }
 }
+
+// ===========================================================================
+// V15: GPU-Resident HotExpertCache Indirect MoE + Pure-SASS LoRA DPO Kernels
+// ===========================================================================
+
+// 47. GPU-Resident HotExpertCache Lookup (`96 KiB` table: `49 × 512 × i32`)
+//     Launch: `grid = 1`, `block = 32` (1 warp)
+extern "C" __global__ void moe_lookup_slots_sm120(
+    const int32_t* __restrict__ top_ids,           // [top_k]
+    const int32_t* __restrict__ layer_slot_table,  // [512], -1 on miss
+    int32_t* __restrict__ out_slots,               // [top_k]
+    int32_t* __restrict__ out_miss_count,          // [1]
+    int top_k
+) {
+    const int lane = threadIdx.x;
+    int is_miss = 0;
+    if (lane < top_k) {
+        int eid = top_ids[lane];
+        int slot = layer_slot_table[eid];
+        out_slots[lane] = slot;
+        is_miss = (slot < 0) ? 1 : 0;
+    }
+    unsigned mask = __ballot_sync(0xFFFFFFFFu, is_miss != 0);
+    if (lane == 0) {
+        out_miss_count[0] = __popc(mask);
+    }
+}
+
+// 48. Fused 2D-Grid Indirect Cached MoE `gate + up + SwiGLU` (`Q4_K`)
+//     Launch: `grid = [ceil(n_ff/4), top_k, 1]` (1,600 CTAs across 170 SMs!), `block = 128`
+extern "C" __global__ void moe_indirect_gate_up_swiglu_q4_k_sm120(
+    const uint8_t* __restrict__ cache_arena,
+    uint64_t slot_stride,
+    uint64_t up_off_in_slot,
+    const int32_t* __restrict__ slots, // [top_k], -1 if miss
+    const float* __restrict__ x,       // [n_cols]
+    float* __restrict__ inter,         // [top_k * n_ff]
+    int n_ff,
+    int n_cols
+) {
+    const int k = blockIdx.y;
+    const int slot = slots[k];
+    if (slot < 0) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_ff) return;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 144u;
+    const uint8_t* slot_base = cache_arena + (size_t)slot * (size_t)slot_stride;
+    const uint8_t* wg_row = slot_base + (size_t)row * row_bytes;
+    const uint8_t* wu_row = slot_base + (size_t)up_off_in_slot + (size_t)row * row_bytes;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bg = wg_row + (size_t)b * 144u;
+        const uint8_t* bu = wu_row + (size_t)b * 144u;
+        const float dg = load_f16_le(bg);
+        const float dming = load_f16_le(bg + 2);
+        const float du = load_f16_le(bu);
+        const float dminu = load_f16_le(bu + 2);
+        const float* xb = x + b * 256;
+
+        #pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            uint8_t sc1, m1, sc2, m2;
+            const float x_lo = xb[chunk * 64 + lane];
+            const float x_hi = xb[chunk * 64 + 32 + lane];
+
+            get_scale_min_k4_dev(chunk * 2, bg + 4, sc1, m1);
+            get_scale_min_k4_dev(chunk * 2 + 1, bg + 4, sc2, m2);
+            uint8_t qg = bg[16 + chunk * 32 + lane];
+            acc_g += (dg * (float)sc1 * (float)(qg & 0x0Fu) - dming * (float)m1) * x_lo;
+            acc_g += (dg * (float)sc2 * (float)(qg >> 4) - dming * (float)m2) * x_hi;
+
+            get_scale_min_k4_dev(chunk * 2, bu + 4, sc1, m1);
+            get_scale_min_k4_dev(chunk * 2 + 1, bu + 4, sc2, m2);
+            uint8_t qu = bu[16 + chunk * 32 + lane];
+            acc_u += (du * (float)sc1 * (float)(qu & 0x0Fu) - dminu * (float)m1) * x_lo;
+            acc_u += (du * (float)sc2 * (float)(qu >> 4) - dminu * (float)m2) * x_hi;
+        }
+    }
+    acc_g = warp_reduce_sum(acc_g);
+    acc_u = warp_reduce_sum(acc_u);
+    if (lane == 0) {
+        inter[(size_t)k * (size_t)n_ff + (size_t)row] = dev_silu(acc_g) * acc_u;
+    }
+}
+
+// 49. Fused 2D-Grid Indirect Cached MoE `gate + up + SwiGLU` (`Q5_K`)
+extern "C" __global__ void moe_indirect_gate_up_swiglu_q5_k_sm120(
+    const uint8_t* __restrict__ cache_arena,
+    uint64_t slot_stride,
+    uint64_t up_off_in_slot,
+    const int32_t* __restrict__ slots,
+    const float* __restrict__ x,
+    float* __restrict__ inter,
+    int n_ff,
+    int n_cols
+) {
+    const int k = blockIdx.y;
+    const int slot = slots[k];
+    if (slot < 0) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_ff) return;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 176u;
+    const uint8_t* slot_base = cache_arena + (size_t)slot * (size_t)slot_stride;
+    const uint8_t* wg_row = slot_base + (size_t)row * row_bytes;
+    const uint8_t* wu_row = slot_base + (size_t)up_off_in_slot + (size_t)row * row_bytes;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* bg = wg_row + (size_t)b * 176u;
+        const uint8_t* bu = wu_row + (size_t)b * 176u;
+        const float dg = load_f16_le(bg);
+        const float dming = load_f16_le(bg + 2);
+        const float du = load_f16_le(bu);
+        const float dminu = load_f16_le(bu + 2);
+        const uint8_t qhg = bg[16 + lane];
+        const uint8_t qhu = bu[16 + lane];
+        const float* xb = x + b * 256;
+
+        uint8_t u1 = 1u;
+        uint8_t u2 = 2u;
+        #pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            uint8_t sc1, m1, sc2, m2;
+            const float x_lo = xb[chunk * 64 + lane];
+            const float x_hi = xb[chunk * 64 + 32 + lane];
+
+            get_scale_min_k4_dev(chunk * 2, bg + 4, sc1, m1);
+            get_scale_min_k4_dev(chunk * 2 + 1, bg + 4, sc2, m2);
+            uint8_t qbg = bg[48 + chunk * 32 + lane];
+            int g0 = (int)(qbg & 0x0Fu) + ((qhg & u1) ? 16 : 0);
+            int g1 = (int)(qbg >> 4) + ((qhg & u2) ? 16 : 0);
+            acc_g += (dg * (float)sc1 * (float)g0 - dming * (float)m1) * x_lo;
+            acc_g += (dg * (float)sc2 * (float)g1 - dming * (float)m2) * x_hi;
+
+            get_scale_min_k4_dev(chunk * 2, bu + 4, sc1, m1);
+            get_scale_min_k4_dev(chunk * 2 + 1, bu + 4, sc2, m2);
+            uint8_t qbu = bu[48 + chunk * 32 + lane];
+            int u0 = (int)(qbu & 0x0Fu) + ((qhu & u1) ? 16 : 0);
+            int u1v = (int)(qbu >> 4) + ((qhu & u2) ? 16 : 0);
+            acc_u += (du * (float)sc1 * (float)u0 - dminu * (float)m1) * x_lo;
+            acc_u += (du * (float)sc2 * (float)u1v - dminu * (float)m2) * x_hi;
+
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    acc_g = warp_reduce_sum(acc_g);
+    acc_u = warp_reduce_sum(acc_u);
+    if (lane == 0) {
+        inter[(size_t)k * (size_t)n_ff + (size_t)row] = dev_silu(acc_g) * acc_u;
+    }
+}
+
+// 50. Fused Indirect Cached MoE `down` + Weighted Reduction (`Q5_1`)
+//     Launch: `grid = [ceil(n_rows/4), 1, 1]` (640 CTAs!), `block = 128`
+extern "C" __global__ void moe_indirect_down_reduce_q5_1_sm120(
+    const uint8_t* __restrict__ cache_arena,
+    uint64_t slot_stride,
+    uint64_t down_off_in_slot,
+    const int32_t* __restrict__ slots,
+    const float* __restrict__ top_wts,
+    const float* __restrict__ inter,
+    float* __restrict__ out,
+    int top_k,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 24u;
+    const int j = lane & 15;
+    const int hi = lane >> 4;
+    float total = 0.0f;
+
+    for (int k = 0; k < top_k; ++k) {
+        int slot = slots[k];
+        if (slot < 0) continue;
+        const uint8_t* wd_row = cache_arena + (size_t)slot * (size_t)slot_stride
+            + (size_t)down_off_in_slot + (size_t)row * row_bytes;
+        const float* xk = inter + (size_t)k * (size_t)n_cols;
+
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = wd_row + (size_t)b * 24u;
+            const float d = load_f16_le(blk);
+            const float m = load_f16_le(blk + 2);
+            const uint32_t qh = load_u32_le(blk + 4);
+            const uint8_t* qs = blk + 8;
+            const uint32_t nib = hi ? (uint32_t)(qs[j] >> 4) : (uint32_t)(qs[j] & 0x0Fu);
+            const uint32_t hb = hi ? ((qh >> (j + 12)) & 0x10u) : (((qh >> j) << 4) & 0x10u);
+            acc += ((float)(nib | hb) * d + m) * xk[b * 32 + lane];
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) total += top_wts[k] * acc;
+    }
+    if (lane == 0) {
+        out[row] = total;
+    }
+}
+
+// 51. Fused Indirect Cached MoE `down` + Weighted Reduction (`Q8_0`)
+extern "C" __global__ void moe_indirect_down_reduce_q8_0_sm120(
+    const uint8_t* __restrict__ cache_arena,
+    uint64_t slot_stride,
+    uint64_t down_off_in_slot,
+    const int32_t* __restrict__ slots,
+    const float* __restrict__ top_wts,
+    const float* __restrict__ inter,
+    float* __restrict__ out,
+    int top_k,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 34u;
+    float total = 0.0f;
+
+    for (int k = 0; k < top_k; ++k) {
+        int slot = slots[k];
+        if (slot < 0) continue;
+        const uint8_t* wd_row = cache_arena + (size_t)slot * (size_t)slot_stride
+            + (size_t)down_off_in_slot + (size_t)row * row_bytes;
+        const float* xk = inter + (size_t)k * (size_t)n_cols;
+
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = wd_row + (size_t)b * 34u;
+            const float d = load_f16_le(blk);
+            const int8_t q = (int8_t)blk[2 + lane];
+            acc += d * ((float)q * xk[b * 32 + lane]);
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0) total += top_wts[k] * acc;
+    }
+    if (lane == 0) {
+        out[row] = total;
+    }
+}
+
+// ===========================================================================
+// V15 Deliverable 2: Pure-SASS `sm_120` Rank-16 `LoRA` DPO Training Kernels
+// ===========================================================================
+
+// 52. LoRA Forward Stage A: `mid[r] = dot(A[r, :], x[:])` (`grid = rank`, `block = 256`)
+extern "C" __global__ void lora_fwd_a_sm120(
+    const float* __restrict__ x,
+    const float* __restrict__ a_mat, // [rank * in_dim]
+    float* __restrict__ mid_out,     // [rank]
+    int in_dim
+) {
+    __shared__ float s_red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* ar = a_mat + (size_t)r * (size_t)in_dim;
+    float acc = 0.0f;
+    for (int i = tid; i < in_dim; i += blockDim.x) {
+        acc += ar[i] * x[i];
+    }
+    float ws = warp_reduce_sum(acc);
+    if ((tid & 31) == 0) s_red[tid >> 5] = ws;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        mid_out[r] = tot;
+    }
+}
+
+// 53. LoRA Forward Stage B Add: `y[o] += scale * sum_r B[o, r] * mid[r]`
+extern "C" __global__ void lora_fwd_b_add_sm120(
+    const float* __restrict__ mid,
+    const float* __restrict__ b_mat, // [out_dim * rank]
+    float* __restrict__ y,           // [out_dim]
+    int out_dim,
+    int rank,
+    float scale
+) {
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= out_dim) return;
+    const float* bo = b_mat + (size_t)o * (size_t)rank;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        acc += bo[r] * mid[r];
+    }
+    y[o] += scale * acc;
+}
+
+// 54. Exact Softmax Log-Prob Stats (`grid = 1`, `block = 256`, double accumulation)
+//     Writes `out_stats[0] = max_v`, `out_stats[1] = sum_exp`, `out_logprob[0] = log_softmax(target_id)`
+extern "C" __global__ void softmax_logprob_stats_sm120(
+    const float* __restrict__ logits,
+    float* __restrict__ out_stats,    // [2] (max_v, sum_exp)
+    double* __restrict__ out_logprob, // [1] FP64 exact log-softmax
+    int vocab,
+    int target_id
+) {
+    __shared__ double s_red[8];
+    const int tid = threadIdx.x;
+    double lmax = -1e30;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        double v = (double)logits[i];
+        if (v > lmax) lmax = v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        double ov = __shfl_down_sync(0xFFFFFFFFu, lmax, off);
+        if (ov > lmax) lmax = ov;
+    }
+    if ((tid & 31) == 0) s_red[tid >> 5] = lmax;
+    __syncthreads();
+    if (tid == 0) {
+        double m = -1e30;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) if (s_red[w] > m) m = s_red[w];
+        s_red[0] = m;
+    }
+    __syncthreads();
+    const double mx = s_red[0];
+
+    double lsum = 0.0;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        lsum += exp((double)logits[i] - mx);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lsum += __shfl_down_sync(0xFFFFFFFFu, lsum, off);
+    }
+    if ((tid & 31) == 0) s_red[tid >> 5] = lsum;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        out_stats[0] = (float)mx;
+        out_stats[1] = (float)tot;
+        out_logprob[0] = ((double)logits[target_id] - mx) - log(tot);
+    }
+}
+
+// 55. Exact DPO Softmax Logit Gradient (`dL/dlogits[v] = coeff * (1_{v==target} - softmax[v])`)
+//     Note: for `dL/d(log pi) = coeff`, `d(log_softmax[y])/d(logits[v]) = 1_{v==y} - softmax[v]`.
+extern "C" __global__ void softmax_dpo_grad_sm120(
+    const float* __restrict__ logits,
+    const float* __restrict__ stats, // [max_v, sum_exp]
+    float* __restrict__ d_logits,
+    int vocab,
+    int target_id,
+    float coeff
+) {
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= vocab) return;
+    const float mx = stats[0];
+    const float inv_sum = 1.0f / stats[1];
+    const float p = expf(logits[v] - mx) * inv_sum;
+    const float ind = (v == target_id) ? 1.0f : 0.0f;
+    d_logits[v] = coeff * (ind - p);
+}
+
+// 56. Transposed `Q8_0` GEMV (`dx[n_cols] = W^T @ dy` or `+=` when `accumulate != 0`)
+//     Launch: `grid = [n_cols / 32, 1, 1]`, `block = 256` (8 warps cooperatively reduce rows per 32-col Q8_0 block!)
+extern "C" __global__ void gemv_q8_0_t_sm120(
+    const uint8_t* __restrict__ w, // [n_rows * (n_cols/32) * 34]
+    const float* __restrict__ dy,  // [n_rows]
+    float* __restrict__ dx,        // [n_cols]
+    int n_rows,
+    int n_cols,
+    int accumulate
+) {
+    __shared__ float s_acc[8][32];
+    const int b = blockIdx.x; // Q8_0 block column index
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 34u;
+
+    float acc = 0.0f;
+    for (int r = warp_id; r < n_rows; r += 8) {
+        const uint8_t* blk = w + (size_t)r * row_bytes + (size_t)b * 34u;
+        const float d = load_f16_le(blk);
+        const int8_t q = (int8_t)blk[2 + lane];
+        acc += (d * (float)q) * dy[r];
+    }
+    s_acc[warp_id][lane] = acc;
+    __syncthreads();
+    if (warp_id == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w_i = 0; w_i < 8; ++w_i) tot += s_acc[w_i][lane];
+        const int col = b * 32 + lane;
+        dx[col] = accumulate ? (dx[col] + tot) : tot;
+    }
+}
+
+// 57. Exact Analytical RMSNorm Backward (`grid = 1`, `block = 256`, double precision)
+extern "C" __global__ void rmsnorm_bwd_sm120(
+    const float* __restrict__ dy,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ dx,
+    int n,
+    float eps,
+    int accumulate
+) {
+    __shared__ double s_sq[8];
+    __shared__ double s_dot[8];
+    const int tid = threadIdx.x;
+
+    double l_sq = 0.0;
+    double l_dot = 0.0;
+    for (int i = tid; i < n; i += blockDim.x) {
+        double xi = (double)x[i];
+        double wi = (double)w[i];
+        double dyi = (double)dy[i];
+        l_sq += xi * xi;
+        l_dot += dyi * wi * xi;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        l_sq += __shfl_down_sync(0xFFFFFFFFu, l_sq, off);
+        l_dot += __shfl_down_sync(0xFFFFFFFFu, l_dot, off);
+    }
+    if ((tid & 31) == 0) {
+        s_sq[tid >> 5] = l_sq;
+        s_dot[tid >> 5] = l_dot;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double sq = 0.0;
+        double dt = 0.0;
+        for (int wi = 0; wi < (blockDim.x >> 5); ++wi) {
+            sq += s_sq[wi];
+            dt += s_dot[wi];
+        }
+        double mean_sq_eps = sq / (double)n + (double)eps;
+        s_sq[0] = 1.0 / sqrt(mean_sq_eps);
+        s_dot[0] = dt / ((double)n * mean_sq_eps);
+    }
+    __syncthreads();
+    const double inv_rms = s_sq[0];
+    const double coeff = s_dot[0];
+    for (int i = tid; i < n; i += blockDim.x) {
+        float g = (float)(inv_rms * ((double)dy[i] * (double)w[i] - (double)x[i] * coeff));
+        dx[i] = accumulate ? (dx[i] + g) : g;
+    }
+}
+
+// 58. Exact Analytical SwiGLU Backward (`act = silu(gate) * up`)
+extern "C" __global__ void swiglu_bwd_sm120(
+    const float* __restrict__ d_act,
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ d_gate,
+    float* __restrict__ d_up,
+    int n
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    const float u = up[i];
+    const float da = d_act[i];
+    const float sig = 1.0f / (1.0f + expf(-g));
+    d_up[i] = da * (g * sig);
+    d_gate[i] = da * u * sig * (1.0f + g * (1.0f - sig));
+}
+
+// 59. LoRA Backward Stage 1: Accumulate `grad_B[o, r] += scale * dy[o] * mid[r]`
+extern "C" __global__ void lora_bwd_b_sm120(
+    const float* __restrict__ dy,
+    const float* __restrict__ mid,
+    float* __restrict__ grad_b, // [out_dim * rank]
+    int out_dim,
+    int rank,
+    float scale
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= out_dim * rank) return;
+    const int o = idx / rank;
+    const int r = idx % rank;
+    grad_b[idx] += scale * dy[o] * mid[r];
+}
+
+// 60. LoRA Backward Stage 2: `d_mid[r] = scale * sum_o B[o, r] * dy[o]` (`grid = rank`, `block = 256`)
+extern "C" __global__ void lora_bwd_dmid_sm120(
+    const float* __restrict__ dy,
+    const float* __restrict__ b_mat, // [out_dim * rank]
+    float* __restrict__ d_mid,       // [rank]
+    int out_dim,
+    int rank,
+    float scale
+) {
+    __shared__ float s_red[8];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    float acc = 0.0f;
+    for (int o = tid; o < out_dim; o += blockDim.x) {
+        acc += b_mat[(size_t)o * (size_t)rank + (size_t)r] * dy[o];
+    }
+    float ws = warp_reduce_sum(acc);
+    if ((tid & 31) == 0) s_red[tid >> 5] = ws;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        d_mid[r] = scale * tot;
+    }
+}
+
+// 61. LoRA Backward Stage 3: Accumulate `grad_A[r, i] += d_mid[r] * x[i]`
+extern "C" __global__ void lora_bwd_a_sm120(
+    const float* __restrict__ d_mid, // [rank]
+    const float* __restrict__ x,     // [in_dim]
+    float* __restrict__ grad_a,      // [rank * in_dim]
+    int in_dim,
+    int rank
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rank * in_dim) return;
+    const int r = idx / in_dim;
+    const int i = idx % in_dim;
+    grad_a[idx] += d_mid[r] * x[i];
+}
+
+// 62. LoRA Backward Stage 4: Accumulate `dx[i] += sum_r d_mid[r] * A[r, i]` (for exact chain rule!)
+extern "C" __global__ void lora_bwd_dx_add_sm120(
+    const float* __restrict__ d_mid, // [rank]
+    const float* __restrict__ a_mat, // [rank * in_dim]
+    float* __restrict__ dx,          // [in_dim]
+    int in_dim,
+    int rank
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= in_dim) return;
+    float acc = 0.0f;
+    for (int r = 0; r < rank; ++r) {
+        acc += d_mid[r] * a_mat[(size_t)r * (size_t)in_dim + (size_t)i];
+    }
+    dx[i] += acc;
+}
+
+// 63. Decoupled AdamW Optimizer Step (`sm_120`, zeroes `grad[i]` after step)
+extern "C" __global__ void adamw_step_sm120(
+    float* __restrict__ param,
+    float* __restrict__ grad,
+    float* __restrict__ m_buf,
+    float* __restrict__ v_buf,
+    int n,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float wd,
+    float bc1,
+    float bc2
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float g = grad[i];
+    float m = beta1 * m_buf[i] + (1.0f - beta1) * g;
+    float v = beta2 * v_buf[i] + (1.0f - beta2) * g * g;
+    m_buf[i] = m;
+    v_buf[i] = v;
+    float m_hat = m / bc1;
+    float v_hat = v / bc2;
+    float p = param[i];
+    p -= lr * (m_hat / (sqrtf(v_hat) + eps) + wd * p);
+    param[i] = p;
+    grad[i] = 0.0f;
+}
