@@ -536,6 +536,10 @@ fn run_deliverable_3_readiness(cubin: &[u8], measured_handoff_us: f64) -> Result
 }
 
 fn main() -> Result<(), String> {
+    if std::env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
+        std::env::set_var("CUDA_VISIBLE_DEVICES", "0,1");
+    }
+
     println!("======================================================================");
     println!("Crucible Horizon 4/5 Pre-Flight Verifier (V17)");
     println!("======================================================================");
