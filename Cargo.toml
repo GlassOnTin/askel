@@ -6,6 +6,7 @@ members = [
     "crucible/gb202",
     "crucible/runtime",
     "forge/trajectories",
+    "forge/v12-verify",
 ]
 exclude = [
     "crucible/kernel",

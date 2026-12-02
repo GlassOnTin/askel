@@ -6,6 +6,7 @@ pub mod channel;
 pub mod fsp;
 pub mod gb202;
 pub mod gmmu;
+pub mod kernels_qwen4;
 pub mod limb;
 pub mod msgq;
 pub mod rm;
