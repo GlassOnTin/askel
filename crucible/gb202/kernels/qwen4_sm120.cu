@@ -1394,3 +1394,406 @@ extern "C" __global__ void argmax_f32_stage2_sm120(
         out_idx[0] = bi;
     }
 }
+
+// ===========================================================================
+// V14: Batched K=2 `sm_120` Quantized GEMV Suite (Single GDDR7 Weight Read
+//      Amortized Across 2 Tokens — Bit-Identical FP32 Order to K=1!)
+// ===========================================================================
+
+// 38. Batched K=2 Q8_0 GEMV
+extern "C" __global__ void gemv2_q8_0_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    float* __restrict__ out0,
+    float* __restrict__ out1,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 34u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 34u;
+        const float d = load_f16_le(blk);
+        const float q = (float)(int8_t)blk[2 + lane];
+        const int idx = b * 32 + lane;
+        acc0 += d * (q * x0[idx]);
+        acc1 += d * (q * x1[idx]);
+    }
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        out0[row] = acc0;
+        out1[row] = acc1;
+    }
+}
+
+// 39. Batched K=2 Q4_K GEMV
+extern "C" __global__ void gemv2_q4_k_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    float* __restrict__ out0,
+    float* __restrict__ out1,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 144u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 144u;
+        const float d = load_f16_le(blk);
+        const float dmin = load_f16_le(blk + 2);
+        const uint8_t* scales = blk + 4;
+        const uint8_t* qs = blk + 16;
+        const float* x0b = x0 + b * 256;
+        const float* x1b = x1 + b * 256;
+
+        #pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4_dev(chunk * 2, scales, sc1, m1);
+            get_scale_min_k4_dev(chunk * 2 + 1, scales, sc2, m2);
+            const float d1 = d * (float)sc1;
+            const float min1 = dmin * (float)m1;
+            const float d2 = d * (float)sc2;
+            const float min2 = dmin * (float)m2;
+            const uint8_t qb = qs[chunk * 32 + lane];
+            const float w_lo = d1 * (float)(qb & 0x0Fu) - min1;
+            const float w_hi = d2 * (float)(qb >> 4) - min2;
+            const int i_lo = chunk * 64 + lane;
+            const int i_hi = i_lo + 32;
+            acc0 += w_lo * x0b[i_lo];
+            acc0 += w_hi * x0b[i_hi];
+            acc1 += w_lo * x1b[i_lo];
+            acc1 += w_hi * x1b[i_hi];
+        }
+    }
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        out0[row] = acc0;
+        out1[row] = acc1;
+    }
+}
+
+// 40. Batched K=2 Q5_0 GEMV
+extern "C" __global__ void gemv2_q5_0_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    float* __restrict__ out0,
+    float* __restrict__ out1,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 22u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 22u;
+        const float d = load_f16_le(blk);
+        const uint32_t qh = load_u32_le(blk + 2);
+        const uint8_t* qs = blk + 6;
+        const int j = lane & 15;
+        const int hi = lane >> 4;
+        const uint32_t nib = hi ? (uint32_t)(qs[j] >> 4) : (uint32_t)(qs[j] & 0x0Fu);
+        const uint32_t hb = hi ? ((qh >> (j + 12)) & 0x10u) : (((qh >> j) << 4) & 0x10u);
+        const float q = (float)((int)(nib | hb) - 16);
+        const int idx = b * 32 + lane;
+        acc0 += d * (q * x0[idx]);
+        acc1 += d * (q * x1[idx]);
+    }
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        out0[row] = acc0;
+        out1[row] = acc1;
+    }
+}
+
+// 41. Batched K=2 Q5_1 GEMV
+extern "C" __global__ void gemv2_q5_1_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    float* __restrict__ out0,
+    float* __restrict__ out1,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 24u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 24u;
+        const float d = load_f16_le(blk);
+        const float m = load_f16_le(blk + 2);
+        const uint32_t qh = load_u32_le(blk + 4);
+        const uint8_t* qs = blk + 8;
+        const int j = lane & 15;
+        const int hi = lane >> 4;
+        const uint32_t nib = hi ? (uint32_t)(qs[j] >> 4) : (uint32_t)(qs[j] & 0x0Fu);
+        const uint32_t hb = hi ? ((qh >> (j + 12)) & 0x10u) : (((qh >> j) << 4) & 0x10u);
+        const float wv = (float)(nib | hb) * d + m;
+        const int idx = b * 32 + lane;
+        acc0 += wv * x0[idx];
+        acc1 += wv * x1[idx];
+    }
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        out0[row] = acc0;
+        out1[row] = acc1;
+    }
+}
+
+// 42. Batched K=2 Q5_K GEMV
+extern "C" __global__ void gemv2_q5_k_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    float* __restrict__ out0,
+    float* __restrict__ out1,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 176u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 176u;
+        const float d = load_f16_le(blk);
+        const float dmin = load_f16_le(blk + 2);
+        const uint8_t* scales = blk + 4;
+        const uint8_t qh_byte = blk[16 + lane];
+        const uint8_t* qs = blk + 48;
+        const float* x0b = x0 + b * 256;
+        const float* x1b = x1 + b * 256;
+
+        uint8_t u1 = 1u;
+        uint8_t u2 = 2u;
+        #pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4_dev(chunk * 2, scales, sc1, m1);
+            get_scale_min_k4_dev(chunk * 2 + 1, scales, sc2, m2);
+            const float d1 = d * (float)sc1;
+            const float min1 = dmin * (float)m1;
+            const float d2 = d * (float)sc2;
+            const float min2 = dmin * (float)m2;
+            const uint8_t qb = qs[chunk * 32 + lane];
+            const int q0 = (int)(qb & 0x0Fu) + ((qh_byte & u1) ? 16 : 0);
+            const int q1 = (int)(qb >> 4) + ((qh_byte & u2) ? 16 : 0);
+            const float w0 = d1 * (float)q0 - min1;
+            const float w1 = d2 * (float)q1 - min2;
+            const int i0 = chunk * 64 + lane;
+            const int i1 = i0 + 32;
+            acc0 += w0 * x0b[i0];
+            acc0 += w1 * x0b[i1];
+            acc1 += w0 * x1b[i0];
+            acc1 += w1 * x1b[i1];
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        out0[row] = acc0;
+        out1[row] = acc1;
+    }
+}
+
+// 43. Batched K=2 Q6_K GEMV
+extern "C" __global__ void gemv2_q6_k_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    float* __restrict__ out0,
+    float* __restrict__ out1,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 210u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 210u;
+        const float d = load_f16_le(blk + 208);
+        const int is = lane >> 4;
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t* ql = blk + half * 64;
+            const uint8_t* qh = blk + 128 + half * 32;
+            const int8_t* sc = (const int8_t*)(blk + 192 + half * 8);
+            const float* x0h = x0 + b * 256 + half * 128;
+            const float* x1h = x1 + b * 256 + half * 128;
+
+            const uint8_t qhl = qh[lane];
+            const float sq1 = (float)sc[is + 0] * (float)((int)((ql[lane] & 0x0Fu) | ((qhl & 0x03u) << 4)) - 32);
+            const float sq2 = (float)sc[is + 2] * (float)((int)((ql[lane + 32] & 0x0Fu) | (((qhl >> 2) & 0x03u) << 4)) - 32);
+            const float sq3 = (float)sc[is + 4] * (float)((int)((ql[lane] >> 4) | (((qhl >> 4) & 0x03u) << 4)) - 32);
+            const float sq4 = (float)sc[is + 6] * (float)((int)((ql[lane + 32] >> 4) | (((qhl >> 6) & 0x03u) << 4)) - 32);
+
+            acc0 += d * (sq1 * x0h[lane] + sq2 * x0h[lane + 32] + sq3 * x0h[lane + 64] + sq4 * x0h[lane + 96]);
+            acc1 += d * (sq1 * x1h[lane] + sq2 * x1h[lane + 32] + sq3 * x1h[lane + 64] + sq4 * x1h[lane + 96]);
+        }
+    }
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        out0[row] = acc0;
+        out1[row] = acc1;
+    }
+}
+
+// 44. Batched K=2 BF16 GEMV
+extern "C" __global__ void gemv2_bf16_sm120(
+    const uint16_t* __restrict__ w,
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    float* __restrict__ out0,
+    float* __restrict__ out1,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const uint16_t* w_row = w + (size_t)row * (size_t)n_cols;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int c = lane; c < n_cols; c += 32) {
+        uint32_t bits = ((uint32_t)w_row[c]) << 16;
+        float wv = __uint_as_float(bits);
+        acc0 += wv * x0[c];
+        acc1 += wv * x1[c];
+    }
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        out0[row] = acc0;
+        out1[row] = acc1;
+    }
+}
+
+// 45. Batched K=2 F32 GEMV
+extern "C" __global__ void gemv2_f32_sm120(
+    const float* __restrict__ w,
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    float* __restrict__ out0,
+    float* __restrict__ out1,
+    int n_rows,
+    int n_cols
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const float* w_row = w + (size_t)row * (size_t)n_cols;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int c = lane; c < n_cols; c += 32) {
+        float wv = w_row[c];
+        acc0 += wv * x0[c];
+        acc1 += wv * x1[c];
+    }
+    acc0 = warp_reduce_sum(acc0);
+    acc1 = warp_reduce_sum(acc1);
+    if (lane == 0) {
+        out0[row] = acc0;
+        out1[row] = acc1;
+    }
+}
+
+// 46. Fused MoE Merge (`out[i] = gpu_acc[i] + cpu_miss[i] + sigmoid(dot(gate_inp, cur)) * shexp_out[i]`)
+//     `has_gpu` and `has_cpu` flags allow skipping zeroed inputs without extra memset launches!
+extern "C" __global__ void moe_merge_shexp_sm120(
+    const float* __restrict__ gate_inp,   // [n_embd]
+    const float* __restrict__ cur,        // [n_embd]
+    const float* __restrict__ shexp_out,  // [n_embd]
+    const float* __restrict__ gpu_acc,    // [n_embd]
+    const float* __restrict__ cpu_miss,   // [n_embd]
+    float* __restrict__ out,              // [n_embd]
+    int n_embd,
+    int has_gpu,
+    int has_cpu
+) {
+    __shared__ float s_dot[8];
+    const int tid = threadIdx.x;
+    float acc = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        acc += gate_inp[i] * cur[i];
+    }
+    float wsum = warp_reduce_sum(acc);
+    if ((tid & 31) == 0) s_dot[tid >> 5] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_dot[w];
+        s_dot[0] = dev_sigmoid(tot);
+    }
+    __syncthreads();
+    const float sh_scale = s_dot[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        float v = sh_scale * shexp_out[i];
+        if (has_gpu) v += gpu_acc[i];
+        if (has_cpu) v += cpu_miss[i];
+        out[i] = v;
+    }
+}

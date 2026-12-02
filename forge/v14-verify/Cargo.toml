@@ -1,0 +1,11 @@
+[package]
+name = "crucible-v14-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Horizon 4 Pre-Flight (V14) Plane C 125B pinned PCIe, hot-expert VRAM cache, lossless batched K=2 MTP speculative decode, and live 248k PDA + fieldsmith-mcp branch exploration"
+
+[dependencies]
+crucible-gb202 = { path = "../../crucible/gb202" }
+crucible-runtime = { path = "../../crucible/runtime" }
+crucible-trajectories = { path = "../trajectories" }
+serde_json = "1"

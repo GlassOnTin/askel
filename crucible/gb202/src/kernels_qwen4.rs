@@ -141,6 +141,19 @@ pub const QWEN4_SM120_KERNEL_NAMES: [&str; 37] = [
     "argmax_f32_stage2_sm120",
 ];
 
+/// V14 batched `K=2` quantized GEMV & fused hot-expert MoE merge kernels (`sm_120`).
+pub const QWEN4_V14_K2_KERNEL_NAMES: [&str; 9] = [
+    "gemv2_q8_0_sm120",
+    "gemv2_q4_k_sm120",
+    "gemv2_q5_0_sm120",
+    "gemv2_q5_1_sm120",
+    "gemv2_q5_k_sm120",
+    "gemv2_q6_k_sm120",
+    "gemv2_bf16_sm120",
+    "gemv2_f32_sm120",
+    "moe_merge_shexp_sm120",
+];
+
 /// Constant-bank parameter slot decoded from `EIATTR_KPARAM_INFO`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sm120KernelParam {

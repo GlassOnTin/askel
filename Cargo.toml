@@ -8,6 +8,7 @@ members = [
     "forge/trajectories",
     "forge/v12-verify",
     "forge/v13-verify",
+    "forge/v14-verify",
 ]
 exclude = [
     "crucible/kernel",
