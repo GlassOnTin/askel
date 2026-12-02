@@ -256,6 +256,30 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         }
     }
 
+    pub fn set_kv_vram_page_budget(&mut self, page_pairs_per_gpu: usize) {
+        match self {
+            ServerEngine::Single(e) => e.kv_vram_page_budget = page_pairs_per_gpu,
+            ServerEngine::Dual(e) => e.set_kv_vram_page_budget(page_pairs_per_gpu),
+        }
+    }
+
+    pub fn reset_kv_tier_stats(&mut self) {
+        match self {
+            ServerEngine::Single(e) => {
+                e.kv_pages_spilled_to_ddr5 = 0;
+                e.kv_pages_hydrated_from_ddr5 = 0;
+            }
+            ServerEngine::Dual(e) => e.reset_kv_tier_stats(),
+        }
+    }
+
+    pub fn kv_tier_stats(&self) -> (u64, u64) {
+        match self {
+            ServerEngine::Single(e) => (e.kv_pages_spilled_to_ddr5, e.kv_pages_hydrated_from_ddr5),
+            ServerEngine::Dual(e) => e.kv_tier_stats(),
+        }
+    }
+
     pub fn hot_cache_slots(&self) -> usize {
         match self {
             ServerEngine::Single(e) => e.hot_cache.capacity,

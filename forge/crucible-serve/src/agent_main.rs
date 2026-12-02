@@ -142,9 +142,7 @@ fn main() -> Result<(), String> {
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let gpu_ids: Vec<&str> = cli.gpus.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
     let use_dual = gpu_ids.len() >= 2;
-    let cpu_threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(24))
-        .unwrap_or(16);
+    let cpu_threads = crucible_engine::moe_pool::default_moe_threads();
 
     let wasm_opt = if cli.wasm_path.exists() {
         Some(cli.wasm_path.as_path())

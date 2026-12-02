@@ -274,9 +274,7 @@ fn main() -> Result<(), String> {
     let cubin_sha = sha256_file_hex(cubin_path);
     let gguf = Arc::new(GgufFile::open(Path::new(DEFAULT_MODEL_125B))?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
-    let cpu_threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(24))
-        .unwrap_or(16);
+    let cpu_threads = crucible_engine::moe_pool::default_moe_threads();
 
     let ctx0 = CudaContext::init_device(0, "01:00.0")?;
     let mod0 = ctx0.load_cubin(&cubin)?;
@@ -410,6 +408,9 @@ fn main() -> Result<(), String> {
     //         `16/16` Exact Greedy Parity vs `llama-completion` on BOTH Standard Prompts!
     // -------------------------------------------------------------------------
     println!("\n[Gate 1] Batched vs Sequential 128-tok Parity & 16/16 Greedy Parity vs llama-completion...");
+    if let ServerEngine::Dual(ref mut de) = engine {
+        de.freeze_promotions = true;
+    }
     let p128 = &p2220_ids[..128.min(p2220_ids.len())];
     let mut b_seq = engine.new_branch(&mut pools)?;
     let mut seq_logits = None;
@@ -428,6 +429,9 @@ fn main() -> Result<(), String> {
     let (bat_st, bat_logits) =
         engine.prefill_tokens_batched(p128, true, true, &mut pools, &mut b_bat)?;
     b_bat.release(&mut pools);
+    if let ServerEngine::Dual(ref mut de) = engine {
+        de.freeze_promotions = false;
+    }
 
     let parity_diff = max_abs_diff_f32(
         seq_logits.as_ref().ok_or("missing seq logits")?,

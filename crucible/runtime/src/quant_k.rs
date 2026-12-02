@@ -78,6 +78,22 @@ pub fn has_avx512_quant() -> bool {
     }
 }
 
+#[inline]
+pub fn has_avx512_vnni() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 // ===========================================================================
 // 1. Q4_K (256 elements, 144 bytes/super-block)
 //    Layout: [d: f16 (2B), dmin: f16 (2B), scales: [u8; 12], qs: [u8; 128]]
@@ -1096,6 +1112,904 @@ pub fn dot_ggml_row_multi(
     Ok(())
 }
 
+// ===========================================================================
+// 6. V22 Fused AVX-512 VNNI Quantized Activation & Multi-Token Micro-Kernels
+//    (Q8_K for Q4_K / Q5_K; Q8_0 for Q5_1 / Q8_0)
+// ===========================================================================
+
+/// Quantized 256-element activation super-block (GGML `block_q8_K` layout + precomputed 32-elem FP32 sums).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct BlockQ8K {
+    pub d: f32,
+    pub bsums32_f32: [f32; 8],
+    pub bsums: [i16; 16],
+    pub qs: [i8; 256],
+}
+
+impl Default for BlockQ8K {
+    fn default() -> Self {
+        Self {
+            d: 0.0,
+            bsums32_f32: [0.0; 8],
+            bsums: [0; 16],
+            qs: [0; 256],
+        }
+    }
+}
+
+/// Quantized 32-element activation block (GGML `Q8_0` compatible + exact 32-elem sum for `Q5_1` & `bsum` for `Q8_0`).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct BlockQ8_0 {
+    pub d: f32,
+    pub sum_x: f32,
+    pub bsum: i32,
+    pub _pad: [u32; 5],
+    pub qs: [i8; 32],
+}
+
+impl Default for BlockQ8_0 {
+    fn default() -> Self {
+        Self {
+            d: 0.0,
+            sum_x: 0.0,
+            bsum: 0,
+            _pad: [0; 5],
+            qs: [0; 32],
+        }
+    }
+}
+
+/// Scalar reference `quantize_row_q8_k` (`x.len() % 256 == 0`).
+pub fn quantize_row_q8_k_scalar(x: &[f32], out: &mut [BlockQ8K]) {
+    let nb = x.len() / QK_K;
+    for b in 0..nb {
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+        let mut amax = 0.0f32;
+        for &v in xb {
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        let dst = &mut out[b];
+        if amax == 0.0 {
+            *dst = BlockQ8K::default();
+            continue;
+        }
+        let d = amax / 127.0;
+        let iscale = 127.0 / amax;
+        dst.d = d;
+        for j in 0..8 {
+            let mut sum_f = 0.0f32;
+            let mut bs0 = 0i32;
+            let mut bs1 = 0i32;
+            let base = j * 32;
+            for l in 0..16 {
+                let v0 = xb[base + l];
+                let q0 = (v0 * iscale).round().clamp(-127.0, 127.0) as i8;
+                dst.qs[base + l] = q0;
+                sum_f += v0;
+                bs0 += q0 as i32;
+
+                let v1 = xb[base + 16 + l];
+                let q1 = (v1 * iscale).round().clamp(-127.0, 127.0) as i8;
+                dst.qs[base + 16 + l] = q1;
+                sum_f += v1;
+                bs1 += q1 as i32;
+            }
+            dst.bsums32_f32[j] = sum_f;
+            dst.bsums[j * 2] = bs0 as i16;
+            dst.bsums[j * 2 + 1] = bs1 as i16;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512dq", enable = "avx512vl")]
+unsafe fn quantize_row_q8_k_avx512(x: &[f32], out: &mut [BlockQ8K]) {
+    use core::arch::x86_64::*;
+    let nb = x.len() / QK_K;
+    let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+    let xp = x.as_ptr();
+
+    for b in 0..nb {
+        let blk_x = unsafe { xp.add(b * QK_K) };
+        let mut vmax0 = _mm512_setzero_ps();
+        let mut vmax1 = _mm512_setzero_ps();
+        for c in 0..8 {
+            let v0 = unsafe { _mm512_loadu_ps(blk_x.add(c * 32)) };
+            let v1 = unsafe { _mm512_loadu_ps(blk_x.add(c * 32 + 16)) };
+            let a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+            let a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), abs_mask));
+            vmax0 = _mm512_max_ps(vmax0, a0);
+            vmax1 = _mm512_max_ps(vmax1, a1);
+        }
+        let vmax = _mm512_max_ps(vmax0, vmax1);
+        let amax = _mm512_reduce_max_ps(vmax);
+        let dst = &mut out[b];
+        if amax == 0.0 {
+            *dst = BlockQ8K::default();
+            continue;
+        }
+        let d = amax / 127.0;
+        let iscale = 127.0 / amax;
+        let viscale = _mm512_set1_ps(iscale);
+        dst.d = d;
+        let q_dst = dst.qs.as_mut_ptr();
+        for j in 0..8 {
+            let v0 = unsafe { _mm512_loadu_ps(blk_x.add(j * 32)) };
+            let v1 = unsafe { _mm512_loadu_ps(blk_x.add(j * 32 + 16)) };
+            let sum_v = _mm512_add_ps(v0, v1);
+            dst.bsums32_f32[j] = unsafe { hsum_m512(sum_v) };
+
+            let q0_i32 = _mm512_cvtps_epi32(_mm512_mul_ps(v0, viscale));
+            let q1_i32 = _mm512_cvtps_epi32(_mm512_mul_ps(v1, viscale));
+            dst.bsums[j * 2] = _mm512_reduce_add_epi32(q0_i32) as i16;
+            dst.bsums[j * 2 + 1] = _mm512_reduce_add_epi32(q1_i32) as i16;
+
+            let q0_i8 = _mm512_cvtsepi32_epi8(q0_i32);
+            let q1_i8 = _mm512_cvtsepi32_epi8(q1_i32);
+            unsafe {
+                _mm_storeu_si128(q_dst.add(j * 32) as *mut __m128i, q0_i8);
+                _mm_storeu_si128(q_dst.add(j * 32 + 16) as *mut __m128i, q1_i8);
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_vnni() {
+            unsafe { quantize_row_q8_k_avx512(x, out) };
+            return;
+        }
+    }
+    quantize_row_q8_k_scalar(x, out);
+}
+
+/// Scalar reference `quantize_row_q8_0` (`x.len() % 32 == 0`).
+pub fn quantize_row_q8_0_scalar(x: &[f32], out: &mut [BlockQ8_0]) {
+    let nb = x.len() / 32;
+    for b in 0..nb {
+        let xb = &x[b * 32..(b + 1) * 32];
+        let mut amax = 0.0f32;
+        let mut sum_x = 0.0f32;
+        for &v in xb {
+            sum_x += v;
+            let av = v.abs();
+            if av > amax {
+                amax = av;
+            }
+        }
+        let dst = &mut out[b];
+        if amax == 0.0 {
+            *dst = BlockQ8_0::default();
+            continue;
+        }
+        let d = amax / 127.0;
+        let iscale = 127.0 / amax;
+        dst.d = d;
+        dst.sum_x = sum_x;
+        let mut bsum = 0i32;
+        for j in 0..32 {
+            let q = (xb[j] * iscale).round().clamp(-127.0, 127.0) as i8;
+            dst.qs[j] = q;
+            bsum += q as i32;
+        }
+        dst.bsum = bsum;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512dq", enable = "avx512vl")]
+unsafe fn quantize_row_q8_0_avx512(x: &[f32], out: &mut [BlockQ8_0]) {
+    use core::arch::x86_64::*;
+    let nb = x.len() / 32;
+    let abs_mask = _mm512_set1_epi32(0x7FFF_FFFFu32 as i32);
+    let xp = x.as_ptr();
+    for b in 0..nb {
+        let v0 = unsafe { _mm512_loadu_ps(xp.add(b * 32)) };
+        let v1 = unsafe { _mm512_loadu_ps(xp.add(b * 32 + 16)) };
+        let a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+        let a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), abs_mask));
+        let amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+        let dst = &mut out[b];
+        if amax == 0.0 {
+            *dst = BlockQ8_0::default();
+            continue;
+        }
+        let d = amax / 127.0;
+        let iscale = 127.0 / amax;
+        let viscale = _mm512_set1_ps(iscale);
+        dst.d = d;
+        dst.sum_x = unsafe { hsum_m512(_mm512_add_ps(v0, v1)) };
+
+        let q0_i32 = _mm512_cvtps_epi32(_mm512_mul_ps(v0, viscale));
+        let q1_i32 = _mm512_cvtps_epi32(_mm512_mul_ps(v1, viscale));
+        dst.bsum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0_i32, q1_i32));
+
+        let q0_i8 = _mm512_cvtsepi32_epi8(q0_i32);
+        let q1_i8 = _mm512_cvtsepi32_epi8(q1_i32);
+        unsafe {
+            _mm_storeu_si128(dst.qs.as_mut_ptr() as *mut __m128i, q0_i8);
+            _mm_storeu_si128(dst.qs.as_mut_ptr().add(16) as *mut __m128i, q1_i8);
+        }
+    }
+}
+
+#[inline]
+pub fn quantize_row_q8_0(x: &[f32], out: &mut [BlockQ8_0]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_vnni() {
+            unsafe { quantize_row_q8_0_avx512(x, out) };
+            return;
+        }
+    }
+    quantize_row_q8_0_scalar(x, out);
+}
+
+// --- Scalar references for quantized dot products ---
+
+#[inline]
+pub fn dot_q4_k_q8_k_scalar(row_q4k: &[u8], x: &[BlockQ8K]) -> f32 {
+    let mut total = 0.0f32;
+    for (i, xb) in x.iter().enumerate() {
+        let blk = &row_q4k[i * Q4_K_BLOCK_BYTES..(i + 1) * Q4_K_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales: &[u8; 12] = blk[4..16].try_into().unwrap();
+        let qs = &blk[16..144];
+        let mut sum_i32 = 0i32;
+        let mut sum_min = 0.0f32;
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(chunk * 2, scales);
+            let (sc2, m2) = get_scale_min_k4(chunk * 2 + 1, scales);
+            let q = &qs[chunk * 32..chunk * 32 + 32];
+            let xlo = &xb.qs[chunk * 64..chunk * 64 + 32];
+            let xhi = &xb.qs[chunk * 64 + 32..chunk * 64 + 64];
+            let mut s1 = 0i32;
+            let mut s2 = 0i32;
+            for l in 0..32 {
+                s1 += ((q[l] & 0x0F) as i32) * (xlo[l] as i32);
+                s2 += ((q[l] >> 4) as i32) * (xhi[l] as i32);
+            }
+            sum_i32 += (sc1 as i32) * s1 + (sc2 as i32) * s2;
+            sum_min += (m1 as f32) * xb.bsums32_f32[chunk * 2]
+                + (m2 as f32) * xb.bsums32_f32[chunk * 2 + 1];
+        }
+        total += (d * xb.d) * (sum_i32 as f32) - dmin * sum_min;
+    }
+    total
+}
+
+#[inline]
+pub fn dot_q5_k_q8_k_scalar(row_q5k: &[u8], x: &[BlockQ8K]) -> f32 {
+    let mut total = 0.0f32;
+    for (i, xb) in x.iter().enumerate() {
+        let blk = &row_q5k[i * Q5_K_BLOCK_BYTES..(i + 1) * Q5_K_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales: &[u8; 12] = blk[4..16].try_into().unwrap();
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let mut sum_i32 = 0i32;
+        let mut sum_min = 0.0f32;
+        let mut u1 = 1u8;
+        let mut u2 = 2u8;
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(chunk * 2, scales);
+            let (sc2, m2) = get_scale_min_k4(chunk * 2 + 1, scales);
+            let q = &qs[chunk * 32..chunk * 32 + 32];
+            let xlo = &xb.qs[chunk * 64..chunk * 64 + 32];
+            let xhi = &xb.qs[chunk * 64 + 32..chunk * 64 + 64];
+            let mut s1 = 0i32;
+            let mut s2 = 0i32;
+            for l in 0..32 {
+                let q0 = ((q[l] & 0x0F) as i32) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                let q1 = ((q[l] >> 4) as i32) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                s1 += q0 * (xlo[l] as i32);
+                s2 += q1 * (xhi[l] as i32);
+            }
+            sum_i32 += (sc1 as i32) * s1 + (sc2 as i32) * s2;
+            sum_min += (m1 as f32) * xb.bsums32_f32[chunk * 2]
+                + (m2 as f32) * xb.bsums32_f32[chunk * 2 + 1];
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+        total += (d * xb.d) * (sum_i32 as f32) - dmin * sum_min;
+    }
+    total
+}
+
+#[inline]
+pub fn dot_q5_1_q8_0_scalar(row_q5_1: &[u8], x: &[BlockQ8_0]) -> f32 {
+    let mut total = 0.0f32;
+    for (i, xb) in x.iter().enumerate() {
+        let blk = &row_q5_1[i * Q5_1_BLOCK_BYTES..(i + 1) * Q5_1_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let qs = &blk[8..24];
+        let mut s = 0i32;
+        for j in 0..16 {
+            let xh0 = ((qh >> j) << 4) & 0x10;
+            let xh1 = (qh >> (j + 12)) & 0x10;
+            let q0 = (((qs[j] & 0x0F) as u32) | xh0) as i32;
+            let q1 = (((qs[j] >> 4) as u32) | xh1) as i32;
+            s += q0 * (xb.qs[j] as i32) + q1 * (xb.qs[j + 16] as i32);
+        }
+        total += (d * xb.d) * (s as f32) + m * xb.sum_x;
+    }
+    total
+}
+
+#[inline]
+pub fn dot_q8_0_q8_0_scalar(row_q8_0: &[u8], x: &[BlockQ8_0]) -> f32 {
+    let mut total = 0.0f32;
+    for (i, xb) in x.iter().enumerate() {
+        let blk = &row_q8_0[i * 34..(i + 1) * 34];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let mut s = 0i32;
+        for j in 0..32 {
+            s += ((blk[2 + j] as i8) as i32) * (xb.qs[j] as i32);
+        }
+        total += (d * xb.d) * (s as f32);
+    }
+    total
+}
+
+// --- Fused AVX-512 VNNI Register-Blocked Micro-Kernels (N = 1, 2, 4, 8 tokens) ---
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512dq",
+    enable = "avx512vl",
+    enable = "avx512vnni"
+)]
+#[inline]
+unsafe fn dot8_f32_avx2(a: [f32; 8], b: &[f32; 8]) -> f32 {
+    use core::arch::x86_64::*;
+    let va = unsafe { _mm256_loadu_ps(a.as_ptr()) };
+    let vb = unsafe { _mm256_loadu_ps(b.as_ptr()) };
+    let p = _mm256_mul_ps(va, vb);
+    let lo = _mm256_castps256_ps128(p);
+    let hi = _mm256_extractf128_ps::<1>(p);
+    let s128 = _mm_add_ps(lo, hi);
+    let sh1 = _mm_movehdup_ps(s128);
+    let s2 = _mm_add_ps(s128, sh1);
+    let sh2 = _mm_movehl_ps(s2, s2);
+    _mm_cvtss_f32(_mm_add_ss(s2, sh2))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512dq",
+    enable = "avx512vl",
+    enable = "avx512vnni"
+)]
+unsafe fn dot_q4_k_q8_k_vnni_tile<const K: usize>(
+    row_q4k: &[u8],
+    xs: &[*const BlockQ8K; K],
+    out: &mut [f32; K],
+    nb: usize,
+) {
+    use core::arch::x86_64::*;
+    let base_w = row_q4k.as_ptr();
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let vzero = _mm512_setzero_si512();
+    let mut row_acc = [_mm512_setzero_ps(); K];
+    let mut min_acc = [0.0f32; K];
+
+    for i in 0..nb {
+        let blk = unsafe { base_w.add(i * Q4_K_BLOCK_BYTES) };
+        let d = f16_to_f32(unsafe { (blk as *const u16).read_unaligned() });
+        let dmin = f16_to_f32(unsafe { (blk.add(2) as *const u16).read_unaligned() });
+        let scales = unsafe { *(blk.add(4) as *const [u8; 12]) };
+        let qs_ptr = unsafe { blk.add(16) };
+
+        let mut blk_acc = [vzero; K];
+        let mut m_arr = [0.0f32; 8];
+
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(chunk * 2, &scales);
+            let (sc2, m2) = get_scale_min_k4(chunk * 2 + 1, &scales);
+            m_arr[chunk * 2] = m1 as f32;
+            m_arr[chunk * 2 + 1] = m2 as f32;
+
+            let q32 = unsafe { _mm256_loadu_si256(qs_ptr.add(chunk * 32) as *const __m256i) };
+            let q_lo = _mm256_and_si256(q32, mask_0f);
+            let q_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(q32), mask_0f);
+            let q_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q_lo), q_hi);
+            let vsc = _mm512_mask_blend_epi32(
+                0xFF00,
+                _mm512_set1_epi32(sc1 as i32),
+                _mm512_set1_epi32(sc2 as i32),
+            );
+            let x_off = chunk * 64;
+            for k in 0..K {
+                let x_blk = unsafe { &*xs[k].add(i) };
+                let x_64 = unsafe { _mm512_loadu_si512(x_blk.qs.as_ptr().add(x_off) as *const __m512i) };
+                let prod = _mm512_dpbusd_epi32(vzero, q_64, x_64);
+                blk_acc[k] = _mm512_add_epi32(blk_acc[k], _mm512_mullo_epi32(prod, vsc));
+            }
+        }
+        for k in 0..K {
+            let x_blk = unsafe { &*xs[k].add(i) };
+            let vd = _mm512_set1_ps(d * x_blk.d);
+            row_acc[k] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(blk_acc[k]), vd, row_acc[k]);
+            min_acc[k] -= dmin * unsafe { dot8_f32_avx2(m_arr, &x_blk.bsums32_f32) };
+        }
+    }
+    for k in 0..K {
+        out[k] = unsafe { hsum_m512(row_acc[k]) } + min_acc[k];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512dq",
+    enable = "avx512vl",
+    enable = "avx512vnni"
+)]
+unsafe fn dot_q5_k_q8_k_vnni_tile<const K: usize>(
+    row_q5k: &[u8],
+    xs: &[*const BlockQ8K; K],
+    out: &mut [f32; K],
+    nb: usize,
+) {
+    use core::arch::x86_64::*;
+    let base_w = row_q5k.as_ptr();
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let v16 = _mm256_set1_epi8(16);
+    let vzero = _mm512_setzero_si512();
+    let mut row_acc = [_mm512_setzero_ps(); K];
+    let mut min_acc = [0.0f32; K];
+
+    for i in 0..nb {
+        let blk = unsafe { base_w.add(i * Q5_K_BLOCK_BYTES) };
+        let d = f16_to_f32(unsafe { (blk as *const u16).read_unaligned() });
+        let dmin = f16_to_f32(unsafe { (blk.add(2) as *const u16).read_unaligned() });
+        let scales = unsafe { *(blk.add(4) as *const [u8; 12]) };
+        let qh32 = unsafe { _mm256_loadu_si256(blk.add(16) as *const __m256i) };
+        let qs_ptr = unsafe { blk.add(48) };
+
+        let mut blk_acc = [vzero; K];
+        let mut m_arr = [0.0f32; 8];
+        let mut u1 = 1u8;
+        let mut u2 = 2u8;
+
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(chunk * 2, &scales);
+            let (sc2, m2) = get_scale_min_k4(chunk * 2 + 1, &scales);
+            m_arr[chunk * 2] = m1 as f32;
+            m_arr[chunk * 2 + 1] = m2 as f32;
+
+            let q32 = unsafe { _mm256_loadu_si256(qs_ptr.add(chunk * 32) as *const __m256i) };
+            let m_lo = _mm256_test_epi8_mask(qh32, _mm256_set1_epi8(u1 as i8));
+            let m_hi = _mm256_test_epi8_mask(qh32, _mm256_set1_epi8(u2 as i8));
+            let q_lo0 = _mm256_and_si256(q32, mask_0f);
+            let q_hi0 = _mm256_and_si256(_mm256_srli_epi16::<4>(q32), mask_0f);
+            let q_lo = _mm256_mask_add_epi8(q_lo0, m_lo, q_lo0, v16);
+            let q_hi = _mm256_mask_add_epi8(q_hi0, m_hi, q_hi0, v16);
+
+            let q_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q_lo), q_hi);
+            let vsc = _mm512_mask_blend_epi32(
+                0xFF00,
+                _mm512_set1_epi32(sc1 as i32),
+                _mm512_set1_epi32(sc2 as i32),
+            );
+            let x_off = chunk * 64;
+            for k in 0..K {
+                let x_blk = unsafe { &*xs[k].add(i) };
+                let x_64 = unsafe { _mm512_loadu_si512(x_blk.qs.as_ptr().add(x_off) as *const __m512i) };
+                let prod = _mm512_dpbusd_epi32(vzero, q_64, x_64);
+                blk_acc[k] = _mm512_add_epi32(blk_acc[k], _mm512_mullo_epi32(prod, vsc));
+            }
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+        for k in 0..K {
+            let x_blk = unsafe { &*xs[k].add(i) };
+            let vd = _mm512_set1_ps(d * x_blk.d);
+            row_acc[k] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(blk_acc[k]), vd, row_acc[k]);
+            min_acc[k] -= dmin * unsafe { dot8_f32_avx2(m_arr, &x_blk.bsums32_f32) };
+        }
+    }
+    for k in 0..K {
+        out[k] = unsafe { hsum_m512(row_acc[k]) } + min_acc[k];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512dq",
+    enable = "avx512vl",
+    enable = "avx512vnni"
+)]
+unsafe fn dot_q5_1_q8_0_vnni_tile<const K: usize>(
+    row_q5_1: &[u8],
+    xs: &[*const BlockQ8_0; K],
+    out: &mut [f32; K],
+    nb: usize,
+) {
+    use core::arch::x86_64::*;
+    let base_w = row_q5_1.as_ptr();
+    let mask_0f = _mm_set1_epi8(0x0F);
+    let v16 = _mm256_set1_epi8(16);
+    let vzero = _mm512_setzero_si512();
+    let mut row_acc = [_mm512_setzero_ps(); K];
+    let mut m_acc = [0.0f32; K];
+
+    let pairs = nb / 2;
+    for p in 0..pairs {
+        let b0 = p * 2;
+        let b1 = b0 + 1;
+        let blk0 = unsafe { base_w.add(b0 * Q5_1_BLOCK_BYTES) };
+        let blk1 = unsafe { base_w.add(b1 * Q5_1_BLOCK_BYTES) };
+
+        let d0 = f16_to_f32(unsafe { (blk0 as *const u16).read_unaligned() });
+        let m0 = f16_to_f32(unsafe { (blk0.add(2) as *const u16).read_unaligned() });
+        let qh0 = unsafe { (blk0.add(4) as *const u32).read_unaligned() };
+        let qs0 = unsafe { _mm_loadu_si128(blk0.add(8) as *const __m128i) };
+        let q0_32 = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_and_si128(qs0, mask_0f)),
+            _mm_and_si128(_mm_srli_epi16::<4>(qs0), mask_0f),
+        );
+        let q5_0 = _mm256_mask_add_epi8(q0_32, qh0, q0_32, v16);
+
+        let d1 = f16_to_f32(unsafe { (blk1 as *const u16).read_unaligned() });
+        let m1 = f16_to_f32(unsafe { (blk1.add(2) as *const u16).read_unaligned() });
+        let qh1 = unsafe { (blk1.add(4) as *const u32).read_unaligned() };
+        let qs1 = unsafe { _mm_loadu_si128(blk1.add(8) as *const __m128i) };
+        let q1_32 = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_and_si128(qs1, mask_0f)),
+            _mm_and_si128(_mm_srli_epi16::<4>(qs1), mask_0f),
+        );
+        let q5_1 = _mm256_mask_add_epi8(q1_32, qh1, q1_32, v16);
+
+        let q_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q5_0), q5_1);
+
+        for k in 0..K {
+            let xb0 = unsafe { &*xs[k].add(b0) };
+            let xb1 = unsafe { &*xs[k].add(b1) };
+            let x0_32 = unsafe { _mm256_loadu_si256(xb0.qs.as_ptr() as *const __m256i) };
+            let x1_32 = unsafe { _mm256_loadu_si256(xb1.qs.as_ptr() as *const __m256i) };
+            let x_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(x0_32), x1_32);
+            let prod = _mm512_dpbusd_epi32(vzero, q_64, x_64);
+            let vd_vec = _mm512_mask_mov_ps(
+                _mm512_set1_ps(d0 * xb0.d),
+                0xFF00,
+                _mm512_set1_ps(d1 * xb1.d),
+            );
+            row_acc[k] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(prod), vd_vec, row_acc[k]);
+            m_acc[k] += m0 * xb0.sum_x + m1 * xb1.sum_x;
+        }
+    }
+    for k in 0..K {
+        let mut tot = unsafe { hsum_m512(row_acc[k]) } + m_acc[k];
+        if nb % 2 == 1 {
+            let b = nb - 1;
+            let xb = unsafe { &*xs[k].add(b) };
+            tot += dot_q5_1_q8_0_scalar(&row_q5_1[b * Q5_1_BLOCK_BYTES..(b + 1) * Q5_1_BLOCK_BYTES], std::slice::from_ref(xb));
+        }
+        out[k] = tot;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512dq",
+    enable = "avx512vl",
+    enable = "avx512vnni"
+)]
+unsafe fn dot_q8_0_q8_0_vnni_tile<const K: usize>(
+    row_q8_0: &[u8],
+    xs: &[*const BlockQ8_0; K],
+    out: &mut [f32; K],
+    nb: usize,
+) {
+    use core::arch::x86_64::*;
+    let base_w = row_q8_0.as_ptr();
+    let vxor80 = _mm512_set1_epi8(-128i8);
+    let vzero = _mm512_setzero_si512();
+    let mut row_acc = [_mm512_setzero_ps(); K];
+    let mut bias_acc = [0.0f32; K];
+
+    let pairs = nb / 2;
+    for p in 0..pairs {
+        let b0 = p * 2;
+        let b1 = b0 + 1;
+        let blk0 = unsafe { base_w.add(b0 * 34) };
+        let blk1 = unsafe { base_w.add(b1 * 34) };
+
+        let d0 = f16_to_f32(unsafe { (blk0 as *const u16).read_unaligned() });
+        let d1 = f16_to_f32(unsafe { (blk1 as *const u16).read_unaligned() });
+        let w0_32 = unsafe { _mm256_loadu_si256(blk0.add(2) as *const __m256i) };
+        let w1_32 = unsafe { _mm256_loadu_si256(blk1.add(2) as *const __m256i) };
+        let w_64 = _mm512_xor_si512(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(w0_32), w1_32), vxor80);
+
+        for k in 0..K {
+            let xb0 = unsafe { &*xs[k].add(b0) };
+            let xb1 = unsafe { &*xs[k].add(b1) };
+            let x0_32 = unsafe { _mm256_loadu_si256(xb0.qs.as_ptr() as *const __m256i) };
+            let x1_32 = unsafe { _mm256_loadu_si256(xb1.qs.as_ptr() as *const __m256i) };
+            let x_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(x0_32), x1_32);
+            let prod = _mm512_dpbusd_epi32(vzero, w_64, x_64);
+            let s0 = d0 * xb0.d;
+            let s1 = d1 * xb1.d;
+            let vd_vec = _mm512_mask_mov_ps(_mm512_set1_ps(s0), 0xFF00, _mm512_set1_ps(s1));
+            row_acc[k] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(prod), vd_vec, row_acc[k]);
+            bias_acc[k] -= 128.0 * (s0 * (xb0.bsum as f32) + s1 * (xb1.bsum as f32));
+        }
+    }
+    for k in 0..K {
+        let mut tot = unsafe { hsum_m512(row_acc[k]) } + bias_acc[k];
+        if nb % 2 == 1 {
+            let b = nb - 1;
+            let xb = unsafe { &*xs[k].add(b) };
+            tot += dot_q8_0_q8_0_scalar(&row_q8_0[b * 34..(b + 1) * 34], std::slice::from_ref(xb));
+        }
+        out[k] = tot;
+    }
+}
+
+// --- Public Dispatchers (Single-Token + 8/4/2/1-Token Register-Blocked Multi-Token) ---
+
+#[inline]
+pub fn dot_q4_k_q8_k(row_q4k: &[u8], x: &[BlockQ8K]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_vnni() {
+            let mut out = [0.0f32; 1];
+            unsafe { dot_q4_k_q8_k_vnni_tile::<1>(row_q4k, &[x.as_ptr()], &mut out, x.len()) };
+            return out[0];
+        }
+    }
+    dot_q4_k_q8_k_scalar(row_q4k, x)
+}
+
+#[inline]
+pub fn dot_q5_k_q8_k(row_q5k: &[u8], x: &[BlockQ8K]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_vnni() {
+            let mut out = [0.0f32; 1];
+            unsafe { dot_q5_k_q8_k_vnni_tile::<1>(row_q5k, &[x.as_ptr()], &mut out, x.len()) };
+            return out[0];
+        }
+    }
+    dot_q5_k_q8_k_scalar(row_q5k, x)
+}
+
+#[inline]
+pub fn dot_q5_1_q8_0(row_q5_1: &[u8], x: &[BlockQ8_0]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_vnni() {
+            let mut out = [0.0f32; 1];
+            unsafe { dot_q5_1_q8_0_vnni_tile::<1>(row_q5_1, &[x.as_ptr()], &mut out, x.len()) };
+            return out[0];
+        }
+    }
+    dot_q5_1_q8_0_scalar(row_q5_1, x)
+}
+
+#[inline]
+pub fn dot_q8_0_q8_0(row_q8_0: &[u8], x: &[BlockQ8_0]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_vnni() {
+            let mut out = [0.0f32; 1];
+            unsafe { dot_q8_0_q8_0_vnni_tile::<1>(row_q8_0, &[x.as_ptr()], &mut out, x.len()) };
+            return out[0];
+        }
+    }
+    dot_q8_0_q8_0_scalar(row_q8_0, x)
+}
+
+/// Fused AVX-512 VNNI multi-token `Q4_K × Q8_K` row dot product (8/4/2/1-token register blocking).
+#[inline]
+pub fn dot_q4_k_q8_k_multi(row_q4k: &[u8], xs: &[&[BlockQ8K]], out: &mut [f32]) {
+    let m = xs.len();
+    if m == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        let nb = xs[0].len();
+        let mut idx = 0usize;
+        while idx + 8 <= m {
+            let ptrs = [
+                xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr(),
+                xs[idx + 4].as_ptr(), xs[idx + 5].as_ptr(), xs[idx + 6].as_ptr(), xs[idx + 7].as_ptr(),
+            ];
+            let mut tmp = [0.0f32; 8];
+            unsafe { dot_q4_k_q8_k_vnni_tile::<8>(row_q4k, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 8].copy_from_slice(&tmp);
+            idx += 8;
+        }
+        while idx + 4 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr()];
+            let mut tmp = [0.0f32; 4];
+            unsafe { dot_q4_k_q8_k_vnni_tile::<4>(row_q4k, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 4].copy_from_slice(&tmp);
+            idx += 4;
+        }
+        while idx + 2 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr()];
+            let mut tmp = [0.0f32; 2];
+            unsafe { dot_q4_k_q8_k_vnni_tile::<2>(row_q4k, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 2].copy_from_slice(&tmp);
+            idx += 2;
+        }
+        if idx < m {
+            let mut tmp = [0.0f32; 1];
+            unsafe { dot_q4_k_q8_k_vnni_tile::<1>(row_q4k, &[xs[idx].as_ptr()], &mut tmp, nb) };
+            out[idx] = tmp[0];
+        }
+        return;
+    }
+    for k in 0..m {
+        out[k] = dot_q4_k_q8_k_scalar(row_q4k, xs[k]);
+    }
+}
+
+/// Fused AVX-512 VNNI multi-token `Q5_K × Q8_K` row dot product (8/4/2/1-token register blocking).
+#[inline]
+pub fn dot_q5_k_q8_k_multi(row_q5k: &[u8], xs: &[&[BlockQ8K]], out: &mut [f32]) {
+    let m = xs.len();
+    if m == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        let nb = xs[0].len();
+        let mut idx = 0usize;
+        while idx + 8 <= m {
+            let ptrs = [
+                xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr(),
+                xs[idx + 4].as_ptr(), xs[idx + 5].as_ptr(), xs[idx + 6].as_ptr(), xs[idx + 7].as_ptr(),
+            ];
+            let mut tmp = [0.0f32; 8];
+            unsafe { dot_q5_k_q8_k_vnni_tile::<8>(row_q5k, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 8].copy_from_slice(&tmp);
+            idx += 8;
+        }
+        while idx + 4 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr()];
+            let mut tmp = [0.0f32; 4];
+            unsafe { dot_q5_k_q8_k_vnni_tile::<4>(row_q5k, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 4].copy_from_slice(&tmp);
+            idx += 4;
+        }
+        while idx + 2 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr()];
+            let mut tmp = [0.0f32; 2];
+            unsafe { dot_q5_k_q8_k_vnni_tile::<2>(row_q5k, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 2].copy_from_slice(&tmp);
+            idx += 2;
+        }
+        if idx < m {
+            let mut tmp = [0.0f32; 1];
+            unsafe { dot_q5_k_q8_k_vnni_tile::<1>(row_q5k, &[xs[idx].as_ptr()], &mut tmp, nb) };
+            out[idx] = tmp[0];
+        }
+        return;
+    }
+    for k in 0..m {
+        out[k] = dot_q5_k_q8_k_scalar(row_q5k, xs[k]);
+    }
+}
+
+/// Fused AVX-512 VNNI multi-token `Q5_1 × Q8_0` row dot product (8/4/2/1-token register blocking).
+#[inline]
+pub fn dot_q5_1_q8_0_multi(row_q5_1: &[u8], xs: &[&[BlockQ8_0]], out: &mut [f32]) {
+    let m = xs.len();
+    if m == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        let nb = xs[0].len();
+        let mut idx = 0usize;
+        while idx + 8 <= m {
+            let ptrs = [
+                xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr(),
+                xs[idx + 4].as_ptr(), xs[idx + 5].as_ptr(), xs[idx + 6].as_ptr(), xs[idx + 7].as_ptr(),
+            ];
+            let mut tmp = [0.0f32; 8];
+            unsafe { dot_q5_1_q8_0_vnni_tile::<8>(row_q5_1, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 8].copy_from_slice(&tmp);
+            idx += 8;
+        }
+        while idx + 4 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr()];
+            let mut tmp = [0.0f32; 4];
+            unsafe { dot_q5_1_q8_0_vnni_tile::<4>(row_q5_1, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 4].copy_from_slice(&tmp);
+            idx += 4;
+        }
+        while idx + 2 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr()];
+            let mut tmp = [0.0f32; 2];
+            unsafe { dot_q5_1_q8_0_vnni_tile::<2>(row_q5_1, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 2].copy_from_slice(&tmp);
+            idx += 2;
+        }
+        if idx < m {
+            let mut tmp = [0.0f32; 1];
+            unsafe { dot_q5_1_q8_0_vnni_tile::<1>(row_q5_1, &[xs[idx].as_ptr()], &mut tmp, nb) };
+            out[idx] = tmp[0];
+        }
+        return;
+    }
+    for k in 0..m {
+        out[k] = dot_q5_1_q8_0_scalar(row_q5_1, xs[k]);
+    }
+}
+
+/// Fused AVX-512 VNNI multi-token `Q8_0 × Q8_0` row dot product (8/4/2/1-token register blocking).
+#[inline]
+pub fn dot_q8_0_q8_0_multi(row_q8_0: &[u8], xs: &[&[BlockQ8_0]], out: &mut [f32]) {
+    let m = xs.len();
+    if m == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        let nb = xs[0].len();
+        let mut idx = 0usize;
+        while idx + 8 <= m {
+            let ptrs = [
+                xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr(),
+                xs[idx + 4].as_ptr(), xs[idx + 5].as_ptr(), xs[idx + 6].as_ptr(), xs[idx + 7].as_ptr(),
+            ];
+            let mut tmp = [0.0f32; 8];
+            unsafe { dot_q8_0_q8_0_vnni_tile::<8>(row_q8_0, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 8].copy_from_slice(&tmp);
+            idx += 8;
+        }
+        while idx + 4 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr()];
+            let mut tmp = [0.0f32; 4];
+            unsafe { dot_q8_0_q8_0_vnni_tile::<4>(row_q8_0, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 4].copy_from_slice(&tmp);
+            idx += 4;
+        }
+        while idx + 2 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr()];
+            let mut tmp = [0.0f32; 2];
+            unsafe { dot_q8_0_q8_0_vnni_tile::<2>(row_q8_0, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 2].copy_from_slice(&tmp);
+            idx += 2;
+        }
+        if idx < m {
+            let mut tmp = [0.0f32; 1];
+            unsafe { dot_q8_0_q8_0_vnni_tile::<1>(row_q8_0, &[xs[idx].as_ptr()], &mut tmp, nb) };
+            out[idx] = tmp[0];
+        }
+        return;
+    }
+    for k in 0..m {
+        out[k] = dot_q8_0_q8_0_scalar(row_q8_0, xs[k]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1249,5 +2163,141 @@ mod tests {
         let sc = dot_bf16_f32_scalar(&row, &x);
         let av = dot_bf16_f32(&row, &x);
         assert!((sc - av).abs() < 1e-5, "BF16 AVX-512 diff: sc={sc} av={av}");
+    }
+
+    #[test]
+    fn vnni_q4_k_q5_k_q5_1_q8_0_single_and_multi_parity() {
+        // Test 15 tokens to exercise ALL 8 + 4 + 2 + 1 register-blocked VNNI tiles!
+        const M: usize = 15;
+        const N_EMBD: usize = 2560; // exact Qwen3.8 n_embd (10 QK_K blocks)
+        const N_FF: usize = 640;    // exact Qwen3.8 n_ff (20 Q8_0/Q5_1 blocks)
+        let mut s = 0xDEAD_BEEF_CAFE_2222u64;
+        let mut next_u64 = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+
+        // Build M random activation vectors for N_EMBD and N_FF
+        let mut xs_embd = vec![vec![0.0f32; N_EMBD]; M];
+        let mut xs_q8k = vec![vec![BlockQ8K::default(); N_EMBD / QK_K]; M];
+        let mut xs_ff = vec![vec![0.0f32; N_FF]; M];
+        let mut xs_q8_0 = vec![vec![BlockQ8_0::default(); N_FF / 32]; M];
+        for k in 0..M {
+            for v in &mut xs_embd[k] {
+                *v = (((next_u64() % 2001) as f32) - 1000.0) * 0.002;
+            }
+            quantize_row_q8_k(&xs_embd[k], &mut xs_q8k[k]);
+            for v in &mut xs_ff[k] {
+                *v = (((next_u64() % 2001) as f32) - 1000.0) * 0.002;
+            }
+            quantize_row_q8_0(&xs_ff[k], &mut xs_q8_0[k]);
+        }
+
+        // 1. Q4_K x Q8_K
+        let mut row_q4k = vec![0u8; (N_EMBD / QK_K) * Q4_K_BLOCK_BYTES];
+        for b in 0..(N_EMBD / QK_K) {
+            let blk = &mut row_q4k[b * Q4_K_BLOCK_BYTES..(b + 1) * Q4_K_BLOCK_BYTES];
+            blk[0..2].copy_from_slice(&f32_to_f16_simple(0.001953125).to_le_bytes());
+            blk[2..4].copy_from_slice(&f32_to_f16_simple(0.0009765625).to_le_bytes());
+            for byte in &mut blk[4..144] {
+                *byte = (next_u64() & 0xFF) as u8;
+            }
+        }
+        let q8k_refs: Vec<&[BlockQ8K]> = xs_q8k.iter().map(|v| v.as_slice()).collect();
+        let mut deq_q4k = vec![0.0f32; N_EMBD];
+        dequant_q4_k_row(&row_q4k, &mut deq_q4k);
+        let wn_q4k = deq_q4k.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let mut out_q4k = vec![0.0f32; M];
+        dot_q4_k_q8_k_multi(&row_q4k, &q8k_refs, &mut out_q4k);
+        for k in 0..M {
+            let s1 = dot_q4_k_q8_k(&row_q4k, &xs_q8k[k]);
+            let s_sc = dot_q4_k_q8_k_scalar(&row_q4k, &xs_q8k[k]);
+            let fp_ref = dot_q4_k_f32_scalar(&row_q4k, &xs_embd[k]);
+            let xn = xs_embd[k].iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((out_q4k[k] - s_sc).abs() < 1e-4, "Q4_K multi vs scalar k={k}: {} vs {}", out_q4k[k], s_sc);
+            assert!((s1 - s_sc).abs() < 1e-4, "Q4_K single vs scalar k={k}: {} vs {}", s1, s_sc);
+            let nerr = (out_q4k[k] - fp_ref).abs() / (wn_q4k * xn).max(1e-6);
+            assert!(nerr < 2e-3, "Q4_K Q8_K vs FP32 ref k={k}: {} vs {} (nerr={nerr})", out_q4k[k], fp_ref);
+        }
+
+        // 2. Q5_K x Q8_K
+        let mut row_q5k = vec![0u8; (N_EMBD / QK_K) * Q5_K_BLOCK_BYTES];
+        for b in 0..(N_EMBD / QK_K) {
+            let blk = &mut row_q5k[b * Q5_K_BLOCK_BYTES..(b + 1) * Q5_K_BLOCK_BYTES];
+            blk[0..2].copy_from_slice(&f32_to_f16_simple(0.001953125).to_le_bytes());
+            blk[2..4].copy_from_slice(&f32_to_f16_simple(0.0009765625).to_le_bytes());
+            for byte in &mut blk[4..176] {
+                *byte = (next_u64() & 0xFF) as u8;
+            }
+        }
+        let mut deq_q5k = vec![0.0f32; N_EMBD];
+        dequant_row_ggml(GgmlType::Q5K, &row_q5k, &mut deq_q5k).unwrap();
+        let wn_q5k = deq_q5k.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let mut out_q5k = vec![0.0f32; M];
+        dot_q5_k_q8_k_multi(&row_q5k, &q8k_refs, &mut out_q5k);
+        for k in 0..M {
+            let s1 = dot_q5_k_q8_k(&row_q5k, &xs_q8k[k]);
+            let s_sc = dot_q5_k_q8_k_scalar(&row_q5k, &xs_q8k[k]);
+            let fp_ref = dot_q5_k_f32_scalar(&row_q5k, &xs_embd[k]);
+            let xn = xs_embd[k].iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((out_q5k[k] - s_sc).abs() < 1e-4, "Q5_K multi vs scalar k={k}: {} vs {}", out_q5k[k], s_sc);
+            assert!((s1 - s_sc).abs() < 1e-4, "Q5_K single vs scalar k={k}: {} vs {}", s1, s_sc);
+            let nerr = (out_q5k[k] - fp_ref).abs() / (wn_q5k * xn).max(1e-6);
+            assert!(nerr < 2e-3, "Q5_K Q8_K vs FP32 ref k={k}: {} vs {} (nerr={nerr})", out_q5k[k], fp_ref);
+        }
+
+        // 3. Q5_1 x Q8_0
+        let mut row_q5_1 = vec![0u8; (N_FF / 32) * Q5_1_BLOCK_BYTES];
+        for b in 0..(N_FF / 32) {
+            let blk = &mut row_q5_1[b * Q5_1_BLOCK_BYTES..(b + 1) * Q5_1_BLOCK_BYTES];
+            blk[0..2].copy_from_slice(&f32_to_f16_simple(0.0625).to_le_bytes());
+            blk[2..4].copy_from_slice(&f32_to_f16_simple(-0.25).to_le_bytes());
+            for byte in &mut blk[4..24] {
+                *byte = (next_u64() & 0xFF) as u8;
+            }
+        }
+        let mut deq_q5_1 = vec![0.0f32; N_FF];
+        dequant_q5_1_row(&row_q5_1, &mut deq_q5_1);
+        let wn_q5_1 = deq_q5_1.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let q8_0_refs: Vec<&[BlockQ8_0]> = xs_q8_0.iter().map(|v| v.as_slice()).collect();
+        let mut out_q5_1 = vec![0.0f32; M];
+        dot_q5_1_q8_0_multi(&row_q5_1, &q8_0_refs, &mut out_q5_1);
+        for k in 0..M {
+            let s1 = dot_q5_1_q8_0(&row_q5_1, &xs_q8_0[k]);
+            let s_sc = dot_q5_1_q8_0_scalar(&row_q5_1, &xs_q8_0[k]);
+            let fp_ref = dot_q5_1_f32_scalar(&row_q5_1, &xs_ff[k]);
+            let xn = xs_ff[k].iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((out_q5_1[k] - s_sc).abs() < 1e-4, "Q5_1 multi vs scalar k={k}: {} vs {}", out_q5_1[k], s_sc);
+            assert!((s1 - s_sc).abs() < 1e-4, "Q5_1 single vs scalar k={k}: {} vs {}", s1, s_sc);
+            let nerr = (out_q5_1[k] - fp_ref).abs() / (wn_q5_1 * xn).max(1e-6);
+            assert!(nerr < 2e-3, "Q5_1 Q8_0 vs FP32 ref k={k}: {} vs {} (nerr={nerr})", out_q5_1[k], fp_ref);
+        }
+
+        // 4. Q8_0 x Q8_0
+        let mut row_q8_0 = vec![0u8; (N_FF / 32) * 34];
+        for b in 0..(N_FF / 32) {
+            let blk = &mut row_q8_0[b * 34..(b + 1) * 34];
+            blk[0..2].copy_from_slice(&f32_to_f16_simple(0.0625).to_le_bytes());
+            for byte in &mut blk[2..34] {
+                *byte = (next_u64() & 0xFF) as u8;
+            }
+        }
+        let mut deq_q8_0 = vec![0.0f32; N_FF];
+        dequant_row_ggml(GgmlType::Q8_0, &row_q8_0, &mut deq_q8_0).unwrap();
+        let wn_q8_0 = deq_q8_0.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let mut out_q8_0 = vec![0.0f32; M];
+        dot_q8_0_q8_0_multi(&row_q8_0, &q8_0_refs, &mut out_q8_0);
+        for k in 0..M {
+            let s1 = dot_q8_0_q8_0(&row_q8_0, &xs_q8_0[k]);
+            let s_sc = dot_q8_0_q8_0_scalar(&row_q8_0, &xs_q8_0[k]);
+            let fp_ref = dot_q8_0_f32_scalar(&row_q8_0, &xs_ff[k]);
+            let xn = xs_ff[k].iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((out_q8_0[k] - s_sc).abs() < 1e-4, "Q8_0 multi vs scalar k={k}: {} vs {}", out_q8_0[k], s_sc);
+            assert!((s1 - s_sc).abs() < 1e-4, "Q8_0 single vs scalar k={k}: {} vs {}", s1, s_sc);
+            let nerr = (out_q8_0[k] - fp_ref).abs() / (wn_q8_0 * xn).max(1e-6);
+            assert!(nerr < 2e-3, "Q8_0 Q8_0 vs FP32 ref k={k}: {} vs {} (nerr={nerr})", out_q8_0[k], fp_ref);
+        }
     }
 }

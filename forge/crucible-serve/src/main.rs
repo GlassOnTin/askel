@@ -48,7 +48,6 @@ const DEFAULT_MODEL_125B: &str =
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
 const MODEL_ID: &str = "qwen3.8-flash-next";
 const SINGLE_GPU_SLOTS: usize = 5120;
-const CPU_THREADS: usize = 24;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -666,6 +665,7 @@ fn main() -> Result<(), String> {
         None => None,
     };
 
+    let cpu_threads = crucible_engine::moe_pool::default_moe_threads();
     let (mut engine, mut pools) = if let (Some(c1), Some(m1)) = (ctx1_opt.as_ref(), mod1_opt.as_ref()) {
         let dual = DualQwen4V17Engine::load(
             &ctx0,
@@ -673,7 +673,7 @@ fn main() -> Result<(), String> {
             c1,
             m1,
             Arc::clone(&gguf),
-            CPU_THREADS,
+            cpu_threads,
             DUAL_SLOTS_PER_GPU,
         )?;
         (ServerEngine::Dual(dual), ServerPools::Dual(DualSlabPools::new()))
@@ -682,7 +682,7 @@ fn main() -> Result<(), String> {
             &ctx0,
             &mod0,
             Arc::clone(&gguf),
-            CPU_THREADS,
+            cpu_threads,
             SINGLE_GPU_SLOTS,
         )?;
         (ServerEngine::Single(single), ServerPools::Single(GpuSlabPool::new()))
@@ -767,7 +767,7 @@ fn main() -> Result<(), String> {
         }
 
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET", "/health") => {
+            ("GET", "/health") | ("GET", "/healthz") => {
                 let vram_info = engine.vram_mib().unwrap_or_default();
                 let vram_json: Vec<Value> = vram_info
                     .iter()
@@ -819,7 +819,11 @@ fn main() -> Result<(), String> {
                     "id": 0,
                     "n_ctx": cfg.max_ctx,
                     "state": 0,
-                    "model": MODEL_ID
+                    "model": MODEL_ID,
+                    "cow_cached_prefixes": prefix_cache.len(),
+                    "prefix_cache_hits": prefix_cache.total_hits(),
+                    "prefix_cache_misses": prefix_cache.total_misses(),
+                    "requests_served": requests_served,
                 }]);
                 let _ = write_http_response(
                     &mut stream,

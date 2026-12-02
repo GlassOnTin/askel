@@ -232,6 +232,18 @@ pub const QWEN4_V21_KERNEL_NAMES: [&str; 28] = [
     "qsa_sparse_gqa_paged_f16_ind_sm120",
 ];
 
+/// V22 batched register-resident SSM + batched paged FP16 FullAttn/QSA prefill kernels (`sm_120`).
+pub const QWEN4_V22_KERNEL_NAMES: [&str; 8] = [
+    "ssm_conv1d_silu_batch_sm120",
+    "gdn_recurrence_batch_sm120",
+    "qwen4_split_q_gate_norm_rope_batch_sm120",
+    "head_rmsnorm_partial_rope_batch_sm120",
+    "kv_append_paged_f16_batch_sm120",
+    "qsa_pool4_paged_f16_batch_sm120",
+    "qsa_score_blocks_paged_f16_batch_sm120",
+    "qsa_sparse_gqa_paged_f16_batch_sm120",
+];
+
 /// Constant-bank parameter slot decoded from `EIATTR_KPARAM_INFO`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sm120KernelParam {
@@ -628,24 +640,26 @@ mod tests {
     }
 
     #[test]
-    fn all_108_v21_sm120_kernel_names_are_unique_and_nonempty() {
+    fn all_116_v22_sm120_kernel_names_are_unique_and_nonempty() {
         let total = QWEN4_SM120_KERNEL_NAMES.len()
             + QWEN4_V14_K2_KERNEL_NAMES.len()
             + QWEN4_V15_KERNEL_NAMES.len()
             + QWEN4_V16_KERNEL_NAMES.len()
             + QWEN4_V17_KERNEL_NAMES.len()
-            + QWEN4_V21_KERNEL_NAMES.len();
-        assert_eq!(total, 108);
+            + QWEN4_V21_KERNEL_NAMES.len()
+            + QWEN4_V22_KERNEL_NAMES.len();
+        assert_eq!(total, 116);
 
-        let all_lists: [&[&str]; 6] = [
+        let all_lists: [&[&str]; 7] = [
             &QWEN4_SM120_KERNEL_NAMES,
             &QWEN4_V14_K2_KERNEL_NAMES,
             &QWEN4_V15_KERNEL_NAMES,
             &QWEN4_V16_KERNEL_NAMES,
             &QWEN4_V17_KERNEL_NAMES,
             &QWEN4_V21_KERNEL_NAMES,
+            &QWEN4_V22_KERNEL_NAMES,
         ];
-        let mut flat: [&str; 108] = [""; 108];
+        let mut flat: [&str; 116] = [""; 116];
         let mut idx = 0usize;
         for list in all_lists {
             for &name in list {

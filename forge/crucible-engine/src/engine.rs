@@ -20,7 +20,7 @@ use crate::cuda_driver::{
     CudaStream, DevBuf, PinnedBuf,
 };
 use crate::hot_cache::{GpuHotExpertCache, EXPERT_SLOT_STRIDE};
-use crate::moe_pool::{ExpertTokenGroup, MoeThreadPool};
+use crate::moe_pool::{ExpertTokenGroup, K2ExpertEntry, MoeThreadPool};
 use crate::paged_kv::{
     select_top_qsa_blocks, PagedKvSlot, KV_PAGE_TOKENS, NATIVE_MAX_CTX, NATIVE_MAX_PAGES,
     QSA_BLOCKS_PER_PAGE, QSA_POOL_RATIO, QSA_TOP_K_BLOCKS,
@@ -32,7 +32,7 @@ const IQ4_NL_BLOCK_ELEMS: usize = 32;
 const IQ4_NL_BLOCK_BYTES: usize = 18;
 pub const MAX_SEQ_LEN: usize = NATIVE_MAX_CTX;
 pub const MAX_QSA_BLOCKS: usize = MAX_SEQ_LEN / QSA_POOL_RATIO;
-pub const MAX_PREFILL_BATCH: usize = 256;
+pub const MAX_PREFILL_BATCH: usize = 1024;
 
 // Static `cuGraphExec` indirect slab pointer table layout (`121 <= 128` u64s = 1 KiB).
 const MAX_GRAPH_SLABS: usize = 128;
@@ -80,6 +80,24 @@ impl<'ctx> GpuSlabPool<'ctx> {
 
     pub fn alloc_zeroed(&mut self, ctx: &'ctx CudaContext, nbytes: usize) -> Result<GpuSlabId, String> {
         let buf = ctx.alloc_zeroed(nbytes)?;
+        let len = buf.len;
+        let id = self.entries.len();
+        self.entries.push(GpuSlabEntry {
+            buf: Some(buf),
+            refcount: 1,
+            byte_len: len,
+        });
+        self.live_slabs += 1;
+        self.live_bytes += len;
+        Ok(GpuSlabId(id))
+    }
+
+    pub fn alloc_uninit(&mut self, ctx: &'ctx CudaContext, nbytes: usize) -> Result<GpuSlabId, String> {
+        let alloc_len = nbytes.max(16);
+        let buf = match self.free_buckets.get_mut(&alloc_len).and_then(|v| v.pop()) {
+            Some(b) => b,
+            None => ctx.alloc_uninit(alloc_len)?,
+        };
         let len = buf.len;
         let id = self.entries.len();
         self.entries.push(GpuSlabEntry {
@@ -210,6 +228,8 @@ pub struct HybridCowBranch {
     pub idx_raw_tail_slabs: Vec<GpuSlabId>,
     /// Lazy `16`-token (`4`-block) `FP16` pooled QSA indexer pages (`1 KiB`/page, `0` allocated upfront).
     pub idx_pooled_k_pages: Vec<Vec<PagedKvSlot>>,
+    /// Per-KV-layer monotonic LRU access timestamp per page (for live GDDR7 <-> DDR5 eviction).
+    pub kv_page_last_used: Vec<Vec<u64>>,
     released: bool,
 }
 
@@ -251,12 +271,13 @@ impl HybridCowBranch {
             kv_v_pages: (0..n_kv_total).map(|_| Vec::new()).collect(),
             idx_raw_tail_slabs,
             idx_pooled_k_pages: (0..n_kv_total).map(|_| Vec::new()).collect(),
+            kv_page_last_used: (0..n_kv_total).map(|_| Vec::new()).collect(),
             released: false,
         })
     }
 
-    /// Ensure pages `0..=page_idx` exist and are resident in GDDR7, and ensure ONLY the tail page
-    /// `page_idx` is exclusively mutable (`16 KiB` CoW instead of `16 MiB` full-slab copy!).
+    /// Ensure pages `0..=page_idx` exist, hydrate ONLY `page_idx` if spilled, and make ONLY `page_idx`
+    /// exclusively mutable (`refcount == 1`). Does NOT blindly hydrate cold spilled pages `0..page_idx`!
     pub fn ensure_page_mutable_kv<'ctx>(
         &mut self,
         ctx: &'ctx CudaContext,
@@ -278,25 +299,36 @@ impl HybridCowBranch {
             self.kv_k_pages[kv_slot].push(PagedKvSlot::Resident(k_id));
             self.kv_v_pages[kv_slot].push(PagedKvSlot::Resident(v_id));
             self.idx_pooled_k_pages[kv_slot].push(PagedKvSlot::Resident(i_id));
+            self.kv_page_last_used[kv_slot].push(0);
         }
 
-        // 2. Hydrate any spilled cold host pages back into GDDR7 before kernel execution.
-        for p in 0..=page_idx {
-            if let PagedKvSlot::SpilledHost(ref host_k) = self.kv_k_pages[kv_slot][p] {
-                let k_id = pool.alloc_zeroed(ctx, kv_page_b)?;
-                ctx.copy_htod_async(pool.slab_ptr(k_id), host_k.as_slice(), stream)?;
-                self.kv_k_pages[kv_slot][p] = PagedKvSlot::Resident(k_id);
-            }
-            if let PagedKvSlot::SpilledHost(ref host_v) = self.kv_v_pages[kv_slot][p] {
-                let v_id = pool.alloc_zeroed(ctx, kv_page_b)?;
-                ctx.copy_htod_async(pool.slab_ptr(v_id), host_v.as_slice(), stream)?;
-                self.kv_v_pages[kv_slot][p] = PagedKvSlot::Resident(v_id);
-            }
-            if let PagedKvSlot::SpilledHost(ref host_i) = self.idx_pooled_k_pages[kv_slot][p] {
-                let i_id = pool.alloc_zeroed(ctx, idx_page_b)?;
-                ctx.copy_htod_async(pool.slab_ptr(i_id), host_i.as_slice(), stream)?;
-                self.idx_pooled_k_pages[kv_slot][p] = PagedKvSlot::Resident(i_id);
-            }
+        // 2. Hydrate ONLY `page_idx` if spilled (and keep idx page resident).
+        //    Keep host `Arc<Vec<u16>>` backing buffers alive until the stream finishes DMA!
+        let mut keep_alive: Vec<Arc<Vec<u16>>> = Vec::new();
+        if let PagedKvSlot::SpilledHost(ref host_k) = self.kv_k_pages[kv_slot][page_idx] {
+            let k_id = pool.alloc_zeroed(ctx, kv_page_b)?;
+            let keep = Arc::clone(host_k);
+            ctx.copy_htod_async(pool.slab_ptr(k_id), keep.as_slice(), stream)?;
+            keep_alive.push(keep);
+            self.kv_k_pages[kv_slot][page_idx] = PagedKvSlot::Resident(k_id);
+        }
+        if let PagedKvSlot::SpilledHost(ref host_v) = self.kv_v_pages[kv_slot][page_idx] {
+            let v_id = pool.alloc_zeroed(ctx, kv_page_b)?;
+            let keep = Arc::clone(host_v);
+            ctx.copy_htod_async(pool.slab_ptr(v_id), keep.as_slice(), stream)?;
+            keep_alive.push(keep);
+            self.kv_v_pages[kv_slot][page_idx] = PagedKvSlot::Resident(v_id);
+        }
+        if let PagedKvSlot::SpilledHost(ref host_i) = self.idx_pooled_k_pages[kv_slot][page_idx] {
+            let i_id = pool.alloc_zeroed(ctx, idx_page_b)?;
+            let keep = Arc::clone(host_i);
+            ctx.copy_htod_async(pool.slab_ptr(i_id), keep.as_slice(), stream)?;
+            keep_alive.push(keep);
+            self.idx_pooled_k_pages[kv_slot][page_idx] = PagedKvSlot::Resident(i_id);
+        }
+        if !keep_alive.is_empty() {
+            ctx.stream_sync(stream)?;
+            drop(keep_alive);
         }
 
         // 3. Ensure ONLY tail page `page_idx` is mutable (`refcount == 1`).
@@ -313,6 +345,148 @@ impl HybridCowBranch {
         self.idx_pooled_k_pages[kv_slot][page_idx] = PagedKvSlot::Resident(i_id);
 
         Ok((k_ptr, v_ptr, i_ptr))
+    }
+
+    /// Hydrate ONLY the specified `pages` on `kv_slot` from DDR5 `SpilledHost` back into GDDR7,
+    /// updating LRU `kv_page_last_used` timestamps and returning the number of K+V page slabs hydrated.
+    pub fn hydrate_kv_pages<'ctx>(
+        &mut self,
+        ctx: &'ctx CudaContext,
+        stream: CUstream,
+        pool: &mut GpuSlabPool<'ctx>,
+        kv_slot: usize,
+        pages: &[usize],
+        kv_dim: usize,
+        clock: u64,
+    ) -> Result<usize, String> {
+        let kv_page_b = KV_PAGE_TOKENS * kv_dim * 2;
+        let mut hydrated = 0usize;
+        let mut keep_alive: Vec<Arc<Vec<u16>>> = Vec::new();
+        let n = self.kv_k_pages[kv_slot].len();
+        for &p in pages {
+            if p >= n {
+                continue;
+            }
+            self.kv_page_last_used[kv_slot][p] = clock;
+            if let PagedKvSlot::SpilledHost(ref host_k) = self.kv_k_pages[kv_slot][p] {
+                let k_id = pool.alloc_uninit(ctx, kv_page_b)?;
+                let keep = Arc::clone(host_k);
+                ctx.copy_htod_async(pool.slab_ptr(k_id), keep.as_slice(), stream)
+                    .map_err(|e| format!("hydrate_kv_pages K(kv_slot={kv_slot}, p={p}): {e}"))?;
+                keep_alive.push(keep);
+                self.kv_k_pages[kv_slot][p] = PagedKvSlot::Resident(k_id);
+                hydrated += 1;
+            }
+            if let PagedKvSlot::SpilledHost(ref host_v) = self.kv_v_pages[kv_slot][p] {
+                let v_id = pool.alloc_uninit(ctx, kv_page_b)?;
+                let keep = Arc::clone(host_v);
+                ctx.copy_htod_async(pool.slab_ptr(v_id), keep.as_slice(), stream)
+                    .map_err(|e| format!("hydrate_kv_pages V(kv_slot={kv_slot}, p={p}): {e}"))?;
+                keep_alive.push(keep);
+                self.kv_v_pages[kv_slot][p] = PagedKvSlot::Resident(v_id);
+                hydrated += 1;
+            }
+        }
+        if !keep_alive.is_empty() {
+            ctx.stream_sync(stream)
+                .map_err(|e| format!("hydrate_kv_pages sync(kv_slot={kv_slot}): {e}"))?;
+            drop(keep_alive);
+        }
+        Ok(hydrated)
+    }
+
+    /// Count resident K/V page pairs across all KV layers of this GPU stage (`1` pair = `32 KiB` FP16).
+    pub fn resident_kv_page_pairs(&self) -> usize {
+        self.kv_k_pages
+            .iter()
+            .map(|layer| layer.iter().filter(|s| s.resident_id().is_some()).count())
+            .sum()
+    }
+
+    /// Count spilled host DDR5 K/V page pairs across all KV layers of this GPU stage.
+    pub fn spilled_kv_page_pairs(&self) -> usize {
+        self.kv_k_pages
+            .iter()
+            .map(|layer| layer.iter().filter(|s| s.resident_id().is_none()).count())
+            .sum()
+    }
+
+    /// Enforce `kv_vram_page_budget` (in K+V page pairs across this GPU stage): spills the oldest
+    /// LRU non-protected `Resident` K+V pages to host DDR5 (`PagedKvSlot::SpilledHost`) while
+    /// preserving `O(1)` CoW refcounting and keeping `idx_pooled_k_pages` resident for fast QSA scoring!
+    pub fn spill_lru_to_budget(
+        &mut self,
+        ctx: &CudaContext,
+        stream: CUstream,
+        pool: &mut GpuSlabPool<'_>,
+        kv_dim: usize,
+        budget_page_pairs: usize,
+        protected_kv_slot: usize,
+        protected_pages: &[bool],
+        keep_tail_pages_other_layers: usize,
+    ) -> Result<usize, String> {
+        if budget_page_pairs == usize::MAX {
+            return Ok(0);
+        }
+        let cur_res = self.resident_kv_page_pairs();
+        if cur_res <= budget_page_pairs {
+            return Ok(0);
+        }
+        let need_evict = cur_res - budget_page_pairs;
+        let mut candidates: Vec<(u64, usize, usize)> = Vec::new();
+        for (layer, pages) in self.kv_k_pages.iter().enumerate() {
+            let n = pages.len();
+            let other_limit = n.saturating_sub(keep_tail_pages_other_layers);
+            for (p, slot) in pages.iter().enumerate() {
+                if slot.resident_id().is_none() {
+                    continue;
+                }
+                if layer == protected_kv_slot {
+                    if p < protected_pages.len() && protected_pages[p] {
+                        continue;
+                    }
+                } else if p >= other_limit {
+                    continue;
+                }
+                let ts = self.kv_page_last_used[layer].get(p).copied().unwrap_or(0);
+                candidates.push((ts, layer, p));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        candidates.sort_unstable_by_key(|&(ts, layer, p)| (ts, p, layer));
+        let to_evict = need_evict.min(candidates.len());
+        let kv_elems = KV_PAGE_TOKENS * kv_dim;
+        let mut pending: Vec<(usize, usize, GpuSlabId, GpuSlabId, Vec<u16>, Vec<u16>)> =
+            Vec::with_capacity(to_evict);
+        // Ensure prior writes on `stream` have completed before reading K/V pages back to host DDR5.
+        for &(_, layer, p) in &candidates[..to_evict] {
+            if let (Some(k_id), Some(v_id)) = (
+                self.kv_k_pages[layer][p].resident_id(),
+                self.kv_v_pages[layer][p].resident_id(),
+            ) {
+                let mut hk = vec![0u16; kv_elems];
+                let mut hv = vec![0u16; kv_elems];
+                ctx.copy_dtoh_async(&mut hk, pool.slab_ptr(k_id), stream)
+                    .map_err(|e| format!("spill_lru_to_budget K(layer={layer}, p={p}, prot_slot={protected_kv_slot}): {e}"))?;
+                ctx.copy_dtoh_async(&mut hv, pool.slab_ptr(v_id), stream)
+                    .map_err(|e| format!("spill_lru_to_budget V(layer={layer}, p={p}, prot_slot={protected_kv_slot}): {e}"))?;
+                pending.push((layer, p, k_id, v_id, hk, hv));
+            }
+        }
+        if !pending.is_empty() {
+            ctx.stream_sync(stream)?;
+        }
+        let mut spilled_slabs = 0usize;
+        for (layer, p, k_id, v_id, hk, hv) in pending {
+            self.kv_k_pages[layer][p] = PagedKvSlot::SpilledHost(Arc::new(hk));
+            self.kv_v_pages[layer][p] = PagedKvSlot::SpilledHost(Arc::new(hv));
+            pool.release(k_id);
+            pool.release(v_id);
+            spilled_slabs += 2;
+        }
+        Ok(spilled_slabs)
     }
 
     /// Ensure pages `0..=end_page` exist and are resident in GDDR7, and ensure pages `start_page..=end_page`
@@ -363,6 +537,7 @@ impl HybridCowBranch {
         self.kv_k_pages[kv_slot] = src.kv_k_pages[kv_slot].clone();
         self.kv_v_pages[kv_slot] = src.kv_v_pages[kv_slot].clone();
         self.idx_pooled_k_pages[kv_slot] = src.idx_pooled_k_pages[kv_slot].clone();
+        self.kv_page_last_used[kv_slot] = src.kv_page_last_used[kv_slot].clone();
         pool.replace_retained(
             &mut self.idx_raw_tail_slabs[kv_slot],
             src.idx_raw_tail_slabs[kv_slot],
@@ -446,6 +621,7 @@ impl HybridCowBranch {
             kv_v_pages: self.kv_v_pages.clone(),
             idx_raw_tail_slabs: self.idx_raw_tail_slabs.clone(),
             idx_pooled_k_pages: self.idx_pooled_k_pages.clone(),
+            kv_page_last_used: self.kv_page_last_used.clone(),
             released: false,
         }
     }
@@ -707,6 +883,15 @@ struct Kernels {
     qsa_score_pf16: CUfunction,
     qsa_gqa_pf16: CUfunction,
     qsa_gqa_pf16_ind: CUfunction,
+    // V22 batched SSM + batched paged FP16 FullAttn/QSA kernels
+    ssm_conv_b: CUfunction,
+    gdn_rec_b: CUfunction,
+    split_q_b: CUfunction,
+    head_rope_b: CUfunction,
+    kv_append_pf16_b: CUfunction,
+    qsa_pool4_pf16_b: CUfunction,
+    qsa_score_pf16_b: CUfunction,
+    qsa_gqa_pf16_b: CUfunction,
 }
 
 struct BatchScratch<'ctx> {
@@ -727,6 +912,9 @@ struct BatchScratch<'ctx> {
     v: DevBuf<'ctx>,
     attn_out: DevBuf<'ctx>,
     idx_k: DevBuf<'ctx>,
+    idx_q: DevBuf<'ctx>,
+    idx_scores: DevBuf<'ctx>,
+    kept_blocks: DevBuf<'ctx>,
     layer_out: DevBuf<'ctx>,
     router_logits: DevBuf<'ctx>,
     top_ids: DevBuf<'ctx>,
@@ -856,6 +1044,7 @@ struct PinnedBounce<'ctx> {
     b_top_wts: PinnedBuf<'ctx, f32>,
     b_hit_slots: PinnedBuf<'ctx, i32>,
     b_miss_cnts: PinnedBuf<'ctx, i32>,
+    b_kept_blocks: PinnedBuf<'ctx, i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -976,6 +1165,14 @@ pub struct HybridQwen4V17Engine<'ctx> {
     pub usb4_promote_threshold: u16,
     usb4_miss_counts: Vec<u16>,
     pending_usb4_promotions: Vec<(u16, u16)>,
+    pub last_k2_misses: u64,
+    /// Per-GPU live GDDR7 KV page-pair budget (`1` pair = `32 KiB` FP16 K+V). `usize::MAX` = unlimited.
+    pub kv_vram_page_budget: usize,
+    /// Total K+V page slabs spilled from GDDR7 to host DDR5 (`PagedKvSlot::SpilledHost`).
+    pub kv_pages_spilled_to_ddr5: u64,
+    /// Total K+V page slabs hydrated back from host DDR5 into GDDR7 on demand.
+    pub kv_pages_hydrated_from_ddr5: u64,
+    kv_access_clock: u64,
 }
 
 fn align256(n: usize) -> usize {
@@ -1292,6 +1489,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             qsa_score_pf16: module.get_fn("qsa_score_blocks_paged_f16_sm120")?,
             qsa_gqa_pf16: module.get_fn("qsa_sparse_gqa_paged_f16_sm120")?,
             qsa_gqa_pf16_ind: module.get_fn("qsa_sparse_gqa_paged_f16_ind_sm120")?,
+            ssm_conv_b: module.get_fn("ssm_conv1d_silu_batch_sm120")?,
+            gdn_rec_b: module.get_fn("gdn_recurrence_batch_sm120")?,
+            split_q_b: module.get_fn("qwen4_split_q_gate_norm_rope_batch_sm120")?,
+            head_rope_b: module.get_fn("head_rmsnorm_partial_rope_batch_sm120")?,
+            kv_append_pf16_b: module.get_fn("kv_append_paged_f16_batch_sm120")?,
+            qsa_pool4_pf16_b: module.get_fn("qsa_pool4_paged_f16_batch_sm120")?,
+            qsa_score_pf16_b: module.get_fn("qsa_score_blocks_paged_f16_batch_sm120")?,
+            qsa_gqa_pf16_b: module.get_fn("qsa_sparse_gqa_paged_f16_batch_sm120")?,
         };
 
         let (output_hc, output_weight) = if has_lm_and_mtp {
@@ -1507,6 +1712,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             v: ctx.alloc_zeroed(bmax * kv_dim * 4)?,
             attn_out: ctx.alloc_zeroed(bmax * q_dim * 4)?,
             idx_k: ctx.alloc_zeroed(bmax * indexer_head_size * 4)?,
+            idx_q: ctx.alloc_zeroed(bmax * indexer_n_head * indexer_head_size * 4)?,
+            idx_scores: ctx.alloc_zeroed(128 * 8192 * 4)?, // 128-tok sub-batch x up to 32k ctx (4 MiB)
+            kept_blocks: ctx.alloc_zeroed(128 * QSA_TOP_K_BLOCKS * 4)?,
             layer_out: ctx.alloc_zeroed(bmax * n_embd * 4)?,
             router_logits: ctx.alloc_zeroed(bmax * expert_count * 4)?,
             top_ids: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
@@ -1635,6 +1843,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             b_top_wts: ctx.alloc_pinned(bmax * expert_used_count)?,
             b_hit_slots: ctx.alloc_pinned(bmax * expert_used_count)?,
             b_miss_cnts: ctx.alloc_pinned(bmax)?,
+            b_kept_blocks: ctx.alloc_pinned(128 * QSA_TOP_K_BLOCKS)?,
         };
 
         let cfg = Qwen4Config {
@@ -1704,6 +1913,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             usb4_promote_threshold: 0,
             usb4_miss_counts: vec![0u16; (layer_end - layer_start + 1) * expert_count],
             pending_usb4_promotions: Vec::with_capacity(1024),
+            last_k2_misses: 1,
+            kv_vram_page_budget: usize::MAX,
+            kv_pages_spilled_to_ddr5: 0,
+            kv_pages_hydrated_from_ddr5: 0,
+            kv_access_clock: 1,
         })
     }
 
@@ -2754,20 +2968,20 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         {
             let pbuf = &mut pk_buf.as_mut_slice()[..n_pages];
             for p in 0..n_pages {
-                let id = branch.kv_k_pages[kv_slot][p]
-                    .resident_id()
-                    .ok_or("unhydrated K page in upload_kv_page_tables")?;
-                pbuf[p] = pool.slab_ptr(id);
+                pbuf[p] = match branch.kv_k_pages[kv_slot][p].resident_id() {
+                    Some(id) => pool.slab_ptr(id),
+                    None => 0u64, // Cold page spilled in host DDR5 (never read unless hydrated first!)
+                };
             }
             self.ctx.copy_htod_async(dk, pbuf, st)?;
         }
         {
             let pbuf = &mut pv_buf.as_mut_slice()[..n_pages];
             for p in 0..n_pages {
-                let id = branch.kv_v_pages[kv_slot][p]
-                    .resident_id()
-                    .ok_or("unhydrated V page in upload_kv_page_tables")?;
-                pbuf[p] = pool.slab_ptr(id);
+                pbuf[p] = match branch.kv_v_pages[kv_slot][p].resident_id() {
+                    Some(id) => pool.slab_ptr(id),
+                    None => 0u64,
+                };
             }
             self.ctx.copy_htod_async(dv, pbuf, st)?;
         }
@@ -2959,14 +3173,69 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     select_top_qsa_blocks(&self.pin.idx_scores.as_slice()[..n_pool], top_blocks);
                 self.qsa_evicted_blocks_total += evicted as u64;
                 self.qsa_sparse_steps += 1;
+
+                // V22 Live GDDR7 <-> DDR5 on-demand hydration of winning QSA Top-2048 pages!
+                self.kv_access_clock += 1;
+                let clock = self.kv_access_clock;
+                let n_pages_cur = branch.kv_k_pages[kv_slot].len();
+                let mut prot = vec![false; n_pages_cur];
+                let mut win_pages: Vec<usize> = Vec::with_capacity(kept.len() / 2 + 2);
+                if page_idx < n_pages_cur {
+                    prot[page_idx] = true;
+                    win_pages.push(page_idx);
+                }
+                for &b in &kept {
+                    let p = (b as usize) / QSA_BLOCKS_PER_PAGE;
+                    if p < n_pages_cur && !prot[p] {
+                        prot[p] = true;
+                        win_pages.push(p);
+                    }
+                }
+                let hyd = branch.hydrate_kv_pages(
+                    self.ctx,
+                    st,
+                    pool,
+                    kv_slot,
+                    &win_pages,
+                    kv_dim,
+                    clock,
+                )?;
+                let sp = branch.spill_lru_to_budget(
+                    self.ctx,
+                    st,
+                    pool,
+                    kv_dim,
+                    self.kv_vram_page_budget,
+                    kv_slot,
+                    &prot,
+                    2,
+                )?;
+                self.kv_pages_hydrated_from_ddr5 += hyd as u64;
+                self.kv_pages_spilled_to_ddr5 += sp as u64;
+                if hyd > 0 || sp > 0 {
+                    self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
+                }
+
                 let nk = kept.len();
                 self.pin.kept_blocks.as_mut_slice()[..nk].copy_from_slice(&kept);
-                self.ctx.copy_htod_sync(
+                self.ctx.copy_htod_async(
                     self.sc.kept_blocks.ptr,
                     &self.pin.kept_blocks.as_slice()[..nk],
+                    st,
                 )?;
                 p_kept = self.sc.kept_blocks.ptr;
                 n_kept_blocks = nk as i32;
+            }
+        }
+        // Dense attention fallback (`seq_len <= indexer_top_k`): ensure pages `0..=page_idx` are hydrated!
+        if p_kept == 0 {
+            self.kv_access_clock += 1;
+            let clock = self.kv_access_clock;
+            let all_p: Vec<usize> = (0..=page_idx).collect();
+            let hyd = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, &all_p, kv_dim, clock)?;
+            self.kv_pages_hydrated_from_ddr5 += hyd as u64;
+            if hyd > 0 {
+                self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
             }
         }
 
@@ -3326,7 +3595,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         let mut has_cpu_flag: i32 = 0;
         if n_misses > 0 {
-            if self.promote_on_miss && self.usb4_promote_threshold == 0 {
+            if self.promote_on_miss
+                && self.usb4_promote_threshold == 0
+                && self.hot_cache.occupied() < self.hot_cache.capacity
+            {
                 // Gen5x16 GPU: promote missed experts into GDDR7 first, then execute ALL 10 via indirect `sm_120` SASS
                 // -> faster on Gen5x16 AND bit-exact (`0.0e0` diff) vs 100%-hit fast-path!
                 self.ctx.copy_dtoh_async(self.pin.top_ids[0].as_mut_slice(), self.sc.top_ids.ptr(0), st)?;
@@ -3679,6 +3951,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 ];
                 self.ctx.launch_on(st, self.k.moe_lookup_slots, [1, 1, 1], [32, 1, 1], 0, &mut al)?;
                 self.ctx.copy_dtoh_async(self.pin.miss_cnt[slot].as_mut_slice(), self.sc.miss_cnt.ptr(slot), st)?;
+                self.ctx.copy_dtoh_async(self.pin.top_ids[slot].as_mut_slice(), self.sc.top_ids.ptr(slot), st)?;
+                self.ctx.copy_dtoh_async(self.pin.top_wts[slot].as_mut_slice(), self.sc.top_wts.ptr(slot), st)?;
+                self.ctx.copy_dtoh_async(self.pin.cur_ffn[slot].as_mut_slice(), self.sc.cur.ptr(slot), st)?;
             }
             self.ctx.record_event(&self.ev_lookup, st)?;
 
@@ -3713,41 +3988,71 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.hot_cache.misses += (misses[0] + misses[1]) as u64;
 
         if misses[0] > 0 || misses[1] > 0 {
-            for slot in 0..2 {
-                if misses[slot] > 0 {
-                    self.ctx.copy_dtoh_async(self.pin.top_ids[slot].as_mut_slice(), self.sc.top_ids.ptr(slot), st)?;
-                    self.ctx.copy_dtoh_async(self.pin.top_wts[slot].as_mut_slice(), self.sc.top_wts.ptr(slot), st)?;
-                    self.ctx.copy_dtoh_async(self.pin.cur_ffn[slot].as_mut_slice(), self.sc.cur.ptr(slot), st)?;
-                }
-            }
-            self.ctx.stream_sync(st)?;
-
+            // `top_ids`, `top_wts`, and `cur_ffn` were ALREADY copied before `ev_lookup`, so CPU
+            // `eval_grouped_k2` runs 100% OVERLAPPED with GPU `shexp` + `indirect_cached_moe` (`0` extra sync)!
             let raw = self.gguf.raw_bytes();
-            let g_eb = n_ff * g_view.row_bytes;
-            let u_eb = n_ff * u_view.row_bytes;
-            let d_eb = n_embd * d_view.row_bytes;
 
-            // Collect unique misses to promote AFTER evaluating both tokens (so slot table matches what GPU skipped!)
+            // Collect unique misses across BOTH tokens so shared experts are read ONCE from DDR5!
             let mut to_promote = Vec::new();
+            let mut k2_entries: Vec<K2ExpertEntry> = Vec::with_capacity(20);
             for slot in 0..2 {
                 if misses[slot] == 0 {
                     continue;
                 }
-                let mut miss_ids = [0i32; 10];
-                let mut miss_wts = [0.0f32; 10];
-                let mut nm = 0usize;
+                let bit = 1u8 << slot;
                 for k in 0..top_k {
                     let eid = self.pin.top_ids[slot].as_slice()[k];
                     if self.hot_cache.is_resident(layer_idx as u16, eid as u16).is_none() {
-                        miss_ids[nm] = eid;
-                        miss_wts[nm] = self.pin.top_wts[slot].as_slice()[k];
-                        nm += 1;
-                        if !to_promote.contains(&eid) {
+                        let wt = self.pin.top_wts[slot].as_slice()[k];
+                        if let Some(ent) = k2_entries.iter_mut().find(|e| e.expert_id == eid as usize) {
+                            ent.mask |= bit;
+                            ent.wts[slot] = wt;
+                        } else {
+                            let mut wts = [0.0f32; 2];
+                            wts[slot] = wt;
+                            k2_entries.push(K2ExpertEntry {
+                                expert_id: eid as usize,
+                                mask: bit,
+                                wts,
+                            });
                             to_promote.push(eid);
                         }
                     }
                 }
-                if nm > 0 {
+            }
+            if !k2_entries.is_empty() {
+                k2_entries.sort_unstable_by_key(|e| e.expert_id);
+                if misses[0] > 0 && misses[1] > 0 {
+                    let (out0_pin, out1_pin) = self.pin.moe_out.split_at_mut(1);
+                    self.moe_pool.eval_grouped_k2(
+                        self.pin.cur_ffn[0].as_slice(),
+                        self.pin.cur_ffn[1].as_slice(),
+                        &k2_entries,
+                        &raw[g_view.off..g_view.off + g_view.len],
+                        &raw[u_view.off..u_view.off + u_view.len],
+                        &raw[d_view.off..d_view.off + d_view.len],
+                        g_view.ggml_type,
+                        u_view.ggml_type,
+                        d_view.ggml_type,
+                        g_view.row_bytes,
+                        u_view.row_bytes,
+                        d_view.row_bytes,
+                        n_embd,
+                        n_ff,
+                        out0_pin[0].as_mut_slice(),
+                        out1_pin[0].as_mut_slice(),
+                    );
+                    self.ctx.copy_htod_async(self.sc.moe_cpu.ptr(0), self.pin.moe_out[0].as_slice(), st)?;
+                    self.ctx.copy_htod_async(self.sc.moe_cpu.ptr(1), self.pin.moe_out[1].as_slice(), st)?;
+                } else {
+                    let slot = if misses[0] > 0 { 0 } else { 1 };
+                    let mut miss_ids = [0i32; 16];
+                    let mut miss_wts = [0.0f32; 16];
+                    let nm = k2_entries.len().min(16);
+                    for i in 0..nm {
+                        miss_ids[i] = k2_entries[i].expert_id as i32;
+                        miss_wts[i] = k2_entries[i].wts[slot];
+                    }
                     self.moe_pool.eval_subset(
                         self.pin.cur_ffn[slot].as_slice(),
                         &miss_ids[..nm],
@@ -3768,32 +4073,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     self.ctx.copy_htod_async(self.sc.moe_cpu.ptr(slot), self.pin.moe_out[slot].as_slice(), st)?;
                 }
             }
-            if self.promote_on_miss && self.usb4_promote_threshold == 0 {
-                for ei in to_promote {
-                    let e = ei as usize;
-                    let g_off = g_view.off + e * g_eb;
-                    let u_off = u_view.off + e * u_eb;
-                    let d_off = d_view.off + e * d_eb;
-                    self.hot_cache.promote(
-                        self.ctx,
-                        st,
-                        layer_idx as u16,
-                        ei as u16,
-                        &raw[g_off..g_off + g_eb],
-                        &raw[u_off..u_off + u_eb],
-                        &raw[d_off..d_off + d_eb],
-                    )?;
-                    self.touched_moe_ranges.push((g_off, g_eb));
-                    self.touched_moe_ranges.push((u_off, u_eb));
-                    self.touched_moe_ranges.push((d_off, d_eb));
-                }
-            } else if self.promote_on_miss && self.usb4_promote_threshold > 0 {
-                // USB4/TB5: defer promotion until hit count >= threshold (flushed between turns!)
+            if self.promote_on_miss {
+                // V22: NEVER stall the critical K=2 decode path on synchronous 3 MiB/expert H2D promotions!
+                // Queue missed experts for bounded between-turn flushing (`flush_usb4_promotions`) on BOTH GPUs.
+                let thr = self.usb4_promote_threshold.max(1);
                 for ei in to_promote {
                     let idx = layer_idx * n_exp + (ei as usize);
                     if idx < self.usb4_miss_counts.len() {
                         self.usb4_miss_counts[idx] = self.usb4_miss_counts[idx].saturating_add(1);
-                        if self.usb4_miss_counts[idx] == self.usb4_promote_threshold {
+                        if self.usb4_miss_counts[idx] == thr {
                             self.pending_usb4_promotions.push((layer_idx as u16, ei as u16));
                         }
                     }
@@ -5448,6 +5736,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let st = self.stream.stream;
 
         let mut branch_mid = branch.fork(pool);
+        let k2_misses_before = self.hot_cache.misses;
 
         if let Some(in_k2) = incoming_res_hc_k2 {
             self.ctx.copy_htod_async(self.sc.res_hc.ptr(0), &in_k2[..hc_dim], st)?;
@@ -5475,6 +5764,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let n_layers = self.layers.len();
         let ple_layer_idx = self.ple.as_ref().map(|p| p.layer_idx);
         let mut peak_rss = current_vm_rss_mib();
+        let prof = std::env::var_os("CRUCIBLE_PROFILE").is_some();
+        let (mut t_ssm, mut t_attn, mut t_moe) = (0.0f64, 0.0f64, 0.0f64);
 
         for il in 0..n_layers {
             if ple_layer_idx == Some(self.layer_start + il) {
@@ -5483,6 +5774,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.run_ple_gpu_slot(tok1, Some(tok0), 1, pool, branch)?;
             }
 
+            let t0_m = Instant::now();
             self.launch_hc_mix_k2(&self.layers[il].hc_attn)?;
             let full_attn = match &self.layers[il].mixer {
                 GpuMixer::Ssm { ssm_slot, w } => {
@@ -5493,18 +5785,26 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             };
             if let Some((kv_slot, wr)) = full_attn {
                 self.run_full_attn_k2_with_mid(kv_slot, wr, pos0, pool, branch, &mut branch_mid)?;
+                if prof { t_attn += t0_m.elapsed().as_secs_f64() * 1000.0; }
+            } else if prof {
+                t_ssm += t0_m.elapsed().as_secs_f64() * 1000.0;
             }
             for slot in 0..2 {
                 self.launch_hc_combine(self.sc.res_hc.ptr(slot), self.sc.layer_out.ptr(slot), self.sc.inject.ptr(slot))?;
             }
+            let t0_e = Instant::now();
             self.launch_hc_mix_k2(&self.layers[il].hc_ffn)?;
             self.run_hybrid_moe_k2(il)?;
             for slot in 0..2 {
                 self.launch_hc_combine(self.sc.res_hc.ptr(slot), self.sc.layer_out.ptr(slot), self.sc.inject.ptr(slot))?;
             }
+            if prof { t_moe += t0_e.elapsed().as_secs_f64() * 1000.0; }
             if il % 8 == 7 {
                 peak_rss = peak_rss.max(self.maybe_evict_cold_moe_pages());
             }
+        }
+        if prof {
+            eprintln!("  [prof:stage{}] ssm={:.1}ms attn={:.1}ms moe={:.1}ms", self.layer_start, t_ssm, t_attn, t_moe);
         }
 
         branch_mid.token_history.push(tok0);
@@ -5537,6 +5837,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             (0, 0)
         };
 
+        self.last_k2_misses = self.hot_cache.misses.saturating_sub(k2_misses_before);
         peak_rss = peak_rss.max(self.maybe_evict_cold_moe_pages());
         Ok((
             K2StepTelemetry {
@@ -6327,12 +6628,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     }
                 }
             }
-            let groups: Vec<ExpertTokenGroup> = per_expert
+            let mut groups: Vec<ExpertTokenGroup> = per_expert
                 .into_iter()
                 .enumerate()
                 .filter(|(_, v)| !v.is_empty())
                 .map(|(expert_id, tokens)| ExpertTokenGroup { expert_id, tokens })
                 .collect();
+            // Deterministic LPT order (heaviest token groups first, tie-break by expert_id)
+            groups.sort_unstable_by(|a, b| {
+                b.tokens.len().cmp(&a.tokens.len()).then_with(|| a.expert_id.cmp(&b.expert_id))
+            });
 
             if !groups.is_empty() {
                 let raw = self.gguf.raw_bytes();
@@ -6546,18 +6851,58 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     self.launch_gemm_batch(&w.attn_gate, self.sc.batch.cur.ptr, self.sc.batch.z_gate.ptr, ssm_inner, n_embd, batch)?;
                     self.launch_gemm_batch(&w.ssm_alpha, self.sc.batch.cur.ptr, self.sc.batch.alpha.ptr, ssm_tsr, n_embd, batch)?;
                     self.launch_gemm_batch(&w.ssm_beta, self.sc.batch.cur.ptr, self.sc.batch.beta.ptr, ssm_tsr, n_embd, batch)?;
-                    for t in 0..batch {
-                        self.run_ssm_recurrence_ptr(
-                            *ssm_slot,
-                            w,
-                            self.sc.batch.qkv.ptr + (t * qkv_dim * 4) as u64,
-                            self.sc.batch.z_gate.ptr + (t * ssm_inner * 4) as u64,
-                            self.sc.batch.alpha.ptr + (t * ssm_tsr * 4) as u64,
-                            self.sc.batch.beta.ptr + (t * ssm_tsr * 4) as u64,
-                            self.sc.batch.y_inner.ptr + (t * ssm_inner * 4) as u64,
-                            pool,
-                            branch,
-                        )?;
+
+                    // V22 Batched In-Place SSM Conv1D + SiLU (1 launch instead of `batch` launches!)
+                    let mut p_conv = pool.ensure_mutable(self.ctx, st, &mut branch.ssm_conv_slabs[*ssm_slot])?;
+                    {
+                        let mut pqkv = self.sc.batch.qkv.ptr;
+                        let mut pcw = w.ssm_conv1d.ptr;
+                        let mut qd = qkv_dim as i32;
+                        let mut ck = self.cfg.ssm_conv_kernel as i32;
+                        let mut nb = batch as i32;
+                        let mut a: [*mut c_void; 6] = [
+                            &mut p_conv as *mut _ as *mut c_void,
+                            &mut pqkv as *mut _ as *mut c_void,
+                            &mut pcw as *mut _ as *mut c_void,
+                            &mut qd as *mut _ as *mut c_void,
+                            &mut ck as *mut _ as *mut c_void,
+                            &mut nb as *mut _ as *mut c_void,
+                        ];
+                        self.ctx.launch_on(st, self.k.ssm_conv_b, [qkv_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+                    }
+                    // V22 Batched Register-Resident GatedDeltaNet Recurrence (1 launch, 0 spills, 1024x less GDDR7 traffic!)
+                    let mut p_state = pool.ensure_mutable(self.ctx, st, &mut branch.ssm_state_slabs[*ssm_slot])?;
+                    {
+                        let mut pqkv = self.sc.batch.qkv.ptr;
+                        let mut pz = self.sc.batch.z_gate.ptr;
+                        let mut pa = self.sc.batch.alpha.ptr;
+                        let mut pb = self.sc.batch.beta.ptr;
+                        let mut psa = w.ssm_a.ptr;
+                        let mut pdt = w.ssm_dt_bias.ptr;
+                        let mut pnm = w.ssm_norm.ptr;
+                        let mut py = self.sc.batch.y_inner.ptr;
+                        let mut nkh = self.cfg.ssm_group_count as i32;
+                        let mut nvh = ssm_tsr as i32;
+                        let mut qd = qkv_dim as i32;
+                        let mut eps = self.cfg.rms_eps;
+                        let mut nb = batch as i32;
+                        let mut a: [*mut c_void; 14] = [
+                            &mut p_state as *mut _ as *mut c_void,
+                            &mut pqkv as *mut _ as *mut c_void,
+                            &mut pz as *mut _ as *mut c_void,
+                            &mut pa as *mut _ as *mut c_void,
+                            &mut pb as *mut _ as *mut c_void,
+                            &mut psa as *mut _ as *mut c_void,
+                            &mut pdt as *mut _ as *mut c_void,
+                            &mut pnm as *mut _ as *mut c_void,
+                            &mut py as *mut _ as *mut c_void,
+                            &mut nkh as *mut _ as *mut c_void,
+                            &mut nvh as *mut _ as *mut c_void,
+                            &mut qd as *mut _ as *mut c_void,
+                            &mut eps as *mut _ as *mut c_void,
+                            &mut nb as *mut _ as *mut c_void,
+                        ];
+                        self.ctx.launch_on(st, self.k.gdn_rec_b, [ssm_tsr as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
                     }
                     self.launch_gemm_batch(&w.ssm_out, self.sc.batch.y_inner.ptr, self.sc.batch.layer_out.ptr, n_embd, ssm_inner, batch)?;
                     None
@@ -6566,6 +6911,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             };
 
             if let Some((kv_slot, wr)) = full_attn {
+                let n_head = self.cfg.n_head;
+                let n_head_kv = self.cfg.n_head_kv;
+                let head_dim = self.cfg.head_dim;
+                let rope_dim = self.cfg.rope_dim;
+                let rms_eps = self.cfg.rms_eps;
+                let rope_freq_base = self.cfg.rope_freq_base as f32;
+                let n_idx_h = self.indexer_n_head;
+
                 if wr.compress_ratio > 0 {
                     self.launch_gemm_batch_raw(
                         wr.indexer_k_proj.0,
@@ -6580,8 +6933,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.launch_gemm_batch_raw(wr.attn_q.0, wr.attn_q.1, self.sc.batch.cur.ptr, self.sc.batch.q_and_gate.ptr, q_dim * 2, n_embd, batch)?;
                 self.launch_gemm_batch_raw(wr.attn_k.0, wr.attn_k.1, self.sc.batch.cur.ptr, self.sc.batch.k.ptr, kv_dim, n_embd, batch)?;
                 self.launch_gemm_batch_raw(wr.attn_v.0, wr.attn_v.1, self.sc.batch.cur.ptr, self.sc.batch.v.ptr, kv_dim, n_embd, batch)?;
+
                 let start_page = pos_start / KV_PAGE_TOKENS;
                 let end_page = (pos_start + batch - 1) / KV_PAGE_TOKENS;
+                if end_page >= NATIVE_MAX_PAGES {
+                    return Err(format!("prefill end_page {end_page} exceeds native cap ({NATIVE_MAX_PAGES})"));
+                }
                 branch.ensure_pages_mutable_range_kv(
                     self.ctx,
                     st,
@@ -6592,26 +6949,328 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     kv_dim,
                     idx_dim,
                 )?;
-                self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
-                for t in 0..batch {
-                    let pos = pos_start + t;
-                    self.run_full_attn_state_ptr(
-                        kv_slot,
-                        wr,
-                        self.sc.batch.cur.ptr + (t * n_embd * 4) as u64,
-                        self.sc.batch.q_and_gate.ptr + (t * q_dim * 2 * 4) as u64,
-                        self.sc.batch.k.ptr + (t * kv_dim * 4) as u64,
-                        self.sc.batch.v.ptr + (t * kv_dim * 4) as u64,
-                        self.sc.batch.idx_k.ptr + (t * idx_dim * 4) as u64,
-                        self.sc.batch.attn_out.ptr + (t * q_dim * 4) as u64,
-                        pos,
-                        pos,
-                        0,
-                        true,
-                        pool,
-                        branch,
-                    )?;
+                self.kv_access_clock += 1;
+                let clock = self.kv_access_clock;
+                for p in start_page..=end_page {
+                    branch.kv_page_last_used[kv_slot][p] = clock;
                 }
+                self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
+
+                // 1. Batched in-place Split-Q RMSNorm + RoPE and K RMSNorm + RoPE (2 launches total!)
+                {
+                    let mut pqg = self.sc.batch.q_and_gate.ptr;
+                    let mut pqn = wr.attn_q_norm;
+                    let mut nh = n_head as i32;
+                    let mut hd = head_dim as i32;
+                    let mut rd = rope_dim as i32;
+                    let mut ps = pos_start as i32;
+                    let mut eps = rms_eps;
+                    let mut fb = rope_freq_base;
+                    let mut a: [*mut c_void; 8] = [
+                        &mut pqg as *mut _ as *mut c_void,
+                        &mut pqn as *mut _ as *mut c_void,
+                        &mut nh as *mut _ as *mut c_void,
+                        &mut hd as *mut _ as *mut c_void,
+                        &mut rd as *mut _ as *mut c_void,
+                        &mut ps as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                        &mut fb as *mut _ as *mut c_void,
+                    ];
+                    self.ctx.launch_on(st, self.k.split_q_b, [n_head as u32, batch as u32, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
+                }
+                {
+                    let mut pk = self.sc.batch.k.ptr;
+                    let mut pkn = wr.attn_k_norm;
+                    let mut nh = n_head_kv as i32;
+                    let mut hd = head_dim as i32;
+                    let mut rd = rope_dim as i32;
+                    let mut ps = pos_start as i32;
+                    let mut eps = rms_eps;
+                    let mut fb = rope_freq_base;
+                    let mut a: [*mut c_void; 8] = [
+                        &mut pk as *mut _ as *mut c_void,
+                        &mut pkn as *mut _ as *mut c_void,
+                        &mut nh as *mut _ as *mut c_void,
+                        &mut hd as *mut _ as *mut c_void,
+                        &mut rd as *mut _ as *mut c_void,
+                        &mut ps as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                        &mut fb as *mut _ as *mut c_void,
+                    ];
+                    self.ctx.launch_on(st, self.k.head_rope_b, [n_head_kv as u32, batch as u32, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
+                }
+
+                // 2. Batched Paged FP16 KV append + Batched QSA Pool-4 (2 launches total!)
+                let mut p_k_tbl = self.sc.kv_k_ptrs0[kv_slot].ptr;
+                let mut p_v_tbl = self.sc.kv_v_ptrs0[kv_slot].ptr;
+                let mut p_idx_tbl = self.sc.idx_ptrs0[kv_slot].ptr;
+                {
+                    let mut pk = self.sc.batch.k.ptr;
+                    let mut pv = self.sc.batch.v.ptr;
+                    let mut kd = kv_dim as i32;
+                    let mut ps = pos_start as i32;
+                    let mut a: [*mut c_void; 6] = [
+                        &mut pk as *mut _ as *mut c_void,
+                        &mut pv as *mut _ as *mut c_void,
+                        &mut p_k_tbl as *mut _ as *mut c_void,
+                        &mut p_v_tbl as *mut _ as *mut c_void,
+                        &mut kd as *mut _ as *mut c_void,
+                        &mut ps as *mut _ as *mut c_void,
+                    ];
+                    self.ctx.launch_on(st, self.k.kv_append_pf16_b, [kv_dim.div_ceil(256) as u32, batch as u32, 1], [256, 1, 1], 0, &mut a)?;
+                }
+                if wr.compress_ratio > 0 {
+                    let mut p_raw_tail = pool.ensure_mutable(self.ctx, st, &mut branch.idx_raw_tail_slabs[kv_slot])?;
+                    let mut pk = self.sc.batch.idx_k.ptr;
+                    let mut pkn = wr.indexer_k_norm;
+                    let mut id = idx_dim as i32;
+                    let mut kp = wr.compress_ratio as i32;
+                    let mut ps = pos_start as i32;
+                    let mut rd = rope_dim as i32;
+                    let mut eps = rms_eps;
+                    let mut fb = rope_freq_base;
+                    let mut ys = self.yarn_scale;
+                    let mut nb = batch as i32;
+                    let mut a: [*mut c_void; 12] = [
+                        &mut pk as *mut _ as *mut c_void,
+                        &mut p_raw_tail as *mut _ as *mut c_void,
+                        &mut p_idx_tbl as *mut _ as *mut c_void,
+                        &mut pkn as *mut _ as *mut c_void,
+                        &mut id as *mut _ as *mut c_void,
+                        &mut kp as *mut _ as *mut c_void,
+                        &mut ps as *mut _ as *mut c_void,
+                        &mut rd as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                        &mut fb as *mut _ as *mut c_void,
+                        &mut ys as *mut _ as *mut c_void,
+                        &mut nb as *mut _ as *mut c_void,
+                    ];
+                    self.ctx.launch_on(st, self.k.qsa_pool4_pf16_b, [1, 1, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
+                }
+
+                // 3. Batched Causal GQA (Dense when `pos_start + batch <= indexer_top_k`; Sparse QSA + live GDDR7<->DDR5 hydration when `> indexer_top_k`)
+                let kpool = wr.compress_ratio.max(1);
+                let top_blocks = (self.indexer_top_k / kpool).min(QSA_TOP_K_BLOCKS);
+                let max_seq_in_chunk = pos_start + batch;
+                let max_n_pool = max_seq_in_chunk / kpool;
+                let need_sparse = wr.compress_ratio > 0
+                    && max_seq_in_chunk > self.indexer_top_k
+                    && max_n_pool > top_blocks;
+
+                if !need_sparse {
+                    // Dense causal across all `batch` tokens in ONE parallel kernel launch (`0` CPU syncs)!
+                    let all_p: Vec<usize> = (0..=end_page).collect();
+                    let hyd = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, &all_p, kv_dim, clock)?;
+                    self.kv_pages_hydrated_from_ddr5 += hyd as u64;
+                    if hyd > 0 {
+                        self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
+                    }
+                    let mut pqg = self.sc.batch.q_and_gate.ptr;
+                    let mut pk_kept = 0u64;
+                    let mut tb = top_blocks as i32;
+                    let mut itk = self.indexer_top_k as i32;
+                    let mut kp = kpool as i32;
+                    let mut pout = self.sc.batch.attn_out.ptr;
+                    let mut nh = n_head as i32;
+                    let mut nhkv = n_head_kv as i32;
+                    let mut hd = head_dim as i32;
+                    let mut ps = pos_start as i32;
+                    let mut a: [*mut c_void; 12] = [
+                        &mut pqg as *mut _ as *mut c_void,
+                        &mut p_k_tbl as *mut _ as *mut c_void,
+                        &mut p_v_tbl as *mut _ as *mut c_void,
+                        &mut pk_kept as *mut _ as *mut c_void,
+                        &mut tb as *mut _ as *mut c_void,
+                        &mut itk as *mut _ as *mut c_void,
+                        &mut kp as *mut _ as *mut c_void,
+                        &mut pout as *mut _ as *mut c_void,
+                        &mut nh as *mut _ as *mut c_void,
+                        &mut nhkv as *mut _ as *mut c_void,
+                        &mut hd as *mut _ as *mut c_void,
+                        &mut ps as *mut _ as *mut c_void,
+                    ];
+                    self.ctx.launch_on(st, self.k.qsa_gqa_pf16_b, [n_head as u32, batch as u32, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
+                } else {
+                    // Sparse QSA Top-2048 batched scoring + live DDR5 hydration & LRU spill!
+                    self.launch_gemm_batch_raw(
+                        wr.indexer_q_proj.0,
+                        wr.indexer_q_proj.1,
+                        self.sc.batch.cur.ptr,
+                        self.sc.batch.idx_q.ptr,
+                        n_idx_h * idx_dim,
+                        n_embd,
+                        batch,
+                    )?;
+                    {
+                        let mut pq = self.sc.batch.idx_q.ptr;
+                        let mut pqn = wr.indexer_q_norm;
+                        let mut nh = n_idx_h as i32;
+                        let mut id = idx_dim as i32;
+                        let mut rd = rope_dim as i32;
+                        let mut ps = pos_start as i32;
+                        let mut eps = rms_eps;
+                        let mut fb = rope_freq_base;
+                        let mut a: [*mut c_void; 8] = [
+                            &mut pq as *mut _ as *mut c_void,
+                            &mut pqn as *mut _ as *mut c_void,
+                            &mut nh as *mut _ as *mut c_void,
+                            &mut id as *mut _ as *mut c_void,
+                            &mut rd as *mut _ as *mut c_void,
+                            &mut ps as *mut _ as *mut c_void,
+                            &mut eps as *mut _ as *mut c_void,
+                            &mut fb as *mut _ as *mut c_void,
+                        ];
+                        self.ctx.launch_on(st, self.k.head_rope_b, [n_idx_h as u32, batch as u32, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
+                    }
+
+                    // Process sparse QSA in sub-batches of <= 128 tokens (fits inside 4 MiB `batch.idx_scores` up to 32k ctx!)
+                    let sub_cap = (128 * 8192 / max_n_pool.max(1)).clamp(1, 128);
+                    let mut scores_host = vec![0.0f32; sub_cap * max_n_pool];
+                    let mut kept_host = vec![0i32; sub_cap * top_blocks];
+                    let mut sub_off = 0usize;
+                    while sub_off < batch {
+                        let sub_len = (batch - sub_off).min(sub_cap);
+                        let sub_pos = pos_start + sub_off;
+                        let sub_n_pool = (sub_pos + sub_len) / kpool;
+                        {
+                            let mut piq = self.sc.batch.idx_q.ptr + (sub_off * n_idx_h * idx_dim * 4) as u64;
+                            let mut pbs = self.sc.batch.idx_scores.ptr;
+                            let mut np = sub_n_pool as i32;
+                            let mut ps = sub_pos as i32;
+                            let mut kp = kpool as i32;
+                            let mut nih = n_idx_h as i32;
+                            let mut id = idx_dim as i32;
+                            let mut a: [*mut c_void; 8] = [
+                                &mut piq as *mut _ as *mut c_void,
+                                &mut p_idx_tbl as *mut _ as *mut c_void,
+                                &mut pbs as *mut _ as *mut c_void,
+                                &mut np as *mut _ as *mut c_void,
+                                &mut ps as *mut _ as *mut c_void,
+                                &mut kp as *mut _ as *mut c_void,
+                                &mut nih as *mut _ as *mut c_void,
+                                &mut id as *mut _ as *mut c_void,
+                            ];
+                            self.ctx.launch_on(st, self.k.qsa_score_pf16_b, [sub_n_pool.div_ceil(4) as u32, sub_len as u32, 1], [128, 1, 1], 0, &mut a)?;
+                        }
+                        let sc_elems = sub_len * sub_n_pool;
+                        self.ctx.copy_dtoh_async(&mut scores_host[..sc_elems], self.sc.batch.idx_scores.ptr, st)
+                            .map_err(|e| format!("qsa_score_pf16_b dtoh(il={il}, kv_slot={kv_slot}, pos_start={pos_start}, sub_off={sub_off}, sub_len={sub_len}, sub_n_pool={sub_n_pool}): {e}"))?;
+                        self.ctx.stream_sync(st)
+                            .map_err(|e| format!("qsa_score_pf16_b sync(il={il}, kv_slot={kv_slot}, pos_start={pos_start}, sub_off={sub_off}): {e}"))?;
+
+                        let n_pages_cur = branch.kv_k_pages[kv_slot].len();
+                        let mut prot = vec![false; n_pages_cur];
+                        let mut win_pages: Vec<usize> = Vec::with_capacity(top_blocks + 32);
+                        for p in start_page..=end_page {
+                            if p < n_pages_cur && !prot[p] {
+                                prot[p] = true;
+                                win_pages.push(p);
+                            }
+                        }
+                        for st_i in 0..sub_len {
+                            let seq_t = sub_pos + st_i + 1;
+                            let np_t = seq_t / kpool;
+                            if seq_t > self.indexer_top_k && np_t > top_blocks {
+                                let row_sc = &scores_host[st_i * sub_n_pool..st_i * sub_n_pool + np_t];
+                                let (kept, evicted) = select_top_qsa_blocks(row_sc, top_blocks);
+                                self.qsa_evicted_blocks_total += evicted as u64;
+                                self.qsa_sparse_steps += 1;
+                                kept_host[st_i * top_blocks..st_i * top_blocks + top_blocks]
+                                    .copy_from_slice(&kept);
+                                for &b in &kept {
+                                    let p = (b as usize) / QSA_BLOCKS_PER_PAGE;
+                                    if p < n_pages_cur && !prot[p] {
+                                        prot[p] = true;
+                                        win_pages.push(p);
+                                    }
+                                }
+                            } else {
+                                // Early tokens in a boundary chunk still run dense causal: protect their pages
+                                let tp = (seq_t - 1) / KV_PAGE_TOKENS;
+                                for p in 0..=tp.min(n_pages_cur.saturating_sub(1)) {
+                                    if !prot[p] {
+                                        prot[p] = true;
+                                        win_pages.push(p);
+                                    }
+                                }
+                            }
+                        }
+                        self.kv_access_clock += 1;
+                        let sub_clock = self.kv_access_clock;
+                        let hyd = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, &win_pages, kv_dim, sub_clock)?;
+                        let sp = branch.spill_lru_to_budget(
+                            self.ctx,
+                            st,
+                            pool,
+                            kv_dim,
+                            self.kv_vram_page_budget,
+                            kv_slot,
+                            &prot,
+                            2,
+                        )?;
+                        self.kv_pages_hydrated_from_ddr5 += hyd as u64;
+                        self.kv_pages_spilled_to_ddr5 += sp as u64;
+                        if hyd > 0 || sp > 0 {
+                            self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
+                        }
+                        let n_kept_sub = sub_len * top_blocks;
+                        self.pin.b_kept_blocks.as_mut_slice()[..n_kept_sub]
+                            .copy_from_slice(&kept_host[..n_kept_sub]);
+                        self.ctx.copy_htod_async(
+                            self.sc.batch.kept_blocks.ptr,
+                            &self.pin.b_kept_blocks.as_slice()[..n_kept_sub],
+                            st,
+                        )?;
+
+                        let mut pqg = self.sc.batch.q_and_gate.ptr + (sub_off * q_dim * 2 * 4) as u64;
+                        let mut pk_kept = self.sc.batch.kept_blocks.ptr;
+                        let mut tb = top_blocks as i32;
+                        let mut itk = self.indexer_top_k as i32;
+                        let mut kp = kpool as i32;
+                        let mut pout = self.sc.batch.attn_out.ptr + (sub_off * q_dim * 4) as u64;
+                        let mut nh = n_head as i32;
+                        let mut nhkv = n_head_kv as i32;
+                        let mut hd = head_dim as i32;
+                        let mut ps = sub_pos as i32;
+                        let mut a: [*mut c_void; 12] = [
+                            &mut pqg as *mut _ as *mut c_void,
+                            &mut p_k_tbl as *mut _ as *mut c_void,
+                            &mut p_v_tbl as *mut _ as *mut c_void,
+                            &mut pk_kept as *mut _ as *mut c_void,
+                            &mut tb as *mut _ as *mut c_void,
+                            &mut itk as *mut _ as *mut c_void,
+                            &mut kp as *mut _ as *mut c_void,
+                            &mut pout as *mut _ as *mut c_void,
+                            &mut nh as *mut _ as *mut c_void,
+                            &mut nhkv as *mut _ as *mut c_void,
+                            &mut hd as *mut _ as *mut c_void,
+                            &mut ps as *mut _ as *mut c_void,
+                        ];
+                        self.ctx.launch_on(st, self.k.qsa_gqa_pf16_b, [n_head as u32, sub_len as u32, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
+                        sub_off += sub_len;
+                    }
+                }
+
+                // After FullAttn finishes this layer, enforce VRAM KV page budget (keep tail 2 pages hot!)
+                if self.kv_vram_page_budget < usize::MAX {
+                    let n_pages_cur = branch.kv_k_pages[kv_slot].len();
+                    let mut prot_tail = vec![false; n_pages_cur];
+                    for p in n_pages_cur.saturating_sub(2)..n_pages_cur {
+                        prot_tail[p] = true;
+                    }
+                    let sp = branch.spill_lru_to_budget(
+                        self.ctx,
+                        st,
+                        pool,
+                        kv_dim,
+                        self.kv_vram_page_budget,
+                        kv_slot,
+                        &prot_tail,
+                        2,
+                    )?;
+                    self.kv_pages_spilled_to_ddr5 += sp as u64;
+                }
+
                 self.launch_gemm_batch_raw(wr.attn_output.0, wr.attn_output.1, self.sc.batch.attn_out.ptr, self.sc.batch.layer_out.ptr, n_embd, q_dim, batch)?;
             }
 

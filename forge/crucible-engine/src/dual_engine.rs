@@ -92,6 +92,7 @@ pub struct DualQwen4V17Engine<'c0, 'c1> {
     pin_handoff_k1: PinnedBuf<'c0, f32>,
     pin_handoff_k2: PinnedBuf<'c0, f32>,
     pin_handoff_batch: PinnedBuf<'c0, f32>,
+    pub freeze_promotions: bool,
 }
 
 impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
@@ -142,6 +143,7 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
             pin_handoff_k1,
             pin_handoff_k2,
             pin_handoff_batch,
+            freeze_promotions: false,
         })
     }
 
@@ -166,6 +168,26 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         let tot = hits + misses;
         let rate = if tot == 0 { 0.0 } else { (hits as f64) / (tot as f64) };
         (hits, misses, occ, evicts, rate)
+    }
+
+    pub fn set_kv_vram_page_budget(&mut self, page_pairs_per_gpu: usize) {
+        self.stage0.kv_vram_page_budget = page_pairs_per_gpu;
+        self.stage1.kv_vram_page_budget = page_pairs_per_gpu;
+    }
+
+    pub fn reset_kv_tier_stats(&mut self) {
+        self.stage0.kv_pages_spilled_to_ddr5 = 0;
+        self.stage0.kv_pages_hydrated_from_ddr5 = 0;
+        self.stage1.kv_pages_spilled_to_ddr5 = 0;
+        self.stage1.kv_pages_hydrated_from_ddr5 = 0;
+    }
+
+    /// Returns `(kv_pages_spilled_to_ddr5, kv_pages_hydrated_from_ddr5)` across both GPUs.
+    pub fn kv_tier_stats(&self) -> (u64, u64) {
+        (
+            self.stage0.kv_pages_spilled_to_ddr5 + self.stage1.kv_pages_spilled_to_ddr5,
+            self.stage0.kv_pages_hydrated_from_ddr5 + self.stage1.kv_pages_hydrated_from_ddr5,
+        )
     }
 
     /// V21 Batched Prompt-Chunk Prefill (`B <= 64`):
@@ -212,7 +234,7 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
                     logits = st.1;
                 }
             } else {
-                self.stage0.promote_on_miss = true;
+                self.stage0.promote_on_miss = !self.freeze_promotions;
                 let st0 = self.stage0.forward_stage_prefill_batch(
                     chunk,
                     None,
@@ -233,7 +255,7 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
                 )?;
                 handoff_ms += t_h.elapsed().as_secs_f64() * 1000.0;
 
-                self.stage1.promote_on_miss = true;
+                self.stage1.promote_on_miss = !self.freeze_promotions;
                 let st1 = self.stage1.forward_stage_prefill_batch(
                     chunk,
                     Some(&self.pin_handoff_batch.as_slice()[..slice_len]),
@@ -243,6 +265,14 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
                     &mut pools.p1,
                     &mut branch.b1,
                 )?;
+                if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
+                    eprintln!(
+                        "[prof:prefill] chunk={} len={} s0_tot={:.1}ms(cpu={:.1}ms sync={:.1}ms occ={}) s1_tot={:.1}ms(cpu={:.1}ms sync={:.1}ms occ={}) handoff={:.1}ms",
+                        chunks, chunk_len, st0.total_ms, st0.cpu_miss_ms, st0.sync_wait_ms, self.stage0.hot_cache.occupied(),
+                        st1.total_ms, st1.cpu_miss_ms, st1.sync_wait_ms, self.stage1.hot_cache.occupied(),
+                        t_h.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
                 peak_rss = peak_rss
                     .max(st0.peak_rss_mib)
                     .max(st1.peak_rss_mib)
@@ -268,7 +298,9 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
     }
 
     pub fn flush_usb4_promotions(&mut self, max_per_turn: usize) -> Result<usize, String> {
-        self.stage1.flush_pending_usb4_promotions(max_per_turn)
+        let f0 = self.stage0.flush_pending_usb4_promotions(max_per_turn)?;
+        let f1 = self.stage1.flush_pending_usb4_promotions(max_per_turn)?;
+        Ok(f0 + f1)
     }
 
     pub fn qsa_eviction_stats(&self) -> (u64, u64) {
@@ -309,8 +341,8 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         branch: &mut DualCowBranch,
     ) -> Result<(DualStepResult, Option<Vec<f32>>), String> {
         let t0 = Instant::now();
-        self.stage0.promote_on_miss = true;
-        let st0 = if self.stage0.hot_cache.occupied() < 1200 {
+        self.stage0.promote_on_miss = !self.freeze_promotions;
+        let st0 = if self.freeze_promotions || self.stage0.hot_cache.occupied() < 1200 {
             self.stage0.forward_stage_k1_slow(
                 token_id,
                 None,
@@ -337,8 +369,8 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         self.stage1.copy_res_hc_htod_sync(self.pin_handoff_k1.as_slice())?;
         let handoff_us = t_h.elapsed().as_secs_f64() * 1000.0 * 1000.0;
 
-        self.stage1.promote_on_miss = true;
-        let st1 = if self.stage1.hot_cache.occupied() < 1500 {
+        self.stage1.promote_on_miss = !self.freeze_promotions;
+        let st1 = if self.freeze_promotions || self.stage1.hot_cache.occupied() < 1500 {
             // Avoid speculative graph rollback overhead while GPU 1's USB4 cache is cold;
             // `usb4_promote_threshold = 2` evaluates misses via AVX-512 with 0 USB4 stalls!
             self.stage1.forward_stage_k1_slow(
@@ -385,8 +417,12 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         branch: &mut DualCowBranch,
     ) -> Result<(DualK2Result, DualCowBranch), String> {
         let t0 = Instant::now();
-        self.stage0.promote_on_miss = true;
-        let (st0, mid0) = if self.stage0.hot_cache.occupied() < 1200 {
+        self.stage0.promote_on_miss = !self.freeze_promotions;
+        let t_s0 = Instant::now();
+        let (st0, mid0) = if self.freeze_promotions
+            || self.stage0.hot_cache.occupied() < 1200
+            || self.stage0.last_k2_misses > 0
+        {
             self.stage0.forward_stage_k2_slow_with_mid(
                 tok0,
                 tok1,
@@ -407,14 +443,19 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
                 &mut branch.b0,
             )?
         };
+        let s0_ms = t_s0.elapsed().as_secs_f64() * 1000.0;
 
         let t_h = Instant::now();
         self.stage0.copy_res_hc_k2_dtoh_sync(self.pin_handoff_k2.as_mut_slice())?;
         self.stage1.copy_res_hc_k2_htod_sync(self.pin_handoff_k2.as_slice())?;
         let handoff_us = t_h.elapsed().as_secs_f64() * 1e6;
 
-        self.stage1.promote_on_miss = true;
-        let (st1, mid1) = if self.stage1.hot_cache.occupied() < 1500 {
+        self.stage1.promote_on_miss = !self.freeze_promotions;
+        let t_s1 = Instant::now();
+        let (st1, mid1) = if self.freeze_promotions
+            || self.stage1.hot_cache.occupied() < 1500
+            || self.stage1.last_k2_misses > 0
+        {
             self.stage1.forward_stage_k2_slow_with_mid(
                 tok0,
                 tok1,
@@ -435,6 +476,14 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
                 &mut branch.b1,
             )?
         };
+        let s1_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+        if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
+            eprintln!(
+                "[prof:k2] s0={:.1}ms(miss={}) s1={:.1}ms(miss={}) ho={:.0}us tot={:.1}ms",
+                s0_ms, self.stage0.last_k2_misses, s1_ms, self.stage1.last_k2_misses, handoff_us,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
 
         Ok((
             DualK2Result {

@@ -381,6 +381,8 @@ impl CudaContext {
             unsafe { (self.api.cu_memset_d8)(ptr_dev, 0, alloc_len) },
             "cuMemsetD8_v2",
         )?;
+        // Default stream 0 does not implicitly synchronize with `CU_STREAM_NON_BLOCKING` streams!
+        self.stream_sync(ptr::null_mut())?;
         Ok(DevBuf {
             ctx: self,
             ptr: ptr_dev,
@@ -409,7 +411,8 @@ impl CudaContext {
         cu_check(
             unsafe { (self.api.cu_memset_d32)(dst.ptr, val, count) },
             "cuMemsetD32_v2",
-        )
+        )?;
+        self.stream_sync(ptr::null_mut())
     }
 
     pub fn memset_u32_async(
@@ -445,7 +448,8 @@ impl CudaContext {
         cu_check(
             unsafe { (self.api.cu_memset_d8)(dst.ptr, 0, dst.len) },
             "cuMemsetD8_v2",
-        )
+        )?;
+        self.stream_sync(ptr::null_mut())
     }
 
     pub fn upload_bytes<'a>(&'a self, data: &[u8]) -> Result<DevBuf<'a>, String> {
@@ -462,6 +466,7 @@ impl CudaContext {
                 },
                 "cuMemcpyHtoD_v2",
             )?;
+            self.stream_sync(ptr::null_mut())?;
         }
         Ok(DevBuf {
             ctx: self,
@@ -482,7 +487,8 @@ impl CudaContext {
         cu_check(
             unsafe { (self.api.cu_memcpy_htod)(dst_ptr, src.as_ptr() as *const c_void, nbytes) },
             "cuMemcpyHtoD_v2",
-        )
+        )?;
+        self.stream_sync(ptr::null_mut())
     }
 
     pub fn copy_dtoh_sync<T: Copy>(&self, dst: &mut [T], src_ptr: CUdeviceptr) -> Result<(), String> {
