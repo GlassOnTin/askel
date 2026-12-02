@@ -2,10 +2,6 @@
 
 Experimental Rust tensor runtime and `W^X` `WASIp2` sandbox built for single-owner Linux workstations (`AVX-512`, `sm_120` Blackwell GPUs, copy-on-write `36×SSM + 12×KV` state trees, and a local micro-app Studio).
 
-![Crucible Local Studio Demo](artifacts/demo-microapp.gif)
-
-*Captured from local `crucible-runtime serve` running the built-in CSV Budget Explorer template with on-device `W^X` `WASIp2` statement parsing.*
-
 ## Current Status and Honest Performance
 
 Crucible is under active engineering (`V20`) and is not yet a drop-in daily-driver replacement for `llama-server` on cold prompts. Here is what has been measured and what still needs work:
