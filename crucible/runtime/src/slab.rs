@@ -8,11 +8,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
+use crate::io_uring::IoUring;
 use crate::sha256::{digest_to_hex, sha256_bytes, Sha256Digest};
 
 // Linux x86_64 mmap / madvise constants (avoids pulling in libc crate)
@@ -48,6 +50,29 @@ impl SlabId {
     pub fn short_hex(&self) -> String {
         let h = self.to_hex();
         h[..16].to_string()
+    }
+
+    pub fn from_hex(hex: &str) -> Result<Self, String> {
+        let b = hex.as_bytes();
+        if b.len() != 64 {
+            return Err(format!("invalid SlabId hex length {} (expected 64)", b.len()));
+        }
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            let hi = hex_nibble(b[i * 2])?;
+            let lo = hex_nibble(b[i * 2 + 1])?;
+            out[i] = (hi << 4) | lo;
+        }
+        Ok(SlabId(out))
+    }
+}
+
+fn hex_nibble(c: u8) -> Result<u8, String> {
+    match c {
+        b'0'..=b'9' => Ok(c - b'0'),
+        b'a'..=b'f' => Ok(c - b'a' + 10),
+        b'A'..=b'F' => Ok(c - b'A' + 10),
+        _ => Err(format!("invalid hex byte 0x{c:02x}")),
     }
 }
 
@@ -181,23 +206,41 @@ pub struct SlabStoreStats {
     pub nvme_persisted_slabs: u64,
     pub nvme_loads: u64,
     pub nvme_dir: Option<String>,
+    pub io_uring_active: bool,
+    pub io_uring_sqes: u64,
+    pub io_uring_cqes: u64,
 }
 
-/// Content-addressed tiered DDR5 hugepage + async NVMe slab store.
+/// Content-addressed tiered DDR5 hugepage + raw Linux `io_uring` async NVMe slab store.
 pub struct SlabStore {
     inner: Mutex<SlabInner>,
     nvme_dir: Option<PathBuf>,
     persist_tx: Option<mpsc::Sender<PersistMsg>>,
     persist_thread: Mutex<Option<JoinHandle<()>>>,
+    read_ring: Mutex<Option<IoUring>>,
     nvme_persisted_count: Arc<AtomicU64>,
+    io_uring_active: Arc<AtomicBool>,
+    io_uring_sqes: Arc<AtomicU64>,
+    io_uring_cqes: Arc<AtomicU64>,
 }
 
 impl SlabStore {
     /// Create a new slab store backed by `arena_chunk_bytes`-sized `mmap(MADV_HUGEPAGE)` DDR5
-    /// arenas and optional asynchronous NVMe disk persistence in `nvme_dir`.
+    /// arenas and optional raw Linux `io_uring` asynchronous NVMe persistence in `nvme_dir`.
     pub fn new(arena_chunk_bytes: usize, nvme_dir: Option<PathBuf>) -> Result<Self, String> {
         let initial_arena = HugepageArena::new(arena_chunk_bytes)?;
         let nvme_persisted_count = Arc::new(AtomicU64::new(0));
+        let io_uring_active = Arc::new(AtomicBool::new(false));
+        let io_uring_sqes = Arc::new(AtomicU64::new(0));
+        let io_uring_cqes = Arc::new(AtomicU64::new(0));
+        let read_ring = if nvme_dir.is_some() {
+            IoUring::new(32).ok()
+        } else {
+            None
+        };
+        if read_ring.is_some() {
+            io_uring_active.store(true, Ordering::Relaxed);
+        }
 
         let (persist_tx, persist_thread) = if let Some(ref dir) = nvme_dir {
             fs::create_dir_all(dir)
@@ -205,9 +248,16 @@ impl SlabStore {
             let (tx, rx) = mpsc::channel::<PersistMsg>();
             let dir_owned = dir.clone();
             let persisted_counter = Arc::clone(&nvme_persisted_count);
+            let uring_flag = Arc::clone(&io_uring_active);
+            let sqe_cnt = Arc::clone(&io_uring_sqes);
+            let cqe_cnt = Arc::clone(&io_uring_cqes);
             let handle = thread::Builder::new()
-                .name("crucible-nvme-slab-io".into())
+                .name("crucible-iouring-nvme".into())
                 .spawn(move || {
+                    let mut ring = IoUring::new(64).ok();
+                    if ring.is_some() {
+                        uring_flag.store(true, Ordering::Relaxed);
+                    }
                     while let Ok(msg) = rx.recv() {
                         match msg {
                             PersistMsg::Write { id, data } => {
@@ -215,10 +265,19 @@ impl SlabStore {
                                 if !final_path.exists() {
                                     let tmp_path = dir_owned.join(format!("{}.tmp", id.to_hex()));
                                     if let Ok(mut f) = fs::File::create(&tmp_path) {
-                                        if f.write_all(&data).is_ok() && f.sync_data().is_ok() {
-                                            if fs::rename(&tmp_path, &final_path).is_ok() {
-                                                persisted_counter.fetch_add(1, Ordering::Relaxed);
-                                            }
+                                        let write_ok = if let Some(ref mut r) = ring {
+                                            let s0 = r.sqes_submitted;
+                                            let c0 = r.cqes_completed;
+                                            let ok = r.write_all_and_fsync(f.as_raw_fd(), &data).is_ok();
+                                            sqe_cnt.fetch_add(r.sqes_submitted - s0, Ordering::Relaxed);
+                                            cqe_cnt.fetch_add(r.cqes_completed - c0, Ordering::Relaxed);
+                                            ok
+                                        } else {
+                                            f.write_all(&data).is_ok() && f.sync_data().is_ok()
+                                        };
+                                        drop(f);
+                                        if write_ok && fs::rename(&tmp_path, &final_path).is_ok() {
+                                            persisted_counter.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
                                 }
@@ -230,7 +289,7 @@ impl SlabStore {
                         }
                     }
                 })
-                .map_err(|e| format!("failed to spawn NVMe slab writer: {e}"))?;
+                .map_err(|e| format!("failed to spawn io_uring NVMe slab writer: {e}"))?;
             (Some(tx), Some(handle))
         } else {
             (None, None)
@@ -250,7 +309,11 @@ impl SlabStore {
             nvme_dir,
             persist_tx,
             persist_thread: Mutex::new(persist_thread),
+            read_ring: Mutex::new(read_ring),
             nvme_persisted_count,
+            io_uring_active,
+            io_uring_sqes,
+            io_uring_cqes,
         })
     }
 
@@ -352,7 +415,79 @@ impl SlabStore {
         Ok(false)
     }
 
-    /// Read slab bytes from DDR5 hugepage memory, falling back to NVMe persistence on cold wake.
+    fn read_nvme_file(&self, path: &Path) -> Result<Vec<u8>, String> {
+        let f = fs::File::open(path)
+            .map_err(|e| format!("failed to open NVMe slab {}: {e}", path.display()))?;
+        let len = f
+            .metadata()
+            .map_err(|e| format!("stat NVMe slab {} failed: {e}", path.display()))?
+            .len() as usize;
+        if let Ok(mut guard) = self.read_ring.lock() {
+            if let Some(ref mut r) = *guard {
+                let s0 = r.sqes_submitted;
+                let c0 = r.cqes_completed;
+                let res = r.read_exact(f.as_raw_fd(), len);
+                self.io_uring_sqes
+                    .fetch_add(r.sqes_submitted - s0, Ordering::Relaxed);
+                self.io_uring_cqes
+                    .fetch_add(r.cqes_completed - c0, Ordering::Relaxed);
+                return res;
+            }
+        }
+        fs::read(path).map_err(|e| format!("failed to read NVMe slab {}: {e}", path.display()))
+    }
+
+    /// Cold-restart wake: load an immutable slab directly from NVMe via `io_uring`, verify its
+    /// SHA-256 content digest, and pin it into a DDR5 `mmap(MADV_HUGEPAGE)` arena without
+    /// re-persisting to disk.
+    pub fn hydrate_from_nvme(&self, kind: SlabKind, id: SlabId) -> Result<SlabId, String> {
+        {
+            let mut inner = self.inner.lock().map_err(|_| "slab store poisoned".to_string())?;
+            if let Some(rec) = inner.slabs.get_mut(&id) {
+                rec.refcount += 1;
+                inner.dedup_hits += 1;
+                return Ok(id);
+            }
+        }
+        let dir = self
+            .nvme_dir
+            .as_ref()
+            .ok_or_else(|| "hydrate_from_nvme requires an NVMe slab directory".to_string())?;
+        let path = slab_disk_path(dir, &id);
+        let bytes = self.read_nvme_file(&path)?;
+        let verified = SlabId(sha256_bytes(&bytes));
+        if verified != id {
+            return Err(format!(
+                "NVMe slab integrity mismatch: expected {}, got {}",
+                id.short_hex(),
+                verified.short_hex()
+            ));
+        }
+        let mut inner = self.inner.lock().map_err(|_| "slab store poisoned".to_string())?;
+        inner.nvme_loads += 1;
+        if let Some(rec) = inner.slabs.get_mut(&id) {
+            rec.refcount += 1;
+            return Ok(id);
+        }
+        let (arena_idx, offset, dst_ptr) = Self::alloc_slot_locked(&mut inner, bytes.len())?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, bytes.len());
+        }
+        inner.slabs.insert(
+            id,
+            SlabRecord {
+                arena_idx,
+                offset,
+                len: bytes.len(),
+                kind,
+                refcount: 1,
+                persisted_nvme: true,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Read slab bytes from DDR5 hugepage memory, falling back to `io_uring` NVMe read on cold wake.
     pub fn get(&self, id: SlabId) -> Result<Vec<u8>, String> {
         {
             let inner = self.inner.lock().map_err(|_| "slab store poisoned".to_string())?;
@@ -361,12 +496,11 @@ impl SlabStore {
                 return Ok(slice.to_vec());
             }
         }
-        // Cold wake fallback: load from NVMe slab directory if present
+        // Cold wake fallback: load from NVMe slab directory via io_uring if present
         if let Some(ref dir) = self.nvme_dir {
             let path = slab_disk_path(dir, &id);
             if path.is_file() {
-                let bytes = fs::read(&path)
-                    .map_err(|e| format!("failed to load NVMe slab {}: {e}", path.display()))?;
+                let bytes = self.read_nvme_file(&path)?;
                 let verified = SlabId(sha256_bytes(&bytes));
                 if verified != id {
                     return Err(format!(
@@ -381,6 +515,17 @@ impl SlabStore {
             }
         }
         Err(format!("slab {} not found in DDR5 or NVMe", id.short_hex()))
+    }
+
+    /// Zero-copy read access to a live DDR5 hugepage slab without copying its payload.
+    pub fn with_slab_bytes<R, F: FnOnce(&[u8]) -> R>(&self, id: SlabId, f: F) -> Result<R, String> {
+        let inner = self.inner.lock().map_err(|_| "slab store poisoned".to_string())?;
+        let rec = inner
+            .slabs
+            .get(&id)
+            .ok_or_else(|| format!("slab {} not live in DDR5", id.short_hex()))?;
+        let slice = unsafe { inner.arenas[rec.arena_idx].slice(rec.offset, rec.len) };
+        Ok(f(slice))
     }
 
     pub fn contains_live(&self, id: SlabId) -> bool {
@@ -427,6 +572,9 @@ impl SlabStore {
             nvme_persisted_slabs: self.nvme_persisted_count.load(Ordering::Relaxed),
             nvme_loads: inner.nvme_loads,
             nvme_dir: self.nvme_dir.as_ref().map(|p| p.display().to_string()),
+            io_uring_active: self.io_uring_active.load(Ordering::Relaxed),
+            io_uring_sqes: self.io_uring_sqes.load(Ordering::Relaxed),
+            io_uring_cqes: self.io_uring_cqes.load(Ordering::Relaxed),
         }
     }
 }

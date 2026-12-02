@@ -21,6 +21,10 @@ use crucible_runtime::slab::{SlabKind, SlabStore};
 use crucible_runtime::state_tree::{
     DomainCanary, HybridModelProfile, HybridStateTree, LedgerEntryKind,
 };
+use crucible_runtime::v9_verify::{
+    cmd_cold_compile, cmd_cold_wake, cmd_verify_v9, DEFAULT_LLAMA_BIN_DIR, DEFAULT_MODEL_05B,
+    DEFAULT_MODEL_106G, DEFAULT_MODEL_15B,
+};
 use crucible_trajectories::json::{parse_json, Json};
 use crucible_trajectories::{
     validate_jsonl, ForkRole, Message, OracleVerdict, PairKind, ToolCall, TrajectoryRecord,
@@ -33,7 +37,10 @@ fn usage() {
 
 USAGE:
   crucible-runtime serve [--bind 127.0.0.1:18790] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/runtime-slabs]
-  crucible-runtime verify-v8 [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v8-slabs] [--trajectory-out forge/trajectories/horizon3-v8.jsonl]"
+  crucible-runtime verify-v8 [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v8-slabs] [--trajectory-out forge/trajectories/horizon3-v8.jsonl]
+  crucible-runtime verify-v9 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--slab-dir .cache/v9-cold-slabs] [--trajectory-out forge/trajectories/horizon3-v9.jsonl]
+  crucible-runtime cold-compile --model <GGUF> --slab-dir <DIR> [--app app/bench]
+  crucible-runtime cold-wake --model <GGUF> --slab-dir <DIR> [--app app/bench]"
     );
 }
 
@@ -928,8 +935,18 @@ fn main() {
     let mut bind_addr = "127.0.0.1:18790".to_string();
     let mut wasm_path = PathBuf::from("artifacts/kv-stats.wasm");
     let mut fieldsmith_url = "http://127.0.0.1:18789/mcp".to_string();
-    let mut slab_dir = PathBuf::from(".cache/v8-slabs");
+    let mut slab_dir = PathBuf::from(if sub == "verify-v9" {
+        ".cache/v9-cold-slabs"
+    } else {
+        ".cache/v8-slabs"
+    });
     let mut traj_out: Option<PathBuf> = None;
+    let mut model_path = PathBuf::from(DEFAULT_MODEL_05B);
+    let mut model_05b = PathBuf::from(DEFAULT_MODEL_05B);
+    let mut model_15b = PathBuf::from(DEFAULT_MODEL_15B);
+    let mut model_106g = PathBuf::from(DEFAULT_MODEL_106G);
+    let mut llama_bin_dir = PathBuf::from(DEFAULT_LLAMA_BIN_DIR);
+    let mut app_name = "app/bench".to_string();
 
     let mut i = 0;
     while i < rest.len() {
@@ -962,6 +979,42 @@ fn main() {
                     traj_out = Some(PathBuf::from(v));
                 }
             }
+            "--model" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    model_path = PathBuf::from(v);
+                }
+            }
+            "--model-05b" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    model_05b = PathBuf::from(v);
+                }
+            }
+            "--model-15b" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    model_15b = PathBuf::from(v);
+                }
+            }
+            "--model-106g" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    model_106g = PathBuf::from(v);
+                }
+            }
+            "--llama-bin-dir" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    llama_bin_dir = PathBuf::from(v);
+                }
+            }
+            "--app" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    app_name = v.clone();
+                }
+            }
             "-h" | "--help" => {
                 usage();
                 return;
@@ -977,6 +1030,16 @@ fn main() {
     let res = match sub {
         "serve" => cmd_serve(&bind_addr, &wasm_path, &fieldsmith_url, Some(slab_dir)),
         "verify-v8" => cmd_verify_v8(&wasm_path, &fieldsmith_url, slab_dir, traj_out),
+        "verify-v9" => cmd_verify_v9(
+            &model_05b,
+            &model_15b,
+            &model_106g,
+            &llama_bin_dir,
+            &slab_dir,
+            traj_out.as_deref(),
+        ),
+        "cold-compile" => cmd_cold_compile(&model_path, &slab_dir, &app_name),
+        "cold-wake" => cmd_cold_wake(&model_path, &slab_dir, &app_name),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())

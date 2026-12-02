@@ -7,9 +7,13 @@
 
 pub mod bridge;
 pub mod consent;
+pub mod gguf;
+pub mod io_uring;
 pub mod mcp_server;
+pub mod qwen_engine;
 pub mod sandbox;
 pub mod sha256;
 pub mod simd_tok;
 pub mod slab;
 pub mod state_tree;
+pub mod v9_verify;
