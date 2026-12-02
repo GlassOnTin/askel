@@ -6,3 +6,5 @@ pub mod agent_loop;
 #[allow(dead_code)]
 pub mod protocol;
 pub mod sandbox_exec;
+pub mod wasm_orchestrator;
+pub mod workspace_mux;

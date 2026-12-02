@@ -20,7 +20,11 @@ use crate::cuda_driver::{
 use crate::hot_cache::GpuHotExpertCache;
 use crate::moe_pool::MoeThreadPool;
 use crate::paged_kv::{NATIVE_MAX_CTX, NATIVE_MAX_PAGES, QSA_POOL_RATIO, QSA_TOP_K_BLOCKS};
-pub use crate::state_tree::{CowStateApi, GpuSlabId, GpuSlabPool, HybridCowBranch};
+pub use crate::state_tree::{
+    load_parked_from_nvme, save_parked_to_nvme, CowStateApi, GpuSlabId, GpuSlabPool,
+    HybridCowBranch, NvmeSnapshotMeta, ParkedHybridState, ParkedKvPage, ParkedStageState,
+    SnapshotError, NVME_SNAPSHOT_MAGIC, NVME_SNAPSHOT_VERSION,
+};
 
 pub(crate) const Q8_0_BLOCK_ELEMS: usize = 32;
 pub(crate) const Q8_0_BLOCK_BYTES: usize = 34;

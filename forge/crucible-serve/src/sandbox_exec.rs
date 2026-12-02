@@ -32,6 +32,16 @@ pub const DEFAULT_IMMUTABLE_PATHS: &[&str] = &["Cargo.toml", "Cargo.lock", "buil
 static BWRAP_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Normalize a relative path string (`./src/lib.rs` -> `src/lib.rs`, strip trailing `/`).
+/// Default verifier-immutable relative paths enforced by `bwrap --ro-bind` and `edit_file`.
+pub fn default_immutable_rel_paths() -> Vec<String> {
+    vec![
+        "Cargo.toml".into(),
+        "Cargo.lock".into(),
+        "build.rs".into(),
+        "tests".into(),
+    ]
+}
+
 pub fn normalize_rel_path(rel: &str) -> String {
     let mut s = rel.trim().replace('\\', "/");
     while let Some(rest) = s.strip_prefix("./") {

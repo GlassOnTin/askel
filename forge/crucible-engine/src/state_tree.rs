@@ -7,17 +7,140 @@
 //! tensor memory; writes copy-on-write only when `refcount > 1`.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use crucible_runtime::qwen4_block::Qwen4Config;
+use crucible_runtime::sha256::{sha256_bytes, Sha256Digest};
 
 use crate::cuda_driver::{CUdeviceptr, CUstream, CudaContext, DevBuf};
 use crate::paged_kv::{PagedKvSlot, KV_PAGE_TOKENS, QSA_BLOCKS_PER_PAGE, QSA_POOL_RATIO};
 
-/// Documented Copy-on-Write hybrid-state management surface (`V23`).
+/// Binary NVMe snapshot container magic (`"CRUCV24\0"`).
+pub const NVME_SNAPSHOT_MAGIC: [u8; 8] = *b"CRUCV24\0";
+/// Binary NVMe snapshot container version.
+pub const NVME_SNAPSHOT_VERSION: u32 = 1;
+
+/// Typed errors returned when saving/loading a persisted NVMe hybrid-state snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotError {
+    Io(String),
+    SnapshotStaleOrCorrupt(String),
+}
+
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapshotError::Io(s) => write!(f, "SnapshotIo({s})"),
+            SnapshotError::SnapshotStaleOrCorrupt(s) => {
+                write!(f, "SnapshotStaleOrCorrupt({s})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+/// Metadata emitted when writing a persisted NVMe snapshot file.
+#[derive(Debug, Clone)]
+pub struct NvmeSnapshotMeta {
+    pub bytes_written: usize,
+    pub payload_sha256: Sha256Digest,
+    pub model_head4m_sha256: Sha256Digest,
+    pub ledger_sha256: Sha256Digest,
+}
+
+/// One paged `16`-token FP16 K/V + QSA-indexer page parked in host DDR5 RAM.
+#[derive(Clone)]
+pub struct ParkedKvPage {
+    pub k: Arc<Vec<u16>>,
+    pub v: Arc<Vec<u16>>,
+    pub idx_pooled_k: Arc<Vec<u16>>,
+    pub last_used: u64,
+    pub was_resident: bool,
+}
+
+/// Complete parked GPU stage (`Single` or one half of `Dual`) stored 100% in host DDR5 RAM
+/// (`0` GPU slabs held while parked).
+#[derive(Clone)]
+pub struct ParkedStageState {
+    pub tokens_committed: usize,
+    pub mtp_kv_len: usize,
+    pub token_history: Vec<u32>,
+    pub ssm_state_slabs: Vec<Vec<u8>>,
+    pub ssm_conv_slabs: Vec<Vec<u8>>,
+    pub ple_conv_slab: Vec<u8>,
+    pub idx_raw_tail_slabs: Vec<Vec<u8>>,
+    pub kv_layers: Vec<Vec<ParkedKvPage>>,
+    pub gpu_slabs_released: usize,
+}
+
+impl ParkedStageState {
+    pub fn approx_ddr5_bytes(&self) -> usize {
+        let ssm_b: usize = self.ssm_state_slabs.iter().map(|v| v.len()).sum();
+        let conv_b: usize = self.ssm_conv_slabs.iter().map(|v| v.len()).sum();
+        let raw_b: usize = self.idx_raw_tail_slabs.iter().map(|v| v.len()).sum();
+        let kv_b: usize = self
+            .kv_layers
+            .iter()
+            .flat_map(|l| l.iter())
+            .map(|p| (p.k.len() + p.v.len() + p.idx_pooled_k.len()) * 2)
+            .sum();
+        ssm_b + conv_b + self.ple_conv_slab.len() + raw_b + kv_b + self.token_history.len() * 4
+    }
+}
+
+/// Full `48`-layer (`36×SSM + 12×KV`) parked hybrid state in host DDR5 RAM.
+/// Holds **`0` GPU slabs / `0 MiB` GPU KV+SSM VRAM** while parked!
+#[derive(Clone)]
+pub enum ParkedHybridState {
+    Single(ParkedStageState),
+    Dual {
+        stage0: ParkedStageState,
+        stage1: ParkedStageState,
+    },
+}
+
+impl ParkedHybridState {
+    pub fn tokens_committed(&self) -> usize {
+        match self {
+            ParkedHybridState::Single(s) => s.tokens_committed,
+            ParkedHybridState::Dual { stage1, .. } => stage1.tokens_committed,
+        }
+    }
+
+    pub fn token_history(&self) -> &[u32] {
+        match self {
+            ParkedHybridState::Single(s) => &s.token_history,
+            ParkedHybridState::Dual { stage1, .. } => &stage1.token_history,
+        }
+    }
+
+    pub fn gpu_slabs_released(&self) -> (usize, usize) {
+        match self {
+            ParkedHybridState::Single(s) => (s.gpu_slabs_released, 0),
+            ParkedHybridState::Dual { stage0, stage1 } => {
+                (stage0.gpu_slabs_released, stage1.gpu_slabs_released)
+            }
+        }
+    }
+
+    pub fn approx_ddr5_bytes(&self) -> usize {
+        match self {
+            ParkedHybridState::Single(s) => s.approx_ddr5_bytes(),
+            ParkedHybridState::Dual { stage0, stage1 } => {
+                stage0.approx_ddr5_bytes() + stage1.approx_ddr5_bytes()
+            }
+        }
+    }
+}
+
+/// Documented Copy-on-Write hybrid-state management surface (`V23` / `V24`).
 ///
 /// Abstracts branch creation, `O(1)` metadata fork, explicit rollback/release, slab leak
-/// accounting, and GDDR7<->DDR5 tiered KV budgeting across single-GPU and dual-GPU engines.
+/// accounting, GDDR7<->DDR5 tiered KV budgeting, and full DDR5 hybrid-state parking/waking
+/// across single-GPU and dual-GPU engines.
 pub trait CowStateApi {
     type Branch;
     type Pools;
@@ -39,6 +162,20 @@ pub trait CowStateApi {
 
     /// Return cumulative `(spilled_slabs_to_ddr5, hydrated_slabs_from_ddr5)`.
     fn cow_kv_tier_stats(&self) -> (u64, u64);
+
+    /// Park a live GPU branch completely to host DDR5 RAM, releasing ALL GPU slabs (`0` held).
+    fn park_branch_to_ddr5(
+        &self,
+        branch: Self::Branch,
+        pools: &mut Self::Pools,
+    ) -> Result<ParkedHybridState, String>;
+
+    /// Wake a DDR5-parked hybrid state back onto GPU, ready for immediate bit-exact next-token decode.
+    fn wake_branch_from_ddr5(
+        &self,
+        parked: &ParkedHybridState,
+        pools: &mut Self::Pools,
+    ) -> Result<Self::Branch, String>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +311,11 @@ impl<'ctx> GpuSlabPool<'ctx> {
     #[inline]
     pub fn slab_ptr(&self, id: GpuSlabId) -> CUdeviceptr {
         self.entries[id.0].buf.as_ref().unwrap().ptr
+    }
+
+    #[inline]
+    pub fn slab_byte_len(&self, id: GpuSlabId) -> usize {
+        self.entries[id.0].byte_len
     }
 
     /// Allocate or recycle an uninitialized mutable slab WITHOUT issuing a CPU `cuMemcpyDtoDAsync`
@@ -649,6 +791,675 @@ impl HybridCowBranch {
                 s.release_gpu(pool);
             }
         }
+    }
+
+    /// Download all GPU-resident `SSM`, `conv`, `PLE`, `idx_raw_tail`, `idx_pooled_k`, and `KV`
+    /// slabs into an owned DDR5 [`ParkedStageState`] in ONE batched async DMA pass, then release
+    /// EVERY GPU slab held by this branch (`0` GPU slabs remaining).
+    pub fn park_to_ddr5(
+        mut self,
+        ctx: &CudaContext,
+        stream: CUstream,
+        pool: &mut GpuSlabPool<'_>,
+    ) -> Result<ParkedStageState, String> {
+        let slabs_before = pool.live_slabs;
+        let mut ssm_state_slabs: Vec<Vec<u8>> = Vec::with_capacity(self.ssm_state_slabs.len());
+        for &id in &self.ssm_state_slabs {
+            let mut buf = vec![0u8; pool.slab_byte_len(id)];
+            ctx.copy_dtoh_async(&mut buf, pool.slab_ptr(id), stream)?;
+            ssm_state_slabs.push(buf);
+        }
+        let mut ssm_conv_slabs: Vec<Vec<u8>> = Vec::with_capacity(self.ssm_conv_slabs.len());
+        for &id in &self.ssm_conv_slabs {
+            let mut buf = vec![0u8; pool.slab_byte_len(id)];
+            ctx.copy_dtoh_async(&mut buf, pool.slab_ptr(id), stream)?;
+            ssm_conv_slabs.push(buf);
+        }
+        let mut ple_conv_slab = vec![0u8; pool.slab_byte_len(self.ple_conv_slab)];
+        ctx.copy_dtoh_async(&mut ple_conv_slab, pool.slab_ptr(self.ple_conv_slab), stream)?;
+
+        let mut idx_raw_tail_slabs: Vec<Vec<u8>> =
+            Vec::with_capacity(self.idx_raw_tail_slabs.len());
+        for &id in &self.idx_raw_tail_slabs {
+            let mut buf = vec![0u8; pool.slab_byte_len(id)];
+            ctx.copy_dtoh_async(&mut buf, pool.slab_ptr(id), stream)?;
+            idx_raw_tail_slabs.push(buf);
+        }
+
+        // Collect KV & QSA indexer pages: already-spilled pages are O(1) Arc::clone with ZERO DMA;
+        // GPU-resident pages queue into the same batched async DMA stream.
+        struct PendingPage {
+            k_opt: Option<Arc<Vec<u16>>>,
+            k_dl: Option<Vec<u16>>,
+            v_opt: Option<Arc<Vec<u16>>>,
+            v_dl: Option<Vec<u16>>,
+            i_opt: Option<Arc<Vec<u16>>>,
+            i_dl: Option<Vec<u16>>,
+            last_used: u64,
+            was_resident: bool,
+        }
+        let n_kv = self.kv_k_pages.len();
+        let mut pending_layers: Vec<Vec<PendingPage>> = Vec::with_capacity(n_kv);
+        for layer in 0..n_kv {
+            let n_pages = self.kv_k_pages[layer].len();
+            let mut pl = Vec::with_capacity(n_pages);
+            for p in 0..n_pages {
+                let was_resident = self.kv_k_pages[layer][p].resident_id().is_some();
+                let (k_opt, k_dl) = match &self.kv_k_pages[layer][p] {
+                    PagedKvSlot::SpilledHost(arc) => (Some(Arc::clone(arc)), None),
+                    PagedKvSlot::Resident(id) => {
+                        let elems = pool.slab_byte_len(*id) / 2;
+                        let mut buf = vec![0u16; elems];
+                        ctx.copy_dtoh_async(&mut buf, pool.slab_ptr(*id), stream)?;
+                        (None, Some(buf))
+                    }
+                };
+                let (v_opt, v_dl) = match &self.kv_v_pages[layer][p] {
+                    PagedKvSlot::SpilledHost(arc) => (Some(Arc::clone(arc)), None),
+                    PagedKvSlot::Resident(id) => {
+                        let elems = pool.slab_byte_len(*id) / 2;
+                        let mut buf = vec![0u16; elems];
+                        ctx.copy_dtoh_async(&mut buf, pool.slab_ptr(*id), stream)?;
+                        (None, Some(buf))
+                    }
+                };
+                let (i_opt, i_dl) = match &self.idx_pooled_k_pages[layer][p] {
+                    PagedKvSlot::SpilledHost(arc) => (Some(Arc::clone(arc)), None),
+                    PagedKvSlot::Resident(id) => {
+                        let elems = pool.slab_byte_len(*id) / 2;
+                        let mut buf = vec![0u16; elems];
+                        ctx.copy_dtoh_async(&mut buf, pool.slab_ptr(*id), stream)?;
+                        (None, Some(buf))
+                    }
+                };
+                let last_used = self.kv_page_last_used[layer].get(p).copied().unwrap_or(0);
+                pl.push(PendingPage {
+                    k_opt,
+                    k_dl,
+                    v_opt,
+                    v_dl,
+                    i_opt,
+                    i_dl,
+                    last_used,
+                    was_resident,
+                });
+            }
+            pending_layers.push(pl);
+        }
+
+        // Single synchronization point after all async D2H transfers finish.
+        ctx.stream_sync(stream)?;
+
+        let kv_layers: Vec<Vec<ParkedKvPage>> = pending_layers
+            .into_iter()
+            .map(|pl| {
+                pl.into_iter()
+                    .map(|pp| ParkedKvPage {
+                        k: pp.k_opt.unwrap_or_else(|| Arc::new(pp.k_dl.unwrap())),
+                        v: pp.v_opt.unwrap_or_else(|| Arc::new(pp.v_dl.unwrap())),
+                        idx_pooled_k: pp.i_opt.unwrap_or_else(|| Arc::new(pp.i_dl.unwrap())),
+                        last_used: pp.last_used,
+                        was_resident: pp.was_resident,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let tokens_committed = self.tokens_committed;
+        let mtp_kv_len = self.mtp_kv_len;
+        let token_history = std::mem::take(&mut self.token_history);
+
+        // Release EVERY GPU slab held by this branch (`0` slabs retained by parked state!).
+        self.release(pool);
+        let gpu_slabs_released = slabs_before.saturating_sub(pool.live_slabs);
+
+        Ok(ParkedStageState {
+            tokens_committed,
+            mtp_kv_len,
+            token_history,
+            ssm_state_slabs,
+            ssm_conv_slabs,
+            ple_conv_slab,
+            idx_raw_tail_slabs,
+            kv_layers,
+            gpu_slabs_released,
+        })
+    }
+
+    /// Wake a DDR5-parked stage back onto GPU: uploads all `SSM`, `conv`, `PLE`, `idx_raw_tail`,
+    /// `idx_pooled_k`, and resident `KV` pages (keeping overflow/spilled pages as `SpilledHost`
+    /// ready for on-demand QSA hydration) in ONE batched async H2D pass!
+    pub fn wake_from_ddr5<'ctx>(
+        parked: &ParkedStageState,
+        ctx: &'ctx CudaContext,
+        stream: CUstream,
+        pool: &mut GpuSlabPool<'ctx>,
+        kv_vram_page_budget: usize,
+    ) -> Result<Self, String> {
+        let mut ssm_state_slabs = Vec::with_capacity(parked.ssm_state_slabs.len());
+        for buf in &parked.ssm_state_slabs {
+            let id = pool.alloc_uninit(ctx, buf.len())?;
+            ctx.copy_htod_async(pool.slab_ptr(id), buf.as_slice(), stream)?;
+            ssm_state_slabs.push(id);
+        }
+        let mut ssm_conv_slabs = Vec::with_capacity(parked.ssm_conv_slabs.len());
+        for buf in &parked.ssm_conv_slabs {
+            let id = pool.alloc_uninit(ctx, buf.len())?;
+            ctx.copy_htod_async(pool.slab_ptr(id), buf.as_slice(), stream)?;
+            ssm_conv_slabs.push(id);
+        }
+        let ple_conv_slab = pool.alloc_uninit(ctx, parked.ple_conv_slab.len())?;
+        ctx.copy_htod_async(
+            pool.slab_ptr(ple_conv_slab),
+            parked.ple_conv_slab.as_slice(),
+            stream,
+        )?;
+
+        let mut idx_raw_tail_slabs = Vec::with_capacity(parked.idx_raw_tail_slabs.len());
+        for buf in &parked.idx_raw_tail_slabs {
+            let id = pool.alloc_uninit(ctx, buf.len())?;
+            ctx.copy_htod_async(pool.slab_ptr(id), buf.as_slice(), stream)?;
+            idx_raw_tail_slabs.push(id);
+        }
+
+        // Determine which KV pages should be uploaded as Resident vs kept as SpilledHost.
+        let n_kv = parked.kv_layers.len();
+        let mut resident_flags: Vec<Vec<bool>> = parked
+            .kv_layers
+            .iter()
+            .map(|l| l.iter().map(|p| p.was_resident).collect())
+            .collect();
+        if kv_vram_page_budget != usize::MAX {
+            let mut want: Vec<(u64, usize, usize)> = Vec::new();
+            for (li, layer) in parked.kv_layers.iter().enumerate() {
+                for (pi, page) in layer.iter().enumerate() {
+                    if page.was_resident {
+                        want.push((page.last_used, li, pi));
+                    }
+                }
+            }
+            if want.len() > kv_vram_page_budget {
+                // Keep the newest `kv_vram_page_budget` pages resident; spill the oldest cleanly.
+                want.sort_unstable_by_key(|&(ts, li, pi)| (std::cmp::Reverse(ts), std::cmp::Reverse(pi), li));
+                for flags in &mut resident_flags {
+                    for f in flags.iter_mut() {
+                        *f = false;
+                    }
+                }
+                for &(_, li, pi) in &want[..kv_vram_page_budget] {
+                    resident_flags[li][pi] = true;
+                }
+            }
+        }
+
+        let mut kv_k_pages: Vec<Vec<PagedKvSlot>> = Vec::with_capacity(n_kv);
+        let mut kv_v_pages: Vec<Vec<PagedKvSlot>> = Vec::with_capacity(n_kv);
+        let mut idx_pooled_k_pages: Vec<Vec<PagedKvSlot>> = Vec::with_capacity(n_kv);
+        let mut kv_page_last_used: Vec<Vec<u64>> = Vec::with_capacity(n_kv);
+
+        for (li, layer) in parked.kv_layers.iter().enumerate() {
+            let mut ks = Vec::with_capacity(layer.len());
+            let mut vs = Vec::with_capacity(layer.len());
+            let mut is = Vec::with_capacity(layer.len());
+            let mut ls = Vec::with_capacity(layer.len());
+            for (pi, page) in layer.iter().enumerate() {
+                // QSA pooled indexer pages are tiny (1 KiB/page) and always kept GPU-resident.
+                let i_id = pool.alloc_uninit(ctx, page.idx_pooled_k.len() * 2)?;
+                ctx.copy_htod_async(pool.slab_ptr(i_id), page.idx_pooled_k.as_slice(), stream)?;
+                is.push(PagedKvSlot::Resident(i_id));
+
+                if resident_flags[li][pi] {
+                    let k_id = pool.alloc_uninit(ctx, page.k.len() * 2)?;
+                    ctx.copy_htod_async(pool.slab_ptr(k_id), page.k.as_slice(), stream)?;
+                    let v_id = pool.alloc_uninit(ctx, page.v.len() * 2)?;
+                    ctx.copy_htod_async(pool.slab_ptr(v_id), page.v.as_slice(), stream)?;
+                    ks.push(PagedKvSlot::Resident(k_id));
+                    vs.push(PagedKvSlot::Resident(v_id));
+                } else {
+                    ks.push(PagedKvSlot::SpilledHost(Arc::clone(&page.k)));
+                    vs.push(PagedKvSlot::SpilledHost(Arc::clone(&page.v)));
+                }
+                ls.push(page.last_used);
+            }
+            kv_k_pages.push(ks);
+            kv_v_pages.push(vs);
+            idx_pooled_k_pages.push(is);
+            kv_page_last_used.push(ls);
+        }
+
+        // Single synchronization point after all H2D uploads complete (all borrowed slices stay
+        // alive until stream_sync finishes!).
+        ctx.stream_sync(stream)?;
+
+        Ok(Self {
+            tokens_committed: parked.tokens_committed,
+            mtp_kv_len: parked.mtp_kv_len,
+            token_history: parked.token_history.clone(),
+            ssm_state_slabs,
+            ssm_conv_slabs,
+            ple_conv_slab,
+            kv_k_pages,
+            kv_v_pages,
+            idx_raw_tail_slabs,
+            idx_pooled_k_pages,
+            kv_page_last_used,
+            released: false,
+        })
+    }
+}
+
+// ===========================================================================
+// Binary NVMe Hybrid-State Snapshot Container (`CRUCV24\0`)
+// ===========================================================================
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    push_u64(out, b.len() as u64);
+    out.extend_from_slice(b);
+}
+fn push_u16_slice(out: &mut Vec<u8>, s: &[u16]) {
+    push_u32(out, s.len() as u32);
+    out.reserve(s.len() * 2);
+    for &x in s {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+}
+
+fn encode_stage(out: &mut Vec<u8>, st: &ParkedStageState) {
+    push_u64(out, st.tokens_committed as u64);
+    push_u64(out, st.mtp_kv_len as u64);
+    push_u64(out, st.token_history.len() as u64);
+    for &t in &st.token_history {
+        push_u32(out, t);
+    }
+    push_u32(out, st.ssm_state_slabs.len() as u32);
+    for b in &st.ssm_state_slabs {
+        push_bytes(out, b);
+    }
+    push_u32(out, st.ssm_conv_slabs.len() as u32);
+    for b in &st.ssm_conv_slabs {
+        push_bytes(out, b);
+    }
+    push_bytes(out, &st.ple_conv_slab);
+    push_u32(out, st.idx_raw_tail_slabs.len() as u32);
+    for b in &st.idx_raw_tail_slabs {
+        push_bytes(out, b);
+    }
+    push_u32(out, st.kv_layers.len() as u32);
+    for layer in &st.kv_layers {
+        push_u32(out, layer.len() as u32);
+        for page in layer {
+            push_u64(out, page.last_used);
+            out.push(if page.was_resident { 1 } else { 0 });
+            push_u16_slice(out, &page.k);
+            push_u16_slice(out, &page.v);
+            push_u16_slice(out, &page.idx_pooled_k);
+        }
+    }
+}
+
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    fn read_exact(&mut self, n: usize) -> Result<&'a [u8], SnapshotError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| SnapshotError::SnapshotStaleOrCorrupt("length overflow".into()))?;
+        if end > self.buf.len() {
+            return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
+                "truncated snapshot payload at offset {} (need {} bytes, have {})",
+                self.pos,
+                n,
+                self.buf.len().saturating_sub(self.pos)
+            )));
+        }
+        let s = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, SnapshotError> {
+        Ok(self.read_exact(1)?[0])
+    }
+    fn read_u32(&mut self) -> Result<u32, SnapshotError> {
+        let b = self.read_exact(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn read_u64(&mut self) -> Result<u64, SnapshotError> {
+        let b = self.read_exact(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn read_bytes(&mut self) -> Result<Vec<u8>, SnapshotError> {
+        let n = self.read_u64()? as usize;
+        Ok(self.read_exact(n)?.to_vec())
+    }
+    fn read_u16_vec(&mut self) -> Result<Vec<u16>, SnapshotError> {
+        let n = self.read_u32()? as usize;
+        let raw = self.read_exact(n.saturating_mul(2))?;
+        let mut v = Vec::with_capacity(n);
+        for chunk in raw.chunks_exact(2) {
+            v.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(v)
+    }
+}
+
+fn decode_stage(r: &mut BinReader<'_>) -> Result<ParkedStageState, SnapshotError> {
+    let tokens_committed = r.read_u64()? as usize;
+    let mtp_kv_len = r.read_u64()? as usize;
+    let hist_len = r.read_u64()? as usize;
+    let mut token_history = Vec::with_capacity(hist_len.min(1 << 20));
+    for _ in 0..hist_len {
+        token_history.push(r.read_u32()?);
+    }
+    let n_ssm_state = r.read_u32()? as usize;
+    let mut ssm_state_slabs = Vec::with_capacity(n_ssm_state);
+    for _ in 0..n_ssm_state {
+        ssm_state_slabs.push(r.read_bytes()?);
+    }
+    let n_ssm_conv = r.read_u32()? as usize;
+    let mut ssm_conv_slabs = Vec::with_capacity(n_ssm_conv);
+    for _ in 0..n_ssm_conv {
+        ssm_conv_slabs.push(r.read_bytes()?);
+    }
+    let ple_conv_slab = r.read_bytes()?;
+    let n_raw = r.read_u32()? as usize;
+    let mut idx_raw_tail_slabs = Vec::with_capacity(n_raw);
+    for _ in 0..n_raw {
+        idx_raw_tail_slabs.push(r.read_bytes()?);
+    }
+    let n_kv = r.read_u32()? as usize;
+    let mut kv_layers = Vec::with_capacity(n_kv);
+    for _ in 0..n_kv {
+        let n_pages = r.read_u32()? as usize;
+        let mut layer = Vec::with_capacity(n_pages);
+        for _ in 0..n_pages {
+            let last_used = r.read_u64()?;
+            let was_resident = r.read_u8()? != 0;
+            let k = Arc::new(r.read_u16_vec()?);
+            let v = Arc::new(r.read_u16_vec()?);
+            let idx_pooled_k = Arc::new(r.read_u16_vec()?);
+            layer.push(ParkedKvPage {
+                k,
+                v,
+                idx_pooled_k,
+                last_used,
+                was_resident,
+            });
+        }
+        kv_layers.push(layer);
+    }
+    Ok(ParkedStageState {
+        tokens_committed,
+        mtp_kv_len,
+        token_history,
+        ssm_state_slabs,
+        ssm_conv_slabs,
+        ple_conv_slab,
+        idx_raw_tail_slabs,
+        kv_layers,
+        gpu_slabs_released: 0,
+    })
+}
+
+/// Serialize a DDR5 [`ParkedHybridState`] to NVMe inside a tamper-evident `"CRUCV24\0"` container
+/// bound to `model_head4m_sha256`, `ledger_sha256`, and full `payload_sha256`.
+pub fn save_parked_to_nvme(
+    parked: &ParkedHybridState,
+    path: &Path,
+    model_head4m_sha256: Sha256Digest,
+    ledger_sha256: Sha256Digest,
+) -> Result<NvmeSnapshotMeta, SnapshotError> {
+    let mut payload = Vec::with_capacity(parked.approx_ddr5_bytes() + 4096);
+    match parked {
+        ParkedHybridState::Single(s) => {
+            payload.push(1u8);
+            encode_stage(&mut payload, s);
+        }
+        ParkedHybridState::Dual { stage0, stage1 } => {
+            payload.push(2u8);
+            encode_stage(&mut payload, stage0);
+            encode_stage(&mut payload, stage1);
+        }
+    }
+    let payload_sha256 = sha256_bytes(&payload);
+    let mut file_bytes = Vec::with_capacity(116 + payload.len());
+    file_bytes.extend_from_slice(&NVME_SNAPSHOT_MAGIC);
+    file_bytes.extend_from_slice(&NVME_SNAPSHOT_VERSION.to_le_bytes());
+    file_bytes.extend_from_slice(&model_head4m_sha256);
+    file_bytes.extend_from_slice(&ledger_sha256);
+    file_bytes.extend_from_slice(&payload_sha256);
+    file_bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(&payload);
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| SnapshotError::Io(format!("mkdir {}: {e}", parent.display())))?;
+    }
+    let tmp_path = path.with_extension("snap.tmp");
+    fs::write(&tmp_path, &file_bytes)
+        .map_err(|e| SnapshotError::Io(format!("write {}: {e}", tmp_path.display())))?;
+    fs::rename(&tmp_path, path)
+        .map_err(|e| SnapshotError::Io(format!("rename {}: {e}", path.display())))?;
+
+    Ok(NvmeSnapshotMeta {
+        bytes_written: file_bytes.len(),
+        payload_sha256,
+        model_head4m_sha256,
+        ledger_sha256,
+    })
+}
+
+/// Load and strictly verify a `"CRUCV24\0"` NVMe snapshot against `expected_model_sha`,
+/// `expected_ledger_sha`, and its internal `payload_sha256`. Any mismatch or 1-byte corruption
+/// returns [`SnapshotError::SnapshotStaleOrCorrupt`].
+pub fn load_parked_from_nvme(
+    path: &Path,
+    expected_model_sha: Sha256Digest,
+    expected_ledger_sha: Sha256Digest,
+) -> Result<ParkedHybridState, SnapshotError> {
+    let raw =
+        fs::read(path).map_err(|e| SnapshotError::Io(format!("read {}: {e}", path.display())))?;
+    if raw.len() < 116 {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
+            "snapshot too short ({} < 116 bytes)",
+            raw.len()
+        )));
+    }
+    if &raw[0..8] != &NVME_SNAPSHOT_MAGIC {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "invalid snapshot magic (expected CRUCV24\\0)".into(),
+        ));
+    }
+    let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    if ver != NVME_SNAPSHOT_VERSION {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
+            "unsupported snapshot version {ver} (expected {NVME_SNAPSHOT_VERSION})"
+        )));
+    }
+    let model_sha = &raw[12..44];
+    if model_sha != expected_model_sha.as_slice() {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "model_head4m_sha256 mismatch (snapshot belongs to a different model)".into(),
+        ));
+    }
+    let ledger_sha = &raw[44..76];
+    if ledger_sha != expected_ledger_sha.as_slice() {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "ledger_sha256 mismatch (Canonical Replay Ledger diverged from snapshot)".into(),
+        ));
+    }
+    let stored_payload_sha = &raw[76..108];
+    let payload_len = u64::from_le_bytes([
+        raw[108], raw[109], raw[110], raw[111], raw[112], raw[113], raw[114], raw[115],
+    ]) as usize;
+    let payload = &raw[116..];
+    if payload.len() != payload_len {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
+            "payload length mismatch (header={payload_len}, actual={})",
+            payload.len()
+        )));
+    }
+    let actual_sha = sha256_bytes(payload);
+    if actual_sha.as_slice() != stored_payload_sha {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "payload_sha256 verification failed (1-byte or multi-byte corruption detected)".into(),
+        ));
+    }
+
+    let mut r = BinReader {
+        buf: payload,
+        pos: 0,
+    };
+    let stage_count = r.read_u8()?;
+    let state = match stage_count {
+        1 => ParkedHybridState::Single(decode_stage(&mut r)?),
+        2 => {
+            let stage0 = decode_stage(&mut r)?;
+            let stage1 = decode_stage(&mut r)?;
+            ParkedHybridState::Dual { stage0, stage1 }
+        }
+        other => {
+            return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
+                "invalid stage_count {other}"
+            )));
+        }
+    };
+    if r.pos != payload.len() {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
+            "trailing unparsed bytes ({} remaining)",
+            payload.len() - r.pos
+        )));
+    }
+    Ok(state)
+}
+
+impl<'ctx> crate::engine::HybridQwen4V17Engine<'ctx> {
+    /// Park a single-GPU stage branch completely to host DDR5 RAM, releasing every GPU slab.
+    pub fn park_stage_to_ddr5(
+        &self,
+        branch: HybridCowBranch,
+        pool: &mut GpuSlabPool<'ctx>,
+    ) -> Result<ParkedStageState, String> {
+        self.ctx.set_current()?;
+        branch.park_to_ddr5(self.ctx, self.stream.stream, pool)
+    }
+
+    /// Wake a DDR5-parked single-GPU stage back onto GPU respecting `self.kv_vram_page_budget`.
+    pub fn wake_stage_from_ddr5(
+        &self,
+        parked: &ParkedStageState,
+        pool: &mut GpuSlabPool<'ctx>,
+    ) -> Result<HybridCowBranch, String> {
+        self.ctx.set_current()?;
+        HybridCowBranch::wake_from_ddr5(
+            parked,
+            self.ctx,
+            self.stream.stream,
+            pool,
+            self.kv_vram_page_budget,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_parked_dual() -> ParkedHybridState {
+        let mk_stage = |toks: usize, seed: u8| ParkedStageState {
+            tokens_committed: toks,
+            mtp_kv_len: toks / 2,
+            token_history: vec![10, 20, 30, 40],
+            ssm_state_slabs: vec![vec![seed; 64], vec![seed.wrapping_add(1); 64]],
+            ssm_conv_slabs: vec![vec![seed.wrapping_add(2); 32]; 2],
+            ple_conv_slab: vec![seed.wrapping_add(3); 48],
+            idx_raw_tail_slabs: vec![vec![seed.wrapping_add(4); 16]],
+            kv_layers: vec![vec![
+                ParkedKvPage {
+                    k: Arc::new(vec![0x3c00u16; 16]),
+                    v: Arc::new(vec![0x4000u16; 16]),
+                    idx_pooled_k: Arc::new(vec![0x3800u16; 4]),
+                    last_used: 7,
+                    was_resident: true,
+                },
+                ParkedKvPage {
+                    k: Arc::new(vec![0x4200u16; 16]),
+                    v: Arc::new(vec![0x4400u16; 16]),
+                    idx_pooled_k: Arc::new(vec![0x3a00u16; 4]),
+                    last_used: 3,
+                    was_resident: false,
+                },
+            ]],
+            gpu_slabs_released: 12,
+        };
+        ParkedHybridState::Dual {
+            stage0: mk_stage(42, 0x11),
+            stage1: mk_stage(42, 0x22),
+        }
+    }
+
+    #[test]
+    fn nvme_snapshot_roundtrip_and_tamper_or_stale_rejection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "crucible-v24-snap-test-{}.snap",
+            std::process::id()
+        ));
+        let orig = sample_parked_dual();
+        let model_sha = sha256_bytes(b"qwen3.8-model-head-4m");
+        let ledger_sha = sha256_bytes(b"canonical-replay-ledger-v1");
+
+        let meta = save_parked_to_nvme(&orig, &tmp, model_sha, ledger_sha).unwrap();
+        assert!(meta.bytes_written > 116);
+
+        // 1. Clean reload matches byte-for-byte
+        let loaded = load_parked_from_nvme(&tmp, model_sha, ledger_sha).unwrap();
+        assert_eq!(loaded.tokens_committed(), 42);
+        assert_eq!(loaded.token_history(), &[10, 20, 30, 40]);
+        if let ParkedHybridState::Dual { stage0, stage1 } = loaded {
+            assert_eq!(stage0.ssm_state_slabs[0], vec![0x11u8; 64]);
+            assert_eq!(stage1.kv_layers[0][1].was_resident, false);
+            assert_eq!(stage1.kv_layers[0][0].was_resident, true);
+        } else {
+            panic!("expected Dual parked state");
+        }
+
+        // 2. Stale model SHA rejected
+        let bad_model = sha256_bytes(b"different-model");
+        assert!(matches!(
+            load_parked_from_nvme(&tmp, bad_model, ledger_sha),
+            Err(SnapshotError::SnapshotStaleOrCorrupt(_))
+        ));
+
+        // 3. Stale ledger SHA rejected
+        let bad_ledger = sha256_bytes(b"mutated-ledger");
+        assert!(matches!(
+            load_parked_from_nvme(&tmp, model_sha, bad_ledger),
+            Err(SnapshotError::SnapshotStaleOrCorrupt(_))
+        ));
+
+        // 4. Single-byte corruption in payload rejected
+        let mut bytes = fs::read(&tmp).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        fs::write(&tmp, &bytes).unwrap();
+        assert!(matches!(
+            load_parked_from_nvme(&tmp, model_sha, ledger_sha),
+            Err(SnapshotError::SnapshotStaleOrCorrupt(_))
+        ));
+
+        let _ = fs::remove_file(&tmp);
     }
 }
 

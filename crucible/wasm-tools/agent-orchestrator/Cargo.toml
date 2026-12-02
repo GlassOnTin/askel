@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "agent-orchestrator"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "W^X WASIp2 agent turn orchestrator: parses XML tool calls and enforces taint + immutable-path policy with zero network or filesystem imports"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

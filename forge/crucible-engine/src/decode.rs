@@ -2721,5 +2721,150 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         }
         Ok(promoted)
     }
+}
 
+/// Deterministic xorshift64*-seeded `(temperature, top_p)` nucleus sampler (`V24`).
+///
+/// When `temperature <= 0.0`, returns exact greedy argmax matching the GPU argmax kernel.
+/// When `temperature > 0.0`, applies temperature scaling + top-p nucleus truncation with a
+/// reproducible xorshift64* PRNG so `K=3` CoW candidate branches explore distinct trajectories
+/// while remaining 100% deterministic across runs.
+#[derive(Debug, Clone)]
+pub struct SeededSampler {
+    pub temperature: f32,
+    pub top_p: f32,
+    state: u64,
+}
+
+impl SeededSampler {
+    pub fn greedy() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            state: 1,
+        }
+    }
+
+    pub fn new(temperature: f32, top_p: f32, seed: u64) -> Self {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15u64;
+        if s == 0 {
+            s = 0xD1B5_4A32_D192_ED03u64;
+        }
+        Self {
+            temperature: temperature.max(0.0),
+            top_p: top_p.clamp(1e-4, 1.0),
+            state: s,
+        }
+    }
+
+    #[inline]
+    pub fn is_greedy(&self) -> bool {
+        self.temperature <= 0.0
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1Du64)
+    }
+
+    #[inline]
+    pub fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    pub fn sample_logits(&mut self, logits: &[f32]) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v.is_finite() && v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        if self.temperature <= 0.0 || !best_val.is_finite() {
+            return best_idx as u32;
+        }
+
+        let inv_t = 1.0 / self.temperature;
+        let cutoff = best_val - 14.0 * self.temperature;
+        let mut cands: Vec<(u32, f32)> = Vec::with_capacity(256);
+        for (i, &v) in logits.iter().enumerate() {
+            if v.is_finite() && v >= cutoff {
+                cands.push((i as u32, ((v - best_val) * inv_t).exp()));
+            }
+        }
+        if cands.is_empty() {
+            return best_idx as u32;
+        }
+        // Sort descending by unnormalized probability (tie-break by token id for determinism).
+        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let total_w: f32 = cands.iter().map(|&(_, w)| w).sum();
+        if total_w <= 0.0 || !total_w.is_finite() {
+            return best_idx as u32;
+        }
+        let p_thresh = self.top_p * total_w;
+        let mut cum = 0.0f32;
+        let mut keep = 0usize;
+        for &(_, w) in &cands {
+            cum += w;
+            keep += 1;
+            if cum >= p_thresh {
+                break;
+            }
+        }
+        let nucleus = &cands[..keep.max(1)];
+        let target = self.next_f32() * cum;
+        let mut acc = 0.0f32;
+        for &(tok, w) in nucleus {
+            acc += w;
+            if acc >= target {
+                return tok;
+            }
+        }
+        nucleus.last().map(|&(t, _)| t).unwrap_or(best_idx as u32)
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    #[test]
+    fn seeded_sampler_greedy_determinism_diversity_and_top_p() {
+        let logits = vec![1.0, 4.2, 4.1, 4.0, 0.5, -5.0];
+
+        // 1. T=0.0 is exact greedy argmax
+        let mut g = SeededSampler::greedy();
+        for _ in 0..8 {
+            assert_eq!(g.sample_logits(&logits), 1);
+        }
+
+        // 2. Identical (T, top_p, seed) produces identical sequence
+        let mut s1a = SeededSampler::new(0.65, 0.92, 1);
+        let mut s1b = SeededSampler::new(0.65, 0.92, 1);
+        let seq_a: Vec<u32> = (0..32).map(|_| s1a.sample_logits(&logits)).collect();
+        let seq_b: Vec<u32> = (0..32).map(|_| s1b.sample_logits(&logits)).collect();
+        assert_eq!(seq_a, seq_b);
+
+        // 3. Distinct seeds produce distinct draws
+        let mut s2 = SeededSampler::new(0.65, 0.92, 2);
+        let seq_c: Vec<u32> = (0..32).map(|_| s2.sample_logits(&logits)).collect();
+        assert_ne!(seq_a, seq_c);
+
+        // 4. Tight top_p excludes low-probability tail tokens (indices 4 and 5)
+        let mut s_tight = SeededSampler::new(0.45, 0.85, 7);
+        for _ in 0..64 {
+            let t = s_tight.sample_logits(&logits);
+            assert!(t >= 1 && t <= 3, "unexpected tail token {t}");
+        }
+    }
 }

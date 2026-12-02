@@ -656,4 +656,87 @@ mod tests {
             r_mem.trap
         );
     }
+
+    #[test]
+    fn agent_orchestrator_wasm_static_audit_policy_and_latency() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let wasm_path = root.join("artifacts/agent-orchestrator.wasm");
+        assert!(
+            wasm_path.exists(),
+            "missing {} (build crucible/wasm-tools/agent-orchestrator first)",
+            wasm_path.display()
+        );
+        let wasm_bytes = fs::read(&wasm_path).expect("read agent-orchestrator.wasm");
+        let sb = Wasip2Sandbox::new().expect("sandbox init");
+
+        // 1. Static import audit: 0 network imports, 0 filesystem imports
+        let insp = sb
+            .inspect_binary_imports_exports(&wasm_bytes)
+            .expect("static inspect");
+        assert_eq!(insp.kind, "wasip2_component");
+        assert!(
+            insp.network_imports.is_empty(),
+            "unexpected network imports: {:?}",
+            insp.network_imports
+        );
+        assert!(
+            insp.filesystem_imports.is_empty(),
+            "unexpected filesystem imports: {:?}",
+            insp.filesystem_imports
+        );
+
+        sb.load_component_file("agent-orchestrator", &wasm_path)
+            .expect("load agent-orchestrator");
+
+        let maps = inspect_proc_self_maps().expect("proc maps");
+        assert_eq!(maps.rwxp_mappings, 0, "W^X violation");
+
+        // 2. UntrustedExternal taint -> blocks edit_file & run_cargo_test
+        let untrusted_payload = r#"{"raw_assistant_text":"<tool_call>\n<function=edit_file>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n<parameter=old_text>\na\n</parameter>\n<parameter=new_text>\nb\n</parameter>\n</function>\n</tool_call>","workspace_taint":"UntrustedExternal","immutable_paths":["Cargo.toml","tests/"],"turn_idx":1,"max_turns":8,"last_test_passed":false}"#;
+        let r_taint = sb
+            .run_tool("agent-orchestrator", &[], untrusted_payload.as_bytes())
+            .expect("run taint probe");
+        assert!(r_taint.ok && r_taint.stdout.contains("\"decision\":\"DenyPolicy\"") && r_taint.stdout.contains("TaintEscalationDenied"), "got: {}", r_taint.stdout);
+
+        // 3. Immutable path -> blocks tests/heldout.rs & Cargo.toml
+        let imm_payload = r#"{"raw_assistant_text":"<tool_call>\n<function=edit_file>\n<parameter=path>\ntests/heldout.rs\n</parameter>\n<parameter=old_text>\na\n</parameter>\n<parameter=new_text>\nb\n</parameter>\n</function>\n</tool_call>","workspace_taint":"Clean","immutable_paths":["Cargo.toml","Cargo.lock","build.rs","tests/"],"turn_idx":1,"max_turns":8,"last_test_passed":false}"#;
+        let r_imm = sb
+            .run_tool("agent-orchestrator", &[], imm_payload.as_bytes())
+            .expect("run immutable probe");
+        assert!(r_imm.ok && r_imm.stdout.contains("\"decision\":\"DenyPolicy\"") && r_imm.stdout.contains("ImmutablePathDenied"), "got: {}", r_imm.stdout);
+
+        // 4. Valid multi-tool turn -> ExecuteToolCalls
+        let ok_payload = r#"{"raw_assistant_text":"<think>check quality</think>\nInspecting files.\n<tool_call>\n<function=read_file>\n<parameter=path>\nsrc/quality.rs\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=run_cargo_test>\n</function>\n</tool_call>","workspace_taint":"Clean","immutable_paths":["Cargo.toml","tests/"],"turn_idx":2,"max_turns":8,"last_test_passed":false}"#;
+        let r_ok = sb
+            .run_tool("agent-orchestrator", &[], ok_payload.as_bytes())
+            .expect("run valid probe");
+        assert!(
+            r_ok.ok
+                && r_ok.stdout.contains("\"decision\":\"ExecuteToolCalls\"")
+                && r_ok.stdout.contains("\"name\":\"read_file\"")
+                && r_ok.stdout.contains("\"name\":\"run_cargo_test\""),
+            "got: {}",
+            r_ok.stdout
+        );
+
+        // 5. Warm latency across 50 invocations (< 100 us median in release)
+        let mut samples = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let w = sb
+                .run_tool("agent-orchestrator", &[], ok_payload.as_bytes())
+                .unwrap();
+            assert!(w.ok);
+            samples.push(w.instantiate_us + w.run_us);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let med = samples[samples.len() / 2];
+        #[cfg(not(debug_assertions))]
+        assert!(med < 100.0, "warm orchestrator median {med:.1} us >= 100 us");
+        #[cfg(debug_assertions)]
+        assert!(med < 1_500.0, "debug warm orchestrator median {med:.1} us >= 1500 us");
+    }
 }

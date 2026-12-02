@@ -164,6 +164,32 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         Ok(DualCowBranch { b0, b1 })
     }
 
+    /// Park both pipeline stages (`0..24` on GPU 0 + `24..48` on GPU 1) completely to host DDR5
+    /// RAM and release EVERY GPU slab on both GPUs (`0` slabs held while parked).
+    pub fn park_branch_to_ddr5(
+        &self,
+        branch: DualCowBranch,
+        pools: &mut DualSlabPools<'c0, 'c1>,
+    ) -> Result<crate::state_tree::ParkedHybridState, String> {
+        let stage0 = self.stage0.park_stage_to_ddr5(branch.b0, &mut pools.p0)?;
+        let stage1 = self.stage1.park_stage_to_ddr5(branch.b1, &mut pools.p1)?;
+        Ok(crate::state_tree::ParkedHybridState::Dual { stage0, stage1 })
+    }
+
+    /// Wake a DDR5-parked dual-GPU hybrid state back onto GPU 0 + GPU 1.
+    pub fn wake_branch_from_ddr5(
+        &self,
+        parked: &crate::state_tree::ParkedHybridState,
+        pools: &mut DualSlabPools<'c0, 'c1>,
+    ) -> Result<DualCowBranch, String> {
+        let crate::state_tree::ParkedHybridState::Dual { stage0, stage1 } = parked else {
+            return Err("cannot wake Single parked state onto DualQwen4V17Engine".into());
+        };
+        let b0 = self.stage0.wake_stage_from_ddr5(stage0, &mut pools.p0)?;
+        let b1 = self.stage1.wake_stage_from_ddr5(stage1, &mut pools.p1)?;
+        Ok(DualCowBranch { b0, b1 })
+    }
+
     pub fn reset_cache_stats(&mut self) {
         self.stage0.hot_cache.reset_stats();
         self.stage1.hot_cache.reset_stats();

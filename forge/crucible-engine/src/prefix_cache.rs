@@ -378,6 +378,42 @@ impl<'c0, 'c1> crate::state_tree::CowStateApi for ServerEngine<'c0, 'c1> {
     fn cow_kv_tier_stats(&self) -> (u64, u64) {
         self.kv_tier_stats()
     }
+
+    fn park_branch_to_ddr5(
+        &self,
+        branch: Self::Branch,
+        pools: &mut Self::Pools,
+    ) -> Result<crate::state_tree::ParkedHybridState, String> {
+        match (self, branch, pools) {
+            (ServerEngine::Single(e), ServerBranch::Single(b), ServerPools::Single(p)) => {
+                Ok(crate::state_tree::ParkedHybridState::Single(
+                    e.park_stage_to_ddr5(b, p)?,
+                ))
+            }
+            (ServerEngine::Dual(e), ServerBranch::Dual(b), ServerPools::Dual(p)) => {
+                e.park_branch_to_ddr5(b, p)
+            }
+            _ => Err("mismatched ServerEngine / ServerBranch / ServerPools mode".into()),
+        }
+    }
+
+    fn wake_branch_from_ddr5(
+        &self,
+        parked: &crate::state_tree::ParkedHybridState,
+        pools: &mut Self::Pools,
+    ) -> Result<Self::Branch, String> {
+        match (self, parked, pools) {
+            (
+                ServerEngine::Single(e),
+                crate::state_tree::ParkedHybridState::Single(st),
+                ServerPools::Single(p),
+            ) => Ok(ServerBranch::Single(e.wake_stage_from_ddr5(st, p)?)),
+            (ServerEngine::Dual(e), parked_dual, ServerPools::Dual(p)) => Ok(ServerBranch::Dual(
+                e.wake_branch_from_ddr5(parked_dual, p)?,
+            )),
+            _ => Err("mismatched ServerEngine / ParkedHybridState / ServerPools mode".into()),
+        }
+    }
 }
 
 pub struct PrefixIndexEntry<V> {

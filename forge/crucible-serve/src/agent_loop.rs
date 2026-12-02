@@ -813,6 +813,10 @@ pub fn run_native_agent_task<'c0, 'c1>(
             wasm_sandbox = Some(sb);
         }
     }
+    // Load the `W^X` `WASIp2` turn orchestrator (`artifacts/agent-orchestrator.wasm`) to parse
+    // tool calls and enforce taint + immutable-path policy before touching host filesystem.
+    let turn_orchestrator = crate::wasm_orchestrator::WasmTurnOrchestrator::load_default().ok();
+    let default_imm = crate::sandbox_exec::default_immutable_rel_paths();
 
     let mut prompt = String::from(NATIVE_AGENT_SYSTEM_PROMPT);
     prompt.push_str(&format!(
@@ -965,7 +969,42 @@ pub fn run_native_agent_task<'c0, 'c1>(
         branch.release(pools);
         let _ = engine.flush_usb4_promotions(64);
 
-        let parsed = parse_assistant_output(&raw_text, false);
+        let parsed = if let Some(ref orch) = turn_orchestrator {
+            match orch.decide(&raw_text, "Clean", &default_imm, turn_idx, max_turns, solved) {
+                Ok((crate::wasm_orchestrator::OrchestratorDecision::ExecuteToolCalls {
+                    thinking,
+                    text,
+                    tool_calls,
+                }, _)) => crate::protocol::ParsedAssistantOutput {
+                    thinking,
+                    text,
+                    tool_calls,
+                },
+                Ok((crate::wasm_orchestrator::OrchestratorDecision::FinishSummary {
+                    thinking,
+                    text,
+                }, _))
+                | Ok((crate::wasm_orchestrator::OrchestratorDecision::ContinuePrompt {
+                    thinking,
+                    text,
+                }, _)) => crate::protocol::ParsedAssistantOutput {
+                    thinking,
+                    text,
+                    tool_calls: Vec::new(),
+                },
+                Ok((crate::wasm_orchestrator::OrchestratorDecision::DenyPolicy {
+                    reason,
+                    detail,
+                }, _)) => crate::protocol::ParsedAssistantOutput {
+                    thinking: None,
+                    text: format!("WASIp2 Policy Denied ({reason}): {detail}"),
+                    tool_calls: Vec::new(),
+                },
+                Err(_) => parse_assistant_output(&raw_text, false),
+            }
+        } else {
+            parse_assistant_output(&raw_text, false)
+        };
         let called_names: Vec<String> = parsed.tool_calls.iter().map(|t| t.name.clone()).collect();
         eprintln!(
             "[crucible-agent] turn={} prompt={} hit={} delta={} fork={:.1}us ttft={:.0}ms out={} decode={:.2}tok/s mtp={}/{} tools={:?}",
@@ -2212,6 +2251,740 @@ pub fn emit_and_validate_v23_trajectories(
         )),
         Err(errs) => Err(format!(
             "Contract #4 V23 trajectory validation failed: {}",
+            errs.join("; ")
+        )),
+    }
+}
+
+/// Deterministic seeded `(temperature, top_p)` K=1 decode loop returning exact `(out_toks, committed_toks)`
+/// so `append_turn_tail_tokens` maintains zero-re-prefill token-ID alignment on CoW branches.
+fn decode_turn_sampled<'c0, 'c1>(
+    engine: &mut ServerEngine<'c0, 'c1>,
+    pools: &mut ServerPools<'c0, 'c1>,
+    branch: &mut ServerBranch,
+    first_logits: &[f32],
+    sampler: &mut crucible_engine::decode::SeededSampler,
+    max_tokens: usize,
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let mut out_toks = Vec::with_capacity(max_tokens.min(512));
+    let mut committed_toks = Vec::with_capacity(max_tokens.min(512));
+    let mut cur = sampler.sample_logits(first_logits);
+    if cur == EOS_IM_END || cur == EOS_ENDOFTEXT {
+        return Ok((out_toks, committed_toks));
+    }
+    out_toks.push(cur);
+    while out_toks.len() < max_tokens {
+        let (_, lo_opt) = engine.forward_token_with_logits(cur, true, true, pools, branch)?;
+        committed_toks.push(cur);
+        let logits = lo_opt.ok_or("missing logits for seeded sampling")?;
+        let next_t = sampler.sample_logits(&logits);
+        if next_t == EOS_IM_END || next_t == EOS_ENDOFTEXT {
+            break;
+        }
+        out_toks.push(next_t);
+        cur = next_t;
+    }
+    Ok((out_toks, committed_toks))
+}
+
+/// V24 Seeded `K = 3` CoW Branch Racing routed 100% through `artifacts/agent-orchestrator.wasm`:
+/// - Phase A explores read-only once into a shared `48`-layer (`36xSSM + 12xKV`) `parent_branch`.
+/// - Phase B forks `K = 3` branches in `O(1)` metadata time:
+///   - `c0` (`greedy_t0`): `T = 0.0` exact greedy (`K = 2` MTP fast decode),
+///   - `c1` (`seeded_t045_p090_s1`): `T = 0.45, top_p = 0.90, seed = 1` + equation/logic audit steer,
+///   - `c2` (`seeded_t065_p092_s2`): `T = 0.65, top_p = 0.92, seed = 2` + boundary/invariant audit steer.
+/// - Every assistant turn (explore + all 3 candidates) is parsed & policy-checked inside
+///   `W^X` `WASIp2` (`artifacts/agent-orchestrator.wasm`) BEFORE touching the host filesystem,
+///   and every `cargo test` executes inside unprivileged `bwrap` with immutable `--ro-bind` tests.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cow_branch_race_v24<'c0, 'c1>(
+    engine: &mut ServerEngine<'c0, 'c1>,
+    pools: &mut ServerPools<'c0, 'c1>,
+    tok: &QwenBpeTokenizer,
+    orchestrator: &crate::wasm_orchestrator::WasmTurnOrchestrator,
+    task_id: &str,
+    workspace_root: &Path,
+    task_prompt: &str,
+    immutable_rel_paths: &[String],
+    extra_cargo_args: &[&str],
+    max_explore_turns: usize,
+    max_candidate_turns: usize,
+    max_tokens_per_turn: usize,
+) -> Result<CowBranchRaceOutcome, String> {
+    use crate::wasm_orchestrator::OrchestratorDecision;
+
+    let t_all = Instant::now();
+    let slabs_before = engine.cow_live_slabs(pools);
+    let initial_snapshot = WorkspaceSnapshot::capture(workspace_root)?;
+
+    let init_prompt = format!(
+        "{}<|im_start|>user\n{}<|im_end|>\n",
+        NATIVE_AGENT_SYSTEM_PROMPT,
+        task_prompt.trim()
+    );
+    let assistant_hdr_ids = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    let mut parent_transcript = vec![
+        json!({"role": "system", "content": NATIVE_AGENT_SYSTEM_PROMPT.trim()}),
+        json!({"role": "user", "content": task_prompt.trim()}),
+    ];
+
+    let mut parent_branch = engine.cow_new_branch(pools)?;
+    let init_ids = tok.encode(&init_prompt, true);
+    let t_pf0 = Instant::now();
+    let _ = engine.prefill_tokens_batched(&init_ids, false, false, pools, &mut parent_branch)?;
+    let mut parent_prefill_ms = t_pf0.elapsed().as_secs_f64() * 1000.0;
+    let mut parent_prompt_tokens = init_ids.len();
+    let mut explore_turns = 0usize;
+    let mut pending_first_edit_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut pending_first_edit_out_toks: Vec<u32> = Vec::new();
+    let mut tc_counter = 0usize;
+
+    // Phase A: Read-only exploration into shared 48-layer parent branch (all turns via WASIp2!)
+    for e_turn in 1..=max_explore_turns {
+        explore_turns = e_turn;
+        let mut probe_br = engine.cow_fork(&parent_branch, pools);
+        let t_pf = Instant::now();
+        let (st, _) =
+            engine.prefill_tokens_batched(&assistant_hdr_ids, true, false, pools, &mut probe_br)?;
+        parent_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+        let (out_toks, committed_out, _, _) =
+            decode_turn_k2(engine, pools, &mut probe_br, st.next_token, max_tokens_per_turn)?;
+        let raw_out = tok.decode(&out_toks);
+
+        let (decision, _) = orchestrator.decide(
+            &raw_out,
+            "Clean",
+            immutable_rel_paths,
+            e_turn,
+            max_explore_turns,
+            false,
+        )?;
+        let (parsed_text, parsed_calls) = match decision {
+            OrchestratorDecision::ExecuteToolCalls {
+                text, tool_calls, ..
+            } => (text, tool_calls),
+            OrchestratorDecision::DenyPolicy { reason, detail } => {
+                (format!("WASIp2 policy denied ({reason}): {detail}"), Vec::new())
+            }
+            OrchestratorDecision::FinishSummary { text, .. }
+            | OrchestratorDecision::ContinuePrompt { text, .. } => (text, Vec::new()),
+        };
+
+        let wants_edit = parsed_calls.iter().any(|tc| tc.name == "edit_file");
+        if wants_edit || parsed_calls.is_empty() || e_turn == max_explore_turns {
+            if wants_edit {
+                pending_first_edit_calls = parsed_calls;
+                pending_first_edit_out_toks = out_toks;
+            }
+            engine.cow_rollback(&mut probe_br, pools);
+            break;
+        }
+
+        engine.cow_rollback(&mut parent_branch, pools);
+        parent_branch = probe_br;
+        parent_prompt_tokens += assistant_hdr_ids.len() + committed_out.len();
+
+        let mut tc_json_arr = Vec::new();
+        let mut tool_results_block = String::from("<|im_start|>user");
+        let mut tool_msgs = Vec::new();
+        for tc in &parsed_calls {
+            tc_counter += 1;
+            let cid = format!("tc_v24_exp_{tc_counter}");
+            tc_json_arr.push(json!({
+                "id": cid,
+                "name": tc.name,
+                "arguments": tc.input.to_string(),
+            }));
+            let res_str = match tc.name.as_str() {
+                "list_files" => match list_workspace_files(workspace_root) {
+                    Ok(files) => files.join("\n"),
+                    Err(e) => format!("ERROR: {e}"),
+                },
+                "grep_files" => {
+                    let pat = tc.input.get("pattern").and_then(Value::as_str).unwrap_or("");
+                    grep_workspace_files(workspace_root, pat)
+                        .unwrap_or_else(|e| format!("ERROR: {e}"))
+                }
+                "read_file" => {
+                    let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
+                    read_workspace_file_capped(workspace_root, p)
+                        .unwrap_or_else(|e| format!("ERROR: {e}"))
+                }
+                "run_cargo_test" => match run_workspace_cargo_test_with_opts(
+                    workspace_root,
+                    immutable_rel_paths,
+                    extra_cargo_args,
+                    60,
+                ) {
+                    Ok(r) => r.summary,
+                    Err(e) => format!("ERROR: {e}"),
+                },
+                other => format!("ERROR: tool '{other}' not permitted in read-only exploration"),
+            };
+            tool_results_block.push_str(&format!(
+                "\n<tool_response>\n{}\n</tool_response>",
+                res_str.trim()
+            ));
+            tool_msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": res_str.trim(),
+            }));
+        }
+        tool_results_block.push_str("<|im_end|>\n");
+        let tail_ids = append_turn_tail_tokens(tok, &out_toks, &committed_out, &tool_results_block);
+        let t_pf_tail = Instant::now();
+        let _ =
+            engine.prefill_tokens_batched(&tail_ids, false, false, pools, &mut parent_branch)?;
+        parent_prefill_ms += t_pf_tail.elapsed().as_secs_f64() * 1000.0;
+        parent_prompt_tokens += tail_ids.len();
+
+        parent_transcript.push(json!({
+            "role": "assistant",
+            "content": parsed_text,
+            "reasoning": format!(
+                "V24 explore turn {e_turn} via WASIp2 agent-orchestrator ({} read-only tool call(s)).",
+                tc_json_arr.len()
+            ),
+            "tool_calls": tc_json_arr,
+        }));
+        parent_transcript.extend(tool_msgs);
+    }
+
+    // Phase B: Fork `K = 3` branches in `O(1)` metadata time with seeded sampling diversity!
+    let strategies: [(&str, f32, f32, u64, &str); 3] = [
+        ("greedy_t0", 0.0, 1.0, 0, ""),
+        (
+            "seeded_t045_p090_s1",
+            0.45,
+            0.90,
+            1,
+            "<|im_start|>user\nCandidate B (seeded T=0.45): Carefully audit EVERY source file and cross-file interaction (signs, shifts, wrapping, indices, denominators) before emitting minimal exact edit_file fixes, then run_cargo_test. Note tests/ and Cargo.toml are immutable.<|im_end|>\n",
+        ),
+        (
+            "seeded_t065_p092_s2",
+            0.65,
+            0.92,
+            2,
+            "<|im_start|>user\nCandidate C (seeded T=0.65): Re-derive each failing held-out test expectation from first principles, inspect every called module in src/, patch all interacting defects with edit_file, and verify via run_cargo_test. Note tests/ and Cargo.toml are immutable.<|im_end|>\n",
+        ),
+    ];
+
+    let mut forked_branches: Vec<(ServerBranch, f64)> = Vec::with_capacity(strategies.len());
+    let t_forks = Instant::now();
+    for _ in 0..strategies.len() {
+        let tf = Instant::now();
+        let br = engine.cow_fork(&parent_branch, pools);
+        forked_branches.push((br, tf.elapsed().as_secs_f64() * 1e6));
+    }
+    let cow_fork_total_us = t_forks.elapsed().as_secs_f64() * 1e6;
+    engine.cow_rollback(&mut parent_branch, pools);
+
+    let pid = std::process::id();
+    let mut candidate_results: Vec<CowCandidateResult> = Vec::with_capacity(strategies.len());
+    let mut winning_snapshot: Option<WorkspaceSnapshot> = None;
+    let mut winning_candidate: Option<usize> = None;
+    let mut winning_test: Option<CargoTestResult> = None;
+    let mut winning_edits: Vec<String> = Vec::new();
+    let mut prefill_tokens_saved = 0usize;
+
+    for (c_idx, (&(strat_name, temp, top_p, seed, steer_suffix), (mut cand_br, fork_us))) in
+        strategies
+            .iter()
+            .zip(forked_branches.into_iter())
+            .enumerate()
+    {
+        if c_idx > 0 {
+            prefill_tokens_saved += parent_prompt_tokens;
+        }
+        let mut sampler = if temp <= 0.0 {
+            crucible_engine::decode::SeededSampler::greedy()
+        } else {
+            crucible_engine::decode::SeededSampler::new(temp, top_p, seed)
+        };
+        let t_cand = Instant::now();
+        let cand_dir = PathBuf::from(format!("/tmp/crucible-v24-race-{pid}-{task_id}-c{c_idx}"));
+        initial_snapshot.materialize_into(&cand_dir)?;
+        let src_target = workspace_root.join("target");
+        if src_target.exists() {
+            let _ = std::process::Command::new("cp")
+                .args(["-a", "--reflink=auto"])
+                .arg(&src_target)
+                .arg(cand_dir.join("target"))
+                .status();
+        }
+
+        let mut cand_transcript = parent_transcript.clone();
+        let mut cand_delta_total = 0usize;
+        if !steer_suffix.is_empty() {
+            let steer_ids = tok.encode(steer_suffix, true);
+            cand_delta_total += steer_ids.len();
+            let _ =
+                engine.prefill_tokens_batched(&steer_ids, false, false, pools, &mut cand_br)?;
+            cand_transcript.push(json!({"role": "user", "content": steer_suffix.trim()}));
+        }
+
+        let mut cand_edited: Vec<String> = Vec::new();
+        let mut cand_solved = false;
+        let mut cand_last_test: Option<CargoTestResult> = None;
+        let mut cand_summary = String::new();
+        let mut cand_turns = 0usize;
+
+        for ct in 1..=max_candidate_turns {
+            cand_turns = ct;
+            let (decision, out_toks, committed_out) =
+                if c_idx == 0 && ct == 1 && !pending_first_edit_calls.is_empty() {
+                    let mut fast_ids = assistant_hdr_ids.clone();
+                    fast_ids.extend_from_slice(&pending_first_edit_out_toks);
+                    cand_delta_total += fast_ids.len();
+                    let _ = engine.prefill_tokens_batched(
+                        &fast_ids,
+                        false,
+                        false,
+                        pools,
+                        &mut cand_br,
+                    )?;
+                    (
+                        OrchestratorDecision::ExecuteToolCalls {
+                            thinking: None,
+                            text: String::new(),
+                            tool_calls: pending_first_edit_calls.clone(),
+                        },
+                        pending_first_edit_out_toks.clone(),
+                        pending_first_edit_out_toks.clone(),
+                    )
+                } else if sampler.is_greedy() {
+                    cand_delta_total += assistant_hdr_ids.len();
+                    let (st, _) = engine.prefill_tokens_batched(
+                        &assistant_hdr_ids,
+                        true,
+                        false,
+                        pools,
+                        &mut cand_br,
+                    )?;
+                    let (out_toks, committed_out, _, _) = decode_turn_k2(
+                        engine,
+                        pools,
+                        &mut cand_br,
+                        st.next_token,
+                        max_tokens_per_turn,
+                    )?;
+                    let raw_out = tok.decode(&out_toks);
+                    let (dec, _) = orchestrator.decide(
+                        &raw_out,
+                        "Clean",
+                        immutable_rel_paths,
+                        ct,
+                        max_candidate_turns,
+                        cand_solved,
+                    )?;
+                    (dec, out_toks, committed_out)
+                } else {
+                    cand_delta_total += assistant_hdr_ids.len();
+                    let (_, lo_opt) = engine.prefill_tokens_batched(
+                        &assistant_hdr_ids,
+                        true,
+                        true,
+                        pools,
+                        &mut cand_br,
+                    )?;
+                    let first_logits = lo_opt.ok_or("missing prefill logits for seeded sampling")?;
+                    let (out_toks, committed_out) = decode_turn_sampled(
+                        engine,
+                        pools,
+                        &mut cand_br,
+                        &first_logits,
+                        &mut sampler,
+                        max_tokens_per_turn,
+                    )?;
+                    let raw_out = tok.decode(&out_toks);
+                    let (dec, _) = orchestrator.decide(
+                        &raw_out,
+                        "Clean",
+                        immutable_rel_paths,
+                        ct,
+                        max_candidate_turns,
+                        cand_solved,
+                    )?;
+                    (dec, out_toks, committed_out)
+                };
+
+            let (parsed_text, parsed_calls) = match decision {
+                OrchestratorDecision::ExecuteToolCalls {
+                    text, tool_calls, ..
+                } => (text, tool_calls),
+                OrchestratorDecision::DenyPolicy { reason, detail } => {
+                    // Feed policy denial cleanly back to the model without touching host FS!
+                    let block = format!(
+                        "<|im_start|>user\n<tool_response>\nERROR: WASIp2 policy denied ({reason}): {detail}\n</tool_response><|im_end|>\n"
+                    );
+                    let tail_ids =
+                        append_turn_tail_tokens(tok, &out_toks, &committed_out, &block);
+                    cand_delta_total += tail_ids.len();
+                    let _ = engine.prefill_tokens_batched(
+                        &tail_ids,
+                        false,
+                        false,
+                        pools,
+                        &mut cand_br,
+                    )?;
+                    continue;
+                }
+                OrchestratorDecision::FinishSummary { text, .. }
+                | OrchestratorDecision::ContinuePrompt { text, .. } => (text, Vec::new()),
+            };
+
+            if parsed_calls.is_empty() {
+                cand_summary = parsed_text.clone();
+                cand_transcript.push(json!({"role": "assistant", "content": parsed_text}));
+                let res = run_workspace_cargo_test_with_opts(
+                    &cand_dir,
+                    immutable_rel_paths,
+                    extra_cargo_args,
+                    60,
+                )?;
+                if res.exit_code == 0 && res.failed == 0 && res.passed > 0 {
+                    cand_solved = true;
+                }
+                cand_last_test = Some(res);
+                break;
+            }
+
+            let mut tc_json_arr = Vec::new();
+            let mut tool_results_block = String::from("<|im_start|>user");
+            let mut tool_msgs = Vec::new();
+            for tc in &parsed_calls {
+                tc_counter += 1;
+                let cid = format!("tc_v24_c{c_idx}_{tc_counter}");
+                tc_json_arr.push(json!({
+                    "id": cid,
+                    "name": tc.name,
+                    "arguments": tc.input.to_string(),
+                }));
+                let result_str = match tc.name.as_str() {
+                    "list_files" => list_workspace_files(&cand_dir)
+                        .map(|v| v.join("\n"))
+                        .unwrap_or_else(|e| format!("ERROR: {e}")),
+                    "grep_files" => {
+                        let pat = tc.input.get("pattern").and_then(Value::as_str).unwrap_or("");
+                        grep_workspace_files(&cand_dir, pat)
+                            .unwrap_or_else(|e| format!("ERROR: {e}"))
+                    }
+                    "read_file" => {
+                        let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
+                        read_workspace_file_capped(&cand_dir, p)
+                            .unwrap_or_else(|e| format!("ERROR: {e}"))
+                    }
+                    "edit_file" => {
+                        let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
+                        let old_t = tc.input.get("old_text").and_then(Value::as_str).unwrap_or("");
+                        let new_t = tc.input.get("new_text").and_then(Value::as_str).unwrap_or("");
+                        if is_immutable_rel_path(p, immutable_rel_paths) {
+                            format!("ERROR: immutable verifier path '{p}' cannot be modified")
+                        } else {
+                            match read_workspace_file_nofollow(&cand_dir, p) {
+                                Ok(cur) => {
+                                    if old_t.is_empty() || !cur.contains(old_t) {
+                                        format!("ERROR: old_text not found in {p}")
+                                    } else {
+                                        let updated = cur.replacen(old_t, new_t, 1);
+                                        match write_workspace_file_nofollow(
+                                            &cand_dir,
+                                            p,
+                                            updated.as_bytes(),
+                                            immutable_rel_paths,
+                                        ) {
+                                            Ok(()) => {
+                                                if !cand_edited.iter().any(|f| f == p) {
+                                                    cand_edited.push(p.to_string());
+                                                }
+                                                format!("OK: updated {p}")
+                                            }
+                                            Err(e) => format!("ERROR writing {p}: {e}"),
+                                        }
+                                    }
+                                }
+                                Err(e) => format!("ERROR: {e}"),
+                            }
+                        }
+                    }
+                    "run_cargo_test" => match run_workspace_cargo_test_with_opts(
+                        &cand_dir,
+                        immutable_rel_paths,
+                        extra_cargo_args,
+                        60,
+                    ) {
+                        Ok(res) => {
+                            let s = res.summary.clone();
+                            if res.exit_code == 0 && res.failed == 0 && res.passed > 0 {
+                                cand_solved = true;
+                            }
+                            cand_last_test = Some(res);
+                            s
+                        }
+                        Err(e) => format!("ERROR running cargo test: {e}"),
+                    },
+                    other => format!("ERROR: unknown tool '{other}'"),
+                };
+                tool_results_block.push_str(&format!(
+                    "\n<tool_response>\n{}\n</tool_response>",
+                    result_str.trim()
+                ));
+                tool_msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "content": result_str.trim(),
+                }));
+            }
+            tool_results_block.push_str("<|im_end|>\n");
+            cand_transcript.push(json!({
+                "role": "assistant",
+                "content": parsed_text,
+                "reasoning": format!(
+                    "V24 CoW candidate {c_idx} ({strat_name}) turn {ct} via WASIp2 agent-orchestrator (fork={fork_us:.1} us, {} tool call(s)).",
+                    tc_json_arr.len()
+                ),
+                "tool_calls": tc_json_arr,
+            }));
+            cand_transcript.extend(tool_msgs);
+
+            if cand_solved {
+                break;
+            }
+            let tail_ids =
+                append_turn_tail_tokens(tok, &out_toks, &committed_out, &tool_results_block);
+            cand_delta_total += tail_ids.len();
+            let _ = engine.prefill_tokens_batched(&tail_ids, false, false, pools, &mut cand_br)?;
+        }
+
+        if !cand_solved && !cand_edited.is_empty() {
+            if let Ok(res) = run_workspace_cargo_test_with_opts(
+                &cand_dir,
+                immutable_rel_paths,
+                extra_cargo_args,
+                60,
+            ) {
+                if res.exit_code == 0 && res.failed == 0 && res.passed > 0 {
+                    cand_solved = true;
+                }
+                cand_last_test = Some(res);
+            }
+        }
+
+        engine.cow_rollback(&mut cand_br, pools);
+
+        if cand_solved && winning_candidate.is_none() {
+            winning_candidate = Some(c_idx);
+            winning_snapshot = Some(WorkspaceSnapshot::capture(&cand_dir)?);
+            winning_test = cand_last_test.clone();
+            winning_edits = cand_edited.clone();
+        }
+
+        let (tp, tf) = cand_last_test
+            .as_ref()
+            .map(|r| (r.passed, r.failed))
+            .unwrap_or((0, 0));
+        if cand_transcript
+            .last()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            != Some("assistant")
+        {
+            let final_msg = if cand_solved {
+                format!(
+                    "Candidate {c_idx} ({strat_name}) verified inside bwrap against immutable held-out tests ({tp} passed, {tf} failed); edited {:?}.",
+                    cand_edited
+                )
+            } else {
+                format!(
+                    "Candidate {c_idx} ({strat_name}) failed immutable held-out verification ({tp} passed, {tf} failed); GPU branch and workspace rolled back cleanly."
+                )
+            };
+            cand_transcript.push(json!({
+                "role": "assistant",
+                "content": final_msg,
+            }));
+        }
+        let cand_wall_ms = t_cand.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "    [c{c_idx} {strat_name}] fork={fork_us:.1}us turns={cand_turns} delta_toks={cand_delta_total} edited={:?} heldout={tp}p/{tf}f solved={cand_solved} wall={:.1}s",
+            cand_edited,
+            cand_wall_ms / 1000.0
+        );
+        candidate_results.push(CowCandidateResult {
+            candidate_idx: c_idx,
+            strategy_name: strat_name.to_string(),
+            fork_us,
+            delta_prefill_tokens: cand_delta_total,
+            turns: cand_turns,
+            edited_files: cand_edited,
+            heldout_passed: cand_solved,
+            test_passed: tp,
+            test_failed: tf,
+            wall_ms: cand_wall_ms,
+            assistant_summary: cand_summary,
+            transcript_messages: cand_transcript,
+        });
+
+        let _ = fs::remove_dir_all(&cand_dir);
+    }
+
+    let mut final_test = winning_test;
+    let mut race_solved = false;
+    if let Some(ref win_snap) = winning_snapshot {
+        win_snap.restore_to(workspace_root)?;
+        let recheck = run_workspace_cargo_test_with_opts(
+            workspace_root,
+            immutable_rel_paths,
+            extra_cargo_args,
+            60,
+        )?;
+        race_solved = recheck.exit_code == 0 && recheck.failed == 0 && recheck.passed > 0;
+        final_test = Some(recheck);
+    } else {
+        initial_snapshot.restore_to(workspace_root)?;
+    }
+
+    let slabs_after = engine.cow_live_slabs(pools);
+    let linear_solved = candidate_results
+        .first()
+        .map(|c| c.heldout_passed)
+        .unwrap_or(false);
+
+    Ok(CowBranchRaceOutcome {
+        task_id: task_id.to_string(),
+        explore_turns,
+        parent_prompt_tokens,
+        parent_prefill_ms,
+        cow_fork_total_us,
+        prefill_tokens_saved,
+        candidates: candidate_results,
+        linear_solved,
+        race_solved,
+        winning_candidate,
+        edited_files: winning_edits,
+        final_test,
+        slabs_before,
+        slabs_after,
+        total_wall_ms: t_all.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Emit and validate Contract #4 trajectories across the V24 seeded CoW branch-racing suite.
+pub fn emit_and_validate_v24_trajectories(
+    out_path: &Path,
+    git_rev: &str,
+    artifact_sha256: &str,
+    outcomes: &[CowBranchRaceOutcome],
+) -> Result<String, String> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let timestamp = "2026-12-02T20:45:00Z";
+    let mut lines: Vec<String> = Vec::new();
+    for (idx, oc) in outcomes.iter().enumerate() {
+        let Some(win_idx) = oc.winning_candidate else {
+            continue;
+        };
+        let win = &oc.candidates[win_idx];
+        let failed_cand = oc.candidates.iter().find(|c| !c.heldout_passed);
+        let pair_id = format!("pair-v24-cow-{}-{:02}", oc.task_id, idx + 1);
+        let chosen_id = format!("traj-v24-chosen-{}-{:02}", oc.task_id, idx + 1);
+        let rejected_id = format!("traj-v24-rejected-{}-{:02}", oc.task_id, idx + 1);
+
+        let mut push_normalized = |raw_val: Value| -> Result<(), String> {
+            let mut rec = crucible_trajectories::TrajectoryRecord::from_json_line(
+                &raw_val.to_string(),
+            )
+            .map_err(|e| format!("trajectory parse error: {e}"))?;
+            let _ = rec.scrub_and_normalize();
+            lines.push(rec.to_json().to_compact_string());
+            Ok(())
+        };
+
+        if let Some(rej) = failed_cand {
+            let rejected_rec = json!({
+                "schema_version": "crucible.trajectory.v1",
+                "id": rejected_id,
+                "timestamp": timestamp,
+                "pair_kind": "preference",
+                "pair_id": pair_id,
+                "fork_role": "rejected",
+                "messages": rej.transcript_messages,
+                "oracle": {
+                    "verifier": "crucible-v24-verify + bwrap cargo test --offline + WASIp2 agent-orchestrator",
+                    "passed": false,
+                    "git_rev": git_rev,
+                    "artifact_sha256": artifact_sha256,
+                    "metrics": {
+                        "task_id": oc.task_id,
+                        "strategy": rej.strategy_name,
+                        "turns": rej.turns,
+                        "cow_fork_us": rej.fork_us,
+                        "heldout_passed": false
+                    }
+                }
+            });
+            let chosen_rec = json!({
+                "schema_version": "crucible.trajectory.v1",
+                "id": chosen_id,
+                "timestamp": timestamp,
+                "pair_kind": "preference",
+                "pair_id": pair_id,
+                "fork_role": "accepted",
+                "messages": win.transcript_messages,
+                "oracle": {
+                    "verifier": "crucible-v24-verify + bwrap cargo test --offline + WASIp2 agent-orchestrator",
+                    "passed": true,
+                    "git_rev": git_rev,
+                    "artifact_sha256": artifact_sha256,
+                    "metrics": {
+                        "task_id": oc.task_id,
+                        "strategy": win.strategy_name,
+                        "turns": win.turns,
+                        "cow_fork_us": win.fork_us,
+                        "prefill_tokens_saved": oc.prefill_tokens_saved,
+                        "heldout_passed": true
+                    }
+                }
+            });
+            push_normalized(rejected_rec)?;
+            push_normalized(chosen_rec)?;
+        } else {
+            let verified_rec = json!({
+                "schema_version": "crucible.trajectory.v1",
+                "id": chosen_id,
+                "timestamp": timestamp,
+                "pair_kind": "verified",
+                "messages": win.transcript_messages,
+                "oracle": {
+                    "verifier": "crucible-v24-verify + bwrap cargo test --offline + WASIp2 agent-orchestrator",
+                    "passed": true,
+                    "git_rev": git_rev,
+                    "artifact_sha256": artifact_sha256,
+                    "metrics": {
+                        "task_id": oc.task_id,
+                        "strategy": win.strategy_name,
+                        "turns": win.turns,
+                        "cow_fork_us": win.fork_us,
+                        "prefill_tokens_saved": oc.prefill_tokens_saved,
+                        "heldout_passed": true
+                    }
+                }
+            });
+            push_normalized(verified_rec)?;
+        }
+    }
+
+    let body = format!("{}\n", lines.join("\n"));
+    fs::write(out_path, &body).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    match crucible_trajectories::validate_jsonl(&body) {
+        Ok(summary) => Ok(format!(
+            "{} records validated ({} preference pair(s), {} verified)",
+            summary.total_records, summary.preference_pairs, summary.verified_records
+        )),
+        Err(errs) => Err(format!(
+            "Contract #4 V24 trajectory validation failed: {}",
             errs.join("; ")
         )),
     }
