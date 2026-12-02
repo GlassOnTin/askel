@@ -2408,6 +2408,9 @@ impl Drop for McpServerHandle {
 
 /// Hard cap on inbound HTTP request body size (`2 MiB`) enforced BEFORE buffer allocation.
 pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+pub const HTTP_IO_TIMEOUT_SECS: u64 = 30;
+pub const MAX_CONCURRENT_HTTP_REQUESTS: usize = 16;
 
 /// Strict HTTP `Content-Security-Policy` applied to every `GET /share/<sha256>` standalone response.
 pub const SHARE_CSP_HEADER: &str = "sandbox allow-scripts; default-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:";
@@ -2418,6 +2421,9 @@ pub struct HttpSecurityPolicy {
     pub allow_non_loopback: bool,
     pub auth_token: Option<String>,
     pub max_body_bytes: usize,
+    pub max_header_bytes: usize,
+    pub max_concurrent_requests: usize,
+    pub io_timeout_secs: u64,
 }
 
 impl Default for HttpSecurityPolicy {
@@ -2426,6 +2432,9 @@ impl Default for HttpSecurityPolicy {
             allow_non_loopback: false,
             auth_token: None,
             max_body_bytes: MAX_HTTP_BODY_BYTES,
+            max_header_bytes: MAX_HTTP_HEADER_BYTES,
+            max_concurrent_requests: MAX_CONCURRENT_HTTP_REQUESTS,
+            io_timeout_secs: HTTP_IO_TIMEOUT_SECS,
         }
     }
 }
@@ -2583,6 +2592,7 @@ pub fn spawn_mcp_server_with_policy(
     let stop_bg = Arc::clone(&stop);
     let requests_served = Arc::new(AtomicU64::new(0));
     let req_bg = Arc::clone(&requests_served);
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let policy_arc = Arc::new(policy);
 
     let join = thread::Builder::new()
@@ -2592,13 +2602,34 @@ pub fn spawn_mcp_server_with_policy(
                 if stop_bg.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(stream) = conn else {
+                let Ok(mut stream) = conn else {
                     continue;
                 };
+                let cur = in_flight.fetch_add(1, Ordering::AcqRel);
+                if cur >= policy_arc.max_concurrent_requests.max(1) {
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                    let _ = write_http_response(
+                        &mut stream,
+                        503,
+                        None,
+                        Some(r#"{"error":"ServiceUnavailable: concurrent request limit reached"}"#),
+                    );
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    continue;
+                }
                 let rt = Arc::clone(&runtime);
                 let rc = Arc::clone(&req_bg);
                 let pol = Arc::clone(&policy_arc);
+                let infl = Arc::clone(&in_flight);
                 thread::spawn(move || {
+                    struct InFlightGuard(Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for InFlightGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = InFlightGuard(infl);
                     let _ = handle_http_connection(stream, &rt, &rc, addr, &pol);
                 });
             }
@@ -2613,6 +2644,17 @@ pub fn spawn_mcp_server_with_policy(
     })
 }
 
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    out: &mut String,
+    remaining: usize,
+) -> Result<usize, String> {
+    out.clear();
+    let mut limited = reader.take((remaining + 1) as u64);
+    let n = limited.read_line(out).map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
 fn handle_http_connection(
     mut stream: TcpStream,
     runtime: &CrucibleRuntime,
@@ -2620,10 +2662,26 @@ fn handle_http_connection(
     bound_addr: SocketAddr,
     policy: &HttpSecurityPolicy,
 ) -> Result<(), String> {
+    let io_timeout = std::time::Duration::from_secs(policy.io_timeout_secs.max(1));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
+
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let max_hdr = policy.max_header_bytes.max(512);
+    let mut header_bytes = 0usize;
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).map_err(|e| e.to_string())? == 0 {
+    let n0 = read_bounded_line(&mut reader, &mut req_line, max_hdr)?;
+    if n0 == 0 {
         return Ok(());
+    }
+    header_bytes += n0;
+    if header_bytes > max_hdr {
+        return write_http_response(
+            &mut stream,
+            431,
+            None,
+            Some(r#"{"error":"RequestHeaderFieldsTooLarge: header exceeds 16 KiB cap"}"#),
+        );
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -2635,7 +2693,17 @@ fn handle_http_connection(
     let mut headers = BTreeMap::new();
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let rem = max_hdr.saturating_sub(header_bytes);
+        let n = read_bounded_line(&mut reader, &mut line, rem)?;
+        header_bytes += n;
+        if header_bytes > max_hdr {
+            return write_http_response(
+                &mut stream,
+                431,
+                None,
+                Some(r#"{"error":"RequestHeaderFieldsTooLarge: header exceeds 16 KiB cap"}"#),
+            );
+        }
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -2822,6 +2890,8 @@ fn write_http_response(
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let payload = body.unwrap_or("");
@@ -2935,4 +3005,90 @@ fn tool_definitions() -> Vec<Json> {
         tool_def("send_email", "Tier 4: Digest-bound outbound email send requiring untainted branch and sha256(recipient||NUL||subject||NUL||body) Tier 4 approval."),
         tool_def("call_url_bridge", "Tier 3/4: Gate a URL/browser bridge call against the non-overridable banking-origin deny-list."),
     ]
+}
+
+#[cfg(test)]
+mod http_hardening_tests {
+    use super::*;
+    use crate::sha256::{digest_to_hex, sha256_bytes};
+    use crate::slab::SlabStore;
+    use crate::state_tree::HybridModelProfile;
+
+    fn test_runtime() -> Arc<CrucibleRuntime> {
+        let slabs = Arc::new(SlabStore::new(4 * 1024 * 1024, None).unwrap());
+        let mut tree = HybridStateTree::new(Arc::clone(&slabs));
+        tree.create_app(
+            "app/http-test",
+            HybridModelProfile::qwen3_8_flash_next(),
+            &digest_to_hex(&sha256_bytes(b"http-test")),
+            "HTTP hardening test",
+        )
+        .unwrap();
+        let sb = Arc::new(Wasip2Sandbox::new().unwrap());
+        Arc::new(CrucibleRuntime::new(
+            tree,
+            ConsentEnforcer::new(),
+            BridgeRegistry::new(),
+            sb,
+        ))
+    }
+
+    #[test]
+    fn rejects_oversized_http_headers_with_431() {
+        let rt = test_runtime();
+        let srv = spawn_mcp_server_with_policy(rt, "127.0.0.1:0", HttpSecurityPolicy::default())
+            .unwrap();
+        let mut s = TcpStream::connect(srv.addr).unwrap();
+        let big_val = "A".repeat(MAX_HTTP_HEADER_BYTES + 1024);
+        let req = format!(
+            "GET /healthz HTTP/1.1\r\nHost: {}\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+            srv.addr, big_val
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 431 "),
+            "expected 431 Request Header Fields Too Large, got: {resp:?}"
+        );
+    }
+
+    #[test]
+    fn enforces_bounded_concurrent_requests_with_503() {
+        let rt = test_runtime();
+        let srv = spawn_mcp_server_with_policy(
+            rt,
+            "127.0.0.1:0",
+            HttpSecurityPolicy {
+                max_concurrent_requests: 1,
+                io_timeout_secs: 2,
+                ..HttpSecurityPolicy::default()
+            },
+        )
+        .unwrap();
+        // Hold the 1 available slot open with a slow/incomplete client
+        let mut slow = TcpStream::connect(srv.addr).unwrap();
+        slow.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        slow.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Second concurrent connection MUST get immediate 503 Service Unavailable
+        let mut second = TcpStream::connect(srv.addr).unwrap();
+        second
+            .write_all(
+                format!(
+                    "GET /healthz HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    srv.addr
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut resp = String::new();
+        let _ = second.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 503 "),
+            "expected 503 Service Unavailable, got: {resp:?}"
+        );
+        drop(slow);
+    }
 }

@@ -1,5 +1,9 @@
+//! SECONDARY EXPERIMENTAL DEMO MODULE (`VISION.md` / V23 Scope Boundary):
 //! Living Sigil PNG Codec, Ed25519-Signed Capability Capsules, GF(2^8) RS(48,32) Visual Hash
-//! Ring, Decompression Bomb Guard & Standard QR SVG (`VISION.md` / V20 Hardening).
+//! Ring, Decompression Bomb Guard & Standard QR SVG.
+//!
+//! Retained in `crucible-runtime` as a secondary experimental demo covered by `verify-v20`;
+//! not part of the primary `crucible-engine` / `crucible-agent` CoW hybrid-state coding path.
 //!
 //! Pure Rust, zero external C libraries:
 //! - `AuthorKeypair` & `TrustedKeyStore`: genuine RFC 8032 Ed25519 (`ed25519-dalek`, strict

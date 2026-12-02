@@ -93,6 +93,7 @@ pub struct DualQwen4V17Engine<'c0, 'c1> {
     pin_handoff_k2: PinnedBuf<'c0, f32>,
     pin_handoff_batch: PinnedBuf<'c0, f32>,
     pub freeze_promotions: bool,
+    pub prefill_batch_cap: usize,
 }
 
 impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
@@ -144,7 +145,17 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
             pin_handoff_k2,
             pin_handoff_batch,
             freeze_promotions: false,
+            prefill_batch_cap: MAX_PREFILL_BATCH,
         })
+    }
+
+    pub fn set_use_vnni(&mut self, enabled: bool) {
+        self.stage0.set_use_vnni(enabled);
+        self.stage1.set_use_vnni(enabled);
+    }
+
+    pub fn use_vnni(&self) -> bool {
+        self.stage0.use_vnni() && self.stage1.use_vnni()
     }
 
     pub fn new_branch(&self, pools: &mut DualSlabPools<'c0, 'c1>) -> Result<DualCowBranch, String> {
@@ -213,9 +224,10 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         let mut logits = None;
         let mut chunks = 0usize;
 
+        let chunk_cap = self.prefill_batch_cap.clamp(1, MAX_PREFILL_BATCH);
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk_len = (tokens.len() - offset).min(MAX_PREFILL_BATCH);
+            let chunk_len = (tokens.len() - offset).min(chunk_cap);
             let chunk = &tokens[offset..offset + chunk_len];
             let is_last = offset + chunk_len == tokens.len();
 

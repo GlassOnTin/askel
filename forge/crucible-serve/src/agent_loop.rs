@@ -12,17 +12,22 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crucible_engine::prefix_cache::{CowPrefixCache, ServerBranch, ServerEngine, ServerPools};
+use crucible_engine::state_tree::CowStateApi;
 use crucible_runtime::gguf::QwenBpeTokenizer;
 use crucible_runtime::qwen4_block::max_abs_diff_f32;
 use crucible_runtime::sandbox::Wasip2Sandbox;
 use serde_json::{json, Value};
 
 use crate::protocol::{parse_assistant_output, ParsedToolCall};
+use crate::sandbox_exec::{
+    is_immutable_rel_path, read_workspace_file_nofollow, resolve_workspace_path_no_symlinks,
+    run_contained_cargo_test, write_workspace_file_nofollow, WorkspaceSnapshot,
+    DEFAULT_IMMUTABLE_PATHS,
+};
 
 pub const EOS_IM_END: u32 = 248046;
 pub const EOS_ENDOFTEXT: u32 = 248044;
@@ -121,34 +126,9 @@ pub fn grep_workspace_files(workspace_root: &Path, pattern: &str) -> Result<Stri
     }
 }
 
-/// Resolve `rel` strictly inside `workspace_root`, rejecting absolute paths and `..` traversal.
+/// Resolve `rel` strictly inside `workspace_root`, rejecting absolute paths, `..`, and ANY symlink component.
 pub fn resolve_workspace_path(workspace_root: &Path, rel: &str) -> Result<PathBuf, String> {
-    let trimmed = rel.trim();
-    if trimmed.is_empty() {
-        return Err("empty path".into());
-    }
-    let rel_path = Path::new(trimmed);
-    if rel_path.is_absolute() {
-        return Err(format!("absolute path rejected outside workspace: {trimmed}"));
-    }
-    for comp in rel_path.components() {
-        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
-            return Err(format!("path traversal rejected: {trimmed}"));
-        }
-    }
-    let root_canon = fs::canonicalize(workspace_root)
-        .map_err(|e| format!("canonicalize workspace {}: {e}", workspace_root.display()))?;
-    let candidate = root_canon.join(rel_path);
-    if candidate.exists() {
-        let canon = fs::canonicalize(&candidate)
-            .map_err(|e| format!("canonicalize {}: {e}", candidate.display()))?;
-        if !canon.starts_with(&root_canon) {
-            return Err(format!("symlink escapes workspace: {trimmed}"));
-        }
-        Ok(canon)
-    } else {
-        Ok(candidate)
-    }
+    resolve_workspace_path_no_symlinks(workspace_root, rel)
 }
 
 #[derive(Debug, Clone)]
@@ -160,61 +140,29 @@ pub struct CargoTestResult {
     pub summary: String,
 }
 
-/// Run `cargo test` inside `workspace_root` wrapped in `systemd-run --user --scope -p MemoryMax=16G`.
-pub fn run_workspace_cargo_test(workspace_root: &Path) -> Result<CargoTestResult, String> {
-    let t0 = Instant::now();
-    let out = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--scope",
-            "-p",
-            "MemoryMax=16G",
-            "cargo",
-            "test",
-            "--",
-            "--nocapture",
-        ])
-        .current_dir(workspace_root)
-        .output()
-        .map_err(|e| format!("spawn cargo test failed: {e}"))?;
-    let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let exit_code = out.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-
-    let (mut passed, mut failed) = (0usize, 0usize);
-    for line in stdout.lines().chain(stderr.lines()) {
-        if line.contains("test result:") {
-            for part in line.split(';') {
-                let p = part.trim();
-                if let Some(n) = p.strip_suffix("passed").and_then(|s| s.split_whitespace().last()) {
-                    if let Ok(v) = n.parse::<usize>() {
-                        passed += v;
-                    }
-                }
-                if let Some(n) = p.strip_suffix("failed").and_then(|s| s.split_whitespace().last()) {
-                    if let Ok(v) = n.parse::<usize>() {
-                        failed += v;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut summary = String::new();
-    summary.push_str(&format!(
-        "exit_code={exit_code} passed={passed} failed={failed} ({duration_ms:.0} ms)\n"
-    ));
-    let combined = if stdout.trim().is_empty() {
-        stderr.to_string()
-    } else if exit_code != 0 && !stderr.trim().is_empty() {
-        format!("{stdout}\n{stderr}")
-    } else {
-        stdout.to_string()
-    };
+/// Run `cargo test --offline` inside an unprivileged `/usr/bin/bwrap` namespace wrapped in
+/// `systemd-run --user --scope -p MemoryMax=16G -p TasksMax=256`, with `immutable_rel_paths`
+/// overlaid read-only (`--ro-bind`), network isolated, and host `$HOME`/env scrubbed.
+pub fn run_workspace_cargo_test_with_opts(
+    workspace_root: &Path,
+    immutable_rel_paths: &[String],
+    extra_cargo_args: &[&str],
+    timeout_secs: u64,
+) -> Result<CargoTestResult, String> {
+    let out = run_contained_cargo_test(
+        workspace_root,
+        immutable_rel_paths,
+        extra_cargo_args,
+        timeout_secs,
+    )?;
+    let mut summary = format!(
+        "exit_code={} passed={} failed={} ({:.0} ms, bwrap=isolated)\n",
+        out.exit_code, out.passed, out.failed, out.wall_ms
+    );
     let max_chars = 2400;
-    if combined.chars().count() > max_chars {
-        let tail: String = combined
+    if out.output.chars().count() > max_chars {
+        let tail: String = out
+            .output
             .chars()
             .rev()
             .take(max_chars)
@@ -224,15 +172,25 @@ pub fn run_workspace_cargo_test(workspace_root: &Path) -> Result<CargoTestResult
             .collect();
         summary.push_str(&tail);
     } else {
-        summary.push_str(&combined);
+        summary.push_str(&out.output);
     }
     Ok(CargoTestResult {
-        exit_code,
-        passed,
-        failed,
-        duration_ms,
+        exit_code: out.exit_code,
+        passed: out.passed,
+        failed: out.failed,
+        duration_ms: out.wall_ms,
         summary,
     })
+}
+
+/// Run `cargo test --offline` inside the unprivileged `bwrap` sandbox with default immutable
+/// verifier paths (`Cargo.toml`, `Cargo.lock`, `build.rs`, `tests/`) and `60 s` wall-clock cap.
+pub fn run_workspace_cargo_test(workspace_root: &Path) -> Result<CargoTestResult, String> {
+    let imm: Vec<String> = DEFAULT_IMMUTABLE_PATHS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    run_workspace_cargo_test_with_opts(workspace_root, &imm, &[], 60)
 }
 
 /// Create a fresh 4-file RF Link-Budget & Microstrip Impedance Rust crate with 3 deliberate
@@ -874,6 +832,7 @@ pub fn run_native_agent_task<'c0, 'c1>(
     let mut total_mtp_drafts = 0u64;
     let mut total_mtp_accepted = 0u64;
     let mut tc_counter = 0usize;
+    let initial_snapshot = WorkspaceSnapshot::capture(workspace_root)?;
     let mut file_backups: BTreeMap<String, String> = BTreeMap::new();
     let mut edited_files: Vec<String> = Vec::new();
     let mut cow_checkpoint: Option<ServerBranch> = None;
@@ -1110,9 +1069,7 @@ pub fn run_native_agent_task<'c0, 'c1>(
                 }
                 "read_file" => {
                     let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
-                    match resolve_workspace_path(workspace_root, p)
-                        .and_then(|fp| fs::read_to_string(&fp).map_err(|e| format!("read {p}: {e}")))
-                    {
+                    match read_workspace_file_nofollow(workspace_root, p) {
                         Ok(content) => content,
                         Err(e) => format!("ERROR: {e}"),
                     }
@@ -1121,8 +1078,14 @@ pub fn run_native_agent_task<'c0, 'c1>(
                     let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
                     let old_t = tc.input.get("old_text").and_then(Value::as_str).unwrap_or("");
                     let new_t = tc.input.get("new_text").and_then(Value::as_str).unwrap_or("");
-                    match resolve_workspace_path(workspace_root, p) {
-                        Ok(fp) => match fs::read_to_string(&fp) {
+                    let imm: Vec<String> = DEFAULT_IMMUTABLE_PATHS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect();
+                    if is_immutable_rel_path(p, &imm) {
+                        format!("ERROR: immutable verifier path '{p}' cannot be modified")
+                    } else {
+                        match read_workspace_file_nofollow(workspace_root, p) {
                             Ok(cur) => {
                                 if old_t.is_empty() || !cur.contains(old_t) {
                                     format!("ERROR: old_text not found in {p}")
@@ -1135,7 +1098,12 @@ pub fn run_native_agent_task<'c0, 'c1>(
                                         }
                                     }
                                     let updated = cur.replacen(old_t, new_t, 1);
-                                    match fs::write(&fp, updated) {
+                                    match write_workspace_file_nofollow(
+                                        workspace_root,
+                                        p,
+                                        updated.as_bytes(),
+                                        &imm,
+                                    ) {
                                         Ok(()) => {
                                             if !edited_files.iter().any(|f| f == p) {
                                                 edited_files.push(p.to_string());
@@ -1146,9 +1114,8 @@ pub fn run_native_agent_task<'c0, 'c1>(
                                     }
                                 }
                             }
-                            Err(e) => format!("ERROR reading {p}: {e}"),
-                        },
-                        Err(e) => format!("ERROR: {e}"),
+                            Err(e) => format!("ERROR: {e}"),
+                        }
                     }
                 }
                 "run_cargo_test" => match run_workspace_cargo_test(workspace_root) {
@@ -1213,7 +1180,11 @@ pub fn run_native_agent_task<'c0, 'c1>(
     }
 
     if let Some(mut ckpt) = cow_checkpoint.take() {
-        ckpt.release(pools);
+        engine.cow_rollback(&mut ckpt, pools);
+    }
+    if !solved {
+        // Transactional rollback: restore full workspace snapshot if candidate edits never passed!
+        let _ = initial_snapshot.restore_to(workspace_root);
     }
 
     Ok(AgentRunOutcome {
@@ -1477,6 +1448,770 @@ pub fn emit_and_validate_v21_trajectory(
         )),
         Err(errs) => Err(format!(
             "Contract #4 trajectory validation failed: {}",
+            errs.join("; ")
+        )),
+    }
+}
+
+/// Telemetry for one speculative CoW candidate branch inside [`run_cow_branch_race`].
+#[derive(Debug, Clone)]
+pub struct CowCandidateResult {
+    pub candidate_idx: usize,
+    pub strategy_name: String,
+    pub fork_us: f64,
+    pub delta_prefill_tokens: usize,
+    pub turns: usize,
+    pub edited_files: Vec<String>,
+    pub heldout_passed: bool,
+    pub test_passed: usize,
+    pub test_failed: usize,
+    pub wall_ms: f64,
+    pub assistant_summary: String,
+    pub transcript_messages: Vec<Value>,
+}
+
+/// Full outcome of [`run_cow_branch_race`]: compares Candidate 0 (linear greedy baseline) against
+/// `K = 3` `O(1)` CoW-forked candidate branches evaluated inside isolated `bwrap` sandboxes
+/// against immutable held-out tests (`tests/heldout.rs`).
+#[derive(Debug, Clone)]
+pub struct CowBranchRaceOutcome {
+    pub task_id: String,
+    pub parent_prompt_tokens: usize,
+    pub parent_prefill_ms: f64,
+    pub explore_turns: usize,
+    pub cow_fork_total_us: f64,
+    pub prefill_tokens_saved: usize,
+    pub linear_solved: bool,
+    pub race_solved: bool,
+    pub winning_candidate: Option<usize>,
+    pub candidates: Vec<CowCandidateResult>,
+    pub final_test: Option<CargoTestResult>,
+    pub edited_files: Vec<String>,
+    pub slabs_before: (usize, usize),
+    pub slabs_after: (usize, usize),
+    pub total_wall_ms: f64,
+}
+
+fn decode_turn_k2<'c0, 'c1>(
+    engine: &mut ServerEngine<'c0, 'c1>,
+    pools: &mut ServerPools<'c0, 'c1>,
+    branch: &mut ServerBranch,
+    first_tok: u32,
+    max_tokens: usize,
+) -> Result<(Vec<u32>, Vec<u32>, u64, u64), String> {
+    let mut out_toks = Vec::with_capacity(max_tokens.min(512));
+    let mut committed_toks = Vec::with_capacity(max_tokens.min(512));
+    let mut cur = first_tok;
+    let mut last_res_slot = 0usize;
+    let mut drafts = 0u64;
+    let mut accepted = 0u64;
+    if cur == EOS_IM_END || cur == EOS_ENDOFTEXT {
+        return Ok((out_toks, committed_toks, drafts, accepted));
+    }
+    out_toks.push(cur);
+    while out_toks.len() < max_tokens {
+        let trunk_pos = branch.tokens_committed().saturating_sub(1);
+        let d = engine.run_mtp_draft(cur, last_res_slot, trunk_pos, pools, branch)?;
+        drafts += 1;
+        let (k2, mut mid) = engine.forward_k2_with_mid(cur, d.draft_token, pools, branch)?;
+        if k2.target_1 == d.draft_token {
+            accepted += 1;
+            mid.release(pools);
+            // Both `cur` and `d.draft_token` (`k2.target_1`) are now committed in `branch`.
+            committed_toks.push(cur);
+            committed_toks.push(d.draft_token);
+            if k2.target_1 == EOS_IM_END || k2.target_1 == EOS_ENDOFTEXT {
+                break;
+            }
+            out_toks.push(k2.target_1);
+            if out_toks.len() >= max_tokens {
+                break;
+            }
+            if k2.bonus_2 == EOS_IM_END || k2.bonus_2 == EOS_ENDOFTEXT {
+                break;
+            }
+            out_toks.push(k2.bonus_2);
+            cur = k2.bonus_2;
+            last_res_slot = 1;
+        } else {
+            branch.release(pools);
+            *branch = mid;
+            // Only `cur` is committed in `branch` (rolled back to `mid`).
+            committed_toks.push(cur);
+            if k2.target_1 == EOS_IM_END || k2.target_1 == EOS_ENDOFTEXT {
+                break;
+            }
+            out_toks.push(k2.target_1);
+            cur = k2.target_1;
+            last_res_slot = 0;
+        }
+    }
+    Ok((out_toks, committed_toks, drafts, accepted))
+}
+
+fn read_workspace_file_capped(workspace_root: &Path, rel: &str) -> Result<String, String> {
+    const MAX_READ_BYTES: usize = 16 * 1024;
+    let s = read_workspace_file_nofollow(workspace_root, rel)?;
+    if s.len() <= MAX_READ_BYTES {
+        Ok(s)
+    } else {
+        let mut end = MAX_READ_BYTES;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(format!(
+            "{}\n... [truncated at {} bytes of {} total; use grep_files to inspect specific lines]",
+            &s[..end],
+            end,
+            s.len()
+        ))
+    }
+}
+
+/// Sync any uncommitted tail tokens from `out_toks` plus `<|im_end|>\n` + `tool_results_block`
+/// onto `branch` without EVER re-prefilling prior history!
+fn append_turn_tail_tokens(
+    tok: &QwenBpeTokenizer,
+    out_toks: &[u32],
+    committed_out: &[u32],
+    tool_results_block: &str,
+) -> Vec<u32> {
+    let mut tail = Vec::new();
+    // If `committed_out` already ended with EOS_IM_END (accepted draft == EOS), only append `\n` + tool_results_block.
+    let committed_has_eos = committed_out.last().copied() == Some(EOS_IM_END);
+    if !committed_has_eos {
+        if out_toks.len() > committed_out.len() {
+            tail.extend_from_slice(&out_toks[committed_out.len()..]);
+        }
+        tail.push(EOS_IM_END);
+    }
+    let suffix = format!("\n{tool_results_block}");
+    tail.extend(tok.encode(&suffix, true));
+    tail
+}
+
+/// Prove Crucible's `O(1)` CoW Hybrid State Differentiator:
+/// 1. Explore the workspace ONCE in-process (`list_files`, `grep_files`, `read_file`, contained
+///    `run_cargo_test`) until the model has diagnosed the workspace, capturing ONE shared
+///    `48`-layer `36×SSM + 12×KV` `parent_branch`.
+/// 2. Fork `K = 3` speculative candidate branches from `parent_branch` via `CowStateApi::cow_fork`
+///    in `~15-50 µs` total (zero re-prefill of the shared workspace context!).
+/// 3. Evaluate every candidate branch inside its own isolated `WorkspaceSnapshot` + unprivileged
+///    `bwrap` sandbox against immutable `--ro-bind` held-out tests (`tests/heldout.rs`).
+/// 4. Promote the first verified winner back into `workspace_root`, roll back all losing GPU
+///    branches via `CowStateApi::cow_rollback`, delete all candidate scratch dirs, and verify
+///    `slabs_after == slabs_before` (`0` leaks, `0` host side effects).
+#[allow(clippy::too_many_arguments)]
+pub fn run_cow_branch_race<'c0, 'c1>(
+    engine: &mut ServerEngine<'c0, 'c1>,
+    pools: &mut ServerPools<'c0, 'c1>,
+    tok: &QwenBpeTokenizer,
+    task_id: &str,
+    workspace_root: &Path,
+    task_prompt: &str,
+    immutable_rel_paths: &[String],
+    extra_cargo_args: &[&str],
+    max_explore_turns: usize,
+    max_candidate_turns: usize,
+    max_tokens_per_turn: usize,
+) -> Result<CowBranchRaceOutcome, String> {
+    let t_all = Instant::now();
+    let slabs_before = engine.cow_live_slabs(pools);
+    let initial_snapshot = WorkspaceSnapshot::capture(workspace_root)?;
+
+    // Phase A: Explore workspace ONCE into a shared `48`-layer `36×SSM + 12×KV` `parent_branch`.
+    // Note: Exploration is strictly READ-ONLY (zero edits applied before forking!), and we use
+    // pure token-ID delta appends so `parent_branch` is NEVER discarded or re-prefilled!
+    let init_prompt = format!(
+        "{}<|im_start|>user\n{}<|im_end|>\n",
+        NATIVE_AGENT_SYSTEM_PROMPT,
+        task_prompt.trim()
+    );
+    let assistant_hdr_ids = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    let mut parent_transcript = vec![
+        json!({"role": "system", "content": NATIVE_AGENT_SYSTEM_PROMPT.trim()}),
+        json!({"role": "user", "content": task_prompt.trim()}),
+    ];
+
+    let mut parent_branch = engine.cow_new_branch(pools)?;
+    let init_ids = tok.encode(&init_prompt, true);
+    let t_pf0 = Instant::now();
+    let _ = engine.prefill_tokens_batched(&init_ids, false, false, pools, &mut parent_branch)?;
+    let mut parent_prefill_ms = t_pf0.elapsed().as_secs_f64() * 1000.0;
+    let mut parent_prompt_tokens = init_ids.len();
+    let mut explore_turns = 0usize;
+    let mut pending_first_edit_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut pending_first_edit_out_toks: Vec<u32> = Vec::new();
+    let mut tc_counter = 0usize;
+
+    for e_turn in 1..=max_explore_turns {
+        explore_turns = e_turn;
+        // Fork a scratch probe branch from `parent_branch`, prefill ONLY the 7-token assistant header,
+        // and decode the next tool turn. If it wants to `edit_file`, we discard `probe_br` and
+        // `parent_branch` is ALREADY cleanly synced right before the edit decision with ZERO re-prefill!
+        let mut probe_br = engine.cow_fork(&parent_branch, pools);
+        let t_pf = Instant::now();
+        let (st, _) =
+            engine.prefill_tokens_batched(&assistant_hdr_ids, true, false, pools, &mut probe_br)?;
+        parent_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+        let (out_toks, committed_out, _, _) =
+            decode_turn_k2(engine, pools, &mut probe_br, st.next_token, max_tokens_per_turn)?;
+        let raw_out = tok.decode(&out_toks);
+        let parsed = parse_assistant_output(&raw_out, false);
+
+        let wants_edit = parsed.tool_calls.iter().any(|tc| tc.name == "edit_file");
+        if wants_edit || parsed.tool_calls.is_empty() || e_turn == max_explore_turns {
+            if wants_edit {
+                pending_first_edit_calls = parsed.tool_calls.clone();
+                pending_first_edit_out_toks = out_toks;
+            }
+            engine.cow_rollback(&mut probe_br, pools);
+            break;
+        }
+
+        // Read-only exploration turn: keep `probe_br` as the new `parent_branch` (zero re-prefill!),
+        // execute read-only tools, and prefill ONLY the tool-response delta!
+        engine.cow_rollback(&mut parent_branch, pools);
+        parent_branch = probe_br;
+        parent_prompt_tokens += assistant_hdr_ids.len() + committed_out.len();
+
+        let mut tc_json_arr = Vec::new();
+        let mut tool_results_block = String::from("<|im_start|>user");
+        let mut tool_msgs = Vec::new();
+        for tc in &parsed.tool_calls {
+            tc_counter += 1;
+            let cid = format!("tc_v23_exp_{tc_counter}");
+            tc_json_arr.push(json!({
+                "id": cid,
+                "name": tc.name,
+                "arguments": tc.input.to_string(),
+            }));
+            let res_str = match tc.name.as_str() {
+                "list_files" => match list_workspace_files(workspace_root) {
+                    Ok(files) => files.join("\n"),
+                    Err(e) => format!("ERROR: {e}"),
+                },
+                "grep_files" => {
+                    let pat = tc.input.get("pattern").and_then(Value::as_str).unwrap_or("");
+                    grep_workspace_files(workspace_root, pat)
+                        .unwrap_or_else(|e| format!("ERROR: {e}"))
+                }
+                "read_file" => {
+                    let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
+                    read_workspace_file_capped(workspace_root, p)
+                        .unwrap_or_else(|e| format!("ERROR: {e}"))
+                }
+                "run_cargo_test" => match run_workspace_cargo_test_with_opts(
+                    workspace_root,
+                    immutable_rel_paths,
+                    extra_cargo_args,
+                    60,
+                ) {
+                    Ok(r) => r.summary,
+                    Err(e) => format!("ERROR: {e}"),
+                },
+                other => format!("ERROR: tool '{other}' not permitted in read-only exploration"),
+            };
+            tool_results_block.push_str(&format!(
+                "\n<tool_response>\n{}\n</tool_response>",
+                res_str.trim()
+            ));
+            tool_msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": cid,
+                "content": res_str.trim(),
+            }));
+        }
+        tool_results_block.push_str("<|im_end|>\n");
+        let tail_ids = append_turn_tail_tokens(tok, &out_toks, &committed_out, &tool_results_block);
+        let t_pf_tail = Instant::now();
+        let _ =
+            engine.prefill_tokens_batched(&tail_ids, false, false, pools, &mut parent_branch)?;
+        parent_prefill_ms += t_pf_tail.elapsed().as_secs_f64() * 1000.0;
+        parent_prompt_tokens += tail_ids.len();
+
+        parent_transcript.push(json!({
+            "role": "assistant",
+            "content": parsed.text,
+            "reasoning": format!(
+                "Explore turn {e_turn} on shared 48-layer CoW parent branch ({} read-only tool call(s)).",
+                tc_json_arr.len()
+            ),
+            "tool_calls": tc_json_arr,
+        }));
+        parent_transcript.extend(tool_msgs);
+    }
+
+    // Phase B: Fork `K = 3` speculative candidate branches in `O(1)` metadata time!
+    let strategies: [(&str, &str); 3] = [
+        ("direct_minimal_patch", ""),
+        (
+            "equation_and_sign_audit",
+            "<|im_start|>user\nCandidate strategy B: Double-check every formula coefficient, sign, divisor, and unit conversion across all source files before emitting exact edit_file patches, then run_cargo_test. Remember tests/ and Cargo.toml are immutable.<|im_end|>\n",
+        ),
+        (
+            "edge_case_and_boundary_audit",
+            "<|im_start|>user\nCandidate strategy C: Audit all boundary conditions, ordering invariants, bit/math masks, and error returns across source files before applying edit_file fixes, then run_cargo_test. Remember tests/ and Cargo.toml are immutable.<|im_end|>\n",
+        ),
+    ];
+
+    let mut forked_branches: Vec<(ServerBranch, f64)> = Vec::with_capacity(strategies.len());
+    let t_forks = Instant::now();
+    for _ in 0..strategies.len() {
+        let tf = Instant::now();
+        let br = engine.cow_fork(&parent_branch, pools);
+        forked_branches.push((br, tf.elapsed().as_secs_f64() * 1e6));
+    }
+    let cow_fork_total_us = t_forks.elapsed().as_secs_f64() * 1e6;
+    // Release parent immediately — all 3 children retain O(1) CoW refs to the 48-layer state!
+    engine.cow_rollback(&mut parent_branch, pools);
+
+    let pid = std::process::id();
+    let mut candidate_results: Vec<CowCandidateResult> = Vec::with_capacity(strategies.len());
+    let mut winning_snapshot: Option<WorkspaceSnapshot> = None;
+    let mut winning_candidate: Option<usize> = None;
+    let mut winning_test: Option<CargoTestResult> = None;
+    let mut winning_edits: Vec<String> = Vec::new();
+    let mut prefill_tokens_saved = 0usize;
+
+    for (c_idx, ((strat_name, steer_suffix), (mut cand_br, fork_us))) in strategies
+        .iter()
+        .zip(forked_branches.into_iter())
+        .enumerate()
+    {
+        if c_idx > 0 {
+            prefill_tokens_saved += parent_prompt_tokens;
+        }
+        let t_cand = Instant::now();
+        let cand_dir = PathBuf::from(format!(
+            "/tmp/crucible-v23-race-{pid}-{task_id}-c{c_idx}"
+        ));
+        initial_snapshot.materialize_into(&cand_dir)?;
+        // Copy prebuilt `target/` artifacts if present so incremental `cargo test` inside bwrap is sub-second!
+        let src_target = workspace_root.join("target");
+        if src_target.exists() {
+            let _ = std::process::Command::new("cp")
+                .args(["-a", "--reflink=auto"])
+                .arg(&src_target)
+                .arg(cand_dir.join("target"))
+                .status();
+        }
+
+        let mut cand_transcript = parent_transcript.clone();
+        let mut cand_delta_total = 0usize;
+        if !steer_suffix.is_empty() {
+            let steer_ids = tok.encode(steer_suffix, true);
+            cand_delta_total += steer_ids.len();
+            let _ =
+                engine.prefill_tokens_batched(&steer_ids, false, false, pools, &mut cand_br)?;
+            cand_transcript.push(json!({"role": "user", "content": steer_suffix.trim()}));
+        }
+
+        let mut cand_edited: Vec<String> = Vec::new();
+        let mut cand_solved = false;
+        let mut cand_last_test: Option<CargoTestResult> = None;
+        let mut cand_summary = String::new();
+        let mut cand_turns = 0usize;
+
+        for ct in 1..=max_candidate_turns {
+            cand_turns = ct;
+            let (parsed, out_toks, committed_out) =
+                if c_idx == 0 && ct == 1 && !pending_first_edit_calls.is_empty() {
+                    let mut fast_ids = assistant_hdr_ids.clone();
+                    fast_ids.extend_from_slice(&pending_first_edit_out_toks);
+                    cand_delta_total += fast_ids.len();
+                    let _ = engine.prefill_tokens_batched(
+                        &fast_ids,
+                        false,
+                        false,
+                        pools,
+                        &mut cand_br,
+                    )?;
+                    let parsed = crate::protocol::ParsedAssistantOutput {
+                        thinking: None,
+                        text: String::new(),
+                        tool_calls: pending_first_edit_calls.clone(),
+                    };
+                    (
+                        parsed,
+                        pending_first_edit_out_toks.clone(),
+                        pending_first_edit_out_toks.clone(),
+                    )
+                } else {
+                    cand_delta_total += assistant_hdr_ids.len();
+                    let (st, _) = engine.prefill_tokens_batched(
+                        &assistant_hdr_ids,
+                        true,
+                        false,
+                        pools,
+                        &mut cand_br,
+                    )?;
+                    let (out_toks, committed_out, _, _) = decode_turn_k2(
+                        engine,
+                        pools,
+                        &mut cand_br,
+                        st.next_token,
+                        max_tokens_per_turn,
+                    )?;
+                    let raw_out = tok.decode(&out_toks);
+                    (parse_assistant_output(&raw_out, false), out_toks, committed_out)
+                };
+
+            if parsed.tool_calls.is_empty() {
+                cand_summary = parsed.text.clone();
+                cand_transcript.push(json!({"role": "assistant", "content": parsed.text}));
+                let res = run_workspace_cargo_test_with_opts(
+                    &cand_dir,
+                    immutable_rel_paths,
+                    extra_cargo_args,
+                    60,
+                )?;
+                if res.exit_code == 0 && res.failed == 0 && res.passed > 0 {
+                    cand_solved = true;
+                }
+                cand_last_test = Some(res);
+                break;
+            }
+
+            let mut tc_json_arr = Vec::new();
+            let mut tool_results_block = String::from("<|im_start|>user");
+            let mut tool_msgs = Vec::new();
+            for tc in &parsed.tool_calls {
+                tc_counter += 1;
+                let cid = format!("tc_v23_c{c_idx}_{tc_counter}");
+                tc_json_arr.push(json!({
+                    "id": cid,
+                    "name": tc.name,
+                    "arguments": tc.input.to_string(),
+                }));
+                let result_str = match tc.name.as_str() {
+                    "list_files" => list_workspace_files(&cand_dir)
+                        .map(|v| v.join("\n"))
+                        .unwrap_or_else(|e| format!("ERROR: {e}")),
+                    "grep_files" => {
+                        let pat = tc.input.get("pattern").and_then(Value::as_str).unwrap_or("");
+                        grep_workspace_files(&cand_dir, pat)
+                            .unwrap_or_else(|e| format!("ERROR: {e}"))
+                    }
+                    "read_file" => {
+                        let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
+                        read_workspace_file_capped(&cand_dir, p)
+                            .unwrap_or_else(|e| format!("ERROR: {e}"))
+                    }
+                    "edit_file" => {
+                        let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
+                        let old_t = tc.input.get("old_text").and_then(Value::as_str).unwrap_or("");
+                        let new_t = tc.input.get("new_text").and_then(Value::as_str).unwrap_or("");
+                        if is_immutable_rel_path(p, immutable_rel_paths) {
+                            format!("ERROR: immutable verifier path '{p}' cannot be modified")
+                        } else {
+                            match read_workspace_file_nofollow(&cand_dir, p) {
+                                Ok(cur) => {
+                                    if old_t.is_empty() || !cur.contains(old_t) {
+                                        format!("ERROR: old_text not found in {p}")
+                                    } else {
+                                        let updated = cur.replacen(old_t, new_t, 1);
+                                        match write_workspace_file_nofollow(
+                                            &cand_dir,
+                                            p,
+                                            updated.as_bytes(),
+                                            immutable_rel_paths,
+                                        ) {
+                                            Ok(()) => {
+                                                if !cand_edited.iter().any(|f| f == p) {
+                                                    cand_edited.push(p.to_string());
+                                                }
+                                                format!("OK: updated {p}")
+                                            }
+                                            Err(e) => format!("ERROR writing {p}: {e}"),
+                                        }
+                                    }
+                                }
+                                Err(e) => format!("ERROR: {e}"),
+                            }
+                        }
+                    }
+                    "run_cargo_test" => match run_workspace_cargo_test_with_opts(
+                        &cand_dir,
+                        immutable_rel_paths,
+                        extra_cargo_args,
+                        60,
+                    ) {
+                        Ok(res) => {
+                            let s = res.summary.clone();
+                            if res.exit_code == 0 && res.failed == 0 && res.passed > 0 {
+                                cand_solved = true;
+                            }
+                            cand_last_test = Some(res);
+                            s
+                        }
+                        Err(e) => format!("ERROR running cargo test: {e}"),
+                    },
+                    other => format!("ERROR: unknown tool '{other}'"),
+                };
+                tool_results_block.push_str(&format!(
+                    "\n<tool_response>\n{}\n</tool_response>",
+                    result_str.trim()
+                ));
+                tool_msgs.push(json!({
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "content": result_str.trim(),
+                }));
+            }
+            tool_results_block.push_str("<|im_end|>\n");
+            cand_transcript.push(json!({
+                "role": "assistant",
+                "content": parsed.text,
+                "reasoning": format!(
+                    "CoW branch candidate {c_idx} ({strat_name}) turn {ct} (fork={fork_us:.1} us, {} tool call(s)).",
+                    tc_json_arr.len()
+                ),
+                "tool_calls": tc_json_arr,
+            }));
+            cand_transcript.extend(tool_msgs);
+
+            if cand_solved {
+                break;
+            }
+            let tail_ids =
+                append_turn_tail_tokens(tok, &out_toks, &committed_out, &tool_results_block);
+            cand_delta_total += tail_ids.len();
+            let _ = engine.prefill_tokens_batched(&tail_ids, false, false, pools, &mut cand_br)?;
+        }
+
+        // If candidate edited files without calling `run_cargo_test` last, verify against immutable tests now!
+        if !cand_solved && !cand_edited.is_empty() {
+            if let Ok(res) = run_workspace_cargo_test_with_opts(
+                &cand_dir,
+                immutable_rel_paths,
+                extra_cargo_args,
+                60,
+            ) {
+                if res.exit_code == 0 && res.failed == 0 && res.passed > 0 {
+                    cand_solved = true;
+                }
+                cand_last_test = Some(res);
+            }
+        }
+
+        // Always roll back GPU branch cleanly via `CowStateApi::cow_rollback`!
+        engine.cow_rollback(&mut cand_br, pools);
+
+        if cand_solved && winning_candidate.is_none() {
+            winning_candidate = Some(c_idx);
+            winning_snapshot = Some(WorkspaceSnapshot::capture(&cand_dir)?);
+            winning_test = cand_last_test.clone();
+            winning_edits = cand_edited.clone();
+        }
+
+        let (tp, tf) = cand_last_test
+            .as_ref()
+            .map(|r| (r.passed, r.failed))
+            .unwrap_or((0, 0));
+        if cand_transcript
+            .last()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            != Some("assistant")
+        {
+            let final_msg = if cand_solved {
+                format!(
+                    "Candidate {c_idx} ({strat_name}) verified inside bwrap against immutable held-out tests ({tp} passed, {tf} failed); edited {:?}.",
+                    cand_edited
+                )
+            } else {
+                format!(
+                    "Candidate {c_idx} ({strat_name}) failed immutable held-out verification ({tp} passed, {tf} failed); GPU branch and workspace rolled back cleanly."
+                )
+            };
+            cand_transcript.push(json!({
+                "role": "assistant",
+                "content": final_msg,
+            }));
+        }
+        let cand_wall_ms = t_cand.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "    [c{c_idx} {strat_name}] fork={fork_us:.1}us turns={cand_turns} delta_toks={cand_delta_total} edited={:?} heldout={tp}p/{tf}f solved={cand_solved} wall={:.1}s",
+            cand_edited,
+            cand_wall_ms / 1000.0
+        );
+        candidate_results.push(CowCandidateResult {
+            candidate_idx: c_idx,
+            strategy_name: strat_name.to_string(),
+            fork_us,
+            delta_prefill_tokens: cand_delta_total,
+            turns: cand_turns,
+            edited_files: cand_edited,
+            heldout_passed: cand_solved,
+            test_passed: tp,
+            test_failed: tf,
+            wall_ms: cand_wall_ms,
+            assistant_summary: cand_summary,
+            transcript_messages: cand_transcript,
+        });
+
+        // Clean up isolated candidate workspace directory (zero host side effects!)
+        let _ = fs::remove_dir_all(&cand_dir);
+    }
+
+    // Promote winning candidate's mutable changes into `workspace_root` and re-verify in `bwrap`!
+    let mut final_test = winning_test;
+    let mut race_solved = false;
+    if let Some(ref win_snap) = winning_snapshot {
+        win_snap.restore_to(workspace_root)?;
+        let recheck = run_workspace_cargo_test_with_opts(
+            workspace_root,
+            immutable_rel_paths,
+            extra_cargo_args,
+            60,
+        )?;
+        race_solved = recheck.exit_code == 0 && recheck.failed == 0 && recheck.passed > 0;
+        final_test = Some(recheck);
+    } else {
+        initial_snapshot.restore_to(workspace_root)?;
+    }
+
+    let slabs_after = engine.cow_live_slabs(pools);
+    let linear_solved = candidate_results
+        .first()
+        .map(|c| c.heldout_passed)
+        .unwrap_or(false);
+
+    Ok(CowBranchRaceOutcome {
+        task_id: task_id.to_string(),
+        parent_prompt_tokens,
+        parent_prefill_ms,
+        explore_turns,
+        cow_fork_total_us,
+        prefill_tokens_saved,
+        linear_solved,
+        race_solved,
+        winning_candidate,
+        candidates: candidate_results,
+        final_test,
+        edited_files: winning_edits,
+        slabs_before,
+        slabs_after,
+        total_wall_ms: t_all.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Emit and validate Contract #4 trajectories across the V23 6-task CoW branch-racing suite.
+pub fn emit_and_validate_v23_trajectories(
+    out_path: &Path,
+    git_rev: &str,
+    artifact_sha256: &str,
+    outcomes: &[CowBranchRaceOutcome],
+) -> Result<String, String> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let timestamp = "2026-12-02T19:00:00Z";
+    let mut lines: Vec<String> = Vec::new();
+    for (idx, oc) in outcomes.iter().enumerate() {
+        let Some(win_idx) = oc.winning_candidate else {
+            continue;
+        };
+        let win = &oc.candidates[win_idx];
+        let failed_cand = oc.candidates.iter().find(|c| !c.heldout_passed);
+        let pair_id = format!("pair-v23-cow-{}-{:02}", oc.task_id, idx + 1);
+        let chosen_id = format!("traj-v23-chosen-{}-{:02}", oc.task_id, idx + 1);
+        let rejected_id = format!("traj-v23-rejected-{}-{:02}", oc.task_id, idx + 1);
+
+        let mut push_normalized = |raw_val: Value| -> Result<(), String> {
+            let mut rec = crucible_trajectories::TrajectoryRecord::from_json_line(
+                &raw_val.to_string(),
+            )
+            .map_err(|e| format!("trajectory parse error: {e}"))?;
+            let _ = rec.scrub_and_normalize();
+            lines.push(rec.to_json().to_compact_string());
+            Ok(())
+        };
+
+        if let Some(rej) = failed_cand {
+            let rejected_rec = json!({
+                "schema_version": "crucible.trajectory.v1",
+                "id": rejected_id,
+                "timestamp": timestamp,
+                "pair_kind": "preference",
+                "pair_id": pair_id,
+                "fork_role": "rejected",
+                "messages": rej.transcript_messages,
+                "oracle": {
+                    "verifier": "crucible-v23-verify + bwrap cargo test --offline (immutable tests/heldout.rs)",
+                    "passed": false,
+                    "git_rev": git_rev,
+                    "artifact_sha256": artifact_sha256,
+                    "metrics": {
+                        "task_id": oc.task_id,
+                        "strategy": rej.strategy_name,
+                        "turns": rej.turns,
+                        "cow_fork_us": rej.fork_us,
+                        "heldout_passed": false
+                    }
+                }
+            });
+            let chosen_rec = json!({
+                "schema_version": "crucible.trajectory.v1",
+                "id": chosen_id,
+                "timestamp": timestamp,
+                "pair_kind": "preference",
+                "pair_id": pair_id,
+                "fork_role": "accepted",
+                "messages": win.transcript_messages,
+                "oracle": {
+                    "verifier": "crucible-v23-verify + bwrap cargo test --offline (immutable tests/heldout.rs)",
+                    "passed": true,
+                    "git_rev": git_rev,
+                    "artifact_sha256": artifact_sha256,
+                    "metrics": {
+                        "task_id": oc.task_id,
+                        "strategy": win.strategy_name,
+                        "turns": win.turns,
+                        "cow_fork_us": win.fork_us,
+                        "prefill_tokens_saved": oc.prefill_tokens_saved,
+                        "heldout_passed": true
+                    }
+                }
+            });
+            push_normalized(rejected_rec)?;
+            push_normalized(chosen_rec)?;
+        } else {
+            let verified_rec = json!({
+                "schema_version": "crucible.trajectory.v1",
+                "id": chosen_id,
+                "timestamp": timestamp,
+                "pair_kind": "verified",
+                "messages": win.transcript_messages,
+                "oracle": {
+                    "verifier": "crucible-v23-verify + bwrap cargo test --offline (immutable tests/heldout.rs)",
+                    "passed": true,
+                    "git_rev": git_rev,
+                    "artifact_sha256": artifact_sha256,
+                    "metrics": {
+                        "task_id": oc.task_id,
+                        "strategy": win.strategy_name,
+                        "turns": win.turns,
+                        "cow_fork_us": win.fork_us,
+                        "prefill_tokens_saved": oc.prefill_tokens_saved,
+                        "heldout_passed": true
+                    }
+                }
+            });
+            push_normalized(verified_rec)?;
+        }
+    }
+
+    let body = format!("{}\n", lines.join("\n"));
+    fs::write(out_path, &body).map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    match crucible_trajectories::validate_jsonl(&body) {
+        Ok(summary) => Ok(format!(
+            "{} records validated ({} preference pair(s), {} verified)",
+            summary.total_records, summary.preference_pairs, summary.verified_records
+        )),
+        Err(errs) => Err(format!(
+            "Contract #4 V23 trajectory validation failed: {}",
             errs.join("; ")
         )),
     }

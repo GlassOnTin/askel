@@ -1,0 +1,29 @@
+[package]
+name = "crucible-verify"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Dedicated empirical verification harnesses for Crucible (separated from production crucible-serve)"
+
+[[bin]]
+name = "crucible-v18-verify"
+path = "src/v18_verify.rs"
+
+[[bin]]
+name = "crucible-v21-verify"
+path = "src/v21_verify.rs"
+
+[[bin]]
+name = "crucible-v22-verify"
+path = "src/v22_verify.rs"
+
+[[bin]]
+name = "crucible-v23-verify"
+path = "src/v23_verify.rs"
+
+[dependencies]
+crucible-engine = { path = "../crucible-engine" }
+crucible-runtime = { path = "../../crucible/runtime" }
+crucible-serve = { path = "../crucible-serve" }
+crucible-trajectories = { path = "../trajectories" }
+serde_json = "1"

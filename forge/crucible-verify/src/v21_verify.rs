@@ -11,10 +11,6 @@
 //!    + `WASIp2` `W^X` micro-tool check + autonomous 2-bug Hertzian contact Rust crate fix (`4/4` PASS)
 //!    + Contract #4 `(rejected, chosen)` trajectory emitted to `forge/trajectories/horizon4-v21-native-agent.jsonl`
 
-#[allow(dead_code)]
-mod agent_loop;
-#[allow(dead_code)]
-mod protocol;
 
 use std::fs;
 use std::path::Path;
@@ -32,7 +28,7 @@ use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::qwen4_block::{current_vm_rss_mib, max_abs_diff_f32};
 use crucible_runtime::sandbox::Wasip2Sandbox;
 
-use crate::agent_loop::{
+use crucible_serve::agent_loop::{
     create_hertz_bugfix_crate, emit_and_validate_v21_trajectory, run_cow_rollback_proof,
     run_native_agent_task, run_workspace_cargo_test, EOS_ENDOFTEXT, EOS_IM_END,
 };

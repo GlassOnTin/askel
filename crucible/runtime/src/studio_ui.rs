@@ -1,5 +1,8 @@
+//! SECONDARY EXPERIMENTAL DEMO MODULE (`VISION.md` / V23 Scope Boundary):
 //! Disposable Micro-App Studio UI (`GET /`) & `/api/studio/*` + `/share/<sha256>` Backend
-//! (V19 Deliverable 3 — shared cleanly by both `crucible-runtime serve` and `crucible-serve`).
+//! (shared by `crucible-runtime serve` and `crucible-serve`, covered by `verify-v20`).
+//!
+//! Secondary experimental demo surface; not part of the core CoW hybrid-state coding-agent path.
 //!
 //! Serves a calm, approachable web front door where any user can describe a private disposable
 //! tool, process local CSV/OFX statements strictly on-device via `W^X` `WASIp2`

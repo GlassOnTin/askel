@@ -32,7 +32,7 @@ use crucible_engine::prefix_cache::{
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::mcp_server::{
     check_bearer_auth, validate_bind_policy, validate_host_header, validate_origin_header,
-    HttpSecurityPolicy, MAX_HTTP_BODY_BYTES, SHARE_CSP_HEADER,
+    HttpSecurityPolicy, SHARE_CSP_HEADER,
 };
 use crucible_runtime::studio_ui::StudioEngine;
 use serde_json::{json, Value};
@@ -121,7 +121,7 @@ impl ServerConfig {
         HttpSecurityPolicy {
             allow_non_loopback: self.allow_non_loopback,
             auth_token: self.auth_token.clone(),
-            max_body_bytes: MAX_HTTP_BODY_BYTES,
+            ..HttpSecurityPolicy::default()
         }
     }
 }
@@ -182,6 +182,7 @@ fn parse_args() -> Result<ServerConfig, String> {
     parse_args_from(&args)
 }
 
+#[derive(Debug)]
 struct HttpReq {
     method: String,
     path: String,
@@ -189,6 +190,7 @@ struct HttpReq {
     body: Vec<u8>,
 }
 
+#[derive(Debug)]
 enum HttpReadErr {
     EmptyOrIo,
     Rejected(u16, &'static str, String),
@@ -234,16 +236,29 @@ fn read_http_request(
     bound_addr: SocketAddr,
     policy: &HttpSecurityPolicy,
 ) -> Result<HttpReq, HttpReadErr> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
+    let io_timeout = Duration::from_secs(policy.io_timeout_secs.max(1));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
     let mut clone = stream.try_clone().map_err(|_| HttpReadErr::EmptyOrIo)?;
     let mut reader = BufReader::new(stream);
+    let max_hdr = policy.max_header_bytes.max(512);
+    let mut header_bytes = 0usize;
     let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .map_err(|_| HttpReadErr::EmptyOrIo)?;
+    let n = {
+        let mut lim = (&mut reader).take((max_hdr + 1) as u64);
+        lim.read_line(&mut req_line)
+            .map_err(|_| HttpReadErr::EmptyOrIo)?
+    };
     if n == 0 {
         return Err(HttpReadErr::EmptyOrIo);
+    }
+    header_bytes += n;
+    if header_bytes > max_hdr {
+        return Err(HttpReadErr::Rejected(
+            431,
+            "Request Header Fields Too Large",
+            format!("HTTP headers exceed {max_hdr} B limit"),
+        ));
     }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -253,9 +268,20 @@ fn read_http_request(
     let mut headers = BTreeMap::new();
     loop {
         let mut line = String::new();
-        let m = reader
-            .read_line(&mut line)
-            .map_err(|_| HttpReadErr::EmptyOrIo)?;
+        let rem = max_hdr.saturating_sub(header_bytes);
+        let m = {
+            let mut lim = (&mut reader).take((rem + 1) as u64);
+            lim.read_line(&mut line)
+                .map_err(|_| HttpReadErr::EmptyOrIo)?
+        };
+        header_bytes += m;
+        if header_bytes > max_hdr {
+            return Err(HttpReadErr::Rejected(
+                431,
+                "Request Header Fields Too Large",
+                format!("HTTP headers exceed {max_hdr} B limit"),
+            ));
+        }
         if m == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -1274,6 +1300,25 @@ mod tests {
         match err {
             Err(HttpReadErr::Rejected(413, _, _)) => {}
             _ => panic!("expected 413 Payload Too Large"),
+        }
+    }
+
+    #[test]
+    fn oversized_http_headers_rejected_with_431() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let big = "X".repeat(17 * 1024);
+            let req = format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nX-Big: {big}\r\n\r\n");
+            let _ = s.write_all(req.as_bytes());
+        });
+        let (mut srv_stream, _) = listener.accept().unwrap();
+        let res = read_http_request(&mut srv_stream, addr, &HttpSecurityPolicy::default());
+        handle.join().unwrap();
+        match res {
+            Err(HttpReadErr::Rejected(431, _, _)) => {}
+            other => panic!("expected 431 Request Header Fields Too Large, got {other:?}"),
         }
     }
 }

@@ -3,11 +3,6 @@
 //! Runs directly in-process over `forge/crucible-engine` (`DualQwen4V17Engine` on `01:00.0` + `19:00.0`,
 //! leaving `0000:49:00.0` untouched at `0 MiB`) with ZERO external harness (`claude-code`, Node.js, HTTP).
 
-#[allow(dead_code)]
-mod agent_loop;
-#[allow(dead_code)]
-mod protocol;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,8 +12,7 @@ use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools, DUAL_SLOTS
 use crucible_engine::engine::{GpuSlabPool, HybridQwen4V17Engine, MAX_SEQ_LEN};
 use crucible_engine::prefix_cache::{CowPrefixCache, ServerEngine, ServerPools, MAX_CACHED_PREFIXES};
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
-
-use crate::agent_loop::run_native_agent_task;
+use crucible_serve::agent_loop::run_native_agent_task;
 
 const DEFAULT_MODEL_125B: &str =
     "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf";

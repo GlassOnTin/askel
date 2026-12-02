@@ -17,10 +17,6 @@
 //!    `Host: attacker.evil = 403`, `Origin: https://evil.example = 403`, 2-turn `/v1/messages` hitting
 //!    `O(1)` CoW prefix cache on `/slots`, clean `SIGTERM` exit -> `0 MiB` VRAM on ALL 3 RTX 5090s!)
 
-#[allow(dead_code)]
-mod agent_loop;
-#[allow(dead_code)]
-mod protocol;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -42,7 +38,7 @@ use crucible_runtime::qwen4_block::{current_vm_rss_mib, max_abs_diff_f32};
 use crucible_runtime::sandbox::Wasip2Sandbox;
 use serde_json::{json, Value};
 
-use crate::agent_loop::{
+use crucible_serve::agent_loop::{
     create_multifile_rf_bugfix_crate, emit_and_validate_v22_trajectory,
     run_cow_rollback_proof_for_file, run_native_agent_task, run_workspace_cargo_test,
     EOS_ENDOFTEXT, EOS_IM_END,

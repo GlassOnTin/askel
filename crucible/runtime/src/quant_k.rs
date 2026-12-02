@@ -1725,10 +1725,8 @@ unsafe fn dot_q8_0_q8_0_vnni_tile<const K: usize>(
 ) {
     use core::arch::x86_64::*;
     let base_w = row_q8_0.as_ptr();
-    let vxor80 = _mm512_set1_epi8(-128i8);
     let vzero = _mm512_setzero_si512();
     let mut row_acc = [_mm512_setzero_ps(); K];
-    let mut bias_acc = [0.0f32; K];
 
     let pairs = nb / 2;
     for p in 0..pairs {
@@ -1741,24 +1739,30 @@ unsafe fn dot_q8_0_q8_0_vnni_tile<const K: usize>(
         let d1 = f16_to_f32(unsafe { (blk1 as *const u16).read_unaligned() });
         let w0_32 = unsafe { _mm256_loadu_si256(blk0.add(2) as *const __m256i) };
         let w1_32 = unsafe { _mm256_loadu_si256(blk1.add(2) as *const __m256i) };
-        let w_64 = _mm512_xor_si512(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(w0_32), w1_32), vxor80);
+        // Exact signed i8 x i8 via |w| (u8 in 0..=128) * sign(x, w) (i8 in -127..=127, zero bias cancellation!)
+        let aw0 = _mm256_abs_epi8(w0_32);
+        let aw1 = _mm256_abs_epi8(w1_32);
+        let aw_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(aw0), aw1);
 
         for k in 0..K {
             let xb0 = unsafe { &*xs[k].add(b0) };
             let xb1 = unsafe { &*xs[k].add(b1) };
             let x0_32 = unsafe { _mm256_loadu_si256(xb0.qs.as_ptr() as *const __m256i) };
             let x1_32 = unsafe { _mm256_loadu_si256(xb1.qs.as_ptr() as *const __m256i) };
-            let x_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(x0_32), x1_32);
-            let prod = _mm512_dpbusd_epi32(vzero, w_64, x_64);
-            let s0 = d0 * xb0.d;
-            let s1 = d1 * xb1.d;
-            let vd_vec = _mm512_mask_mov_ps(_mm512_set1_ps(s0), 0xFF00, _mm512_set1_ps(s1));
+            let sx0 = _mm256_sign_epi8(x0_32, w0_32);
+            let sx1 = _mm256_sign_epi8(x1_32, w1_32);
+            let sx_64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(sx0), sx1);
+            let prod = _mm512_dpbusd_epi32(vzero, aw_64, sx_64);
+            let vd_vec = _mm512_mask_mov_ps(
+                _mm512_set1_ps(d0 * xb0.d),
+                0xFF00,
+                _mm512_set1_ps(d1 * xb1.d),
+            );
             row_acc[k] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(prod), vd_vec, row_acc[k]);
-            bias_acc[k] -= 128.0 * (s0 * (xb0.bsum as f32) + s1 * (xb1.bsum as f32));
         }
     }
     for k in 0..K {
-        let mut tot = unsafe { hsum_m512(row_acc[k]) } + bias_acc[k];
+        let mut tot = unsafe { hsum_m512(row_acc[k]) };
         if nb % 2 == 1 {
             let b = nb - 1;
             let xb = unsafe { &*xs[k].add(b) };
@@ -2298,6 +2302,179 @@ mod tests {
             assert!((s1 - s_sc).abs() < 1e-4, "Q8_0 single vs scalar k={k}: {} vs {}", s1, s_sc);
             let nerr = (out_q8_0[k] - fp_ref).abs() / (wn_q8_0 * xn).max(1e-6);
             assert!(nerr < 2e-3, "Q8_0 Q8_0 vs FP32 ref k={k}: {} vs {} (nerr={nerr})", out_q8_0[k], fp_ref);
+        }
+    }
+
+    #[test]
+    fn vnni_adversarial_edge_case_fuzz_all_four_formats() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut rng = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        // 1. Test odd and even block counts (including tail paths) + zero scales + extreme spikes + sign flips
+        for &nb_k in &[1usize, 3, 5] {
+            let n = nb_k * QK_K;
+            // Construct 13 adversarial activation vectors (covering K=8+4+1 tile decomposition!)
+            let mut xs_f32: Vec<Vec<f32>> = Vec::with_capacity(13);
+            xs_f32.push(vec![0.0; n]); // all zero
+            xs_f32.push(vec![1e4; n]); // extreme positive saturation stress
+            xs_f32.push(vec![-1e4; n]); // extreme negative saturation stress
+            xs_f32.push((0..n).map(|i| if i % 2 == 0 { 1e3 } else { -1e3 }).collect()); // alternating sign flips
+            xs_f32.push((0..n).map(|i| if i == 7 { 5000.0 } else { 1e-4 }).collect()); // outlier spike
+            xs_f32.push((0..n).map(|i| if i % 32 == 0 { -250.0 } else { 0.01 * ((i % 7) as f32 - 3.0) }).collect());
+            while xs_f32.len() < 13 {
+                xs_f32.push(
+                    (0..n)
+                        .map(|_| {
+                            let r = ((rng() >> 16) as i32 % 2001) as f32 / 100.0;
+                            if (rng() & 31) == 0 { r * 100.0 } else { r }
+                        })
+                        .collect(),
+                );
+            }
+            let xs_q8k: Vec<Vec<BlockQ8K>> = xs_f32
+                .iter()
+                .map(|x| {
+                    let mut q = vec![BlockQ8K::default(); nb_k];
+                    quantize_row_q8_k(x, &mut q);
+                    q
+                })
+                .collect();
+            let q8k_refs: Vec<&[BlockQ8K]> = xs_q8k.iter().map(|v| v.as_slice()).collect();
+
+            // Q4_K with zero-scale block + max-scale block + random blocks
+            let mut row_q4k = vec![0u8; nb_k * Q4_K_BLOCK_BYTES];
+            for b in 0..nb_k {
+                let blk = &mut row_q4k[b * Q4_K_BLOCK_BYTES..(b + 1) * Q4_K_BLOCK_BYTES];
+                if b == 0 {
+                    // Explicit zero d and dmin
+                    blk[0..4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    blk[0..2].copy_from_slice(&f32_to_f16_simple(0.5).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f32_to_f16_simple(0.25).to_le_bytes());
+                }
+                for byte in &mut blk[4..Q4_K_BLOCK_BYTES] {
+                    *byte = if b == 1 { 0xFF } else { (rng() & 0xFF) as u8 };
+                }
+            }
+            let mut out = vec![0.0f32; xs_q8k.len()];
+            dot_q4_k_q8_k_multi(&row_q4k, &q8k_refs, &mut out);
+            for (k, &got) in out.iter().enumerate() {
+                let sc = dot_q4_k_q8_k_scalar(&row_q4k, &xs_q8k[k]);
+                let s1 = dot_q4_k_q8_k(&row_q4k, &xs_q8k[k]);
+                assert!(got.is_finite() && sc.is_finite());
+                let tol = 1e-4f32.max(sc.abs() * 1e-5);
+                assert!((got - sc).abs() <= tol, "Q4_K fuzz nb={nb_k} k={k}: multi={got} scalar={sc}");
+                assert!((s1 - sc).abs() <= tol, "Q4_K fuzz nb={nb_k} k={k}: single={s1} scalar={sc}");
+            }
+
+            // Q5_K with zero-scale block + all-ones qh/qs overflow stress + random blocks
+            let mut row_q5k = vec![0u8; nb_k * Q5_K_BLOCK_BYTES];
+            for b in 0..nb_k {
+                let blk = &mut row_q5k[b * Q5_K_BLOCK_BYTES..(b + 1) * Q5_K_BLOCK_BYTES];
+                if b == 0 {
+                    blk[0..4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    blk[0..2].copy_from_slice(&f32_to_f16_simple(0.5).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f32_to_f16_simple(0.25).to_le_bytes());
+                }
+                for byte in &mut blk[4..Q5_K_BLOCK_BYTES] {
+                    *byte = if b == 1 { 0xFF } else { (rng() & 0xFF) as u8 };
+                }
+            }
+            dot_q5_k_q8_k_multi(&row_q5k, &q8k_refs, &mut out);
+            for (k, &got) in out.iter().enumerate() {
+                let sc = dot_q5_k_q8_k_scalar(&row_q5k, &xs_q8k[k]);
+                let s1 = dot_q5_k_q8_k(&row_q5k, &xs_q8k[k]);
+                assert!(got.is_finite() && sc.is_finite());
+                let tol = 1e-4f32.max(sc.abs() * 1e-5);
+                assert!((got - sc).abs() <= tol, "Q5_K fuzz nb={nb_k} k={k}: multi={got} scalar={sc}");
+                assert!((s1 - sc).abs() <= tol, "Q5_K fuzz nb={nb_k} k={k}: single={s1} scalar={sc}");
+            }
+        }
+
+        // 2. Q5_1 & Q8_0 with odd and even block counts (1, 3, 7, 20) stressing odd-tail path + saturation
+        for &nb_32 in &[1usize, 3, 7, 20] {
+            let n = nb_32 * 32;
+            let mut xs_f32: Vec<Vec<f32>> = vec![
+                vec![0.0; n],
+                vec![1e4; n],
+                vec![-1e4; n],
+                (0..n).map(|i| if i % 2 == 0 { 100.0 } else { -100.0 }).collect(),
+                (0..n).map(|i| if i == n - 1 { 9999.0 } else { -0.001 }).collect(),
+            ];
+            while xs_f32.len() < 13 {
+                xs_f32.push(
+                    (0..n)
+                        .map(|_| ((rng() >> 16) as i32 % 4001 - 2000) as f32 * 0.05)
+                        .collect(),
+                );
+            }
+            let xs_q8: Vec<Vec<BlockQ8_0>> = xs_f32
+                .iter()
+                .map(|x| {
+                    let mut q = vec![BlockQ8_0::default(); nb_32];
+                    quantize_row_q8_0(x, &mut q);
+                    q
+                })
+                .collect();
+            let q8_refs: Vec<&[BlockQ8_0]> = xs_q8.iter().map(|v| v.as_slice()).collect();
+
+            // Q5_1
+            let mut row_q5_1 = vec![0u8; nb_32 * Q5_1_BLOCK_BYTES];
+            for b in 0..nb_32 {
+                let blk = &mut row_q5_1[b * Q5_1_BLOCK_BYTES..(b + 1) * Q5_1_BLOCK_BYTES];
+                if b == 0 {
+                    blk[0..4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    blk[0..2].copy_from_slice(&f32_to_f16_simple(0.25).to_le_bytes());
+                    blk[2..4].copy_from_slice(&f32_to_f16_simple(-0.5).to_le_bytes());
+                }
+                for byte in &mut blk[4..Q5_1_BLOCK_BYTES] {
+                    *byte = if b == nb_32 - 1 { 0xFF } else { (rng() & 0xFF) as u8 };
+                }
+            }
+            let mut out = vec![0.0f32; xs_q8.len()];
+            dot_q5_1_q8_0_multi(&row_q5_1, &q8_refs, &mut out);
+            for (k, &got) in out.iter().enumerate() {
+                let sc = dot_q5_1_q8_0_scalar(&row_q5_1, &xs_q8[k]);
+                let s1 = dot_q5_1_q8_0(&row_q5_1, &xs_q8[k]);
+                assert!(got.is_finite() && sc.is_finite());
+                let tol = 1e-4f32.max(sc.abs() * 1e-5);
+                assert!((got - sc).abs() <= tol, "Q5_1 fuzz nb={nb_32} k={k}: multi={got} scalar={sc}");
+                assert!((s1 - sc).abs() <= tol, "Q5_1 fuzz nb={nb_32} k={k}: single={s1} scalar={sc}");
+            }
+
+            // Q8_0 (including -128 i8 weights stressing w ^ 0x80 + bsum correction!)
+            let mut row_q8_0 = vec![0u8; nb_32 * 34];
+            for b in 0..nb_32 {
+                let blk = &mut row_q8_0[b * 34..(b + 1) * 34];
+                if b == 0 {
+                    blk[0..2].copy_from_slice(&[0, 0]);
+                } else {
+                    blk[0..2].copy_from_slice(&f32_to_f16_simple(0.125).to_le_bytes());
+                }
+                for byte in &mut blk[2..34] {
+                    *byte = if b == nb_32 - 1 {
+                        0x80 // i8::MIN = -128
+                    } else if b == 1 {
+                        0x7F // i8::MAX = +127
+                    } else {
+                        (rng() & 0xFF) as u8
+                    };
+                }
+            }
+            dot_q8_0_q8_0_multi(&row_q8_0, &q8_refs, &mut out);
+            for (k, &got) in out.iter().enumerate() {
+                let sc = dot_q8_0_q8_0_scalar(&row_q8_0, &xs_q8[k]);
+                let s1 = dot_q8_0_q8_0(&row_q8_0, &xs_q8[k]);
+                assert!(got.is_finite() && sc.is_finite());
+                let tol = 1e-4f32.max(sc.abs() * 1e-5);
+                assert!((got - sc).abs() <= tol, "Q8_0 fuzz nb={nb_32} k={k}: multi={got} scalar={sc}");
+                assert!((s1 - sc).abs() <= tol, "Q8_0 fuzz nb={nb_32} k={k}: single={s1} scalar={sc}");
+            }
         }
     }
 }

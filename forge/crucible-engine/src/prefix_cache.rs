@@ -280,6 +280,33 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         }
     }
 
+    pub fn set_use_vnni(&mut self, enabled: bool) {
+        match self {
+            ServerEngine::Single(e) => e.set_use_vnni(enabled),
+            ServerEngine::Dual(e) => e.set_use_vnni(enabled),
+        }
+    }
+
+    pub fn use_vnni(&self) -> bool {
+        match self {
+            ServerEngine::Single(e) => e.use_vnni(),
+            ServerEngine::Dual(e) => e.use_vnni(),
+        }
+    }
+
+    pub fn set_prefill_batch_cap(&mut self, cap: usize) {
+        if let ServerEngine::Dual(e) = self {
+            e.prefill_batch_cap = cap.clamp(1, MAX_PREFILL_BATCH);
+        }
+    }
+
+    pub fn set_freeze_promotions(&mut self, freeze: bool) {
+        match self {
+            ServerEngine::Single(e) => e.promote_on_miss = !freeze,
+            ServerEngine::Dual(e) => e.freeze_promotions = freeze,
+        }
+    }
+
     pub fn hot_cache_slots(&self) -> usize {
         match self {
             ServerEngine::Single(e) => e.hot_cache.capacity,
@@ -321,6 +348,35 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
                 ])
             }
         }
+    }
+}
+
+impl<'c0, 'c1> crate::state_tree::CowStateApi for ServerEngine<'c0, 'c1> {
+    type Branch = ServerBranch;
+    type Pools = ServerPools<'c0, 'c1>;
+
+    fn cow_new_branch(&self, pools: &mut Self::Pools) -> Result<Self::Branch, String> {
+        self.new_branch(pools)
+    }
+
+    fn cow_fork(&self, branch: &Self::Branch, pools: &mut Self::Pools) -> Self::Branch {
+        branch.fork(pools)
+    }
+
+    fn cow_rollback(&self, branch: &mut Self::Branch, pools: &mut Self::Pools) {
+        branch.release(pools);
+    }
+
+    fn cow_live_slabs(&self, pools: &Self::Pools) -> (usize, usize) {
+        pools.live_slabs()
+    }
+
+    fn cow_set_kv_vram_page_budget(&mut self, max_page_pairs_per_gpu: usize) {
+        self.set_kv_vram_page_budget(max_page_pairs_per_gpu);
+    }
+
+    fn cow_kv_tier_stats(&self) -> (u64, u64) {
+        self.kv_tier_stats()
     }
 }
 

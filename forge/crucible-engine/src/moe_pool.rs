@@ -173,11 +173,15 @@ pub struct MoeThreadPool {
     cur_q8k_buf: Vec<BlockQ8K>,
     inter_q8_0_buf: Vec<BlockQ8_0>,
     worker_batch_outs: Vec<Vec<f64>>,
+    vnni_enabled: bool,
 }
 
 impl MoeThreadPool {
     pub fn new(n_threads: usize, max_top_k: usize, n_ff: usize) -> Self {
         let n_workers = n_threads.max(1);
+        let vnni_enabled = std::env::var("CRUCIBLE_DISABLE_VNNI")
+            .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
         let state = Arc::new(SharedState {
             n_workers,
             shutdown: AtomicBool::new(false),
@@ -206,7 +210,16 @@ impl MoeThreadPool {
             cur_q8k_buf: Vec::new(),
             inter_q8_0_buf: vec![BlockQ8_0::default(); max_slots * (n_ff / 32).max(1)],
             worker_batch_outs: (0..n_workers).map(|_| Vec::new()).collect(),
+            vnni_enabled,
         }
+    }
+
+    pub fn set_vnni_enabled(&mut self, enabled: bool) {
+        self.vnni_enabled = enabled;
+    }
+
+    pub fn vnni_enabled(&self) -> bool {
+        self.vnni_enabled
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -233,9 +246,10 @@ impl MoeThreadPool {
             out.fill(0.0);
             return;
         }
-        let use_vnni_gu =
-            supports_vnni_gate_up(gate_type, n_embd) && supports_vnni_gate_up(up_type, n_embd);
-        let use_vnni_down = supports_vnni_down(down_type, n_ff);
+        let use_vnni_gu = self.vnni_enabled
+            && supports_vnni_gate_up(gate_type, n_embd)
+            && supports_vnni_gate_up(up_type, n_embd);
+        let use_vnni_down = self.vnni_enabled && supports_vnni_down(down_type, n_ff);
         let nb_embd_k = n_embd / QK_K;
         let nb_ff_q8 = n_ff / 32;
 
@@ -323,9 +337,10 @@ impl MoeThreadPool {
             out1.fill(0.0);
             return;
         }
-        let use_vnni_gu =
-            supports_vnni_gate_up(gate_type, n_embd) && supports_vnni_gate_up(up_type, n_embd);
-        let use_vnni_down = supports_vnni_down(down_type, n_ff);
+        let use_vnni_gu = self.vnni_enabled
+            && supports_vnni_gate_up(gate_type, n_embd)
+            && supports_vnni_gate_up(up_type, n_embd);
+        let use_vnni_down = self.vnni_enabled && supports_vnni_down(down_type, n_ff);
         let nb_embd_k = n_embd / QK_K;
         let nb_ff_q8 = n_ff / 32;
 
@@ -436,9 +451,10 @@ impl MoeThreadPool {
                 wb.resize(out_elems, 0.0);
             }
         }
-        let use_vnni_gu =
-            supports_vnni_gate_up(gate_type, n_embd) && supports_vnni_gate_up(up_type, n_embd);
-        let use_vnni_down = supports_vnni_down(down_type, n_ff);
+        let use_vnni_gu = self.vnni_enabled
+            && supports_vnni_gate_up(gate_type, n_embd)
+            && supports_vnni_gate_up(up_type, n_embd);
+        let use_vnni_down = self.vnni_enabled && supports_vnni_down(down_type, n_ff);
         let nb_embd_k = n_embd / QK_K;
         let nb_ff_q8 = n_ff / 32;
 

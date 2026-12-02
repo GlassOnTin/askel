@@ -1,0 +1,1060 @@
+//! Static `CUgraphExec` Capture & Replay (`K=1` & `K=2`, 1-GPU & 2-GPU Stages).
+//!
+//! Captures the entire `48`-layer (or `24`-layer pipeline stage) transformer graph with
+//! indirect device pointer tables (`ptrs_snap`, `ptrs0`, `ptrs1`), zeroing host kernel-launch
+//! overhead on cache-hit decode steps and rolling back in `O(1)` on any hot-cache miss.
+
+use std::ffi::c_void;
+use std::time::Instant;
+
+use crucible_runtime::quant_k::dequant_iq4_nl_row;
+use crucible_runtime::qwen4_block::current_vm_rss_mib;
+
+use crate::cuda_driver::{CUdeviceptr, CudaGraphExec};
+use crate::engine::{
+    GpuFullAttnWeights, GpuMixer, GpuSsmWeights, HybridPle, HybridQwen4V17Engine, K2StepTelemetry,
+    StepTelemetry, IDX_POOL_PTR_BASE, IDX_RAW_PTR_BASE, IQ4_NL_BLOCK_BYTES, IQ4_NL_BLOCK_ELEMS,
+    KV_K_PTR_BASE, KV_V_PTR_BASE, PLE_PTR_IDX, SSM_CONV_PTR_BASE, SSM_STATE_PTR_BASE,
+};
+use crate::paged_kv::{KV_PAGE_TOKENS, QSA_BLOCKS_PER_PAGE, QSA_POOL_RATIO};
+use crate::state_tree::{GpuSlabPool, HybridCowBranch};
+
+impl<'ctx> HybridQwen4V17Engine<'ctx> {
+    // V17: Static `cuGraphExec` Capture & Replay (`K=1` & `K=2`, 1-GPU & 2-GPU)
+    // =========================================================================
+
+    fn prepare_ple_cpu_slot(
+        &mut self,
+        token_id: u32,
+        prev_tok_override: Option<u32>,
+        slot: usize,
+        branch: &HybridCowBranch,
+    ) {
+        let Some(ref ple) = self.ple else {
+            return;
+        };
+        let mut ctx_toks = [ple.eos_token_id as u64; 8];
+        ctx_toks[0] = token_id as u64;
+        let mut cut = false;
+        let hist_len = branch.token_history.len();
+        let extra = if prev_tok_override.is_some() { 1 } else { 0 };
+        let virt_len = hist_len + extra;
+        for s in 1..ple.ngram_size {
+            if !cut && virt_len >= s {
+                let prev_t = if s == 1 && prev_tok_override.is_some() {
+                    prev_tok_override.unwrap()
+                } else {
+                    branch.token_history[virt_len - s]
+                };
+                if prev_t == ple.eos_token_id {
+                    cut = true;
+                } else {
+                    ctx_toks[s] = prev_t as u64;
+                }
+            } else {
+                cut = true;
+            }
+        }
+        let row_bytes = (ple.head_dim / IQ4_NL_BLOCK_ELEMS) * IQ4_NL_BLOCK_BYTES;
+        let raw = self.gguf.raw_bytes();
+        let table_bytes = &raw[ple.table_off..ple.table_off + ple.table_len];
+        let ple_dst = self.pin.ple_emb[slot].as_mut_slice();
+        for n in 2..=ple.ngram_size {
+            let mut mixed = ctx_toks[0].wrapping_mul(ple.multipliers[0]);
+            for j in 1..n {
+                mixed ^= ctx_toks[j].wrapping_mul(ple.multipliers[j]);
+            }
+            let base = (n - 2) * ple.heads_per_ngram;
+            for g in 0..ple.heads_per_ngram {
+                let h_i = base + g;
+                let row_idx = ((mixed % ple.head_vocab_sizes[h_i]) + ple.head_offsets[h_i]) as usize;
+                let roff = row_idx * row_bytes;
+                dequant_iq4_nl_row(
+                    &table_bytes[roff..roff + row_bytes],
+                    &mut ple_dst[h_i * ple.head_dim..(h_i + 1) * ple.head_dim],
+                );
+            }
+        }
+    }
+
+    fn launch_copy_slab_ind(
+        &self,
+        dst_ptrs: CUdeviceptr,
+        src_ptrs: CUdeviceptr,
+        slot_idx: usize,
+        n_floats: usize,
+    ) -> Result<(), String> {
+        let mut pd = dst_ptrs;
+        let mut ps = src_ptrs;
+        let mut si = slot_idx as i32;
+        let mut nf = n_floats as i32;
+        let grid_x = ((n_floats / 4).div_ceil(256).min(512).max(1)) as u32;
+        let mut a: [*mut c_void; 4] = [
+            &mut pd as *mut _ as *mut c_void,
+            &mut ps as *mut _ as *mut c_void,
+            &mut si as *mut _ as *mut c_void,
+            &mut nf as *mut _ as *mut c_void,
+        ];
+        self.ctx.launch_on(self.stream.stream, self.k.copy_slab_ind, [grid_x, 1, 1], [256, 1, 1], 0, &mut a)
+    }
+
+    fn capture_ple_ind_slot(
+        &self,
+        ple: &HybridPle<'ctx>,
+        slot: usize,
+        dst_ptrs: CUdeviceptr,
+        src_ptrs: CUdeviceptr,
+    ) -> Result<(), String> {
+        let n_embd = self.cfg.n_embd;
+        let hc = self.hc_mult;
+        let hc_dim = n_embd * hc;
+        let st = self.stream.stream;
+        let ple_floats = 9 * hc_dim;
+
+        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, PLE_PTR_IDX, ple_floats)?;
+        self.launch_gemv(&ple.ple_key, self.sc.ple_emb.ptr(slot), self.sc.ple_key_raw.ptr, hc_dim, n_embd)?;
+        self.launch_gemv(&ple.ple_value, self.sc.ple_emb.ptr(slot), self.sc.ple_val_raw.ptr, n_embd, n_embd)?;
+
+        let mut ne = n_embd as i32;
+        let mut eps = self.cfg.rms_eps;
+        {
+            let mut px = self.sc.ple_key_raw.ptr;
+            let mut pw = ple.ple_norm_key.ptr;
+            let mut po = self.sc.ple_key.ptr;
+            let mut a: [*mut c_void; 5] = [
+                &mut px as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.hc_norm, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        {
+            let mut px = self.sc.res_hc.ptr(slot);
+            let mut pw = ple.ple_norm_query.ptr;
+            let mut po = self.sc.ple_query.ptr;
+            let mut a: [*mut c_void; 5] = [
+                &mut px as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.hc_norm, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        {
+            let mut pk = self.sc.ple_key.ptr;
+            let mut pq = self.sc.ple_query.ptr;
+            let mut pv = self.sc.ple_val_raw.ptr;
+            let mut pg = self.sc.ple_gated.ptr;
+            let mut a: [*mut c_void; 5] = [
+                &mut pk as *mut _ as *mut c_void,
+                &mut pq as *mut _ as *mut c_void,
+                &mut pv as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.ple_gate, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        {
+            let mut px = self.sc.ple_gated.ptr;
+            let mut pw = ple.ple_norm_conv.ptr;
+            let mut po = self.sc.ple_normed.ptr;
+            let mut a: [*mut c_void; 5] = [
+                &mut px as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.hc_norm, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        {
+            let mut p_ptrs = dst_ptrs;
+            let mut sidx = PLE_PTR_IDX as i32;
+            let mut pg = self.sc.ple_gated.ptr;
+            let mut pn = self.sc.ple_normed.ptr;
+            let mut pw = ple.ple_conv1d.ptr;
+            let mut pr = self.sc.res_hc.ptr(slot);
+            let mut hd = hc_dim as i32;
+            let mut kern = ple.conv_kernel as i32;
+            let mut dil = ple.ngram_size as i32;
+            let mut a: [*mut c_void; 9] = [
+                &mut p_ptrs as *mut _ as *mut c_void,
+                &mut sidx as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut pn as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut pr as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut kern as *mut _ as *mut c_void,
+                &mut dil as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.ple_conv_ind, [hc_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)
+        }
+    }
+
+    fn capture_ssm_recurrence_ind_slot(
+        &self,
+        ssm_slot: usize,
+        w: &GpuSsmWeights<'ctx>,
+        slot: usize,
+        dst_ptrs: CUdeviceptr,
+        src_ptrs: CUdeviceptr,
+    ) -> Result<(), String> {
+        let c = &self.cfg;
+        let qkv_dim = 2 * c.ssm_group_count * c.ssm_state_size + c.ssm_inner_size;
+        let conv_floats = c.ssm_conv_kernel * qkv_dim;
+        let state_floats = c.ssm_time_step_rank * c.ssm_state_size * c.ssm_state_size;
+        let st = self.stream.stream;
+
+        let conv_idx = SSM_CONV_PTR_BASE + ssm_slot;
+        let state_idx = SSM_STATE_PTR_BASE + ssm_slot;
+        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, conv_idx, conv_floats)?;
+        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, state_idx, state_floats)?;
+
+        {
+            let mut p_ptrs = dst_ptrs;
+            let mut si = conv_idx as i32;
+            let mut pqkv = self.sc.qkv.ptr(slot);
+            let mut pcw = w.ssm_conv1d.ptr;
+            let mut pco = self.sc.conv_out.ptr;
+            let mut qd = qkv_dim as i32;
+            let mut ck = c.ssm_conv_kernel as i32;
+            let mut a: [*mut c_void; 7] = [
+                &mut p_ptrs as *mut _ as *mut c_void,
+                &mut si as *mut _ as *mut c_void,
+                &mut pqkv as *mut _ as *mut c_void,
+                &mut pcw as *mut _ as *mut c_void,
+                &mut pco as *mut _ as *mut c_void,
+                &mut qd as *mut _ as *mut c_void,
+                &mut ck as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.ssm_conv_ind, [qkv_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        {
+            let qk_bytes = (c.ssm_group_count * c.ssm_state_size * 4) as u64;
+            let mut p_ptrs = dst_ptrs;
+            let mut si = state_idx as i32;
+            let mut pq = self.sc.conv_out.ptr;
+            let mut pk = self.sc.conv_out.ptr + qk_bytes;
+            let mut pv = self.sc.conv_out.ptr + 2 * qk_bytes;
+            let mut pz = self.sc.z_gate.ptr(slot);
+            let mut pa = self.sc.alpha.ptr(slot);
+            let mut pb = self.sc.beta.ptr(slot);
+            let mut psa = w.ssm_a.ptr;
+            let mut pdt = w.ssm_dt_bias.ptr;
+            let mut psn = w.ssm_norm.ptr;
+            let mut py = self.sc.y_inner.ptr(slot);
+            let mut ng = c.ssm_group_count as i32;
+            let mut eps = c.rms_eps;
+            let mut a: [*mut c_void; 14] = [
+                &mut p_ptrs as *mut _ as *mut c_void,
+                &mut si as *mut _ as *mut c_void,
+                &mut pq as *mut _ as *mut c_void,
+                &mut pk as *mut _ as *mut c_void,
+                &mut pv as *mut _ as *mut c_void,
+                &mut pz as *mut _ as *mut c_void,
+                &mut pa as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut psa as *mut _ as *mut c_void,
+                &mut pdt as *mut _ as *mut c_void,
+                &mut psn as *mut _ as *mut c_void,
+                &mut py as *mut _ as *mut c_void,
+                &mut ng as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(
+                st,
+                self.k.gdn_rec_ind,
+                [c.ssm_time_step_rank as u32, 1, 1],
+                [c.ssm_state_size as u32, 1, 1],
+                0,
+                &mut a,
+            )
+        }
+    }
+
+    fn capture_full_attn_state_ind_slot(
+        &self,
+        kv_slot: usize,
+        w: &GpuFullAttnWeights<'ctx>,
+        slot: usize,
+        meta_idx: usize,
+        dst_ptrs: CUdeviceptr,
+        src_ptrs: CUdeviceptr,
+    ) -> Result<(), String> {
+        let c = &self.cfg;
+        let q_dim = c.n_head * c.head_dim;
+        let kv_dim = c.n_head_kv * c.head_dim;
+        let st = self.stream.stream;
+
+        // V21: copy ONLY the single active 16-token FP16 tail page (16 KiB KV / 1 KiB idx)
+        // + constant 2 KiB QSA raw tail ring instead of full MAX_SEQ_LEN slabs!
+        let kv_page_floats = (KV_PAGE_TOKENS * kv_dim) / 2;
+        let idx_raw_floats = QSA_POOL_RATIO * 128;
+        let idx_pool_page_floats = (QSA_BLOCKS_PER_PAGE * 128) / 2;
+        let (mut p_k_tbl, mut p_v_tbl, mut p_idx_tbl) = if slot == 0 {
+            (
+                self.sc.kv_k_ptrs0[kv_slot].ptr,
+                self.sc.kv_v_ptrs0[kv_slot].ptr,
+                self.sc.idx_ptrs0[kv_slot].ptr,
+            )
+        } else {
+            (
+                self.sc.kv_k_ptrs1[kv_slot].ptr,
+                self.sc.kv_v_ptrs1[kv_slot].ptr,
+                self.sc.idx_ptrs1[kv_slot].ptr,
+            )
+        };
+
+        if w.compress_ratio > 0 {
+            let idx_dim = self.indexer_head_size;
+            let kpool = w.compress_ratio;
+            self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_RAW_PTR_BASE + kv_slot, idx_raw_floats)?;
+            self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_POOL_PTR_BASE + kv_slot, idx_pool_page_floats)?;
+            let mut pk = self.sc.idx_k.ptr(slot);
+            let mut p_raw_tbl = dst_ptrs + (IDX_RAW_PTR_BASE * 8) as u64;
+            let mut si = kv_slot as i32;
+            let mut pkn = w.indexer_k_norm.ptr;
+            let mut id = idx_dim as i32;
+            let mut kp = kpool as i32;
+            let mut pmeta = self.sc.step_meta.ptr;
+            let mut midx = meta_idx as i32;
+            let mut rd = c.rope_dim as i32;
+            let mut eps = c.rms_eps;
+            let mut fb = c.rope_freq_base as f32;
+            let mut ys = self.yarn_scale;
+            let mut a: [*mut c_void; 13] = [
+                &mut pk as *mut _ as *mut c_void,
+                &mut p_raw_tbl as *mut _ as *mut c_void,
+                &mut si as *mut _ as *mut c_void,
+                &mut p_idx_tbl as *mut _ as *mut c_void,
+                &mut pkn as *mut _ as *mut c_void,
+                &mut id as *mut _ as *mut c_void,
+                &mut kp as *mut _ as *mut c_void,
+                &mut pmeta as *mut _ as *mut c_void,
+                &mut midx as *mut _ as *mut c_void,
+                &mut rd as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+                &mut fb as *mut _ as *mut c_void,
+                &mut ys as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.qsa_pool4_pf16_ind, [1, 1, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
+        }
+
+        {
+            let mut pqg = self.sc.q_and_gate.ptr(slot);
+            let mut pqn = w.attn_q_norm.ptr;
+            let mut pq = self.sc.q.ptr;
+            let mut pg = self.sc.attn_gate.ptr;
+            let mut hd = c.head_dim as i32;
+            let mut rd = c.rope_dim as i32;
+            let mut pmeta = self.sc.step_meta.ptr;
+            let mut midx = meta_idx as i32;
+            let mut eps = c.rms_eps;
+            let mut fb = c.rope_freq_base as f32;
+            let mut a: [*mut c_void; 10] = [
+                &mut pqg as *mut _ as *mut c_void,
+                &mut pqn as *mut _ as *mut c_void,
+                &mut pq as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut rd as *mut _ as *mut c_void,
+                &mut pmeta as *mut _ as *mut c_void,
+                &mut midx as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+                &mut fb as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.split_q_dyn, [c.n_head as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
+        }
+        {
+            let mut pk = self.sc.k.ptr(slot);
+            let mut pkn = w.attn_k_norm.ptr;
+            let mut hd = c.head_dim as i32;
+            let mut rd = c.rope_dim as i32;
+            let mut pmeta = self.sc.step_meta.ptr;
+            let mut midx = meta_idx as i32;
+            let mut eps = c.rms_eps;
+            let mut fb = c.rope_freq_base as f32;
+            let mut a: [*mut c_void; 8] = [
+                &mut pk as *mut _ as *mut c_void,
+                &mut pkn as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut rd as *mut _ as *mut c_void,
+                &mut pmeta as *mut _ as *mut c_void,
+                &mut midx as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+                &mut fb as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.head_rope_dyn, [c.n_head_kv as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
+        }
+
+        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_K_PTR_BASE + kv_slot, kv_page_floats)?;
+        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_V_PTR_BASE + kv_slot, kv_page_floats)?;
+        {
+            let mut pk = self.sc.k.ptr(slot);
+            let mut pv = self.sc.v.ptr(slot);
+            let mut kvd = kv_dim as i32;
+            let mut pmeta = self.sc.step_meta.ptr;
+            let mut midx = meta_idx as i32;
+            let mut a: [*mut c_void; 7] = [
+                &mut pk as *mut _ as *mut c_void,
+                &mut pv as *mut _ as *mut c_void,
+                &mut p_k_tbl as *mut _ as *mut c_void,
+                &mut p_v_tbl as *mut _ as *mut c_void,
+                &mut kvd as *mut _ as *mut c_void,
+                &mut pmeta as *mut _ as *mut c_void,
+                &mut midx as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.kv_append_pf16_ind, [kv_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        {
+            let mut pq = self.sc.q.ptr;
+            let mut po = self.sc.attn_out.ptr(slot);
+            let mut nh = c.n_head as i32;
+            let mut nkv = c.n_head_kv as i32;
+            let mut hd = c.head_dim as i32;
+            let mut pmeta = self.sc.step_meta.ptr;
+            let mut midx = meta_idx as i32;
+            let mut a: [*mut c_void; 9] = [
+                &mut pq as *mut _ as *mut c_void,
+                &mut p_k_tbl as *mut _ as *mut c_void,
+                &mut p_v_tbl as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void,
+                &mut nh as *mut _ as *mut c_void,
+                &mut nkv as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut pmeta as *mut _ as *mut c_void,
+                &mut midx as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.qsa_gqa_pf16_ind, [c.n_head as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
+        }
+        {
+            let mut po = self.sc.attn_out.ptr(slot);
+            let mut pg = self.sc.attn_gate.ptr;
+            let mut n = q_dim as i32;
+            let mut a: [*mut c_void; 3] = [
+                &mut po as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut n as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.attn_gate, [q_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)
+        }
+    }
+
+    fn capture_k1_graph(&self, compute_lm_head: bool) -> Result<CudaGraphExec<'ctx>, String> {
+        self.ctx.set_current()?;
+        let st = self.stream.stream;
+        self.ctx.stream_sync(st)?;
+
+        let n_embd = self.cfg.n_embd;
+        let hc_dim = self.hc_mult * n_embd;
+        let c = &self.cfg;
+        let qkv_dim = 2 * c.ssm_group_count * c.ssm_state_size + c.ssm_inner_size;
+        let q_dim = c.n_head * c.head_dim;
+        let kv_dim = c.n_head_kv * c.head_dim;
+
+        self.ctx.begin_capture(st)?;
+
+        if self.layer_start == 0 {
+            let mut pe = self.sc.embd.ptr(0);
+            let mut pr = self.sc.res_hc.ptr(0);
+            let mut ne = n_embd as i32;
+            let mut hm = self.hc_mult as i32;
+            let mut a: [*mut c_void; 4] = [
+                &mut pe as *mut _ as *mut c_void,
+                &mut pr as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+                &mut hm as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.hc_bcast, [hc_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+
+        let ple_layer_idx = self.ple.as_ref().map(|p| p.layer_idx);
+        for il in 0..self.layers.len() {
+            if ple_layer_idx == Some(self.layer_start + il) {
+                if let Some(ref ple) = self.ple {
+                    self.capture_ple_ind_slot(ple, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
+                }
+            }
+            self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[il].hc_attn, 0)?;
+            match &self.layers[il].mixer {
+                GpuMixer::Ssm { ssm_slot, w } => {
+                    self.launch_gemv(&w.attn_qkv, self.sc.cur.ptr(0), self.sc.qkv.ptr(0), qkv_dim, n_embd)?;
+                    self.launch_gemv(&w.attn_gate, self.sc.cur.ptr(0), self.sc.z_gate.ptr(0), c.ssm_inner_size, n_embd)?;
+                    self.launch_gemv(&w.ssm_alpha, self.sc.cur.ptr(0), self.sc.alpha.ptr(0), c.ssm_time_step_rank, n_embd)?;
+                    self.launch_gemv(&w.ssm_beta, self.sc.cur.ptr(0), self.sc.beta.ptr(0), c.ssm_time_step_rank, n_embd)?;
+                    self.capture_ssm_recurrence_ind_slot(*ssm_slot, w, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
+                    self.launch_gemv(&w.ssm_out, self.sc.y_inner.ptr(0), self.sc.layer_out.ptr(0), n_embd, c.ssm_inner_size)?;
+                }
+                GpuMixer::FullAttn { kv_slot, w } => {
+                    if w.compress_ratio > 0 {
+                        self.launch_gemv(&w.indexer_k_proj, self.sc.cur.ptr(0), self.sc.idx_k.ptr(0), self.indexer_head_size, n_embd)?;
+                    }
+                    self.launch_gemv(&w.attn_q, self.sc.cur.ptr(0), self.sc.q_and_gate.ptr(0), q_dim * 2, n_embd)?;
+                    self.launch_gemv(&w.attn_k, self.sc.cur.ptr(0), self.sc.k.ptr(0), kv_dim, n_embd)?;
+                    self.launch_gemv(&w.attn_v, self.sc.cur.ptr(0), self.sc.v.ptr(0), kv_dim, n_embd)?;
+                    self.capture_full_attn_state_ind_slot(*kv_slot, w, 0, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
+                    self.launch_gemv(&w.attn_output, self.sc.attn_out.ptr(0), self.sc.layer_out.ptr(0), n_embd, q_dim)?;
+                }
+            }
+            self.launch_hc_combine(self.sc.res_hc.ptr(0), self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
+            self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[il].hc_ffn, 0)?;
+            self.run_moe_zero_sync_k1(il)?;
+            self.launch_hc_combine(self.sc.res_hc.ptr(0), self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
+        }
+
+        if compute_lm_head {
+            let ohc = self.output_hc.as_ref().ok_or("stage has no output_hc")?;
+            let ow = self.output_weight.as_ref().ok_or("stage has no output_weight")?;
+            self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), ohc, 0)?;
+            self.launch_gemv(ow, self.sc.cur.ptr(0), self.sc.logits.ptr(0), c.vocab_size, n_embd)?;
+            self.launch_argmax_slot(0)?;
+        }
+
+        self.ctx.end_capture_and_instantiate(st)
+    }
+
+    fn capture_k2_graph(&self, compute_lm_head: bool) -> Result<CudaGraphExec<'ctx>, String> {
+        self.ctx.set_current()?;
+        let st = self.stream.stream;
+        self.ctx.stream_sync(st)?;
+
+        let n_embd = self.cfg.n_embd;
+        let hc_dim = self.hc_mult * n_embd;
+        let c = &self.cfg;
+        let qkv_dim = 2 * c.ssm_group_count * c.ssm_state_size + c.ssm_inner_size;
+        let q_dim = c.n_head * c.head_dim;
+        let kv_dim = c.n_head_kv * c.head_dim;
+
+        self.ctx.begin_capture(st)?;
+
+        if self.layer_start == 0 {
+            for slot in 0..2 {
+                let mut pe = self.sc.embd.ptr(slot);
+                let mut pr = self.sc.res_hc.ptr(slot);
+                let mut ne = n_embd as i32;
+                let mut hm = self.hc_mult as i32;
+                let mut a: [*mut c_void; 4] = [
+                    &mut pe as *mut _ as *mut c_void,
+                    &mut pr as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut hm as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_bcast, [hc_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+        }
+
+        let ple_layer_idx = self.ple.as_ref().map(|p| p.layer_idx);
+        for il in 0..self.layers.len() {
+            if ple_layer_idx == Some(self.layer_start + il) {
+                if let Some(ref ple) = self.ple {
+                    self.capture_ple_ind_slot(ple, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
+                    self.capture_ple_ind_slot(ple, 1, self.sc.ptrs1.ptr, self.sc.ptrs0.ptr)?;
+                }
+            }
+            self.launch_hc_mix_k2(&self.layers[il].hc_attn)?;
+            match &self.layers[il].mixer {
+                GpuMixer::Ssm { ssm_slot, w } => {
+                    self.launch_gemv2(&w.attn_qkv, &self.sc.cur, &self.sc.qkv, qkv_dim, n_embd)?;
+                    self.launch_gemv2(&w.attn_gate, &self.sc.cur, &self.sc.z_gate, c.ssm_inner_size, n_embd)?;
+                    self.launch_gemv2(&w.ssm_alpha, &self.sc.cur, &self.sc.alpha, c.ssm_time_step_rank, n_embd)?;
+                    self.launch_gemv2(&w.ssm_beta, &self.sc.cur, &self.sc.beta, c.ssm_time_step_rank, n_embd)?;
+                    self.capture_ssm_recurrence_ind_slot(*ssm_slot, w, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
+                    self.capture_ssm_recurrence_ind_slot(*ssm_slot, w, 1, self.sc.ptrs1.ptr, self.sc.ptrs0.ptr)?;
+                    self.launch_gemv2(&w.ssm_out, &self.sc.y_inner, &self.sc.layer_out, n_embd, c.ssm_inner_size)?;
+                }
+                GpuMixer::FullAttn { kv_slot, w } => {
+                    if w.compress_ratio > 0 {
+                        self.launch_gemv2(&w.indexer_k_proj, &self.sc.cur, &self.sc.idx_k, self.indexer_head_size, n_embd)?;
+                    }
+                    self.launch_gemv2(&w.attn_q, &self.sc.cur, &self.sc.q_and_gate, q_dim * 2, n_embd)?;
+                    self.launch_gemv2(&w.attn_k, &self.sc.cur, &self.sc.k, kv_dim, n_embd)?;
+                    self.launch_gemv2(&w.attn_v, &self.sc.cur, &self.sc.v, kv_dim, n_embd)?;
+                    self.capture_full_attn_state_ind_slot(*kv_slot, w, 0, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
+                    self.capture_full_attn_state_ind_slot(*kv_slot, w, 1, 1, self.sc.ptrs1.ptr, self.sc.ptrs0.ptr)?;
+                    self.launch_gemv2(&w.attn_output, &self.sc.attn_out, &self.sc.layer_out, n_embd, q_dim)?;
+                }
+            }
+            for slot in 0..2 {
+                self.launch_hc_combine(self.sc.res_hc.ptr(slot), self.sc.layer_out.ptr(slot), self.sc.inject.ptr(slot))?;
+            }
+            self.launch_hc_mix_k2(&self.layers[il].hc_ffn)?;
+            self.run_moe_zero_sync_k2(il)?;
+            for slot in 0..2 {
+                self.launch_hc_combine(self.sc.res_hc.ptr(slot), self.sc.layer_out.ptr(slot), self.sc.inject.ptr(slot))?;
+            }
+        }
+
+        if compute_lm_head {
+            let ohc = self.output_hc.as_ref().ok_or("stage has no output_hc")?;
+            let ow = self.output_weight.as_ref().ok_or("stage has no output_weight")?;
+            self.launch_hc_mix_k2(ohc)?;
+            self.launch_gemv2(ow, &self.sc.cur, &self.sc.logits, c.vocab_size, n_embd)?;
+            self.launch_argmax_slot(0)?;
+            self.launch_argmax_slot(1)?;
+        }
+
+        self.ctx.end_capture_and_instantiate(st)
+    }
+
+    fn populate_k1_ptrs(
+        &mut self,
+        pool: &mut GpuSlabPool<'ctx>,
+        snap: &HybridCowBranch,
+        branch: &mut HybridCowBranch,
+        pos: usize,
+    ) -> Result<(), String> {
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let idx_dim = self.indexer_head_size;
+        let page0 = pos / KV_PAGE_TOKENS;
+        let st = self.stream.stream;
+
+        let mut kv_tail_ptrs: Vec<(u64, u64, u64, u64, u64)> = Vec::with_capacity(self.n_kv_layers);
+        for k in 0..self.n_kv_layers {
+            let (pk, pv, pi) = branch.ensure_page_mutable_kv(
+                self.ctx,
+                st,
+                pool,
+                k,
+                page0,
+                kv_dim,
+                idx_dim,
+            )?;
+            let raw_src = pool.slab_ptr(snap.idx_raw_tail_slabs[k]);
+            let raw_dst =
+                pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.idx_raw_tail_slabs[k])?;
+            kv_tail_ptrs.push((pk, pv, pi, raw_src, raw_dst));
+            self.upload_kv_page_tables(k, 0, pool, branch)?;
+        }
+
+        let ps = self.pin.ptrs_snap.as_mut_slice();
+        let p0 = self.pin.ptrs0.as_mut_slice();
+        if self.ple.is_some() {
+            ps[PLE_PTR_IDX] = pool.slab_ptr(snap.ple_conv_slab);
+            p0[PLE_PTR_IDX] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ple_conv_slab)?;
+        }
+        for s in 0..self.n_ssm_layers {
+            ps[SSM_CONV_PTR_BASE + s] = pool.slab_ptr(snap.ssm_conv_slabs[s]);
+            p0[SSM_CONV_PTR_BASE + s] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ssm_conv_slabs[s])?;
+            ps[SSM_STATE_PTR_BASE + s] = pool.slab_ptr(snap.ssm_state_slabs[s]);
+            p0[SSM_STATE_PTR_BASE + s] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ssm_state_slabs[s])?;
+        }
+        for (k, &(pk, pv, pi, raw_src, raw_dst)) in kv_tail_ptrs.iter().enumerate() {
+            // `ensure_page_mutable_kv` already CoW-copied the 16 KiB tail page from `snap` when shared.
+            ps[KV_K_PTR_BASE + k] = pk;
+            p0[KV_K_PTR_BASE + k] = pk;
+            ps[KV_V_PTR_BASE + k] = pv;
+            p0[KV_V_PTR_BASE + k] = pv;
+            ps[IDX_RAW_PTR_BASE + k] = raw_src;
+            p0[IDX_RAW_PTR_BASE + k] = raw_dst;
+            ps[IDX_POOL_PTR_BASE + k] = pi;
+            p0[IDX_POOL_PTR_BASE + k] = pi;
+        }
+        Ok(())
+    }
+
+    fn populate_k2_ptrs(
+        &mut self,
+        pool: &mut GpuSlabPool<'ctx>,
+        snap: &HybridCowBranch,
+        branch_mid: &mut HybridCowBranch,
+        branch: &mut HybridCowBranch,
+        pos0: usize,
+    ) -> Result<(), String> {
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let idx_dim = self.indexer_head_size;
+        let page0 = pos0 / KV_PAGE_TOKENS;
+        let page1 = (pos0 + 1) / KV_PAGE_TOKENS;
+        let same_page = page0 == page1;
+        let st = self.stream.stream;
+
+        let mut kv_tail_ptrs: Vec<(u64, u64, u64, u64, u64, u64, u64, u64, u64)> =
+            Vec::with_capacity(self.n_kv_layers);
+        for k in 0..self.n_kv_layers {
+            let (p0k, p0v, p0i) = branch_mid.ensure_page_mutable_kv(
+                self.ctx,
+                st,
+                pool,
+                k,
+                page0,
+                kv_dim,
+                idx_dim,
+            )?;
+            branch.copy_kv_layer_from(pool, k, branch_mid);
+            let (p1k, p1v, p1i) = branch.ensure_page_mutable_kv(
+                self.ctx,
+                st,
+                pool,
+                k,
+                page1,
+                kv_dim,
+                idx_dim,
+            )?;
+            let raw_src = pool.slab_ptr(snap.idx_raw_tail_slabs[k]);
+            let raw_mid = pool.alloc_recycled_mutable_no_copy(
+                self.ctx,
+                &mut branch_mid.idx_raw_tail_slabs[k],
+            )?;
+            let raw_b =
+                pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.idx_raw_tail_slabs[k])?;
+            kv_tail_ptrs.push((p0k, p0v, p0i, p1k, p1v, p1i, raw_src, raw_mid, raw_b));
+            self.upload_kv_page_tables(k, 0, pool, branch_mid)?;
+            self.upload_kv_page_tables(k, 1, pool, branch)?;
+        }
+
+        let ps = self.pin.ptrs_snap.as_mut_slice();
+        let p0 = self.pin.ptrs0.as_mut_slice();
+        let p1 = self.pin.ptrs1.as_mut_slice();
+        if self.ple.is_some() {
+            ps[PLE_PTR_IDX] = pool.slab_ptr(snap.ple_conv_slab);
+            p0[PLE_PTR_IDX] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch_mid.ple_conv_slab)?;
+            p1[PLE_PTR_IDX] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ple_conv_slab)?;
+        }
+        for s in 0..self.n_ssm_layers {
+            ps[SSM_CONV_PTR_BASE + s] = pool.slab_ptr(snap.ssm_conv_slabs[s]);
+            p0[SSM_CONV_PTR_BASE + s] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch_mid.ssm_conv_slabs[s])?;
+            p1[SSM_CONV_PTR_BASE + s] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ssm_conv_slabs[s])?;
+            ps[SSM_STATE_PTR_BASE + s] = pool.slab_ptr(snap.ssm_state_slabs[s]);
+            p0[SSM_STATE_PTR_BASE + s] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch_mid.ssm_state_slabs[s])?;
+            p1[SSM_STATE_PTR_BASE + s] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ssm_state_slabs[s])?;
+        }
+        for (k, &(p0k, p0v, p0i, p1k, p1v, p1i, raw_src, raw_mid, raw_b)) in
+            kv_tail_ptrs.iter().enumerate()
+        {
+            if same_page {
+                // `tok0` writes into `p0*`; in-graph `tok1` copies `p0* -> p1*` (16 KiB) then appends `pos1`!
+                ps[KV_K_PTR_BASE + k] = p0k;
+                p0[KV_K_PTR_BASE + k] = p0k;
+                p1[KV_K_PTR_BASE + k] = p1k;
+                ps[KV_V_PTR_BASE + k] = p0v;
+                p0[KV_V_PTR_BASE + k] = p0v;
+                p1[KV_V_PTR_BASE + k] = p1v;
+                ps[IDX_POOL_PTR_BASE + k] = p0i;
+                p0[IDX_POOL_PTR_BASE + k] = p0i;
+                p1[IDX_POOL_PTR_BASE + k] = p1i;
+            } else {
+                // `pos0` is end of `page0` and `pos1` starts fresh `page1`: `branch`'s page table
+                // already shares `p0*` at `page0` and points to `p1*` at `page1`, so keep in-graph copies no-op!
+                ps[KV_K_PTR_BASE + k] = p1k;
+                p0[KV_K_PTR_BASE + k] = p1k;
+                p1[KV_K_PTR_BASE + k] = p1k;
+                ps[KV_V_PTR_BASE + k] = p1v;
+                p0[KV_V_PTR_BASE + k] = p1v;
+                p1[KV_V_PTR_BASE + k] = p1v;
+                ps[IDX_POOL_PTR_BASE + k] = p1i;
+                p0[IDX_POOL_PTR_BASE + k] = p1i;
+                p1[IDX_POOL_PTR_BASE + k] = p1i;
+            }
+            ps[IDX_RAW_PTR_BASE + k] = raw_src;
+            p0[IDX_RAW_PTR_BASE + k] = raw_mid;
+            p1[IDX_RAW_PTR_BASE + k] = raw_b;
+        }
+        Ok(())
+    }
+
+    /// Static `cuGraphExec` Replay (`K=1`):
+    /// Replays ALL `48` (or `24`) layers + `LM head` from a single compiled `CUgraphExec`!
+    /// On `d_total_misses > 0`: rolls back in `O(1)` (`0` leaks) -> exact slow-path fallback (`0.0e0` diff).
+    pub fn forward_stage_k1_graph(
+        &mut self,
+        token_id: u32,
+        incoming_res_hc: Option<&[f32]>,
+        mut export_res_hc: Option<&mut [f32]>,
+        compute_lm_head: bool,
+        download_full_logits: bool,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+    ) -> Result<StepTelemetry, String> {
+        let pos = branch.tokens_committed;
+        if pos + 1 > self.indexer_top_k {
+            return self.forward_stage_k1_fast(
+                token_id,
+                incoming_res_hc,
+                export_res_hc,
+                compute_lm_head,
+                download_full_logits,
+                pool,
+                branch,
+            );
+        }
+        self.ctx.set_current()?;
+
+        // Lazily capture static `CUgraphExec` ONCE per `(compute_lm_head)` mode!
+        if compute_lm_head && self.graph_k1_lm.is_none() {
+            let g = self.capture_k1_graph(true)?;
+            self.graph_k1_lm = Some(g);
+            self.graph_captures += 1;
+        } else if !compute_lm_head && self.graph_k1_nolm.is_none() {
+            let g = self.capture_k1_graph(false)?;
+            self.graph_k1_nolm = Some(g);
+            self.graph_captures += 1;
+        }
+
+        let t_tot = Instant::now();
+        let st = self.stream.stream;
+
+        let mut snap = branch.fork(pool);
+        self.populate_k1_ptrs(pool, &snap, branch, pos)?;
+        self.pin.step_meta.as_mut_slice()[0] = pos as i32;
+        self.pin.step_meta.as_mut_slice()[1] = pos as i32;
+
+        if self.ple.is_some() {
+            self.prepare_ple_cpu_slot(token_id, None, 0, &snap);
+        }
+        if let Some(in_hc) = incoming_res_hc {
+            self.ctx.copy_htod_async(self.sc.res_hc.ptr(0), in_hc, st)?;
+        } else {
+            self.lookup_token_embd_into(token_id, 0)?;
+            self.ctx.copy_htod_async(self.sc.embd.ptr(0), self.pin.embd[0].as_slice(), st)?;
+        }
+        if self.ple.is_some() {
+            self.ctx.copy_htod_async(self.sc.ple_emb.ptr(0), self.pin.ple_emb[0].as_slice(), st)?;
+        }
+        self.ctx.copy_htod_async(self.sc.step_meta.ptr, self.pin.step_meta.as_slice(), st)?;
+        self.ctx.copy_htod_async(self.sc.ptrs_snap.ptr, self.pin.ptrs_snap.as_slice(), st)?;
+        self.ctx.copy_htod_async(self.sc.ptrs0.ptr, self.pin.ptrs0.as_slice(), st)?;
+        self.ctx.memset_u32_async(&self.sc.total_misses, 0, 1, st)?;
+
+        let t_gl = Instant::now();
+        let graph = if compute_lm_head {
+            self.graph_k1_lm.as_ref().unwrap()
+        } else {
+            self.graph_k1_nolm.as_ref().unwrap()
+        };
+        self.ctx.launch_graph(graph, st)?;
+        let graph_launch_us = t_gl.elapsed().as_secs_f64() * 1e6;
+
+        if let Some(ref mut dst_hc) = export_res_hc {
+            self.ctx.copy_dtoh_async(dst_hc, self.sc.res_hc.ptr(0), st)?;
+        }
+        if compute_lm_head {
+            self.ctx.copy_dtoh_async(self.pin.arg_i[0].as_mut_slice(), self.sc.arg_out_i.ptr(0), st)?;
+            if download_full_logits {
+                self.ctx.copy_dtoh_async(self.pin.logits.as_mut_slice(), self.sc.logits.ptr(0), st)?;
+            }
+        }
+        self.ctx.copy_dtoh_async(self.pin.total_misses.as_mut_slice(), self.sc.total_misses.ptr, st)?;
+        let cpu_launch_ms = t_tot.elapsed().as_secs_f64() * 1000.0;
+
+        let t_sw = Instant::now();
+        self.ctx.stream_sync(st)?;
+        let sync_wait_ms = t_sw.elapsed().as_secs_f64() * 1000.0;
+
+        let peak_rss = current_vm_rss_mib();
+        if self.pin.total_misses.as_slice()[0] == 0 {
+            snap.release(pool);
+            branch.token_history.push(token_id);
+            branch.tokens_committed += 1;
+            self.hot_cache.hits += (self.layers.len() * self.cfg.expert_used_count) as u64;
+            self.fast_path_commits += 1;
+            self.graph_replays += 1;
+            let next_token = if compute_lm_head {
+                self.pin.arg_i[0].as_slice()[0] as u32
+            } else {
+                0
+            };
+            let logits = if compute_lm_head && download_full_logits {
+                Some(self.pin.logits.as_slice().to_vec())
+            } else {
+                None
+            };
+            Ok(StepTelemetry {
+                next_token,
+                total_ms: t_tot.elapsed().as_secs_f64() * 1000.0,
+                cpu_launch_ms,
+                graph_launch_us,
+                cpu_miss_ms: 0.0,
+                sync_wait_ms,
+                peak_rss_mib: peak_rss,
+                fast_path_hit: true,
+                logits,
+            })
+        } else {
+            // Miss inside `cuGraphExec`! O(1) CoW rollback (`0` leaks) -> exact slow-path fallback!
+            branch.release(pool);
+            *branch = snap;
+            self.fast_path_rollbacks += 1;
+            self.graph_rollbacks += 1;
+            let mut slow = self.forward_stage_k1_slow(
+                token_id,
+                incoming_res_hc,
+                export_res_hc,
+                compute_lm_head,
+                download_full_logits,
+                pool,
+                branch,
+            )?;
+            slow.total_ms = t_tot.elapsed().as_secs_f64() * 1000.0;
+            slow.cpu_launch_ms = cpu_launch_ms;
+            slow.graph_launch_us = graph_launch_us;
+            Ok(slow)
+        }
+    }
+
+    pub fn forward_trunk_k1_graph(
+        &mut self,
+        token_id: u32,
+        compute_lm_head: bool,
+        download_full_logits: bool,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+    ) -> Result<StepTelemetry, String> {
+        self.forward_stage_k1_graph(token_id, None, None, compute_lm_head, download_full_logits, pool, branch)
+    }
+
+
+    /// Static `cuGraphExec` Replay (`K=2` with exact post-`tok0` `branch_mid` reuse):
+    /// Works seamlessly on BOTH 1-GPU (`48` layers + LM) AND 2-GPU stages (`0..24` -> `80 KiB` -> `24..48 + LM`)!
+    pub fn forward_stage_k2_graph_with_mid(
+        &mut self,
+        tok0: u32,
+        tok1: u32,
+        incoming_res_hc_k2: Option<&[f32]>,
+        mut export_res_hc_k2: Option<&mut [f32]>,
+        compute_lm_head: bool,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+    ) -> Result<(K2StepTelemetry, HybridCowBranch), String> {
+        let pos0 = branch.tokens_committed;
+        if pos0 + 2 > self.indexer_top_k {
+            return self.forward_stage_k2_slow_with_mid(
+                tok0,
+                tok1,
+                incoming_res_hc_k2,
+                export_res_hc_k2,
+                compute_lm_head,
+                pool,
+                branch,
+            );
+        }
+        self.ctx.set_current()?;
+
+        if compute_lm_head && self.graph_k2_lm.is_none() {
+            let g = self.capture_k2_graph(true)?;
+            self.graph_k2_lm = Some(g);
+            self.graph_captures += 1;
+        } else if !compute_lm_head && self.graph_k2_nolm.is_none() {
+            let g = self.capture_k2_graph(false)?;
+            self.graph_k2_nolm = Some(g);
+            self.graph_captures += 1;
+        }
+
+        let t_tot = Instant::now();
+        let hc_dim = self.hc_mult * self.cfg.n_embd;
+        let st = self.stream.stream;
+
+        let mut snap = branch.fork(pool);
+        let mut branch_mid = branch.fork(pool);
+        self.populate_k2_ptrs(pool, &snap, &mut branch_mid, branch, pos0)?;
+        self.pin.step_meta.as_mut_slice()[0] = pos0 as i32;
+        self.pin.step_meta.as_mut_slice()[1] = (pos0 + 1) as i32;
+
+        if self.ple.is_some() {
+            self.prepare_ple_cpu_slot(tok0, None, 0, &snap);
+            self.prepare_ple_cpu_slot(tok1, Some(tok0), 1, &snap);
+        }
+        if let Some(in_k2) = incoming_res_hc_k2 {
+            self.ctx.copy_htod_async(self.sc.res_hc.ptr(0), &in_k2[..hc_dim], st)?;
+            self.ctx.copy_htod_async(self.sc.res_hc.ptr(1), &in_k2[hc_dim..2 * hc_dim], st)?;
+        } else {
+            self.lookup_token_embd_into(tok0, 0)?;
+            self.lookup_token_embd_into(tok1, 1)?;
+            self.ctx.copy_htod_async(self.sc.embd.ptr(0), self.pin.embd[0].as_slice(), st)?;
+            self.ctx.copy_htod_async(self.sc.embd.ptr(1), self.pin.embd[1].as_slice(), st)?;
+        }
+        if self.ple.is_some() {
+            self.ctx.copy_htod_async(self.sc.ple_emb.ptr(0), self.pin.ple_emb[0].as_slice(), st)?;
+            self.ctx.copy_htod_async(self.sc.ple_emb.ptr(1), self.pin.ple_emb[1].as_slice(), st)?;
+        }
+        self.ctx.copy_htod_async(self.sc.step_meta.ptr, self.pin.step_meta.as_slice(), st)?;
+        self.ctx.copy_htod_async(self.sc.ptrs_snap.ptr, self.pin.ptrs_snap.as_slice(), st)?;
+        self.ctx.copy_htod_async(self.sc.ptrs0.ptr, self.pin.ptrs0.as_slice(), st)?;
+        self.ctx.copy_htod_async(self.sc.ptrs1.ptr, self.pin.ptrs1.as_slice(), st)?;
+        self.ctx.memset_u32_async(&self.sc.total_misses, 0, 1, st)?;
+
+        let t_gl = Instant::now();
+        let graph = if compute_lm_head {
+            self.graph_k2_lm.as_ref().unwrap()
+        } else {
+            self.graph_k2_nolm.as_ref().unwrap()
+        };
+        self.ctx.launch_graph(graph, st)?;
+        let graph_launch_us = t_gl.elapsed().as_secs_f64() * 1e6;
+
+        if let Some(ref mut dst_k2) = export_res_hc_k2 {
+            self.ctx.copy_dtoh_async(&mut dst_k2[..hc_dim], self.sc.res_hc.ptr(0), st)?;
+            self.ctx.copy_dtoh_async(&mut dst_k2[hc_dim..2 * hc_dim], self.sc.res_hc.ptr(1), st)?;
+        }
+        if compute_lm_head {
+            self.ctx.copy_dtoh_async(self.pin.arg_i[0].as_mut_slice(), self.sc.arg_out_i.ptr(0), st)?;
+            self.ctx.copy_dtoh_async(self.pin.arg_i[1].as_mut_slice(), self.sc.arg_out_i.ptr(1), st)?;
+        }
+        self.ctx.copy_dtoh_async(self.pin.total_misses.as_mut_slice(), self.sc.total_misses.ptr, st)?;
+        let cpu_launch_ms = t_tot.elapsed().as_secs_f64() * 1000.0;
+
+        self.ctx.stream_sync(st)?;
+
+        let peak_rss = current_vm_rss_mib();
+        if self.pin.total_misses.as_slice()[0] == 0 {
+            snap.release(pool);
+            branch_mid.token_history.push(tok0);
+            branch_mid.tokens_committed += 1;
+            branch.token_history.push(tok0);
+            branch.token_history.push(tok1);
+            branch.tokens_committed += 2;
+            self.hot_cache.hits += (2 * self.layers.len() * self.cfg.expert_used_count) as u64;
+            self.fast_path_commits += 1;
+            self.graph_replays += 1;
+            let (target_1, bonus_2) = if compute_lm_head {
+                (
+                    self.pin.arg_i[0].as_slice()[0] as u32,
+                    self.pin.arg_i[1].as_slice()[0] as u32,
+                )
+            } else {
+                (0, 0)
+            };
+            Ok((
+                K2StepTelemetry {
+                    target_1,
+                    bonus_2,
+                    cpu_launch_ms,
+                    graph_launch_us,
+                    peak_rss_mib: peak_rss,
+                    fast_path_hit: true,
+                },
+                branch_mid,
+            ))
+        } else {
+            branch_mid.release(pool);
+            branch.release(pool);
+            *branch = snap;
+            self.fast_path_rollbacks += 1;
+            self.graph_rollbacks += 1;
+            self.forward_stage_k2_slow_with_mid(
+                tok0,
+                tok1,
+                incoming_res_hc_k2,
+                export_res_hc_k2,
+                compute_lm_head,
+                pool,
+                branch,
+            )
+        }
+    }
+
+    pub fn forward_trunk_k2_graph_with_mid(
+        &mut self,
+        tok0: u32,
+        tok1: u32,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+    ) -> Result<(K2StepTelemetry, HybridCowBranch), String> {
+        self.forward_stage_k2_graph_with_mid(tok0, tok1, None, None, true, pool, branch)
+    }
+
+    // =========================================================================
+
+}

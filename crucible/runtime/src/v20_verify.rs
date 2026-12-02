@@ -42,7 +42,7 @@ use crate::bridge::BridgeRegistry;
 use crate::consent::ConsentEnforcer;
 use crate::mcp_server::{
     spawn_mcp_server_with_policy, validate_bind_policy, CrucibleRuntime, HttpSecurityPolicy,
-    MAX_HTTP_BODY_BYTES, SHARE_CSP_HEADER,
+    SHARE_CSP_HEADER,
 };
 use crate::remote_limb::{RemoteApiLimb, UpstreamConfig, UpstreamFormat};
 use crate::sandbox::{
@@ -259,7 +259,7 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
         &HttpSecurityPolicy {
             allow_non_loopback: true,
             auth_token: None,
-            max_body_bytes: MAX_HTTP_BODY_BYTES,
+            ..HttpSecurityPolicy::default()
         },
     )
     .unwrap_err();
@@ -289,7 +289,7 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
         HttpSecurityPolicy {
             allow_non_loopback: false,
             auth_token: Some(auth_tok.into()),
-            max_body_bytes: MAX_HTTP_BODY_BYTES,
+            ..HttpSecurityPolicy::default()
         },
     )?;
 

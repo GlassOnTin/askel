@@ -3,27 +3,19 @@ name = "crucible-serve"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Thin HTTP/Anthropic/OpenAI/Studio server backed by crucible-engine with loopback/Host/Origin/413 hardening"
+description = "Loopback HTTP server and contained native coding agent backed by crucible-engine"
+
+[lib]
+name = "crucible_serve"
+path = "src/lib.rs"
 
 [[bin]]
 name = "crucible-serve"
 path = "src/main.rs"
 
 [[bin]]
-name = "crucible-v18-verify"
-path = "src/v18_verify.rs"
-
-[[bin]]
 name = "crucible-agent"
 path = "src/agent_main.rs"
-
-[[bin]]
-name = "crucible-v21-verify"
-path = "src/v21_verify.rs"
-
-[[bin]]
-name = "crucible-v22-verify"
-path = "src/v22_verify.rs"
 
 [dependencies]
 crucible-engine = { path = "../crucible-engine" }
