@@ -13,6 +13,7 @@ members = [
 exclude = [
     "crucible/kernel",
     "crucible/wasm-statement",
+    "crucible/wasm-tools/agent-orchestrator",
     "forge/wasip2-guest",
     "forge/wasip2-host",
 ]
@@ -21,3 +22,7 @@ exclude = [
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
+repository = "https://github.com/GlassOnTin/crucible"
+description = "Resident Rust tensor runtime, O(1) CoW hybrid SSM+KV workspace switcher, bwrap sandbox, and W^X WASIp2 microkernel"
+keywords = ["llm", "inference", "wasip2", "sandbox", "cuda"]
+categories = ["command-line-utilities", "development-tools", "science"]

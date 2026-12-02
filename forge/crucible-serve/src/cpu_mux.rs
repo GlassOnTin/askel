@@ -1,0 +1,1018 @@
+//! Zero-GPU Pure-Rust CPU Backend for `crucible-mux` (`--backend cpu`, `V25` Deliverable 1).
+//!
+//! Runs directly on `crucible_runtime::qwen_engine::{QwenModel, NeuralKvBranch}` + `SlabStore`
+//! with **ZERO `libcuda.so` calls and `0 MiB` GPU VRAM** so any Linux developer on a CPU-only
+//! laptop can open, switch (DDR5 park/wake with `0.000e0` logit restoration), fork (`O(1)` CoW),
+//! diff, promote, rollback, save/cold-wake (tamper-evident `"CRUCCPU\0"` NVMe snapshots), ask,
+//! and run contained `bwrap` + `WASIp2` coding tasks.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crucible_engine::state_tree::{NvmeSnapshotMeta, SnapshotError};
+use crucible_runtime::gguf::QwenBpeTokenizer;
+use crucible_runtime::qwen_engine::{argmax_f32, NeuralKvBranch, QwenModel};
+use crucible_runtime::sha256::{sha256_bytes, Sha256Digest};
+use crucible_runtime::slab::{SlabKind, SlabStore};
+
+use crate::agent_loop::NATIVE_AGENT_SYSTEM_PROMPT;
+use crate::sandbox_exec::{run_contained_cargo_test, WorkspaceSnapshot};
+use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
+use crate::workspace_mux::{
+    apply_promoted_changes, capture_snapshot_or_empty, compute_workspace_diff, parse_ledger_jsonl,
+    read_auto_save_manifest, render_ledger_prompt, sanitize_name, serialize_ledger_jsonl,
+    write_auto_save_manifest, AutoSaveWorkspaceMeta, LedgerEntry, PromoteResult, WorkspaceDiff,
+    WorkspaceStatusRow, WorkspaceTaint,
+};
+
+pub const CPU_SNAPSHOT_MAGIC: [u8; 8] = *b"CRUCCPU\0";
+pub const CPU_SNAPSHOT_VERSION: u32 = 1;
+
+/// Complete parked CPU KV state in owned host RAM (`0` live slabs retained in `SlabStore`).
+#[derive(Clone)]
+pub struct ParkedCpuState {
+    pub n_layer: usize,
+    pub n_kv_embd: usize,
+    pub tokens_committed: usize,
+    /// Per-layer sequence of `(page_tokens, raw_kv_page_slab_bytes)`.
+    pub layer_pages: Vec<Vec<(usize, Vec<u8>)>>,
+}
+
+impl ParkedCpuState {
+    pub fn approx_bytes(&self) -> usize {
+        self.layer_pages
+            .iter()
+            .flat_map(|l| l.iter())
+            .map(|(_, b)| b.len() + 8)
+            .sum()
+    }
+}
+
+pub fn park_cpu_branch(mut br: NeuralKvBranch) -> Result<ParkedCpuState, String> {
+    br.commit_all_tails()?;
+    let mut layer_pages = Vec::with_capacity(br.n_layer);
+    for l in 0..br.n_layer {
+        let mut pages = Vec::with_capacity(br.pages[l].len());
+        for &(sid, p_toks) in br.pages[l].iter() {
+            let bytes = br.slabs.get(sid)?;
+            pages.push((p_toks, bytes));
+        }
+        layer_pages.push(pages);
+    }
+    let n_layer = br.n_layer;
+    let n_kv_embd = br.n_kv_embd;
+    let tokens_committed = br.tokens_committed;
+    let _ = br.release_all()?;
+    Ok(ParkedCpuState {
+        n_layer,
+        n_kv_embd,
+        tokens_committed,
+        layer_pages,
+    })
+}
+
+pub fn wake_cpu_branch(
+    parked: &ParkedCpuState,
+    slabs: Arc<SlabStore>,
+) -> Result<NeuralKvBranch, String> {
+    let mut br = NeuralKvBranch::new(slabs, parked.n_layer, parked.n_kv_embd);
+    for (l, pages) in parked.layer_pages.iter().enumerate() {
+        let vec_mut = Arc::make_mut(&mut br.pages[l]);
+        for (p_toks, bytes) in pages {
+            let sid = br.slabs.put(SlabKind::KvPage, bytes)?;
+            vec_mut.push((sid, *p_toks));
+        }
+    }
+    br.tokens_committed = parked.tokens_committed;
+    Ok(br)
+}
+
+/// Serialize a [`ParkedCpuState`] into a tamper-evident `"CRUCCPU\0"` NVMe snapshot bound to
+/// `model_head4m_sha256`, `ledger_sha256`, and full `payload_sha256`.
+pub fn save_cpu_parked_to_nvme(
+    parked: &ParkedCpuState,
+    path: &Path,
+    model_head4m_sha256: Sha256Digest,
+    ledger_sha256: Sha256Digest,
+) -> Result<NvmeSnapshotMeta, SnapshotError> {
+    let mut payload = Vec::with_capacity(parked.approx_bytes() + 256);
+    payload.extend_from_slice(&(parked.n_layer as u32).to_le_bytes());
+    payload.extend_from_slice(&(parked.n_kv_embd as u32).to_le_bytes());
+    payload.extend_from_slice(&(parked.tokens_committed as u64).to_le_bytes());
+    payload.extend_from_slice(&(parked.layer_pages.len() as u32).to_le_bytes());
+    for layer in &parked.layer_pages {
+        payload.extend_from_slice(&(layer.len() as u32).to_le_bytes());
+        for (p_toks, bytes) in layer {
+            payload.extend_from_slice(&(*p_toks as u32).to_le_bytes());
+            payload.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            payload.extend_from_slice(bytes);
+        }
+    }
+
+    let payload_sha256 = sha256_bytes(&payload);
+    let mut file_bytes = Vec::with_capacity(116 + payload.len());
+    file_bytes.extend_from_slice(&CPU_SNAPSHOT_MAGIC);
+    file_bytes.extend_from_slice(&CPU_SNAPSHOT_VERSION.to_le_bytes());
+    file_bytes.extend_from_slice(&model_head4m_sha256);
+    file_bytes.extend_from_slice(&ledger_sha256);
+    file_bytes.extend_from_slice(&payload_sha256);
+    file_bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(&payload);
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| SnapshotError::Io(format!("mkdir {}: {e}", parent.display())))?;
+    }
+    let tmp = path.with_extension("snap.tmp");
+    fs::write(&tmp, &file_bytes)
+        .map_err(|e| SnapshotError::Io(format!("write {}: {e}", tmp.display())))?;
+    fs::rename(&tmp, path)
+        .map_err(|e| SnapshotError::Io(format!("rename {}: {e}", path.display())))?;
+
+    Ok(NvmeSnapshotMeta {
+        bytes_written: file_bytes.len(),
+        payload_sha256,
+        model_head4m_sha256,
+        ledger_sha256,
+    })
+}
+
+pub fn load_cpu_parked_from_nvme(
+    path: &Path,
+    expected_model_sha: Sha256Digest,
+    expected_ledger_sha: Sha256Digest,
+) -> Result<ParkedCpuState, SnapshotError> {
+    let raw =
+        fs::read(path).map_err(|e| SnapshotError::Io(format!("read {}: {e}", path.display())))?;
+    if raw.len() < 116 {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "CPU snapshot too short".into(),
+        ));
+    }
+    if &raw[0..8] != &CPU_SNAPSHOT_MAGIC {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "invalid CPU snapshot magic (expected CRUCCPU\\0)".into(),
+        ));
+    }
+    let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    if ver != CPU_SNAPSHOT_VERSION {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
+            "unsupported CPU snapshot version {ver}"
+        )));
+    }
+    if &raw[12..44] != expected_model_sha.as_slice() {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "model_head4m_sha256 mismatch".into(),
+        ));
+    }
+    if &raw[44..76] != expected_ledger_sha.as_slice() {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "ledger_sha256 mismatch".into(),
+        ));
+    }
+    let stored_sha = &raw[76..108];
+    let payload_len = u64::from_le_bytes([
+        raw[108], raw[109], raw[110], raw[111], raw[112], raw[113], raw[114], raw[115],
+    ]) as usize;
+    let payload = &raw[116..];
+    if payload.len() != payload_len {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "CPU snapshot payload length mismatch".into(),
+        ));
+    }
+    let actual_sha = sha256_bytes(payload);
+    if actual_sha.as_slice() != stored_sha {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "payload_sha256 verification failed (1-byte or multi-byte corruption detected)".into(),
+        ));
+    }
+
+    let mut pos = 0usize;
+    let read_exact = |p: &mut usize, n: usize| -> Result<&[u8], SnapshotError> {
+        let end = p
+            .checked_add(n)
+            .ok_or_else(|| SnapshotError::SnapshotStaleOrCorrupt("overflow".into()))?;
+        if end > payload.len() {
+            return Err(SnapshotError::SnapshotStaleOrCorrupt("truncated".into()));
+        }
+        let s = &payload[*p..end];
+        *p = end;
+        Ok(s)
+    };
+    let read_u32 = |p: &mut usize| -> Result<u32, SnapshotError> {
+        let b = read_exact(p, 4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let read_u64 = |p: &mut usize| -> Result<u64, SnapshotError> {
+        let b = read_exact(p, 8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    };
+
+    let n_layer = read_u32(&mut pos)? as usize;
+    let n_kv_embd = read_u32(&mut pos)? as usize;
+    let tokens_committed = read_u64(&mut pos)? as usize;
+    let nl = read_u32(&mut pos)? as usize;
+    let mut layer_pages = Vec::with_capacity(nl);
+    for _ in 0..nl {
+        let np = read_u32(&mut pos)? as usize;
+        let mut pages = Vec::with_capacity(np);
+        for _ in 0..np {
+            let p_toks = read_u32(&mut pos)? as usize;
+            let blen = read_u64(&mut pos)? as usize;
+            let bytes = read_exact(&mut pos, blen)?.to_vec();
+            pages.push((p_toks, bytes));
+        }
+        layer_pages.push(pages);
+    }
+    if pos != payload.len() {
+        return Err(SnapshotError::SnapshotStaleOrCorrupt(
+            "trailing bytes in CPU snapshot".into(),
+        ));
+    }
+    Ok(ParkedCpuState {
+        n_layer,
+        n_kv_embd,
+        tokens_committed,
+        layer_pages,
+    })
+}
+
+pub enum CpuBranchSlot {
+    Active(NeuralKvBranch),
+    Parked(ParkedCpuState),
+}
+
+pub struct CpuWorkspaceEntry {
+    pub name: String,
+    pub workspace_root: PathBuf,
+    pub parent_root: Option<PathBuf>,
+    pub immutable_rel_paths: Vec<String>,
+    pub taint: WorkspaceTaint,
+    pub ledger_path: PathBuf,
+    pub ledger_entries: Vec<LedgerEntry>,
+    pub baseline_snapshot: WorkspaceSnapshot,
+    pub checkpoint_parked: Option<ParkedCpuState>,
+    pub slot: CpuBranchSlot,
+    pub committed_tokens: usize,
+    pub initial_prefill_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CpuSwitchMetrics {
+    pub outgoing: Option<String>,
+    pub target: String,
+    pub park_ms: f64,
+    pub wake_ms: f64,
+    pub total_ms: f64,
+    pub active_slabs_after: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CpuForkMetrics {
+    pub parent: String,
+    pub child: String,
+    pub cow_fork_us: f64,
+    pub parent_park_ms: f64,
+}
+
+/// Zero-GPU Pure-Rust CPU Multi-Project Workspace Switcher.
+pub struct CpuWorkspaceManager {
+    state_dir: PathBuf,
+    slabs: Arc<SlabStore>,
+    workspaces: BTreeMap<String, CpuWorkspaceEntry>,
+    active_name: Option<String>,
+}
+
+impl CpuWorkspaceManager {
+    pub fn new(state_dir: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&state_dir)
+            .map_err(|e| format!("mkdir {}: {e}", state_dir.display()))?;
+        let slabs = Arc::new(SlabStore::new(16 * 1024 * 1024, None)?);
+        Ok(Self {
+            state_dir,
+            slabs,
+            workspaces: BTreeMap::new(),
+            active_name: None,
+        })
+    }
+
+    pub fn active_name(&self) -> Option<&str> {
+        self.active_name.as_deref()
+    }
+
+    pub fn live_slab_count(&self) -> usize {
+        self.slabs.stats().live_slab_count
+    }
+
+    pub fn active_workspace_count(&self) -> usize {
+        self.workspaces
+            .values()
+            .filter(|w| matches!(w.slot, CpuBranchSlot::Active(_)))
+            .count()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CpuWorkspaceEntry> {
+        self.workspaces.get(name)
+    }
+
+    pub fn park_active(&mut self) -> Result<Option<(String, f64)>, String> {
+        let Some(cur_name) = self.active_name.take() else {
+            return Ok(None);
+        };
+        let entry = self
+            .workspaces
+            .get_mut(&cur_name)
+            .ok_or_else(|| format!("active CPU workspace '{cur_name}' missing"))?;
+        let t0 = Instant::now();
+        let placeholder = CpuBranchSlot::Parked(ParkedCpuState {
+            n_layer: 0,
+            n_kv_embd: 0,
+            tokens_committed: 0,
+            layer_pages: Vec::new(),
+        });
+        let prev = std::mem::replace(&mut entry.slot, placeholder);
+        match prev {
+            CpuBranchSlot::Active(br) => {
+                let parked = park_cpu_branch(br)?;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                entry.slot = CpuBranchSlot::Parked(parked);
+                Ok(Some((cur_name, ms)))
+            }
+            CpuBranchSlot::Parked(p) => {
+                entry.slot = CpuBranchSlot::Parked(p);
+                Ok(Some((cur_name, 0.0)))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_workspace(
+        &mut self,
+        name: &str,
+        workspace_root: PathBuf,
+        immutable_rel_paths: Vec<String>,
+        taint: WorkspaceTaint,
+        initial_context: &str,
+        model: &QwenModel,
+        tok: &QwenBpeTokenizer,
+    ) -> Result<(usize, f64), String> {
+        if self.workspaces.contains_key(name) {
+            return Err(format!("workspace '{name}' is already open"));
+        }
+        let _ = self.park_active()?;
+
+        let ws_dir = self.state_dir.join(sanitize_name(name));
+        fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir {}: {e}", ws_dir.display()))?;
+        let ledger_path = ws_dir.join("ledger.jsonl");
+
+        let ledger_entries = vec![
+            LedgerEntry {
+                seq: 0,
+                role: "raw".into(),
+                content: NATIVE_AGENT_SYSTEM_PROMPT.to_string(),
+                token_count: tok.encode(NATIVE_AGENT_SYSTEM_PROMPT, true).len(),
+            },
+            LedgerEntry {
+                seq: 1,
+                role: "user".into(),
+                content: initial_context.to_string(),
+                token_count: tok.encode(initial_context, false).len(),
+            },
+        ];
+        let prompt = render_ledger_prompt(&ledger_entries);
+        let ids = tok.encode(&prompt, true);
+
+        let mut br = NeuralKvBranch::new(
+            Arc::clone(&self.slabs),
+            model.cfg.n_layer,
+            model.cfg.n_kv_embd,
+        );
+        let t0 = Instant::now();
+        let _ = model.prefill(&ids, &mut br)?;
+        br.commit_all_tails()?;
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        fs::write(&ledger_path, serialize_ledger_jsonl(&ledger_entries))
+            .map_err(|e| format!("write {}: {e}", ledger_path.display()))?;
+
+        let baseline_snapshot = capture_snapshot_or_empty(&workspace_root);
+        let committed = ids.len();
+        self.workspaces.insert(
+            name.to_string(),
+            CpuWorkspaceEntry {
+                name: name.to_string(),
+                workspace_root,
+                parent_root: None,
+                immutable_rel_paths,
+                taint,
+                ledger_path,
+                ledger_entries,
+                baseline_snapshot,
+                checkpoint_parked: None,
+                slot: CpuBranchSlot::Active(br),
+                committed_tokens: committed,
+                initial_prefill_ms: prefill_ms,
+            },
+        );
+        self.active_name = Some(name.to_string());
+        Ok((committed, prefill_ms))
+    }
+
+    pub fn switch_workspace(&mut self, target: &str) -> Result<CpuSwitchMetrics, String> {
+        if !self.workspaces.contains_key(target) {
+            return Err(format!("workspace '{target}' not found"));
+        }
+        if self.active_name.as_deref() == Some(target) {
+            return Ok(CpuSwitchMetrics {
+                outgoing: Some(target.to_string()),
+                target: target.to_string(),
+                park_ms: 0.0,
+                wake_ms: 0.0,
+                total_ms: 0.0,
+                active_slabs_after: self.live_slab_count(),
+            });
+        }
+        let t_all = Instant::now();
+        let (outgoing, park_ms) = match self.park_active()? {
+            Some((n, ms)) => (Some(n), ms),
+            None => (None, 0.0),
+        };
+        let entry = self
+            .workspaces
+            .get_mut(target)
+            .ok_or_else(|| format!("workspace '{target}' missing"))?;
+        let t_wake = Instant::now();
+        let br = match &entry.slot {
+            CpuBranchSlot::Parked(p) => wake_cpu_branch(p, Arc::clone(&self.slabs))?,
+            CpuBranchSlot::Active(_) => return Err("invariant error: already active".into()),
+        };
+        let wake_ms = t_wake.elapsed().as_secs_f64() * 1000.0;
+        entry.slot = CpuBranchSlot::Active(br);
+        self.active_name = Some(target.to_string());
+
+        Ok(CpuSwitchMetrics {
+            outgoing,
+            target: target.to_string(),
+            park_ms,
+            wake_ms,
+            total_ms: t_all.elapsed().as_secs_f64() * 1000.0,
+            active_slabs_after: self.live_slab_count(),
+        })
+    }
+
+    pub fn fork_sub_branch(
+        &mut self,
+        parent_name: &str,
+        branch_label: &str,
+    ) -> Result<CpuForkMetrics, String> {
+        let child_name = format!("{parent_name}@{branch_label}");
+        if self.workspaces.contains_key(&child_name) {
+            return Err(format!("sub-branch '{child_name}' already exists"));
+        }
+        if !self.workspaces.contains_key(parent_name) {
+            return Err(format!("parent workspace '{parent_name}' not found"));
+        }
+
+        let (child_slot, cow_fork_us, parent_park_ms, ckpt) =
+            if self.active_name.as_deref() == Some(parent_name) {
+                let t_f = Instant::now();
+                let child_br = match &mut self.workspaces.get_mut(parent_name).unwrap().slot {
+                    CpuBranchSlot::Active(br) => br.fork()?,
+                    CpuBranchSlot::Parked(_) => return Err("invariant error".into()),
+                };
+                let fork_us = t_f.elapsed().as_secs_f64() * 1e6;
+                let park_ms = self.park_active()?.map(|(_, ms)| ms).unwrap_or(0.0);
+                let ckpt = match &self.workspaces[parent_name].slot {
+                    CpuBranchSlot::Parked(p) => Some(p.clone()),
+                    CpuBranchSlot::Active(_) => None,
+                };
+                (CpuBranchSlot::Active(child_br), fork_us, park_ms, ckpt)
+            } else {
+                let park_ms = self.park_active()?.map(|(_, ms)| ms).unwrap_or(0.0);
+                let t_f = Instant::now();
+                let p_clone = match &self.workspaces[parent_name].slot {
+                    CpuBranchSlot::Parked(p) => p.clone(),
+                    CpuBranchSlot::Active(_) => return Err("invariant error".into()),
+                };
+                let fork_us = t_f.elapsed().as_secs_f64() * 1e6;
+                let child_br = wake_cpu_branch(&p_clone, Arc::clone(&self.slabs))?;
+                (
+                    CpuBranchSlot::Active(child_br),
+                    fork_us,
+                    park_ms,
+                    Some(p_clone),
+                )
+            };
+
+        let parent = &self.workspaces[parent_name];
+        let ws_dir = self.state_dir.join(sanitize_name(&child_name));
+        fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir {}: {e}", ws_dir.display()))?;
+        let ledger_path = ws_dir.join("ledger.jsonl");
+        let ledger_entries = parent.ledger_entries.clone();
+        fs::write(&ledger_path, serialize_ledger_jsonl(&ledger_entries))
+            .map_err(|e| format!("write {}: {e}", ledger_path.display()))?;
+
+        let parent_snap = capture_snapshot_or_empty(&parent.workspace_root);
+        let (child_root, parent_root_opt) = if parent.workspace_root.exists() {
+            let isolated = ws_dir.join("worktree");
+            parent_snap.materialize_into(&isolated)?;
+            (isolated, Some(parent.workspace_root.clone()))
+        } else {
+            (parent.workspace_root.clone(), None)
+        };
+
+        let entry = CpuWorkspaceEntry {
+            name: child_name.clone(),
+            workspace_root: child_root,
+            parent_root: parent_root_opt,
+            immutable_rel_paths: parent.immutable_rel_paths.clone(),
+            taint: parent.taint,
+            ledger_path,
+            ledger_entries,
+            baseline_snapshot: parent_snap,
+            checkpoint_parked: ckpt,
+            slot: child_slot,
+            committed_tokens: parent.committed_tokens,
+            initial_prefill_ms: 0.0,
+        };
+        self.workspaces.insert(child_name.clone(), entry);
+        self.active_name = Some(child_name.clone());
+
+        Ok(CpuForkMetrics {
+            parent: parent_name.to_string(),
+            child: child_name,
+            cow_fork_us,
+            parent_park_ms,
+        })
+    }
+
+    pub fn diff_workspace(&self, name_opt: Option<&str>) -> Result<WorkspaceDiff, String> {
+        let name = name_opt
+            .or(self.active_name.as_deref())
+            .ok_or_else(|| "no active workspace".to_string())?;
+        let entry = self
+            .workspaces
+            .get(name)
+            .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        compute_workspace_diff(&entry.baseline_snapshot, &entry.workspace_root)
+    }
+
+    pub fn promote_workspace(&mut self, name_opt: Option<&str>) -> Result<PromoteResult, String> {
+        let name = name_opt
+            .map(|s| s.to_string())
+            .or_else(|| self.active_name.clone())
+            .ok_or_else(|| "no active workspace".to_string())?;
+        let entry = self
+            .workspaces
+            .get_mut(&name)
+            .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        let dst_root = entry
+            .parent_root
+            .clone()
+            .unwrap_or_else(|| entry.workspace_root.clone());
+        let res = apply_promoted_changes(
+            &entry.name,
+            entry.taint,
+            &entry.baseline_snapshot,
+            &entry.workspace_root,
+            &dst_root,
+            &entry.immutable_rel_paths,
+        )?;
+        entry.baseline_snapshot = capture_snapshot_or_empty(&entry.workspace_root);
+        let seq = entry.ledger_entries.len();
+        entry.ledger_entries.push(LedgerEntry {
+            seq,
+            role: "system".into(),
+            content: format!(
+                "PROMOTED workspace={} target={} files={:?} diff_sha256={}",
+                entry.name,
+                dst_root.display(),
+                res.files_promoted,
+                res.diff_sha256
+            ),
+            token_count: 0,
+        });
+        fs::write(&entry.ledger_path, serialize_ledger_jsonl(&entry.ledger_entries))
+            .map_err(|e| format!("write {}: {e}", entry.ledger_path.display()))?;
+        Ok(res)
+    }
+
+    pub fn rollback_workspace(&mut self, name_opt: Option<&str>) -> Result<String, String> {
+        let name = name_opt
+            .map(|s| s.to_string())
+            .or_else(|| self.active_name.clone())
+            .ok_or_else(|| "no active workspace".to_string())?;
+        let entry = self
+            .workspaces
+            .get_mut(&name)
+            .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        if entry.workspace_root.exists() {
+            entry.baseline_snapshot.restore_to(&entry.workspace_root)?;
+        }
+        let mut kv_reverted = false;
+        if let Some(ref ckpt) = entry.checkpoint_parked {
+            match &mut entry.slot {
+                CpuBranchSlot::Active(br) => {
+                    let _ = br.release_all()?;
+                    let restored = wake_cpu_branch(ckpt, Arc::clone(&self.slabs))?;
+                    entry.committed_tokens = ckpt.tokens_committed;
+                    entry.slot = CpuBranchSlot::Active(restored);
+                    kv_reverted = true;
+                }
+                CpuBranchSlot::Parked(_) => {
+                    entry.committed_tokens = ckpt.tokens_committed;
+                    entry.slot = CpuBranchSlot::Parked(ckpt.clone());
+                    kv_reverted = true;
+                }
+            }
+        }
+        Ok(format!(
+            "ROLLBACK {name}: files restored to baseline, kv_state_reverted={kv_reverted}, live_slabs={}",
+            self.live_slab_count()
+        ))
+    }
+
+    pub fn drop_workspace(&mut self, name: &str) -> Result<(), String> {
+        let mut entry = self
+            .workspaces
+            .remove(name)
+            .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        if let CpuBranchSlot::Active(ref mut br) = entry.slot {
+            let _ = br.release_all()?;
+        }
+        if self.active_name.as_deref() == Some(name) {
+            self.active_name = None;
+        }
+        Ok(())
+    }
+
+    pub fn close_all(&mut self) {
+        let names: Vec<String> = self.workspaces.keys().cloned().collect();
+        for n in names {
+            let _ = self.drop_workspace(&n);
+        }
+    }
+
+    pub fn probe_logits(&mut self, model: &QwenModel, probe_tok: u32) -> Result<Vec<f32>, String> {
+        let active = self
+            .active_name
+            .clone()
+            .ok_or_else(|| "no active CPU workspace".to_string())?;
+        let entry = self
+            .workspaces
+            .get_mut(&active)
+            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+        let br = match &mut entry.slot {
+            CpuBranchSlot::Active(b) => b,
+            CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
+        };
+        let mut probe_br = br.fork()?;
+        let logits = model.forward_token(probe_tok, &mut probe_br)?;
+        let _ = probe_br.release_all()?;
+        Ok(logits)
+    }
+
+    pub fn ask_greedy(
+        &mut self,
+        prompt: &str,
+        model: &QwenModel,
+        tok: &QwenBpeTokenizer,
+        max_tokens: usize,
+    ) -> Result<String, String> {
+        let active = self
+            .active_name
+            .clone()
+            .ok_or_else(|| "no active CPU workspace".to_string())?;
+        let chunk = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+        let ids = tok.encode(&chunk, true);
+        let entry = self
+            .workspaces
+            .get_mut(&active)
+            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+        let br = match &mut entry.slot {
+            CpuBranchSlot::Active(b) => b,
+            CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
+        };
+        let mut logits = model.prefill(&ids, br)?;
+        let mut out = Vec::new();
+        for _ in 0..max_tokens {
+            let next = argmax_f32(&logits);
+            if next == 151645 || next == 151643 {
+                break;
+            }
+            out.push(next);
+            logits = model.forward_token(next, br)?;
+        }
+        let ans = tok.decode(&out);
+        let _ = model.prefill(&tok.encode("<|im_end|>\n", true), br)?;
+        br.commit_all_tails()?;
+        entry.committed_tokens = br.tokens_committed;
+        let seq = entry.ledger_entries.len();
+        entry.ledger_entries.push(LedgerEntry {
+            seq,
+            role: "user".into(),
+            content: prompt.to_string(),
+            token_count: ids.len(),
+        });
+        entry.ledger_entries.push(LedgerEntry {
+            seq: seq + 1,
+            role: "assistant".into(),
+            content: ans.clone(),
+            token_count: out.len(),
+        });
+        fs::write(&entry.ledger_path, serialize_ledger_jsonl(&entry.ledger_entries))
+            .map_err(|e| format!("write {}: {e}", entry.ledger_path.display()))?;
+        Ok(ans)
+    }
+
+    pub fn evaluate_assistant_turn_in_wasm(
+        &self,
+        orchestrator: &WasmTurnOrchestrator,
+        name: &str,
+        raw_assistant_text: &str,
+        turn_idx: usize,
+        max_turns: usize,
+        last_test_passed: bool,
+    ) -> Result<(OrchestratorDecision, f64), String> {
+        let entry = self
+            .workspaces
+            .get(name)
+            .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        orchestrator.decide(
+            raw_assistant_text,
+            entry.taint.as_str(),
+            &entry.immutable_rel_paths,
+            turn_idx,
+            max_turns,
+            last_test_passed,
+        )
+    }
+
+    pub fn run_bwrap_task_check(
+        &self,
+        name_opt: Option<&str>,
+        orchestrator: &WasmTurnOrchestrator,
+    ) -> Result<String, String> {
+        let name = name_opt
+            .or(self.active_name.as_deref())
+            .ok_or_else(|| "no active workspace".to_string())?;
+        let entry = self
+            .workspaces
+            .get(name)
+            .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        let probe_call = "<tool_call>\n<function=run_cargo_test>\n</function>\n</tool_call>";
+        let (dec, _) = orchestrator.decide(
+            probe_call,
+            entry.taint.as_str(),
+            &entry.immutable_rel_paths,
+            1,
+            1,
+            false,
+        )?;
+        if let OrchestratorDecision::DenyPolicy { reason, detail } = dec {
+            return Err(format!("{reason}: {detail}"));
+        }
+        let res = run_contained_cargo_test(
+            &entry.workspace_root,
+            &entry.immutable_rel_paths,
+            &[],
+            60,
+        )?;
+        Ok(format!(
+            "bwrap cargo test on {name}: exit={} passed={} failed={} wall={:.0} ms",
+            res.exit_code, res.passed, res.failed, res.wall_ms
+        ))
+    }
+
+    pub fn save_workspace_to_nvme(
+        &mut self,
+        name: &str,
+        snap_dir: &Path,
+        model_head4m_sha256: Sha256Digest,
+    ) -> Result<(NvmeSnapshotMeta, Sha256Digest), String> {
+        if !self.workspaces.contains_key(name) {
+            return Err(format!("workspace '{name}' not found"));
+        }
+        if self.active_name.as_deref() == Some(name) {
+            let _ = self.park_active()?;
+        }
+        fs::create_dir_all(snap_dir)
+            .map_err(|e| format!("mkdir {}: {e}", snap_dir.display()))?;
+        let entry = &self.workspaces[name];
+        let ledger_text = serialize_ledger_jsonl(&entry.ledger_entries);
+        fs::write(snap_dir.join("ledger.jsonl"), &ledger_text)
+            .map_err(|e| format!("write ledger.jsonl: {e}"))?;
+        let ledger_sha = sha256_bytes(ledger_text.as_bytes());
+        let parked = match &entry.slot {
+            CpuBranchSlot::Parked(p) => p,
+            CpuBranchSlot::Active(_) => return Err("expected parked CPU state".into()),
+        };
+        let meta = save_cpu_parked_to_nvme(
+            parked,
+            &snap_dir.join("state.cruccpu"),
+            model_head4m_sha256,
+            ledger_sha,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((meta, ledger_sha))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wake_workspace_from_nvme(
+        &mut self,
+        name: &str,
+        workspace_root: PathBuf,
+        snap_dir: &Path,
+        immutable_rel_paths: Vec<String>,
+        taint: WorkspaceTaint,
+        expected_model_sha: Sha256Digest,
+    ) -> Result<(usize, f64), SnapshotError> {
+        let ledger_path = snap_dir.join("ledger.jsonl");
+        let ledger_raw = fs::read_to_string(&ledger_path)
+            .map_err(|e| SnapshotError::Io(format!("read {}: {e}", ledger_path.display())))?;
+        let ledger_sha = sha256_bytes(ledger_raw.as_bytes());
+        let ledger_entries =
+            parse_ledger_jsonl(&ledger_raw).map_err(SnapshotError::SnapshotStaleOrCorrupt)?;
+
+        let t0 = Instant::now();
+        let parked = load_cpu_parked_from_nvme(
+            &snap_dir.join("state.cruccpu"),
+            expected_model_sha,
+            ledger_sha,
+        )?;
+        self.park_active().map_err(SnapshotError::Io)?;
+        let br = wake_cpu_branch(&parked, Arc::clone(&self.slabs)).map_err(SnapshotError::Io)?;
+        let wake_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let committed = parked.tokens_committed;
+
+        let ws_dir = self.state_dir.join(sanitize_name(name));
+        let _ = fs::create_dir_all(&ws_dir);
+        let local_ledger = ws_dir.join("ledger.jsonl");
+        let _ = fs::write(&local_ledger, &ledger_raw);
+        let baseline_snapshot = capture_snapshot_or_empty(&workspace_root);
+
+        self.workspaces.insert(
+            name.to_string(),
+            CpuWorkspaceEntry {
+                name: name.to_string(),
+                workspace_root,
+                parent_root: None,
+                immutable_rel_paths,
+                taint,
+                ledger_path: local_ledger,
+                ledger_entries,
+                baseline_snapshot,
+                checkpoint_parked: Some(parked),
+                slot: CpuBranchSlot::Active(br),
+                committed_tokens: committed,
+                initial_prefill_ms: wake_ms,
+            },
+        );
+        self.active_name = Some(name.to_string());
+        Ok((committed, wake_ms))
+    }
+
+    pub fn auto_save_all(
+        &mut self,
+        auto_dir: &Path,
+        model_head4m_sha256: Sha256Digest,
+    ) -> Result<usize, String> {
+        let was_active = self.active_name.clone();
+        let names: Vec<String> = self.workspaces.keys().cloned().collect();
+        let mut items = Vec::with_capacity(names.len());
+        for name in &names {
+            let sub = sanitize_name(name);
+            let _ = self.save_workspace_to_nvme(name, &auto_dir.join(&sub), model_head4m_sha256)?;
+            let w = &self.workspaces[name];
+            items.push(AutoSaveWorkspaceMeta {
+                name: w.name.clone(),
+                subdir: sub,
+                workspace_root: w.workspace_root.clone(),
+                parent_root: w.parent_root.clone(),
+                taint: w.taint,
+                immutable_rel_paths: w.immutable_rel_paths.clone(),
+                was_active: was_active.as_deref() == Some(name.as_str()),
+            });
+        }
+        write_auto_save_manifest(auto_dir, "cpu", &items)?;
+        Ok(items.len())
+    }
+
+    pub fn auto_load_dir(
+        &mut self,
+        auto_dir: &Path,
+        expected_model_sha: Sha256Digest,
+    ) -> Result<usize, String> {
+        let Some((_backend, items)) = read_auto_save_manifest(auto_dir)? else {
+            return Ok(0);
+        };
+        let mut loaded = 0usize;
+        let mut target_active: Option<String> = None;
+        for item in &items {
+            let sub_dir = auto_dir.join(&item.subdir);
+            if self
+                .wake_workspace_from_nvme(
+                    &item.name,
+                    item.workspace_root.clone(),
+                    &sub_dir,
+                    item.immutable_rel_paths.clone(),
+                    item.taint,
+                    expected_model_sha,
+                )
+                .is_ok()
+            {
+                loaded += 1;
+                if let Some(ref pr) = item.parent_root {
+                    if let Some(entry) = self.workspaces.get_mut(&item.name) {
+                        entry.parent_root = Some(pr.clone());
+                        entry.baseline_snapshot = capture_snapshot_or_empty(pr);
+                    }
+                }
+                if item.was_active {
+                    target_active = Some(item.name.clone());
+                }
+            }
+        }
+        if let Some(ref act) = target_active {
+            if self.active_name.as_deref() != Some(act.as_str()) {
+                let _ = self.switch_workspace(act)?;
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub fn list_workspaces(&self) -> Vec<WorkspaceStatusRow> {
+        self.workspaces
+            .values()
+            .map(|w| {
+                let (loc, mem_mib) = match &w.slot {
+                    CpuBranchSlot::Active(_) => ("CPU (active)".to_string(), 0.0),
+                    CpuBranchSlot::Parked(p) => (
+                        "DDR5 (parked)".to_string(),
+                        (p.approx_bytes() as f64) / (1024.0 * 1024.0),
+                    ),
+                };
+                let dirty_files = compute_workspace_diff(&w.baseline_snapshot, &w.workspace_root)
+                    .map(|d| d.total_dirty())
+                    .unwrap_or(0);
+                WorkspaceStatusRow {
+                    name: w.name.clone(),
+                    location: loc,
+                    committed_tokens: w.committed_tokens,
+                    taint: w.taint.as_str().to_string(),
+                    mem_mib,
+                    dirty_files,
+                    workspace_root: w.workspace_root.clone(),
+                    ledger_entries: w.ledger_entries.len(),
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_nvme_snapshot_roundtrip_and_tamper_rejection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "crucible-v25-cpu-snap-{}.cruccpu",
+            std::process::id()
+        ));
+        let orig = ParkedCpuState {
+            n_layer: 2,
+            n_kv_embd: 128,
+            tokens_committed: 19,
+            layer_pages: vec![
+                vec![(16, vec![0xAAu8; 64]), (3, vec![0xBBu8; 16])],
+                vec![(16, vec![0xCCu8; 64]), (3, vec![0xDDu8; 16])],
+            ],
+        };
+        let m_sha = sha256_bytes(b"qwen2.5-0.5b");
+        let l_sha = sha256_bytes(b"ledger-v1");
+        let meta = save_cpu_parked_to_nvme(&orig, &tmp, m_sha, l_sha).unwrap();
+        assert!(meta.bytes_written > 116);
+
+        let loaded = load_cpu_parked_from_nvme(&tmp, m_sha, l_sha).unwrap();
+        assert_eq!(loaded.tokens_committed, 19);
+        assert_eq!(loaded.layer_pages[1][0].1, vec![0xCCu8; 64]);
+
+        // 1-byte tamper rejected
+        let mut raw = fs::read(&tmp).unwrap();
+        let idx = raw.len() - 1;
+        raw[idx] ^= 0x01;
+        fs::write(&tmp, &raw).unwrap();
+        assert!(matches!(
+            load_cpu_parked_from_nvme(&tmp, m_sha, l_sha),
+            Err(SnapshotError::SnapshotStaleOrCorrupt(_))
+        ));
+
+        let _ = fs::remove_file(&tmp);
+    }
+}

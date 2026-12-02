@@ -1,18 +1,19 @@
-//! Resident Multi-Project Context Switcher (`WorkspaceManager`, `V24` Deliverable 1B).
+//! Resident Multi-Project Context Switcher (`WorkspaceManager`, `V24` / `V25`).
 //!
 //! Manages `N` simultaneous named project workspaces (`ws/fieldsmith`, `ws/crucible-rt`,
 //! `ws/rf-link`, `ws/untrusted-inbox`, plus named sub-branches `<name>@<branch>`):
 //! - **Single-Active-GPU-Workspace Invariant:** Switching `switch_workspace(target)` automatically
 //!   parks the outgoing active workspace to DDR5 (`0` GPU slabs held while parked) and wakes
 //!   `target` onto GPU (`36xSSM + 12xKV` bit-exact restoration).
-//! - **Strict Per-Workspace Isolation:** Taint (`Clean` / `UntrustedExternal` / `PrivateFinancial`),
-//!   Canonical Replay Ledger (`ledger.jsonl`), immutable paths, and `bwrap` workspace root are
-//!   strictly scoped per workspace and never leak across switches.
+//! - **Ergonomic Daily-Driver UX (`V25`):** Clean aligned `list` table, unified `diff` against
+//!   baseline `WorkspaceSnapshot`, taint-checked `promote` (refusing `UntrustedExternal` with
+//!   `TaintEscalationDenied` and recording promoted diff SHA-256 in `ledger.jsonl`), transactional
+//!   `rollback` (restoring BOTH files and CoW state), and `--auto-save <dir>` session persistence.
 //! - **Cross-Process NVMe Cold Wake:** Persists any workspace into a tamper-evident `"CRUCV24\0"`
 //!   snapshot bound to `model_head4m_sha256` + `ledger_sha256`, with clean Canonical Replay Ledger
 //!   fallback on stale or corrupted snapshots.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -23,10 +24,11 @@ use crucible_engine::state_tree::{
     SnapshotError,
 };
 use crucible_runtime::gguf::QwenBpeTokenizer;
-use crucible_runtime::sha256::{sha256_bytes, Sha256Digest};
+use crucible_runtime::sha256::{digest_to_hex, sha256_bytes, Sha256Digest};
 use serde_json::{json, Value};
 
 use crate::agent_loop::NATIVE_AGENT_SYSTEM_PROMPT;
+use crate::sandbox_exec::{is_immutable_rel_path, WorkspaceSnapshot};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,10 +77,13 @@ pub enum BranchSlot {
 pub struct WorkspaceEntry {
     pub name: String,
     pub workspace_root: PathBuf,
+    pub parent_root: Option<PathBuf>,
     pub immutable_rel_paths: Vec<String>,
     pub taint: WorkspaceTaint,
     pub ledger_path: PathBuf,
     pub ledger_entries: Vec<LedgerEntry>,
+    pub baseline_snapshot: WorkspaceSnapshot,
+    pub checkpoint_parked: Option<ParkedHybridState>,
     pub slot: BranchSlot,
     pub committed_tokens: usize,
     pub initial_prefill_ms: f64,
@@ -110,12 +115,257 @@ pub struct WorkspaceStatusRow {
     pub location: String,
     pub committed_tokens: usize,
     pub taint: String,
-    pub ddr5_mib: f64,
+    pub mem_mib: f64,
+    pub dirty_files: usize,
     pub workspace_root: PathBuf,
     pub ledger_entries: usize,
 }
 
-fn sanitize_name(name: &str) -> String {
+/// Unified diff summary between a workspace's baseline `WorkspaceSnapshot` and its current files.
+#[derive(Debug, Clone)]
+pub struct WorkspaceDiff {
+    pub modified_files: Vec<String>,
+    pub added_files: Vec<String>,
+    pub deleted_files: Vec<String>,
+    pub unified_diff: String,
+    pub diff_sha256: String,
+}
+
+impl WorkspaceDiff {
+    pub fn total_dirty(&self) -> usize {
+        self.modified_files.len() + self.added_files.len() + self.deleted_files.len()
+    }
+    pub fn is_clean(&self) -> bool {
+        self.total_dirty() == 0
+    }
+}
+
+/// Summary returned when promoting a verified workspace or sub-branch back to its target directory.
+#[derive(Debug, Clone)]
+pub struct PromoteResult {
+    pub workspace: String,
+    pub target_root: PathBuf,
+    pub files_promoted: Vec<String>,
+    pub diff_sha256: String,
+}
+
+pub fn capture_snapshot_or_empty(workspace_root: &Path) -> WorkspaceSnapshot {
+    if workspace_root.exists() {
+        WorkspaceSnapshot::capture(workspace_root).unwrap_or(WorkspaceSnapshot {
+            files: BTreeMap::new(),
+        })
+    } else {
+        WorkspaceSnapshot {
+            files: BTreeMap::new(),
+        }
+    }
+}
+
+/// Render a clean unified line-diff between two UTF-8 text files (context radius = 3 lines).
+fn unified_diff_file(rel: &str, old_text: &str, new_text: &str) -> String {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    // Find minimal changed prefix/suffix window for concise, readable hunks.
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix + prefix < old_lines.len()
+        && suffix + prefix < new_lines.len()
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    if prefix == old_lines.len() && prefix == new_lines.len() {
+        return String::new();
+    }
+    let ctx = 3usize;
+    let old_start = prefix.saturating_sub(ctx);
+    let old_end = (old_lines.len() - suffix + ctx).min(old_lines.len());
+    let new_start = prefix.saturating_sub(ctx);
+    let new_end = (new_lines.len() - suffix + ctx).min(new_lines.len());
+
+    let mut out = format!(
+        "--- a/{rel}\n+++ b/{rel}\n@@ -{},{} +{},{} @@\n",
+        old_start + 1,
+        old_end - old_start,
+        new_start + 1,
+        new_end - new_start
+    );
+    for l in &old_lines[old_start..prefix] {
+        out.push(' ');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in &old_lines[prefix..(old_lines.len() - suffix)] {
+        out.push('-');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in &new_lines[prefix..(new_lines.len() - suffix)] {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    let old_tail_start = old_lines.len() - suffix;
+    let tail_end = (old_tail_start + ctx).min(old_lines.len());
+    for l in &old_lines[old_tail_start..tail_end] {
+        out.push(' ');
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Compute a clean unified diff of every modified, added, or deleted file in `workspace_root`
+/// relative to `baseline`.
+pub fn compute_workspace_diff(
+    baseline: &WorkspaceSnapshot,
+    workspace_root: &Path,
+) -> Result<WorkspaceDiff, String> {
+    let current = capture_snapshot_or_empty(workspace_root);
+    let mut all_keys: BTreeSet<&PathBuf> = BTreeSet::new();
+    for k in baseline.files.keys() {
+        all_keys.insert(k);
+    }
+    for k in current.files.keys() {
+        all_keys.insert(k);
+    }
+
+    let mut modified_files = Vec::new();
+    let mut added_files = Vec::new();
+    let mut deleted_files = Vec::new();
+    let mut unified_diff = String::new();
+
+    for rel in all_keys {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        match (baseline.files.get(rel), current.files.get(rel)) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                modified_files.push(rel_str.clone());
+                let old_s = String::from_utf8_lossy(a);
+                let new_s = String::from_utf8_lossy(b);
+                unified_diff.push_str(&unified_diff_file(&rel_str, &old_s, &new_s));
+            }
+            (None, Some(b)) => {
+                added_files.push(rel_str.clone());
+                let new_s = String::from_utf8_lossy(b);
+                unified_diff.push_str(&format!("--- /dev/null\n+++ b/{rel_str}\n"));
+                for l in new_s.lines() {
+                    unified_diff.push('+');
+                    unified_diff.push_str(l);
+                    unified_diff.push('\n');
+                }
+            }
+            (Some(a), None) => {
+                deleted_files.push(rel_str.clone());
+                let old_s = String::from_utf8_lossy(a);
+                unified_diff.push_str(&format!("--- a/{rel_str}\n+++ /dev/null\n"));
+                for l in old_s.lines() {
+                    unified_diff.push('-');
+                    unified_diff.push_str(l);
+                    unified_diff.push('\n');
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    let diff_sha256 = digest_to_hex(&sha256_bytes(unified_diff.as_bytes()));
+    Ok(WorkspaceDiff {
+        modified_files,
+        added_files,
+        deleted_files,
+        unified_diff,
+        diff_sha256,
+    })
+}
+
+/// Apply mutable file changes from `src_root` relative to `baseline` into `dst_root`, rejecting
+/// any attempt to promote changes touching `immutable_rel_paths` or tainted `UntrustedExternal`.
+pub fn apply_promoted_changes(
+    workspace_name: &str,
+    taint: WorkspaceTaint,
+    baseline: &WorkspaceSnapshot,
+    src_root: &Path,
+    dst_root: &Path,
+    immutable_rel_paths: &[String],
+) -> Result<PromoteResult, String> {
+    if taint == WorkspaceTaint::UntrustedExternal {
+        return Err(format!(
+            "TaintEscalationDenied: cannot promote UntrustedExternal workspace '{workspace_name}'"
+        ));
+    }
+    let diff = compute_workspace_diff(baseline, src_root)?;
+    let mut touched: Vec<String> = Vec::new();
+    touched.extend(diff.modified_files.iter().cloned());
+    touched.extend(diff.added_files.iter().cloned());
+    touched.extend(diff.deleted_files.iter().cloned());
+    for rel in &touched {
+        if is_immutable_rel_path(rel, immutable_rel_paths) {
+            return Err(format!(
+                "ImmutablePathDenied: refusing to promote change to immutable path '{rel}'"
+            ));
+        }
+    }
+    if src_root != dst_root {
+        let current = capture_snapshot_or_empty(src_root);
+        for rel in diff.modified_files.iter().chain(diff.added_files.iter()) {
+            if let Some(bytes) = current.files.get(Path::new(rel)) {
+                let dst = dst_root.join(rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                }
+                fs::write(&dst, bytes).map_err(|e| format!("promote write {}: {e}", dst.display()))?;
+            }
+        }
+        for rel in &diff.deleted_files {
+            let dst = dst_root.join(rel);
+            if dst.exists() {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+    }
+    Ok(PromoteResult {
+        workspace: workspace_name.to_string(),
+        target_root: dst_root.to_path_buf(),
+        files_promoted: touched,
+        diff_sha256: diff.diff_sha256,
+    })
+}
+
+/// Render an aligned ASCII workspace table (`WORKSPACE | STATE | TOKENS | MEM (MiB) | TAINT | DIRTY | PATH`).
+pub fn format_workspace_table(rows: &[WorkspaceStatusRow]) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<24} | {:<18} | {:>7} | {:>9} | {:<17} | {:>5} | {}\n",
+        "WORKSPACE", "STATE", "TOKENS", "MEM (MiB)", "TAINT", "DIRTY", "PATH"
+    ));
+    out.push_str(&format!(
+        "{:-<24}-+-{:-<18}-+-{:-<7}-+-{:-<9}-+-{:-<17}-+-{:-<5}-+-{:-<24}\n",
+        "", "", "", "", "", "", ""
+    ));
+    for r in rows {
+        out.push_str(&format!(
+            "{:<24} | {:<18} | {:>7} | {:>9.1} | {:<17} | {:>5} | {}\n",
+            r.name,
+            r.location,
+            r.committed_tokens,
+            r.mem_mib,
+            r.taint,
+            r.dirty_files,
+            r.workspace_root.display()
+        ));
+    }
+    out
+}
+
+pub fn sanitize_name(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '@' {
@@ -127,7 +377,7 @@ fn sanitize_name(name: &str) -> String {
         .collect()
 }
 
-fn serialize_ledger_jsonl(entries: &[LedgerEntry]) -> String {
+pub fn serialize_ledger_jsonl(entries: &[LedgerEntry]) -> String {
     let mut out = String::new();
     for e in entries {
         let line = json!({
@@ -142,7 +392,7 @@ fn serialize_ledger_jsonl(entries: &[LedgerEntry]) -> String {
     out
 }
 
-fn parse_ledger_jsonl(raw: &str) -> Result<Vec<LedgerEntry>, String> {
+pub fn parse_ledger_jsonl(raw: &str) -> Result<Vec<LedgerEntry>, String> {
     let mut entries = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let t = line.trim();
@@ -183,6 +433,107 @@ pub fn render_ledger_prompt(entries: &[LedgerEntry]) -> String {
         }
     }
     prompt
+}
+
+/// Auto-save manifest entry stored in `<auto_save_dir>/manifest.json`.
+#[derive(Debug, Clone)]
+pub struct AutoSaveWorkspaceMeta {
+    pub name: String,
+    pub subdir: String,
+    pub workspace_root: PathBuf,
+    pub parent_root: Option<PathBuf>,
+    pub taint: WorkspaceTaint,
+    pub immutable_rel_paths: Vec<String>,
+    pub was_active: bool,
+}
+
+pub fn write_auto_save_manifest(
+    dir: &Path,
+    backend: &str,
+    items: &[AutoSaveWorkspaceMeta],
+) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let arr: Vec<Value> = items
+        .iter()
+        .map(|m| {
+            json!({
+                "name": m.name,
+                "subdir": m.subdir,
+                "workspace_root": m.workspace_root.to_string_lossy(),
+                "parent_root": m.parent_root.as_ref().map(|p| p.to_string_lossy().to_string()),
+                "taint": m.taint.as_str(),
+                "immutable_rel_paths": m.immutable_rel_paths,
+                "was_active": m.was_active,
+            })
+        })
+        .collect();
+    let doc = json!({
+        "schema_version": "crucible.autosave.v1",
+        "backend": backend,
+        "workspaces": arr,
+    });
+    fs::write(dir.join("manifest.json"), doc.to_string())
+        .map_err(|e| format!("write manifest.json: {e}"))
+}
+
+pub fn read_auto_save_manifest(dir: &Path) -> Result<Option<(String, Vec<AutoSaveWorkspaceMeta>)>, String> {
+    let mp = dir.join("manifest.json");
+    if !mp.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&mp).map_err(|e| format!("read {}: {e}", mp.display()))?;
+    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("parse manifest.json: {e}"))?;
+    let backend = v
+        .get("backend")
+        .and_then(Value::as_str)
+        .unwrap_or("gpu")
+        .to_string();
+    let mut out = Vec::new();
+    if let Some(arr) = v.get("workspaces").and_then(Value::as_array) {
+        for item in arr {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let subdir = item.get("subdir").and_then(Value::as_str).unwrap_or("").to_string();
+            let ws_root = PathBuf::from(
+                item.get("workspace_root")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/tmp"),
+            );
+            let parent_root = item
+                .get("parent_root")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let taint = WorkspaceTaint::from_str(
+                item.get("taint").and_then(Value::as_str).unwrap_or("Clean"),
+            )
+            .unwrap_or(WorkspaceTaint::Clean);
+            let imm: Vec<String> = item
+                .get("immutable_rel_paths")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let was_active = item
+                .get("was_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !name.is_empty() && !subdir.is_empty() {
+                out.push(AutoSaveWorkspaceMeta {
+                    name,
+                    subdir,
+                    workspace_root: ws_root,
+                    parent_root,
+                    taint,
+                    immutable_rel_paths: imm,
+                    was_active,
+                });
+            }
+        }
+    }
+    Ok(Some((backend, out)))
 }
 
 /// Multi-workspace resident context switcher with single-active-GPU-workspace DDR5 parking.
@@ -267,8 +618,8 @@ impl WorkspaceManager {
     }
 
     /// Open a new named workspace, park any previous active workspace to DDR5, prefill
-    /// `initial_context` onto GPU, persist its Canonical Replay Ledger (`ledger.jsonl`), and
-    /// make it the single active GPU workspace.
+    /// `initial_context` onto GPU, capture its baseline `WorkspaceSnapshot`, persist its
+    /// Canonical Replay Ledger (`ledger.jsonl`), and make it the single active GPU workspace.
     #[allow(clippy::too_many_arguments)]
     pub fn open_workspace<'c0, 'c1>(
         &mut self,
@@ -284,7 +635,6 @@ impl WorkspaceManager {
         if self.workspaces.contains_key(name) {
             return Err(format!("workspace '{name}' is already open"));
         }
-        // Single-active-GPU invariant: park outgoing workspace first!
         let _ = self.park_active_to_ddr5(engine, pools)?;
 
         let ws_dir = self.state_dir.join(sanitize_name(name));
@@ -316,16 +666,20 @@ impl WorkspaceManager {
         fs::write(&ledger_path, &ledger_text)
             .map_err(|e| format!("write {}: {e}", ledger_path.display()))?;
 
+        let baseline_snapshot = capture_snapshot_or_empty(&workspace_root);
         let committed = ids.len();
         self.workspaces.insert(
             name.to_string(),
             WorkspaceEntry {
                 name: name.to_string(),
                 workspace_root,
+                parent_root: None,
                 immutable_rel_paths,
                 taint,
                 ledger_path,
                 ledger_entries,
+                baseline_snapshot,
+                checkpoint_parked: None,
                 slot: BranchSlot::ActiveGpu(br),
                 committed_tokens: committed,
                 initial_prefill_ms: prefill_ms,
@@ -364,7 +718,6 @@ impl WorkspaceManager {
                 None => (None, 0.0, (0, 0)),
             };
 
-        // Wake target from DDR5 onto GPU!
         let entry = self
             .workspaces
             .get_mut(target)
@@ -391,9 +744,9 @@ impl WorkspaceManager {
         })
     }
 
-    /// Create a named sub-branch (`<parent>@<branch_label>`) via `O(1)` CoW fork (if parent is
-    /// active on GPU) or DDR5 clone (if parent is parked), preserving the single-active-GPU
-    /// invariant by parking the outgoing parent to DDR5 and activating the child branch!
+    /// Create a named sub-branch (`<parent>@<branch_label>`) via `O(1)` CoW fork (or DDR5 clone),
+    /// materializing an isolated workspace directory when the parent directory exists on disk so
+    /// edits can be inspected with `diff`, committed via `promote`, or discarded via `rollback`.
     pub fn fork_sub_branch<'c0, 'c1>(
         &mut self,
         parent_name: &str,
@@ -409,9 +762,7 @@ impl WorkspaceManager {
             return Err(format!("parent workspace '{parent_name}' not found"));
         }
 
-        // If parent is NOT currently active, switch to it (or clone from DDR5).
-        // If parent IS active on GPU: O(1) CoW fork, then park parent to DDR5 so ONLY child holds GPU!
-        let (child_slot, cow_fork_us, parent_park_ms) =
+        let (child_slot, cow_fork_us, parent_park_ms, checkpoint_parked) =
             if self.active_name.as_deref() == Some(parent_name) {
                 let t_fork = Instant::now();
                 let child_br = match &self.workspaces[parent_name].slot {
@@ -421,14 +772,16 @@ impl WorkspaceManager {
                     }
                 };
                 let fork_us = t_fork.elapsed().as_secs_f64() * 1e6;
-                // Park parent to DDR5 so only child stays active on GPU!
                 let park_ms = self
                     .park_active_to_ddr5(engine, pools)?
                     .map(|(_, ms, _)| ms)
                     .unwrap_or(0.0);
-                (BranchSlot::ActiveGpu(child_br), fork_us, park_ms)
+                let ckpt = match &self.workspaces[parent_name].slot {
+                    BranchSlot::ParkedDdr5(p) => Some(p.clone()),
+                    BranchSlot::ActiveGpu(_) => None,
+                };
+                (BranchSlot::ActiveGpu(child_br), fork_us, park_ms, ckpt)
             } else {
-                // Park whatever else is active, then wake a DDR5 clone of parent!
                 let park_ms = self
                     .park_active_to_ddr5(engine, pools)?
                     .map(|(_, ms, _)| ms)
@@ -442,7 +795,12 @@ impl WorkspaceManager {
                 };
                 let fork_us = t_fork.elapsed().as_secs_f64() * 1e6;
                 let child_br = engine.wake_branch_from_ddr5(&parked_clone, pools)?;
-                (BranchSlot::ActiveGpu(child_br), fork_us, park_ms)
+                (
+                    BranchSlot::ActiveGpu(child_br),
+                    fork_us,
+                    park_ms,
+                    Some(parked_clone),
+                )
             };
 
         let parent = &self.workspaces[parent_name];
@@ -453,13 +811,25 @@ impl WorkspaceManager {
         fs::write(&ledger_path, serialize_ledger_jsonl(&ledger_entries))
             .map_err(|e| format!("write {}: {e}", ledger_path.display()))?;
 
+        let parent_snap = capture_snapshot_or_empty(&parent.workspace_root);
+        let (child_root, parent_root_opt) = if parent.workspace_root.exists() {
+            let isolated = ws_dir.join("worktree");
+            parent_snap.materialize_into(&isolated)?;
+            (isolated, Some(parent.workspace_root.clone()))
+        } else {
+            (parent.workspace_root.clone(), None)
+        };
+
         let entry = WorkspaceEntry {
             name: child_name.clone(),
-            workspace_root: parent.workspace_root.clone(),
+            workspace_root: child_root,
+            parent_root: parent_root_opt,
             immutable_rel_paths: parent.immutable_rel_paths.clone(),
             taint: parent.taint,
             ledger_path,
             ledger_entries,
+            baseline_snapshot: parent_snap,
+            checkpoint_parked,
             slot: child_slot,
             committed_tokens: parent.committed_tokens,
             initial_prefill_ms: 0.0,
@@ -474,6 +844,103 @@ impl WorkspaceManager {
             parent_park_ms,
             active_slabs_after: engine.cow_live_slabs(pools),
         })
+    }
+
+    /// Compute unified diff of modified/added/deleted files in `name` (or active workspace).
+    pub fn diff_workspace(&self, name_opt: Option<&str>) -> Result<WorkspaceDiff, String> {
+        let name = name_opt
+            .or(self.active_name.as_deref())
+            .ok_or_else(|| "no active workspace".to_string())?;
+        let entry = self
+            .workspaces
+            .get(name)
+            .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        compute_workspace_diff(&entry.baseline_snapshot, &entry.workspace_root)
+    }
+
+    /// Promote verified edits from `name` (or active workspace) back to its parent workspace (or
+    /// accept in-place baseline), recording the promoted diff SHA-256 in `ledger.jsonl`.
+    /// Refuses promotion if workspace taint is `UntrustedExternal` (`TaintEscalationDenied`).
+    pub fn promote_workspace(&mut self, name_opt: Option<&str>) -> Result<PromoteResult, String> {
+        let name = name_opt
+            .map(|s| s.to_string())
+            .or_else(|| self.active_name.clone())
+            .ok_or_else(|| "no active workspace".to_string())?;
+        let entry = self
+            .workspaces
+            .get_mut(&name)
+            .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        let dst_root = entry
+            .parent_root
+            .clone()
+            .unwrap_or_else(|| entry.workspace_root.clone());
+        let res = apply_promoted_changes(
+            &entry.name,
+            entry.taint,
+            &entry.baseline_snapshot,
+            &entry.workspace_root,
+            &dst_root,
+            &entry.immutable_rel_paths,
+        )?;
+        entry.baseline_snapshot = capture_snapshot_or_empty(&entry.workspace_root);
+        let seq = entry.ledger_entries.len();
+        entry.ledger_entries.push(LedgerEntry {
+            seq,
+            role: "system".into(),
+            content: format!(
+                "PROMOTED workspace={} target={} files={:?} diff_sha256={}",
+                entry.name,
+                dst_root.display(),
+                res.files_promoted,
+                res.diff_sha256
+            ),
+            token_count: 0,
+        });
+        fs::write(&entry.ledger_path, serialize_ledger_jsonl(&entry.ledger_entries))
+            .map_err(|e| format!("write {}: {e}", entry.ledger_path.display()))?;
+        Ok(res)
+    }
+
+    /// Transactionally roll back BOTH filesystem changes (to `baseline_snapshot`) AND the CoW GPU
+    /// branch (to `checkpoint_parked` if present), reclaiming any speculative GPU slabs (`0` leaks).
+    pub fn rollback_workspace<'c0, 'c1>(
+        &mut self,
+        name_opt: Option<&str>,
+        engine: &ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+    ) -> Result<String, String> {
+        let name = name_opt
+            .map(|s| s.to_string())
+            .or_else(|| self.active_name.clone())
+            .ok_or_else(|| "no active workspace".to_string())?;
+        let entry = self
+            .workspaces
+            .get_mut(&name)
+            .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        if entry.workspace_root.exists() {
+            entry.baseline_snapshot.restore_to(&entry.workspace_root)?;
+        }
+        let mut gpu_reverted = false;
+        if let Some(ref ckpt) = entry.checkpoint_parked {
+            match &mut entry.slot {
+                BranchSlot::ActiveGpu(br) => {
+                    engine.cow_rollback(br, pools);
+                    let restored = engine.wake_branch_from_ddr5(ckpt, pools)?;
+                    entry.committed_tokens = ckpt.tokens_committed();
+                    entry.slot = BranchSlot::ActiveGpu(restored);
+                    gpu_reverted = true;
+                }
+                BranchSlot::ParkedDdr5(_) => {
+                    entry.committed_tokens = ckpt.tokens_committed();
+                    entry.slot = BranchSlot::ParkedDdr5(ckpt.clone());
+                    gpu_reverted = true;
+                }
+            }
+        }
+        Ok(format!(
+            "ROLLBACK {name}: files restored to baseline, gpu_state_reverted={gpu_reverted}, live_slabs={:?}",
+            engine.cow_live_slabs(pools)
+        ))
     }
 
     /// Drop a workspace or sub-branch cleanly, releasing all GPU slabs if active.
@@ -520,8 +987,6 @@ impl WorkspaceManager {
     }
 
     /// Persist a workspace (`ledger.jsonl` + `state.crucv24`) to `snap_dir` on NVMe.
-    /// If the workspace is currently active on GPU, parks it to DDR5 first (then keeps it parked
-    /// cleanly so zero GPU slabs remain held unless woken).
     pub fn save_workspace_to_nvme<'c0, 'c1>(
         &mut self,
         name: &str,
@@ -560,10 +1025,96 @@ impl WorkspaceManager {
         Ok((meta, ledger_sha))
     }
 
-    /// Cold-wake a workspace from an NVMe snapshot directory (`ledger.jsonl` + `state.crucv24`)
-    /// into a fresh or running process, strictly verifying `model_head4m_sha256`, `ledger_sha256`,
-    /// and `payload_sha256`. Returns `Err(SnapshotError::SnapshotStaleOrCorrupt(_))` on any
-    /// corruption or stale ledger so the caller can fall back to [`Self::rebuild_from_ledger`].
+    /// Auto-save every open workspace + `manifest.json` into `auto_dir` on shutdown.
+    pub fn auto_save_all<'c0, 'c1>(
+        &mut self,
+        auto_dir: &Path,
+        model_head4m_sha256: Sha256Digest,
+        engine: &ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+    ) -> Result<usize, String> {
+        let was_active = self.active_name.clone();
+        let names: Vec<String> = self.workspaces.keys().cloned().collect();
+        let mut items = Vec::with_capacity(names.len());
+        for name in &names {
+            let sub = sanitize_name(name);
+            let sub_dir = auto_dir.join(&sub);
+            let _ = self.save_workspace_to_nvme(name, &sub_dir, model_head4m_sha256, engine, pools)?;
+            let w = &self.workspaces[name];
+            items.push(AutoSaveWorkspaceMeta {
+                name: w.name.clone(),
+                subdir: sub,
+                workspace_root: w.workspace_root.clone(),
+                parent_root: w.parent_root.clone(),
+                taint: w.taint,
+                immutable_rel_paths: w.immutable_rel_paths.clone(),
+                was_active: was_active.as_deref() == Some(name.as_str()),
+            });
+        }
+        write_auto_save_manifest(auto_dir, "gpu", &items)?;
+        Ok(items.len())
+    }
+
+    /// Reload all workspaces previously persisted by [`Self::auto_save_all`] from `auto_dir`.
+    pub fn auto_load_dir<'c0, 'c1>(
+        &mut self,
+        auto_dir: &Path,
+        expected_model_sha: Sha256Digest,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        tok: &QwenBpeTokenizer,
+    ) -> Result<usize, String> {
+        let Some((_backend, items)) = read_auto_save_manifest(auto_dir)? else {
+            return Ok(0);
+        };
+        let mut loaded = 0usize;
+        let mut target_active: Option<String> = None;
+        for item in &items {
+            let sub_dir = auto_dir.join(&item.subdir);
+            match self.wake_workspace_from_nvme(
+                &item.name,
+                item.workspace_root.clone(),
+                &sub_dir,
+                item.immutable_rel_paths.clone(),
+                item.taint,
+                expected_model_sha,
+                engine,
+                pools,
+            ) {
+                Ok(_) => loaded += 1,
+                Err(_) => {
+                    let _ = self.rebuild_from_ledger(
+                        &item.name,
+                        item.workspace_root.clone(),
+                        &sub_dir,
+                        item.immutable_rel_paths.clone(),
+                        item.taint,
+                        engine,
+                        pools,
+                        tok,
+                    )?;
+                    loaded += 1;
+                }
+            }
+            if let Some(ref pr) = item.parent_root {
+                if let Some(entry) = self.workspaces.get_mut(&item.name) {
+                    entry.parent_root = Some(pr.clone());
+                    entry.baseline_snapshot = capture_snapshot_or_empty(pr);
+                }
+            }
+            if item.was_active {
+                target_active = Some(item.name.clone());
+            }
+        }
+        if let Some(ref act) = target_active {
+            if self.active_name.as_deref() != Some(act.as_str()) {
+                let _ = self.switch_workspace(act, engine, pools)?;
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Cold-wake a workspace from an NVMe snapshot directory (`ledger.jsonl` + `state.crucv24`).
     #[allow(clippy::too_many_arguments)]
     pub fn wake_workspace_from_nvme<'c0, 'c1>(
         &mut self,
@@ -587,7 +1138,6 @@ impl WorkspaceManager {
         let t0 = Instant::now();
         let parked = load_parked_from_nvme(&snap_path, expected_model_sha, ledger_sha)?;
 
-        // Park any currently active workspace before waking the NVMe state onto GPU.
         self.park_active_to_ddr5(engine, pools)
             .map_err(SnapshotError::Io)?;
         let br = engine
@@ -600,16 +1150,20 @@ impl WorkspaceManager {
         let _ = fs::create_dir_all(&ws_dir);
         let local_ledger = ws_dir.join("ledger.jsonl");
         let _ = fs::write(&local_ledger, &ledger_raw);
+        let baseline_snapshot = capture_snapshot_or_empty(&workspace_root);
 
         self.workspaces.insert(
             name.to_string(),
             WorkspaceEntry {
                 name: name.to_string(),
                 workspace_root,
+                parent_root: None,
                 immutable_rel_paths,
                 taint,
                 ledger_path: local_ledger,
                 ledger_entries,
+                baseline_snapshot,
+                checkpoint_parked: Some(parked),
                 slot: BranchSlot::ActiveGpu(br),
                 committed_tokens: committed,
                 initial_prefill_ms: wake_ms,
@@ -619,8 +1173,7 @@ impl WorkspaceManager {
         Ok((committed, wake_ms))
     }
 
-    /// Clean fallback when an NVMe snapshot is stale or corrupted: rebuild the workspace's GPU
-    /// state directly from its human-readable Canonical Replay Ledger (`<snap_dir>/ledger.jsonl`).
+    /// Clean fallback when an NVMe snapshot is stale or corrupted: rebuild GPU state from `ledger.jsonl`.
     #[allow(clippy::too_many_arguments)]
     pub fn rebuild_from_ledger<'c0, 'c1>(
         &mut self,
@@ -654,6 +1207,7 @@ impl WorkspaceManager {
         let local_ledger = ws_dir.join("ledger.jsonl");
         fs::write(&local_ledger, &ledger_raw)
             .map_err(|e| format!("write {}: {e}", local_ledger.display()))?;
+        let baseline_snapshot = capture_snapshot_or_empty(&workspace_root);
 
         let committed = ids.len();
         self.workspaces.insert(
@@ -661,10 +1215,13 @@ impl WorkspaceManager {
             WorkspaceEntry {
                 name: name.to_string(),
                 workspace_root,
+                parent_root: None,
                 immutable_rel_paths,
                 taint,
                 ledger_path: local_ledger,
                 ledger_entries,
+                baseline_snapshot,
+                checkpoint_parked: None,
                 slot: BranchSlot::ActiveGpu(br),
                 committed_tokens: committed,
                 initial_prefill_ms: rebuild_ms,
@@ -674,7 +1231,6 @@ impl WorkspaceManager {
         Ok((committed, rebuild_ms))
     }
 
-    /// Borrow the active workspace's live GPU `ServerBranch` for direct engine probes / decode.
     pub fn active_branch_mut(&mut self) -> Result<&mut ServerBranch, String> {
         let active = self
             .active_name
@@ -692,7 +1248,6 @@ impl WorkspaceManager {
         }
     }
 
-    /// Enforce per-workspace taint policy via `artifacts/agent-orchestrator.wasm`.
     pub fn evaluate_assistant_turn_in_wasm(
         &self,
         orchestrator: &WasmTurnOrchestrator,
@@ -716,7 +1271,6 @@ impl WorkspaceManager {
         )
     }
 
-    /// Enforce Tier 3/4 taint gate directly on a workspace (`UntrustedExternal` -> `TaintEscalationDenied`).
     pub fn require_clean_for_tier3_or_4(&self, name: &str) -> Result<(), String> {
         let entry = self
             .workspaces
@@ -731,7 +1285,6 @@ impl WorkspaceManager {
         Ok(())
     }
 
-    /// Append a new user/assistant turn to the active workspace's GPU branch and Canonical Replay Ledger.
     pub fn append_turn_text<'c0, 'c1>(
         &mut self,
         role: &str,
@@ -772,19 +1325,23 @@ impl WorkspaceManager {
         self.workspaces
             .values()
             .map(|w| {
-                let (loc, ddr5_mib) = match &w.slot {
+                let (loc, mem_mib) = match &w.slot {
                     BranchSlot::ActiveGpu(_) => ("GPU (active)".to_string(), 0.0),
                     BranchSlot::ParkedDdr5(p) => (
-                        "DDR5 (parked, 0 GPU slabs)".to_string(),
+                        "DDR5 (parked)".to_string(),
                         (p.approx_ddr5_bytes() as f64) / (1024.0 * 1024.0),
                     ),
                 };
+                let dirty_files = compute_workspace_diff(&w.baseline_snapshot, &w.workspace_root)
+                    .map(|d| d.total_dirty())
+                    .unwrap_or(0);
                 WorkspaceStatusRow {
                     name: w.name.clone(),
                     location: loc,
                     committed_tokens: w.committed_tokens,
                     taint: w.taint.as_str().to_string(),
-                    ddr5_mib,
+                    mem_mib,
+                    dirty_files,
                     workspace_root: w.workspace_root.clone(),
                     ledger_entries: w.ledger_entries.len(),
                 }
@@ -796,6 +1353,7 @@ impl WorkspaceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox_exec::default_immutable_rel_paths;
 
     #[test]
     fn ledger_roundtrip_and_taint_parsing() {
@@ -825,5 +1383,92 @@ mod tests {
             WorkspaceTaint::from_str("Clean").unwrap(),
             WorkspaceTaint::Clean
         );
+    }
+
+    #[test]
+    fn diff_promote_taint_block_rollback_and_autosave_manifest_roundtrip() {
+        let base = std::env::temp_dir().join(format!("crucible-v25-mux-ux-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let parent_dir = base.join("parent");
+        let child_dir = base.join("child");
+        fs::create_dir_all(parent_dir.join("src")).unwrap();
+        fs::write(parent_dir.join("Cargo.toml"), "[package]\nname=\"t\"\n").unwrap();
+        fs::write(parent_dir.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+
+        let snap = WorkspaceSnapshot::capture(&parent_dir).unwrap();
+        snap.materialize_into(&child_dir).unwrap();
+        // Modify src/lib.rs and add src/extra.rs in child
+        fs::write(child_dir.join("src/lib.rs"), "pub fn f() -> i32 { 42 }\n").unwrap();
+        fs::write(child_dir.join("src/extra.rs"), "pub fn g() -> i32 { 7 }\n").unwrap();
+
+        // 1. Unified diff captures modified + added files accurately
+        let diff = compute_workspace_diff(&snap, &child_dir).unwrap();
+        assert_eq!(diff.modified_files, vec!["src/lib.rs"]);
+        assert_eq!(diff.added_files, vec!["src/extra.rs"]);
+        assert!(diff.unified_diff.contains("-pub fn f() -> i32 { 1 }"));
+        assert!(diff.unified_diff.contains("+pub fn f() -> i32 { 42 }"));
+
+        // 2. UntrustedExternal workspace refuses promotion with TaintEscalationDenied
+        let imm = default_immutable_rel_paths();
+        let err = apply_promoted_changes(
+            "ws/untrusted@exp",
+            WorkspaceTaint::UntrustedExternal,
+            &snap,
+            &child_dir,
+            &parent_dir,
+            &imm,
+        )
+        .unwrap_err();
+        assert!(err.contains("TaintEscalationDenied"), "got: {err}");
+        assert_eq!(
+            fs::read_to_string(parent_dir.join("src/lib.rs")).unwrap(),
+            "pub fn f() -> i32 { 1 }\n"
+        );
+
+        // 3. Clean promotion copies edits cleanly to parent_dir
+        let prom = apply_promoted_changes(
+            "ws/clean@exp",
+            WorkspaceTaint::Clean,
+            &snap,
+            &child_dir,
+            &parent_dir,
+            &imm,
+        )
+        .unwrap();
+        assert_eq!(prom.files_promoted.len(), 2);
+        assert_eq!(
+            fs::read_to_string(parent_dir.join("src/lib.rs")).unwrap(),
+            "pub fn f() -> i32 { 42 }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(parent_dir.join("src/extra.rs")).unwrap(),
+            "pub fn g() -> i32 { 7 }\n"
+        );
+
+        // 4. Rollback restores child_dir back to baseline (removes src/extra.rs, restores src/lib.rs)
+        snap.restore_to(&child_dir).unwrap();
+        let after_rb = compute_workspace_diff(&snap, &child_dir).unwrap();
+        assert!(after_rb.is_clean(), "expected clean after rollback: {after_rb:?}");
+        assert!(!child_dir.join("src/extra.rs").exists());
+
+        // 5. Auto-save manifest roundtrip
+        let auto_dir = base.join("autosave");
+        let meta = vec![AutoSaveWorkspaceMeta {
+            name: "ws/alpha".into(),
+            subdir: "ws_alpha".into(),
+            workspace_root: parent_dir.clone(),
+            parent_root: None,
+            taint: WorkspaceTaint::Clean,
+            immutable_rel_paths: imm,
+            was_active: true,
+        }];
+        write_auto_save_manifest(&auto_dir, "cpu", &meta).unwrap();
+        let (backend, loaded) = read_auto_save_manifest(&auto_dir).unwrap().unwrap();
+        assert_eq!(backend, "cpu");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "ws/alpha");
+        assert!(loaded[0].was_active);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

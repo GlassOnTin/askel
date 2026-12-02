@@ -512,7 +512,8 @@ pub fn run_all_containment_probes() -> Result<ContainmentProbeReport, String> {
     }
     fs::create_dir_all(&base).map_err(|e| format!("mkdir {}: {e}", base.display()))?;
     let mut details = Vec::new();
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ian".into());
+    let home = std::env::var("HOME")
+        .map_err(|_| "HOME environment variable must be set for containment probes".to_string())?;
 
     // Helper to create a minimal standalone Rust crate
     let make_crate = |name: &str, lib_rs: &str, test_rs: &str| -> Result<PathBuf, String> {

@@ -32,7 +32,7 @@ use crate::sandbox_exec::{
 pub const EOS_IM_END: u32 = 248046;
 pub const EOS_ENDOFTEXT: u32 = 248044;
 
-/// Compact native system prompt for Crucible's resident `125B` multi-file Rust engineering loop.
+/// Compact native system prompt for Crucible's resident multi-file Rust engineering loop (`V25`).
 pub const NATIVE_AGENT_SYSTEM_PROMPT: &str = "\
 <|im_start|>system
 # Tools
@@ -40,11 +40,11 @@ pub const NATIVE_AGENT_SYSTEM_PROMPT: &str = "\
 You are Crucible's native resident Rust engineering agent. You have access to these workspace-scoped tools:
 
 <tools>
-{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List relative file paths in the workspace (ignoring target/ and .git/)\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"run_cargo_test\",\"description\":\"Run cargo test in the workspace under bwrap + MemoryMax=16G\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}}
 {\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search workspace files for a substring pattern and return path:line: snippet matches\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}}}
-{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a file inside the workspace\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}}
-{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exact old_text with new_text in a workspace file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}}
-{\"type\":\"function\",\"function\":{\"name\":\"run_cargo_test\",\"description\":\"Run cargo test in the workspace under MemoryMax=16G\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a 1-indexed line range of a workspace file (defaults to lines 1..=200 and reports [path: lines X..Y of TOTAL])\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List relative file paths in the workspace (ignoring target/ and .git/)\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exact old_text with new_text in a workspace file (tests/ and Cargo.toml are immutable)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}}
 {\"type\":\"function\",\"function\":{\"name\":\"run_wasm_check\",\"description\":\"Run the W^X WASIp2 statement-parse tool on CSV input\",\"parameters\":{\"type\":\"object\",\"properties\":{\"csv\":{\"type\":\"string\"}},\"required\":[\"csv\"]}}}
 </tools>
 
@@ -57,7 +57,11 @@ VALUE
 </function>
 </tool_call>
 
-Workflow: explore the workspace with list_files, grep_files, and read_file, find every bug across all files, apply exact edits with edit_file, then call run_cargo_test to verify all tests pass. Once run_cargo_test reports 0 failed, reply with a brief plain-text summary of the fixes.<|im_end|>
+Workflow (follow strictly to avoid wasting context on unrelated code):
+1. Call run_cargo_test FIRST to get exact failing test names, assertions, and module clues.
+2. Read tests/heldout.rs (or failing test) and use grep_files to jump directly to the exact file and line numbers of every failing function.
+3. Call read_file with targeted start_line and end_line around those lines (never read whole large files).
+4. Apply minimal exact fixes with edit_file and re-run run_cargo_test until 0 failed, then reply with a brief plain-text summary.<|im_end|>
 ";
 
 /// Recursively list relative file paths under `workspace_root`, skipping `target/` and `.git/`.
@@ -1108,7 +1112,9 @@ pub fn run_native_agent_task<'c0, 'c1>(
                 }
                 "read_file" => {
                     let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
-                    match read_workspace_file_nofollow(workspace_root, p) {
+                    let s_line = parse_optional_usize(tc.input.get("start_line"));
+                    let e_line = parse_optional_usize(tc.input.get("end_line"));
+                    match read_workspace_file_ranged(workspace_root, p, s_line, e_line) {
                         Ok(content) => content,
                         Err(e) => format!("ERROR: {e}"),
                     }
@@ -1588,22 +1594,47 @@ fn decode_turn_k2<'c0, 'c1>(
     Ok((out_toks, committed_toks, drafts, accepted))
 }
 
-fn read_workspace_file_capped(workspace_root: &Path, rel: &str) -> Result<String, String> {
-    const MAX_READ_BYTES: usize = 16 * 1024;
+fn parse_optional_usize(v: Option<&Value>) -> Option<usize> {
+    let val = v?;
+    if let Some(n) = val.as_u64() {
+        return Some(n as usize);
+    }
+    val.as_str().and_then(|s| s.trim().parse::<usize>().ok())
+}
+
+/// Read a 1-indexed line range `[start_line..=end_line]` from a workspace file (`O_NOFOLLOW`),
+/// defaulting to lines `1..=200` (capped at `200` lines per call) and always printing a header
+/// `[path: lines X..Y of TOTAL]` while preserving verbatim source lines for exact `edit_file`.
+pub fn read_workspace_file_ranged(
+    workspace_root: &Path,
+    rel: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<String, String> {
+    const MAX_LINES_PER_READ: usize = 200;
     let s = read_workspace_file_nofollow(workspace_root, rel)?;
-    if s.len() <= MAX_READ_BYTES {
-        Ok(s)
-    } else {
-        let mut end = MAX_READ_BYTES;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
+    let lines: Vec<&str> = s.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return Ok(format!("[{rel}: lines 0..0 of 0 (empty file)]"));
+    }
+    let start = start_line.unwrap_or(1).max(1);
+    if start > total {
+        return Ok(format!(
+            "[{rel}: requested start_line={start} exceeds total {total} lines]"
+        ));
+    }
+    let req_end = end_line.unwrap_or(start + MAX_LINES_PER_READ - 1).max(start);
+    let end = req_end.min(start + MAX_LINES_PER_READ - 1).min(total);
+    let body = lines[(start - 1)..end].join("\n");
+    if end < total {
         Ok(format!(
-            "{}\n... [truncated at {} bytes of {} total; use grep_files to inspect specific lines]",
-            &s[..end],
-            end,
-            s.len()
+            "[{rel}: lines {start}..{end} of {total}]\n{body}\n[truncated; pass start_line={} end_line={} to read more]",
+            end + 1,
+            (end + MAX_LINES_PER_READ).min(total)
         ))
+    } else {
+        Ok(format!("[{rel}: lines {start}..{end} of {total}]\n{body}"))
     }
 }
 
@@ -1737,7 +1768,9 @@ pub fn run_cow_branch_race<'c0, 'c1>(
                 }
                 "read_file" => {
                     let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
-                    read_workspace_file_capped(workspace_root, p)
+                    let s_line = parse_optional_usize(tc.input.get("start_line"));
+                    let e_line = parse_optional_usize(tc.input.get("end_line"));
+                    read_workspace_file_ranged(workspace_root, p, s_line, e_line)
                         .unwrap_or_else(|e| format!("ERROR: {e}"))
                 }
                 "run_cargo_test" => match run_workspace_cargo_test_with_opts(
@@ -1934,7 +1967,9 @@ pub fn run_cow_branch_race<'c0, 'c1>(
                     }
                     "read_file" => {
                         let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
-                        read_workspace_file_capped(&cand_dir, p)
+                        let s_line = parse_optional_usize(tc.input.get("start_line"));
+                        let e_line = parse_optional_usize(tc.input.get("end_line"));
+                        read_workspace_file_ranged(&cand_dir, p, s_line, e_line)
                             .unwrap_or_else(|e| format!("ERROR: {e}"))
                     }
                     "edit_file" => {
@@ -2407,7 +2442,9 @@ pub fn run_cow_branch_race_v24<'c0, 'c1>(
                 }
                 "read_file" => {
                     let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
-                    read_workspace_file_capped(workspace_root, p)
+                    let s_line = parse_optional_usize(tc.input.get("start_line"));
+                    let e_line = parse_optional_usize(tc.input.get("end_line"));
+                    read_workspace_file_ranged(workspace_root, p, s_line, e_line)
                         .unwrap_or_else(|e| format!("ERROR: {e}"))
                 }
                 "run_cargo_test" => match run_workspace_cargo_test_with_opts(
@@ -2672,7 +2709,9 @@ pub fn run_cow_branch_race_v24<'c0, 'c1>(
                     }
                     "read_file" => {
                         let p = tc.input.get("path").and_then(Value::as_str).unwrap_or("");
-                        read_workspace_file_capped(&cand_dir, p)
+                        let s_line = parse_optional_usize(tc.input.get("start_line"));
+                        let e_line = parse_optional_usize(tc.input.get("end_line"));
+                        read_workspace_file_ranged(&cand_dir, p, s_line, e_line)
                             .unwrap_or_else(|e| format!("ERROR: {e}"))
                     }
                     "edit_file" => {
@@ -3003,6 +3042,27 @@ mod tests {
         assert!(resolve_workspace_path(&tmp, "").is_err());
         let ok = resolve_workspace_path(&tmp, "src/lib.rs").unwrap();
         assert!(ok.ends_with("src/lib.rs"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ranged_read_file_defaults_to_200_lines_and_slices_exact_range() {
+        let tmp = std::env::temp_dir().join(format!("crucible-v25-ranged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        let big: String = (1..=350).map(|i| format!("line_{i:03}\n")).collect();
+        fs::write(tmp.join("src/big.rs"), &big).unwrap();
+
+        let def = read_workspace_file_ranged(&tmp, "src/big.rs", None, None).unwrap();
+        assert!(def.starts_with("[src/big.rs: lines 1..200 of 350]\n"));
+        assert!(def.contains("line_200"));
+        assert!(!def.contains("line_201"));
+
+        let mid = read_workspace_file_ranged(&tmp, "src/big.rs", Some(75), Some(90)).unwrap();
+        assert!(mid.starts_with("[src/big.rs: lines 75..90 of 350]\n"));
+        assert!(mid.contains("line_075"));
+        assert!(mid.contains("line_090"));
+        assert!(!mid.contains("line_091"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

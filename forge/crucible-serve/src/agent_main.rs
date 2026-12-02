@@ -14,8 +14,6 @@ use crucible_engine::prefix_cache::{CowPrefixCache, ServerEngine, ServerPools, M
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_serve::agent_loop::run_native_agent_task;
 
-const DEFAULT_MODEL_125B: &str =
-    "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf";
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
 const DEFAULT_WASM_PATH: &str = "artifacts/statement-parse.wasm";
 
@@ -35,11 +33,14 @@ fn parse_cli() -> Result<AgentCli, String> {
     let mut workspace: Option<PathBuf> = None;
     let mut task: Option<String> = None;
     let mut gpus = "0,1".to_string();
-    let mut max_turns = 8usize;
+    let mut max_turns = 12usize;
     let mut max_tokens = 512usize;
     let mut max_ctx = MAX_SEQ_LEN;
-    let mut model_path = DEFAULT_MODEL_125B.to_string();
-    let mut cubin_path = DEFAULT_CUBIN_PATH.to_string();
+    let mut model_path = std::env::var("CRUCIBLE_MODEL").unwrap_or_default();
+    let mut cubin_path = std::env::var("CRUCIBLE_CUBIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_CUBIN_PATH.to_string());
     let mut wasm_path = PathBuf::from(DEFAULT_WASM_PATH);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -107,6 +108,11 @@ fn parse_cli() -> Result<AgentCli, String> {
         i += 1;
     }
 
+    if model_path.trim().is_empty() {
+        return Err(
+            "missing GGUF model path: pass --model <GGUF> or set CRUCIBLE_MODEL=<GGUF>".into(),
+        );
+    }
     Ok(AgentCli {
         workspace: workspace.ok_or("missing required --workspace <DIR>")?,
         task: task.ok_or("missing required --task <PROMPT>")?,

@@ -43,8 +43,6 @@ use crate::protocol::{
     EOS_IM_END,
 };
 
-const DEFAULT_MODEL_125B: &str =
-    "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf";
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
 const MODEL_ID: &str = "qwen3.8-flash-next";
 const SINGLE_GPU_SLOTS: usize = 5120;
@@ -110,8 +108,11 @@ impl Default for ServerConfig {
                 .filter(|s| !s.trim().is_empty()),
             gpus: "0,1".into(),
             max_ctx: MAX_SEQ_LEN,
-            model_path: DEFAULT_MODEL_125B.into(),
-            cubin_path: DEFAULT_CUBIN_PATH.into(),
+            model_path: std::env::var("CRUCIBLE_MODEL").unwrap_or_default(),
+            cubin_path: std::env::var("CRUCIBLE_CUBIN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_CUBIN_PATH.into()),
         }
     }
 }
@@ -669,6 +670,11 @@ fn main() -> Result<(), String> {
         ));
     }
 
+    if cfg.model_path.trim().is_empty() {
+        return Err(
+            "missing GGUF model path: pass --model <PATH> or set CRUCIBLE_MODEL=<PATH>".into(),
+        );
+    }
     eprintln!(
         "[crucible-serve] loading {} + {} on gpus={} (max_ctx={})...",
         cfg.model_path, cfg.cubin_path, cfg.gpus, cfg.max_ctx

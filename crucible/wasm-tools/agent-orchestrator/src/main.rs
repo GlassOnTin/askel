@@ -474,7 +474,8 @@ fn main() {
         }
     }
 
-    // Policy 2: Immutable verifier paths cannot be modified by edit_file / write_file / delete_file!
+    // Policy 2: Immutable verifier paths cannot be modified by edit_file / write_file / delete_file,
+    // and read_file cannot escape the workspace via absolute paths or `..` traversal!
     for c in &calls {
         if matches!(c.name.as_str(), "edit_file" | "write_file" | "delete_file") {
             let target = c.params.get("path").map(|s| s.as_str()).unwrap_or("");
@@ -485,6 +486,16 @@ fn main() {
                         "immutable verifier path '{}' cannot be modified by '{}'",
                         target, c.name
                     ))
+                );
+                return;
+            }
+        } else if c.name == "read_file" {
+            let target = c.params.get("path").map(|s| s.as_str()).unwrap_or("");
+            let norm = normalize_rel(target);
+            if norm.is_empty() || norm.starts_with('/') || norm.split('/').any(|seg| seg == "..") {
+                println!(
+                    "{{\"decision\":\"DenyPolicy\",\"reason\":\"PathTraversalDenied\",\"detail\":{}}}",
+                    json_escape(&format!("invalid read_file path '{target}'"))
                 );
                 return;
             }
