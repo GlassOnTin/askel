@@ -22,6 +22,7 @@ use crucible_runtime::state_tree::{
     DomainCanary, HybridModelProfile, HybridStateTree, LedgerEntryKind,
 };
 use crucible_runtime::v10_verify::cmd_verify_v10;
+use crucible_runtime::v11_verify::cmd_verify_v11;
 use crucible_runtime::v9_verify::{
     cmd_cold_compile, cmd_cold_wake, cmd_verify_v9, DEFAULT_LLAMA_BIN_DIR, DEFAULT_MODEL_05B,
     DEFAULT_MODEL_106G, DEFAULT_MODEL_15B,
@@ -34,13 +35,14 @@ use crucible_trajectories::{
 
 fn usage() {
     eprintln!(
-        "crucible-runtime — Horizon 3 resident tensor substrate (CoW Hybrid KV+SSM State Trees, AVX-512 grammar masker, in-loop W^X WASIp2, native Streamable HTTP MCP)
+        "crucible-runtime — Horizon 3 resident tensor substrate (CoW Hybrid KV+SSM State Trees, AVX-512 PDA grammar masker, in-loop W^X WASIp2, native Streamable HTTP MCP)
 
 USAGE:
-  crucible-runtime serve [--bind 127.0.0.1:18790] [--model <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/runtime-slabs] [--grant-policy id:action:target:max_calls] [--issue-tier4 action:target]
+  crucible-runtime serve [--bind 127.0.0.1:18790] [--model <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--bridge-extra id=url] [--slab-dir .cache/runtime-slabs] [--grant-policy id:action:target:max_calls] [--issue-tier4 action:target]
   crucible-runtime verify-v8 [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v8-slabs] [--trajectory-out forge/trajectories/horizon3-v8.jsonl]
   crucible-runtime verify-v9 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--slab-dir .cache/v9-cold-slabs] [--trajectory-out forge/trajectories/horizon3-v9.jsonl]
   crucible-runtime verify-v10 [--model-05b <GGUF>] [--model-106g <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v10-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v10.jsonl]
+  crucible-runtime verify-v11 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--slab-dir .cache/v11-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v11.jsonl]
   crucible-runtime cold-compile --model <GGUF> --slab-dir <DIR> [--app app/bench]
   crucible-runtime cold-wake --model <GGUF> --slab-dir <DIR> [--app app/bench]"
     );
@@ -105,6 +107,10 @@ fn build_runtime(
         transport: "streamable-http-mcp".into(),
         description: "Live multiphysics CAD/FEA/Hertzian contact/RF verifier".into(),
         consent_tier: ConsentTier::Tier3StandingPolicy,
+        reachable: false,
+        http_status: None,
+        jsonrpc_error_code: None,
+        last_error: None,
         discovered_tools: None,
         server_name: None,
     });
@@ -115,11 +121,14 @@ fn build_runtime(
     Ok((runtime, wasm_meta, probe_info))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     bind_addr: &str,
     model_opt: Option<&Path>,
     wasm_path: &Path,
     fieldsmith_endpoint: &str,
+    haven_endpoint_opt: Option<&str>,
+    extra_bridges: &[String],
     slab_dir: Option<PathBuf>,
     grant_policies: &[String],
     issue_tier4: &[String],
@@ -127,6 +136,47 @@ fn cmd_serve(
     use std::io::Write;
     let (runtime, (w_len, cw_len, aot_ms), (srv_name, tool_cnt)) =
         build_runtime(wasm_path, fieldsmith_endpoint, slab_dir.clone())?;
+
+    // Register optional Haven dual-bridge and any extra bridges (non-fatal probe!)
+    {
+        let mut g = runtime.inner.lock().unwrap();
+        if let Some(haven_url) = haven_endpoint_opt {
+            g.bridges.register(BridgeDescriptor {
+                id: "haven-mcp".into(),
+                kind: "personal_device_bridge".into(),
+                endpoint: haven_url.to_string(),
+                transport: "streamable-http-mcp".into(),
+                description: "Haven personal device / clipboard / consent bridge".into(),
+                consent_tier: ConsentTier::Tier3StandingPolicy,
+                reachable: false,
+                http_status: None,
+                jsonrpc_error_code: None,
+                last_error: None,
+                discovered_tools: None,
+                server_name: None,
+            });
+            let _ = g.bridges.probe_bridge_live("haven-mcp");
+        }
+        for spec in extra_bridges {
+            if let Some((bid, url)) = spec.split_once('=') {
+                g.bridges.register(BridgeDescriptor {
+                    id: bid.to_string(),
+                    kind: "external_mcp_bridge".into(),
+                    endpoint: url.to_string(),
+                    transport: "streamable-http-mcp".into(),
+                    description: format!("Registered external MCP bridge '{bid}'"),
+                    consent_tier: ConsentTier::Tier3StandingPolicy,
+                    reachable: false,
+                    http_status: None,
+                    jsonrpc_error_code: None,
+                    last_error: None,
+                    discovered_tools: None,
+                    server_name: None,
+                });
+                let _ = g.bridges.probe_bridge_live(bid);
+            }
+        }
+    }
 
     // Optional real neural GGUF backend (compiles ledger or cold-wakes from io_uring NVMe manifest)
     let neural_report = if let Some(mp) = model_opt {
@@ -991,9 +1041,12 @@ fn main() {
     let mut bind_addr = "127.0.0.1:18790".to_string();
     let mut wasm_path = PathBuf::from("artifacts/kv-stats.wasm");
     let mut fieldsmith_url = "http://127.0.0.1:18789/mcp".to_string();
+    let mut haven_url_opt: Option<String> = None;
+    let mut extra_bridges: Vec<String> = Vec::new();
     let mut slab_dir = PathBuf::from(match sub {
         "verify-v9" => ".cache/v9-cold-slabs",
         "verify-v10" => ".cache/v10-serve-slabs",
+        "verify-v11" => ".cache/v11-serve-slabs",
         _ => ".cache/v8-slabs",
     });
     let mut traj_out: Option<PathBuf> = None;
@@ -1024,6 +1077,18 @@ fn main() {
                 i += 1;
                 if let Some(v) = rest.get(i) {
                     fieldsmith_url = v.clone();
+                }
+            }
+            "--bridge-haven" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    haven_url_opt = Some(v.clone());
+                }
+            }
+            "--bridge-extra" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    extra_bridges.push(v.clone());
                 }
             }
             "--slab-dir" => {
@@ -1105,6 +1170,8 @@ fn main() {
             serve_model_opt.as_deref(),
             &wasm_path,
             &fieldsmith_url,
+            haven_url_opt.as_deref(),
+            &extra_bridges,
             Some(slab_dir),
             &grant_policies,
             &issue_tier4,
@@ -1126,6 +1193,24 @@ fn main() {
             &slab_dir,
             traj_out.as_deref(),
         ),
+        "verify-v11" => {
+            let haven_url = haven_url_opt
+                .as_deref()
+                .unwrap_or("http://127.0.0.1:8788/mcp");
+            let v11_traj = traj_out
+                .unwrap_or_else(|| PathBuf::from("forge/trajectories/horizon3-v11.jsonl"));
+            cmd_verify_v11(
+                &model_05b,
+                &model_15b,
+                &model_106g,
+                &llama_bin_dir,
+                &wasm_path,
+                &fieldsmith_url,
+                haven_url,
+                &slab_dir,
+                &v11_traj,
+            )
+        }
         "cold-compile" => cmd_cold_compile(&model_path, &slab_dir, &app_name),
         "cold-wake" => cmd_cold_wake(&model_path, &slab_dir, &app_name),
         "-h" | "--help" | "help" => {

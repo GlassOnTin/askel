@@ -316,6 +316,7 @@ version = "0.1.0"
 dependencies = [
  "crucible-gb202",
  "crucible-trajectories",
+ "serde_json",
  "wasmtime",
  "wasmtime-wasi",
 ]

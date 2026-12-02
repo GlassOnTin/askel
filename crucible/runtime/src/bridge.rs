@@ -18,6 +18,10 @@ pub struct BridgeDescriptor {
     pub transport: String,
     pub description: String,
     pub consent_tier: ConsentTier,
+    pub reachable: bool,
+    pub http_status: Option<u16>,
+    pub jsonrpc_error_code: Option<i64>,
+    pub last_error: Option<String>,
     pub discovered_tools: Option<usize>,
     pub server_name: Option<String>,
 }
@@ -208,6 +212,16 @@ impl StreamableHttpMcpClient {
     }
 
     pub fn initialize(&mut self, client_name: &str) -> Result<(String, Option<String>, u16), String> {
+        let (server_name, sid, notif_status, _http_status) =
+            self.initialize_with_status(client_name, 10)?;
+        Ok((server_name, sid, notif_status))
+    }
+
+    pub fn initialize_with_status(
+        &mut self,
+        client_name: &str,
+        timeout_secs: u64,
+    ) -> Result<(String, Option<String>, u16, u16), String> {
         let id = self.next_id;
         self.next_id += 1;
         let payload = format!(
@@ -221,7 +235,7 @@ impl StreamableHttpMcpClient {
                 ("Accept", "application/json, text/event-stream"),
             ],
             Some(&payload),
-            10,
+            timeout_secs,
         )?;
         if resp.status < 200 || resp.status >= 300 {
             return Err(format!(
@@ -233,6 +247,20 @@ impl StreamableHttpMcpClient {
             self.session_id = Some(sid.clone());
         }
         let parsed = extract_mcp_json_body(&resp)?;
+        if let Some(err_obj) = parsed.as_obj().and_then(|o| o.get("error")).and_then(Json::as_obj) {
+            let code = err_obj
+                .get("code")
+                .and_then(|v| match v {
+                    Json::Number(n) => Some(*n as i64),
+                    _ => None,
+                })
+                .unwrap_or(-32000);
+            let msg = err_obj
+                .get("message")
+                .and_then(Json::as_str)
+                .unwrap_or("JSON-RPC error");
+            return Err(format!("HTTP {} JSON-RPC {}: {}", resp.status, code, msg));
+        }
         let server_name = parsed
             .as_obj()
             .and_then(|o| o.get("result"))
@@ -246,7 +274,7 @@ impl StreamableHttpMcpClient {
 
         // Send notifications/initialized (Streamable HTTP servers reply 202 Accepted)
         let notif_status = self.send_notification("notifications/initialized")?;
-        Ok((server_name, self.session_id.clone(), notif_status))
+        Ok((server_name, self.session_id.clone(), notif_status, resp.status))
     }
 
     pub fn send_notification(&self, method: &str) -> Result<u16, String> {
@@ -372,21 +400,135 @@ impl BridgeRegistry {
 
     /// Perform a live Streamable HTTP MCP `initialize` + `tools/list` probe on a registered bridge.
     pub fn probe_bridge(&mut self, bridge_id: &str) -> Result<(String, usize), String> {
+        let desc = self.probe_bridge_live(bridge_id)?;
+        if let (Some(name), Some(cnt)) = (desc.server_name, desc.discovered_tools) {
+            Ok((name, cnt))
+        } else {
+            Err(desc
+                .last_error
+                .unwrap_or_else(|| format!("bridge '{bridge_id}' unreachable")))
+        }
+    }
+
+    /// Non-failing live probe of a single bridge: records exact `reachable`, `http_status`,
+    /// `jsonrpc_error_code`, `discovered_tools`, `server_name`, and `last_error` without aborting.
+    pub fn probe_bridge_live(&mut self, bridge_id: &str) -> Result<BridgeDescriptor, String> {
         let endpoint = self
             .bridges
             .get(bridge_id)
             .ok_or_else(|| format!("bridge '{bridge_id}' is not registered"))?
             .endpoint
             .clone();
-        let mut client = StreamableHttpMcpClient::new(&endpoint);
-        let (server_name, _sid, _notif) = client.initialize("crucible-runtime")?;
-        let tools = client.list_tools()?;
-        let count = tools.len();
-        if let Some(desc) = self.bridges.get_mut(bridge_id) {
-            desc.server_name = Some(server_name.clone());
-            desc.discovered_tools = Some(count);
+
+        let payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"crucible-runtime","version":"0.1.0"}}}"#;
+        let probe_res = http_request(
+            "POST",
+            &endpoint,
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+            ],
+            Some(payload),
+            3,
+        );
+
+        let desc = self.bridges.get_mut(bridge_id).unwrap();
+        match probe_res {
+            Err(e) => {
+                desc.reachable = false;
+                desc.http_status = None;
+                desc.jsonrpc_error_code = None;
+                desc.discovered_tools = None;
+                desc.server_name = None;
+                desc.last_error = Some(e);
+            }
+            Ok(resp) => {
+                desc.reachable = true;
+                desc.http_status = Some(resp.status);
+                if resp.status < 200 || resp.status >= 300 {
+                    desc.jsonrpc_error_code = None;
+                    desc.discovered_tools = None;
+                    desc.server_name = None;
+                    desc.last_error = Some(format!(
+                        "HTTP {}: {}",
+                        resp.status,
+                        resp.body.trim().chars().take(200).collect::<String>()
+                    ));
+                } else {
+                    match extract_mcp_json_body(&resp) {
+                        Err(e) => {
+                            desc.jsonrpc_error_code = None;
+                            desc.discovered_tools = None;
+                            desc.server_name = None;
+                            desc.last_error = Some(format!("malformed MCP JSON: {e}"));
+                        }
+                        Ok(parsed) => {
+                            if let Some(err_obj) = parsed
+                                .as_obj()
+                                .and_then(|o| o.get("error"))
+                                .and_then(Json::as_obj)
+                            {
+                                let code = err_obj.get("code").and_then(|v| match v {
+                                    Json::Number(n) => Some(*n as i64),
+                                    _ => None,
+                                });
+                                let msg = err_obj
+                                    .get("message")
+                                    .and_then(Json::as_str)
+                                    .unwrap_or("JSON-RPC error")
+                                    .to_string();
+                                desc.jsonrpc_error_code = code;
+                                desc.discovered_tools = None;
+                                desc.server_name = None;
+                                desc.last_error = Some(msg);
+                            } else {
+                                let server_name = parsed
+                                    .as_obj()
+                                    .and_then(|o| o.get("result"))
+                                    .and_then(Json::as_obj)
+                                    .and_then(|r| r.get("serverInfo"))
+                                    .and_then(Json::as_obj)
+                                    .and_then(|si| si.get("name"))
+                                    .and_then(Json::as_str)
+                                    .unwrap_or("unknown")
+                                    .to_string();
+                                let mut client = StreamableHttpMcpClient::new(&endpoint);
+                                client.session_id = resp.headers.get("mcp-session-id").cloned();
+                                client.next_id = 2;
+                                let _ = client.send_notification("notifications/initialized");
+                                match client.list_tools() {
+                                    Ok(tools) => {
+                                        desc.jsonrpc_error_code = None;
+                                        desc.last_error = None;
+                                        desc.server_name = Some(server_name);
+                                        desc.discovered_tools = Some(tools.len());
+                                    }
+                                    Err(e) => {
+                                        desc.jsonrpc_error_code = None;
+                                        desc.server_name = Some(server_name);
+                                        desc.discovered_tools = None;
+                                        desc.last_error = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        Ok((server_name, count))
+        Ok(desc.clone())
+    }
+
+    /// Live-probe EVERY registered bridge without failing when one bridge is offline or auth-gated.
+    pub fn probe_all_live(&mut self) -> Vec<BridgeDescriptor> {
+        let ids: Vec<String> = self.bridges.keys().cloned().collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Ok(d) = self.probe_bridge_live(&id) {
+                out.push(d);
+            }
+        }
+        out
     }
 
     /// Execute a real Streamable HTTP MCP `tools/call` across a registered external bridge.

@@ -15,9 +15,19 @@ use crate::qwen_engine::{dot_q8_0_f32, dot_q8_0_f32_scalar, f16_to_f32};
 
 pub const QK_K: usize = 256;
 pub const Q4_K_BLOCK_BYTES: usize = 144;
+pub const Q5_K_BLOCK_BYTES: usize = 176;
 pub const Q6_K_BLOCK_BYTES: usize = 210;
+pub const Q5_0_BLOCK_ELEMS: usize = 32;
+pub const Q5_0_BLOCK_BYTES: usize = 22;
 pub const Q5_1_BLOCK_ELEMS: usize = 32;
 pub const Q5_1_BLOCK_BYTES: usize = 24;
+pub const IQ4_NL_BLOCK_ELEMS: usize = 32;
+pub const IQ4_NL_BLOCK_BYTES: usize = 18;
+
+/// Exact GGML non-linear 4-bit lookup table (`kvalues_iq4nl[16]`).
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
 
 /// Exact GGML `get_scale_min_k4(j, q, &d, &m)` for 6-bit packed K-quant scales/mins.
 #[inline(always)]
@@ -613,6 +623,205 @@ pub fn dot_f32_bytes(row_f32: &[u8], x: &[f32]) -> f32 {
 }
 
 // ===========================================================================
+// 4b. Q5_0 (32 elems, 22 B), Q5_K (256 elems, 176 B), IQ4_NL (32 elems, 18 B)
+// ===========================================================================
+
+/// Scalar `Q5_0` dot product (`[d: f16 (2B), qh: u32 (4B), qs: [u8; 16]]`).
+#[inline]
+pub fn dot_q5_0_f32_scalar(row_q5_0: &[u8], x: &[f32]) -> f32 {
+    let nb = x.len() / Q5_0_BLOCK_ELEMS;
+    let mut total = 0.0f32;
+    for i in 0..nb {
+        let blk = &row_q5_0[i * Q5_0_BLOCK_BYTES..(i + 1) * Q5_0_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let qs = &blk[6..22];
+        let xb = &x[i * 32..i * 32 + 32];
+        let mut s = 0.0f32;
+        for j in 0..16 {
+            let xh_0 = ((qh >> j) << 4) & 0x10;
+            let xh_1 = (qh >> (j + 12)) & 0x10;
+            let q0 = ((((qs[j] & 0x0F) as u32) | xh_0) as i32 - 16) as f32;
+            let q1 = ((((qs[j] >> 4) as u32) | xh_1) as i32 - 16) as f32;
+            s += q0 * xb[j] + q1 * xb[j + 16];
+        }
+        total += d * s;
+    }
+    total
+}
+
+/// Scalar `Q5_K` dot product (`[d: f16, dmin: f16, scales: [u8; 12], qh: [u8; 32], qs: [u8; 128]]`).
+#[inline]
+pub fn dot_q5_k_f32_scalar(row_q5k: &[u8], x: &[f32]) -> f32 {
+    let nb = x.len() / QK_K;
+    let mut total = 0.0f32;
+    for i in 0..nb {
+        let blk = &row_q5k[i * Q5_K_BLOCK_BYTES..(i + 1) * Q5_K_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let min = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales: &[u8; 12] = blk[4..16].try_into().unwrap();
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let xb = &x[i * QK_K..(i + 1) * QK_K];
+
+        let mut is = 0usize;
+        let mut u1 = 1u8;
+        let mut u2 = 2u8;
+        for chunk in 0..4 {
+            let (sc1, m1_u) = get_scale_min_k4(is, scales);
+            let (sc2, m2_u) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc1 as f32);
+            let m1 = min * (m1_u as f32);
+            let d2 = d * (sc2 as f32);
+            let m2 = min * (m2_u as f32);
+            let ql = &qs[chunk * 32..chunk * 32 + 32];
+            let x_lo = &xb[chunk * 64..chunk * 64 + 32];
+            let x_hi = &xb[chunk * 64 + 32..chunk * 64 + 64];
+
+            let mut s1_q = 0.0f32;
+            let mut s1_x = 0.0f32;
+            let mut s2_q = 0.0f32;
+            let mut s2_x = 0.0f32;
+            for l in 0..32 {
+                let q0 = ((ql[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 }) as f32;
+                let q1 = ((ql[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 }) as f32;
+                s1_q += q0 * x_lo[l];
+                s1_x += x_lo[l];
+                s2_q += q1 * x_hi[l];
+                s2_x += x_hi[l];
+            }
+            total += d1 * s1_q - m1 * s1_x + d2 * s2_q - m2 * s2_x;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    total
+}
+
+/// Targeted `AVX-512` fused `Q5_K` dot product.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "avx512bw", enable = "fma")]
+pub unsafe fn dot_q5_k_f32_avx512(row_q5k: &[u8], x: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+
+    let nb = x.len() / QK_K;
+    let base_w = row_q5k.as_ptr();
+    let base_x = x.as_ptr();
+    let mask_lo = _mm512_set1_epi32(0x0F);
+    let v16 = _mm512_set1_epi32(16);
+    let vzero = _mm512_setzero_si512();
+    let mut vacc = _mm512_setzero_ps();
+
+    for i in 0..nb {
+        let blk_ptr = unsafe { base_w.add(i * Q5_K_BLOCK_BYTES) };
+        let d = f16_to_f32(unsafe { (blk_ptr as *const u16).read_unaligned() });
+        let min = f16_to_f32(unsafe { (blk_ptr.add(2) as *const u16).read_unaligned() });
+        let scales = unsafe { *(blk_ptr.add(4) as *const [u8; 12]) };
+        let qh_ptr = unsafe { blk_ptr.add(16) };
+        let qs_ptr = unsafe { blk_ptr.add(48) };
+        let xb_ptr = unsafe { base_x.add(i * QK_K) };
+
+        let qh0_i32 = _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(qh_ptr as *const __m128i) });
+        let qh1_i32 =
+            _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(qh_ptr.add(16) as *const __m128i) });
+
+        let mut is = 0usize;
+        let mut u1 = 1i32;
+        let mut u2 = 2i32;
+        for chunk in 0..4 {
+            let (sc1, m1_u) = get_scale_min_k4(is, &scales);
+            let (sc2, m2_u) = get_scale_min_k4(is + 1, &scales);
+            let vd1 = _mm512_set1_ps(d * (sc1 as f32));
+            let vm1 = _mm512_set1_ps(-(min * (m1_u as f32)));
+            let vd2 = _mm512_set1_ps(d * (sc2 as f32));
+            let vm2 = _mm512_set1_ps(-(min * (m2_u as f32)));
+
+            let vu1 = _mm512_set1_epi32(u1);
+            let vu2 = _mm512_set1_epi32(u2);
+
+            let q_ptr = unsafe { qs_ptr.add(chunk * 32) };
+            let q0_i32 = _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(q_ptr as *const __m128i) });
+            let q1_i32 =
+                _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(q_ptr.add(16) as *const __m128i) });
+
+            let m_h0_lo = _mm512_cmpneq_epi32_mask(_mm512_and_si512(qh0_i32, vu1), vzero);
+            let m_h1_lo = _mm512_cmpneq_epi32_mask(_mm512_and_si512(qh1_i32, vu1), vzero);
+            let m_h0_hi = _mm512_cmpneq_epi32_mask(_mm512_and_si512(qh0_i32, vu2), vzero);
+            let m_h1_hi = _mm512_cmpneq_epi32_mask(_mm512_and_si512(qh1_i32, vu2), vzero);
+
+            let q0_lo = _mm512_cvtepi32_ps(_mm512_mask_add_epi32(
+                _mm512_and_si512(q0_i32, mask_lo),
+                m_h0_lo,
+                _mm512_and_si512(q0_i32, mask_lo),
+                v16,
+            ));
+            let q1_lo = _mm512_cvtepi32_ps(_mm512_mask_add_epi32(
+                _mm512_and_si512(q1_i32, mask_lo),
+                m_h1_lo,
+                _mm512_and_si512(q1_i32, mask_lo),
+                v16,
+            ));
+            let q0_hi = _mm512_cvtepi32_ps(_mm512_mask_add_epi32(
+                _mm512_srli_epi32::<4>(q0_i32),
+                m_h0_hi,
+                _mm512_srli_epi32::<4>(q0_i32),
+                v16,
+            ));
+            let q1_hi = _mm512_cvtepi32_ps(_mm512_mask_add_epi32(
+                _mm512_srli_epi32::<4>(q1_i32),
+                m_h1_hi,
+                _mm512_srli_epi32::<4>(q1_i32),
+                v16,
+            ));
+
+            let x_lo_ptr = unsafe { xb_ptr.add(chunk * 64) };
+            let x_hi_ptr = unsafe { xb_ptr.add(chunk * 64 + 32) };
+            let xl0 = unsafe { _mm512_loadu_ps(x_lo_ptr) };
+            let xl1 = unsafe { _mm512_loadu_ps(x_lo_ptr.add(16)) };
+            let xh0 = unsafe { _mm512_loadu_ps(x_hi_ptr) };
+            let xh1 = unsafe { _mm512_loadu_ps(x_hi_ptr.add(16)) };
+
+            vacc = _mm512_fmadd_ps(_mm512_fmadd_ps(q1_lo, xl1, _mm512_mul_ps(q0_lo, xl0)), vd1, vacc);
+            vacc = _mm512_fmadd_ps(_mm512_add_ps(xl0, xl1), vm1, vacc);
+            vacc = _mm512_fmadd_ps(_mm512_fmadd_ps(q1_hi, xh1, _mm512_mul_ps(q0_hi, xh0)), vd2, vacc);
+            vacc = _mm512_fmadd_ps(_mm512_add_ps(xh0, xh1), vm2, vacc);
+
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    unsafe { hsum_m512(vacc) }
+}
+
+#[inline]
+pub fn dot_q5_k_f32(row_q5k: &[u8], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_quant() {
+            return unsafe { dot_q5_k_f32_avx512(row_q5k, x) };
+        }
+    }
+    dot_q5_k_f32_scalar(row_q5k, x)
+}
+
+/// Dequantize a single `IQ4_NL` row (`out.len() % 32 == 0`; used for `per_layer_token_embd.weight`).
+pub fn dequant_iq4_nl_row(row_iq4: &[u8], out: &mut [f32]) {
+    let nb = out.len() / IQ4_NL_BLOCK_ELEMS;
+    for i in 0..nb {
+        let blk = &row_iq4[i * IQ4_NL_BLOCK_BYTES..(i + 1) * IQ4_NL_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs = &blk[2..18];
+        let y = &mut out[i * 32..i * 32 + 32];
+        for j in 0..16 {
+            y[j] = d * (KVALUES_IQ4NL[(qs[j] & 0x0F) as usize] as f32);
+            y[j + 16] = d * (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32);
+        }
+    }
+}
+
+// ===========================================================================
 // 5. Unified Multi-Quant GEMV Dispatcher (AVX-512 + Scalar)
 // ===========================================================================
 
@@ -633,6 +842,8 @@ pub fn row_byte_stride(ggml_type: GgmlType, n_cols: usize) -> Result<usize, Stri
 pub fn dot_ggml_row(ggml_type: GgmlType, row: &[u8], x: &[f32]) -> Result<f32, String> {
     match ggml_type {
         GgmlType::Q4K => Ok(dot_q4_k_f32(row, x)),
+        GgmlType::Q5K => Ok(dot_q5_k_f32(row, x)),
+        GgmlType::Q5_0 => Ok(dot_q5_0_f32_scalar(row, x)),
         GgmlType::Q5_1 => Ok(dot_q5_1_f32(row, x)),
         GgmlType::Q6K => Ok(dot_q6_k_f32(row, x)),
         GgmlType::Q8_0 => Ok(dot_q8_0_f32(row, x)),
@@ -646,6 +857,8 @@ pub fn dot_ggml_row(ggml_type: GgmlType, row: &[u8], x: &[f32]) -> Result<f32, S
 pub fn dot_ggml_row_scalar(ggml_type: GgmlType, row: &[u8], x: &[f32]) -> Result<f32, String> {
     match ggml_type {
         GgmlType::Q4K => Ok(dot_q4_k_f32_scalar(row, x)),
+        GgmlType::Q5K => Ok(dot_q5_k_f32_scalar(row, x)),
+        GgmlType::Q5_0 => Ok(dot_q5_0_f32_scalar(row, x)),
         GgmlType::Q5_1 => Ok(dot_q5_1_f32_scalar(row, x)),
         GgmlType::Q6K => Ok(dot_q6_k_f32_scalar(row, x)),
         GgmlType::Q8_0 => Ok(dot_q8_0_f32_scalar(row, x)),

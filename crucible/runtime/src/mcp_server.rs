@@ -10,26 +10,34 @@
 //! O(1) CoW neural `fork_branch`/`rollback_branch`, and cold-process restart manifest wake.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use crucible_trajectories::json::{parse_json, Json};
+use crucible_trajectories::{
+    validate_jsonl, ForkRole, Message, OracleVerdict, PairKind, ToolCall, TrajectoryRecord,
+    SCHEMA_VERSION,
+};
 
 use crate::bridge::{BridgeDescriptor, BridgeRegistry};
 use crate::consent::ConsentEnforcer;
 use crate::gguf::{GgufFile, QwenBpeTokenizer};
+use crate::grammar::{CompiledSchema, JsonPda, VocabGrammarIndex};
 use crate::qwen_engine::{
     argmax_f32, manifest_path, save_cold_manifest, wake_or_rebuild_app, ColdWakeOutcome,
     NeuralKvBranch, QwenModel,
 };
 use crate::sandbox::{inspect_proc_self_maps, Wasip2Sandbox};
 use crate::sha256::{digest_to_hex, sha256_bytes, Sha256};
-use crate::simd_tok::{mask_and_score_logits, BpeTokenizer};
+use crate::simd_tok::BpeTokenizer;
 use crate::state_tree::{DomainCanary, HybridStateTree, LedgerEntry, LedgerEntryKind};
 
 /// Telemetry returned when attaching a real GGUF neural backend to [`CrucibleRuntime`].
@@ -51,12 +59,10 @@ pub struct NeuralAttachReport {
 pub struct NeuralBackend {
     pub model: Arc<QwenModel>,
     pub tokenizer: QwenBpeTokenizer,
+    pub grammar_index: VocabGrammarIndex,
     pub slab_dir: Option<PathBuf>,
     /// Maps active `branch_id` -> real content-addressed CoW [`NeuralKvBranch`].
     pub branch_kv: BTreeMap<String, NeuralKvBranch>,
-    /// Precomputed 151,936-token bitmask of JSON structural/value tokens for AVX-512 decoding.
-    pub json_allow_mask: Vec<u64>,
-    pub json_allowed_tokens: usize,
     pub woke_from_nvme: bool,
     pub cold_wake_ms: f64,
     pub cold_wake_slabs: usize,
@@ -96,32 +102,6 @@ pub fn render_ledger_text(app_name: &str, entries: &[LedgerEntry]) -> String {
         s.push_str(&format!("- {}: {}\n", e.key, e.content));
     }
     s
-}
-
-fn build_qwen_json_grammar_mask(tokenizer: &QwenBpeTokenizer, vocab_size: usize) -> (Vec<u64>, usize) {
-    let words = vocab_size.div_ceil(64);
-    let mut mask = vec![0u64; words];
-    let mut allowed = 0usize;
-    for tid in 0..vocab_size {
-        if tid as u32 == tokenizer.eos_token_id {
-            continue;
-        }
-        let decoded = tokenizer.decode(&[tid as u32]);
-        let bytes = decoded.as_bytes();
-        let ok = !bytes.is_empty()
-            && bytes.iter().all(|&b| {
-                b.is_ascii_alphanumeric()
-                    || matches!(
-                        b,
-                        b'{' | b'}' | b'[' | b']' | b'"' | b':' | b',' | b'.' | b'-' | b'_' | b' '
-                    )
-            });
-        if ok {
-            mask[tid / 64] |= 1u64 << (tid % 64);
-            allowed += 1;
-        }
-    }
-    (mask, allowed)
 }
 
 fn logits_sha256_hex(logits: &[f32]) -> String {
@@ -168,8 +148,8 @@ impl CrucibleRuntime {
         let gguf = Arc::new(GgufFile::open(model_path)?);
         let tokenizer = QwenBpeTokenizer::from_gguf(&gguf)?;
         let model = Arc::new(QwenModel::from_gguf(gguf, threads)?);
-        let (json_allow_mask, json_allowed_tokens) =
-            build_qwen_json_grammar_mask(&tokenizer, model.cfg.vocab_size);
+        let grammar_index = VocabGrammarIndex::from_tokenizer(&tokenizer, model.cfg.vocab_size);
+        let json_allowed_tokens = grammar_index.vocab_size;
 
         let mut g = self.inner.lock().expect("runtime lock");
         let slabs = Arc::clone(&g.tree.slabs);
@@ -273,10 +253,9 @@ impl CrucibleRuntime {
         g.neural = Some(NeuralBackend {
             model,
             tokenizer,
+            grammar_index,
             slab_dir,
             branch_kv,
-            json_allow_mask,
-            json_allowed_tokens,
             woke_from_nvme,
             cold_wake_ms,
             cold_wake_slabs,
@@ -521,14 +500,18 @@ impl CrucibleRuntime {
                 (false, Json::Object(out))
             }
             "list_bridges" => {
+                let live_probe = b_arg("live_probe").unwrap_or(true);
                 let mut g = self.inner.lock().unwrap();
                 let _ = g.consent.authorize_tier1("list_bridges", "*");
-                let items: Vec<Json> = g
-                    .bridges
-                    .list()
-                    .into_iter()
-                    .map(bridge_to_json)
-                    .collect();
+                let items: Vec<Json> = if live_probe {
+                    g.bridges
+                        .probe_all_live()
+                        .into_iter()
+                        .map(bridge_to_json)
+                        .collect()
+                } else {
+                    g.bridges.list().into_iter().map(bridge_to_json).collect()
+                };
                 let mut out = BTreeMap::new();
                 out.insert("bridges".into(), Json::Array(items));
                 (false, Json::Object(out))
@@ -629,9 +612,25 @@ impl CrucibleRuntime {
                     return err_json("missing required parameter 'branch_or_app'");
                 };
                 let prompt = s_arg("prompt").unwrap_or_default();
-                let max_tokens = u_arg("max_tokens").unwrap_or(8).clamp(1, 64) as usize;
                 let grammar = s_arg("grammar");
+                let json_schema_arg = args.get("json_schema");
+                let use_pda_grammar = grammar.as_deref() == Some("json") || json_schema_arg.is_some();
+                let default_max = if use_pda_grammar { 64 } else { 8 };
+                let max_tokens = u_arg("max_tokens").unwrap_or(default_max).clamp(1, 256) as usize;
                 let commit_to_branch = b_arg("commit_to_branch").unwrap_or(false);
+
+                // Strictly validate any provided json_schema BEFORE acquiring KV slabs or stepping!
+                let compiled_schema_opt = if use_pda_grammar {
+                    match json_schema_arg {
+                        Some(sv) => match CompiledSchema::from_json_str(&sv.to_compact_string()) {
+                            Ok(cs) => Some(cs),
+                            Err(e) => return err_json(&format!("invalid json_schema: {e}")),
+                        },
+                        None => Some(CompiledSchema::any_json()),
+                    }
+                } else {
+                    None
+                };
 
                 let mut g = self.inner.lock().unwrap();
                 if let Err(e) =
@@ -681,13 +680,13 @@ impl CrucibleRuntime {
                 let raw_top1_tok = argmax_f32(&cur_logits);
                 let raw_top1_logit = cur_logits[raw_top1_tok as usize];
 
-                let use_json_grammar = grammar.as_deref() == Some("json");
-                let zero_bias = if use_json_grammar {
+                let mut pda_opt = compiled_schema_opt.as_ref().map(|cs| JsonPda::new(cs.clone()));
+                let zero_bias = if use_pda_grammar {
                     vec![0.0f32; cur_logits.len()]
                 } else {
                     Vec::new()
                 };
-                let mut masked_buf = if use_json_grammar {
+                let mut masked_buf = if use_pda_grammar {
                     vec![0.0f32; cur_logits.len()]
                 } else {
                     Vec::new()
@@ -698,24 +697,46 @@ impl CrucibleRuntime {
                 let mut mask_total_us = 0.0f64;
 
                 for step in 0..max_tokens {
-                    let next_tok = if use_json_grammar {
+                    let next_tok = if let Some(ref mut pda) = pda_opt {
                         let tm = Instant::now();
-                        let (be, _mx, top) = mask_and_score_logits(
+                        let res = nb.grammar_index.mask_and_select_next(
+                            pda,
                             &cur_logits,
                             &zero_bias,
-                            &nb.json_allow_mask,
                             &mut masked_buf,
-                            1,
                         );
                         mask_total_us += tm.elapsed().as_secs_f64() * 1_000_000.0;
-                        grammar_backend = be;
-                        top.first().map(|(tid, _)| *tid).unwrap_or(nb.tokenizer.eos_token_id)
+                        match res {
+                            Ok((be, tok, _score, _allowed, _mask)) => {
+                                grammar_backend = be;
+                                match nb.grammar_index.advance_pda(pda, tok) {
+                                    Ok(true) => {
+                                        // Clean EOS completion after valid JSON!
+                                        break;
+                                    }
+                                    Ok(false) => tok,
+                                    Err(e) => {
+                                        let _ = eval_kv.release_all();
+                                        return err_json(&format!("PDA advance error: {e}"));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = eval_kv.release_all();
+                                return err_json(&format!("PDA grammar masking error: {e}"));
+                            }
+                        }
                     } else {
                         argmax_f32(&cur_logits)
                     };
                     generated_tokens.push(next_tok);
                     if next_tok == nb.tokenizer.eos_token_id || step + 1 == max_tokens {
                         break;
+                    }
+                    if let Some(ref pda) = pda_opt {
+                        if pda.is_complete() {
+                            break;
+                        }
                     }
                     cur_logits = match nb.model.forward_token(next_tok, &mut eval_kv) {
                         Ok(l) => l,
@@ -729,6 +750,18 @@ impl CrucibleRuntime {
                 let total_stepped = prompt_tokens.len() + generated_tokens.len().saturating_sub(1);
                 let tok_per_sec = (total_stepped as f64) / (decode_ms / 1000.0).max(1e-6);
                 let generated_text = nb.tokenizer.decode(&generated_tokens);
+
+                let (pda_complete, schema_valid) = match (&pda_opt, &compiled_schema_opt) {
+                    (Some(pda), Some(cs)) => {
+                        let complete = pda.can_finish_eos();
+                        let valid = serde_json::from_str::<serde_json::Value>(&generated_text)
+                            .ok()
+                            .and_then(|v| cs.validate_value(&v).ok())
+                            .is_some();
+                        (complete, valid)
+                    }
+                    _ => (false, false),
+                };
 
                 let final_committed_tokens = if commit_to_branch {
                     let _ = eval_kv.commit_all_tails();
@@ -764,9 +797,14 @@ impl CrucibleRuntime {
                 out.insert("top1_logit".into(), Json::Number(raw_top1_logit as f64));
                 out.insert(
                     "grammar".into(),
-                    grammar.map(Json::Str).unwrap_or(Json::Null),
+                    grammar
+                        .or_else(|| if use_pda_grammar { Some("json".into()) } else { None })
+                        .map(Json::Str)
+                        .unwrap_or(Json::Null),
                 );
                 out.insert("grammar_backend".into(), Json::Str(grammar_backend.into()));
+                out.insert("pda_complete".into(), Json::Bool(pda_complete));
+                out.insert("schema_valid".into(), Json::Bool(schema_valid));
                 out.insert("mask_total_us".into(), Json::Number(mask_total_us));
                 out.insert("decode_ms".into(), Json::Number(decode_ms));
                 out.insert("tokens_per_sec".into(), Json::Number(tok_per_sec));
@@ -777,6 +815,7 @@ impl CrucibleRuntime {
                 );
                 (false, Json::Object(out))
             }
+            "explore_branches" => self.handle_explore_branches(args),
             "run_wasm_tool" => {
                 let tool_name = s_arg("tool").unwrap_or_else(|| "kv-stats".into());
                 let stdin_str = s_arg("stdin").unwrap_or_default();
@@ -1417,6 +1456,770 @@ impl CrucibleRuntime {
             other => err_json(&format!("unknown tool '{other}'")),
         }
     }
+
+    /// Autonomous multi-branch exploration: O(1) CoW neural forks -> PDA JSON-Schema AVX-512
+    /// constrained decode -> live oracle (`fieldsmith-mcp` or `WASIp2`) -> deterministic ranking ->
+    /// automatic losing-branch rollback -> Contract #4 paired preference JSONL emission ->
+    /// gated Tier 4 `promote_head`.
+    fn handle_explore_branches(&self, args: &BTreeMap<String, Json>) -> (bool, Json) {
+        let s_arg = |k: &str| args.get(k).and_then(Json::as_str).map(ToString::to_string);
+        let u_arg = |k: &str| {
+            args.get(k).and_then(|v| match v {
+                Json::Number(n) => Some(*n as u64),
+                _ => None,
+            })
+        };
+        let b_arg = |k: &str| args.get(k).and_then(Json::as_bool);
+
+        let base_branch = s_arg("branch")
+            .or_else(|| s_arg("app_name"))
+            .unwrap_or_else(|| "app/fieldsmith".into());
+        let Some(base_prompt) = s_arg("prompt") else {
+            return err_json("explore_branches requires 'prompt'");
+        };
+        let oracle = s_arg("oracle").unwrap_or_else(|| "fieldsmith:evaluate_hertz_contact".into());
+        let policy_id = s_arg("policy_id");
+        let max_tokens = u_arg("max_tokens").unwrap_or(96).clamp(8, 256) as usize;
+        let trajectory_out = s_arg("trajectory_out");
+        let auto_promote_tier4 = b_arg("auto_promote_tier4").unwrap_or(false);
+        let approval_token = s_arg("approval_token");
+
+        let compiled_schema = match args.get("json_schema") {
+            Some(sv) => match CompiledSchema::from_json_str(&sv.to_compact_string()) {
+                Ok(cs) => cs,
+                Err(e) => return err_json(&format!("invalid json_schema: {e}")),
+            },
+            None => CompiledSchema::any_json(),
+        };
+
+        struct CandSpec {
+            label: String,
+            prompt_suffix: String,
+            seed_bias: f32,
+        }
+        let mut specs: Vec<CandSpec> = Vec::new();
+        if let Some(arr) = args.get("candidates").and_then(Json::as_arr) {
+            for (idx, item) in arr.iter().enumerate() {
+                if let Some(o) = item.as_obj() {
+                    let label = o
+                        .get("label")
+                        .and_then(Json::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("cand_{idx}"));
+                    let prompt_suffix = o
+                        .get("prompt_suffix")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let seed_bias = o
+                        .get("seed_bias")
+                        .and_then(|v| match v {
+                            Json::Number(n) => Some(*n as f32),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0);
+                    specs.push(CandSpec {
+                        label,
+                        prompt_suffix,
+                        seed_bias,
+                    });
+                }
+            }
+        }
+        let n_branches = u_arg("n_branches").unwrap_or(specs.len().max(2) as u64) as usize;
+        if specs.is_empty() {
+            if n_branches < 2 {
+                return err_json("explore_branches requires n_branches >= 2");
+            }
+            for idx in 0..n_branches {
+                specs.push(CandSpec {
+                    label: format!("cand_{idx}"),
+                    prompt_suffix: format!(" (candidate #{idx})"),
+                    seed_bias: (idx as f32) * 0.15,
+                });
+            }
+        }
+        if specs.len() < 2 {
+            return err_json("explore_branches requires at least 2 candidate branches");
+        }
+
+        struct CandOutcome {
+            label: String,
+            branch_id: String,
+            state_fingerprint: String,
+            fork_us: f64,
+            extra_slabs_at_fork: u64,
+            generated_text: String,
+            parsed_json: serde_json::Value,
+            grammar_backend: String,
+            mask_total_us: f64,
+            oracle_passed: bool,
+            rank_score: f64,
+            oracle_raw_text: String,
+            oracle_metrics: BTreeMap<String, Json>,
+            oracle_tool_args: String,
+        }
+
+        let mut outcomes: Vec<CandOutcome> = Vec::with_capacity(specs.len());
+        let app_name: String;
+        let resolved_parent_id: String;
+
+        {
+            let mut g = self.inner.lock().unwrap();
+            if let Err(e) =
+                g.consent
+                    .authorize_tier2("explore_branches", &base_branch, 64 * 1024 * 1024, 5000)
+            {
+                return err_json(&e);
+            }
+            if g.neural.is_none() {
+                return err_json(
+                    "explore_branches requires a real neural GGUF model (--model <path.gguf>)",
+                );
+            }
+            if let Some(app) = g.tree.apps.get(&base_branch) {
+                app_name = app.name.clone();
+                resolved_parent_id = app.head_branch_id.clone();
+            } else if let Some(br) = g.tree.branches.get(&base_branch) {
+                app_name = br.app_name.clone();
+                resolved_parent_id = br.branch_id.clone();
+            } else {
+                return err_json(&format!("base branch/app '{base_branch}' not found"));
+            }
+        }
+
+        // Execute each speculative candidate branch live
+        for (cand_idx, spec) in specs.iter().enumerate() {
+            // 1. O(1) CoW neural fork (0 extra slabs copied at fork time!)
+            let (branch_id, fork_us, extra_slabs_at_fork, gen_text, grammar_backend, mask_total_us, state_fp) = {
+                let mut g = self.inner.lock().unwrap();
+                // Seal parent neural KV tails once so fork is strictly zero-copy
+                if let Some(ref mut nb) = g.neural {
+                    if let Some(pkv) = nb.branch_kv.get_mut(&resolved_parent_id) {
+                        let _ = pkv.commit_all_tails();
+                    }
+                }
+                let slabs_before = g.tree.slabs.stats().live_slab_count;
+                let tf0 = Instant::now();
+                let bid = match g.tree.fork(&resolved_parent_id, &spec.label) {
+                    Ok(id) => id,
+                    Err(e) => return err_json(&format!("CoW tree fork failed: {e}")),
+                };
+                let mut child_kv = {
+                    let nb = g.neural.as_mut().unwrap();
+                    let Some(pkv) = nb.branch_kv.get_mut(&resolved_parent_id) else {
+                        return err_json(&format!(
+                            "parent '{resolved_parent_id}' has no neural KV cache"
+                        ));
+                    };
+                    match pkv.fork() {
+                        Ok(k) => k,
+                        Err(e) => return err_json(&format!("CoW neural fork failed: {e}")),
+                    }
+                };
+                let fork_us = tf0.elapsed().as_secs_f64() * 1_000_000.0;
+                let slabs_after = g.tree.slabs.stats().live_slab_count;
+                let extra = slabs_after.saturating_sub(slabs_before) as u64;
+
+                // 2. PDA JSON-Schema AVX-512 constrained neural decode
+                let full_prompt = format!("{base_prompt}{}", spec.prompt_suffix);
+                let nb = g.neural.as_mut().unwrap();
+                let ptoks = nb.tokenizer.encode(&full_prompt, false);
+                let mut cur_logits = match nb.model.prefill(&ptoks, &mut child_kv) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = child_kv.release_all();
+                        return err_json(&format!("candidate prefill failed: {e}"));
+                    }
+                };
+
+                let mut pda = JsonPda::new(compiled_schema.clone());
+                let mut bias = vec![0.0f32; cur_logits.len()];
+                if spec.seed_bias != 0.0 {
+                    // Deterministic tiny seed perturbation across vocab buckets if desired
+                    for (vi, b) in bias.iter_mut().enumerate() {
+                        let h = ((vi as u64).wrapping_mul(6364136223846793005)
+                            ^ ((cand_idx as u64 + 1) * 0x9E37_79B9))
+                            >> 56;
+                        *b = ((h as f32 / 255.0) - 0.5) * spec.seed_bias;
+                    }
+                }
+                let mut masked_buf = vec![0.0f32; cur_logits.len()];
+                let mut gen_toks = Vec::with_capacity(max_tokens);
+                let mut gbe = "none";
+                let mut mask_us = 0.0f64;
+
+                for step in 0..max_tokens {
+                    let tm = Instant::now();
+                    let sel = nb
+                        .grammar_index
+                        .mask_and_select_next(&pda, &cur_logits, &bias, &mut masked_buf);
+                    mask_us += tm.elapsed().as_secs_f64() * 1_000_000.0;
+                    let (be, next_tok, _, _, _) = match sel {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = child_kv.release_all();
+                            return err_json(&format!("candidate PDA decode failed: {e}"));
+                        }
+                    };
+                    gbe = be;
+                    match nb.grammar_index.advance_pda(&mut pda, next_tok) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(e) => {
+                            let _ = child_kv.release_all();
+                            return err_json(&format!("candidate PDA advance failed: {e}"));
+                        }
+                    }
+                    gen_toks.push(next_tok);
+                    if pda.is_complete() || step + 1 == max_tokens {
+                        break;
+                    }
+                    cur_logits = match nb.model.forward_token(next_tok, &mut child_kv) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            let _ = child_kv.release_all();
+                            return err_json(&format!("candidate forward_token failed: {e}"));
+                        }
+                    };
+                }
+
+                let gen_text = nb.tokenizer.decode(&gen_toks);
+                let _ = child_kv.commit_all_tails();
+                let nt = child_kv.tokens_committed;
+                nb.branch_kv.insert(bid.clone(), child_kv);
+                if let Some(br) = g.tree.branches.get_mut(&bid) {
+                    br.tokens_committed = nt as u32;
+                }
+                let _ = g.tree.step_branch(&bid, "neural_pda_gen", &gen_text, gen_toks.len() as u32);
+                let fp = g.tree.branches[&bid].state_fingerprint();
+                (bid, fork_us, extra, gen_text, gbe.to_string(), mask_us, fp)
+            };
+
+            let parsed_val: serde_json::Value = match serde_json::from_str(&gen_text) {
+                Ok(v) => v,
+                Err(e) => {
+                    return err_json(&format!(
+                        "candidate '{}' generated invalid JSON ({e}): {gen_text:?}",
+                        spec.label
+                    ));
+                }
+            };
+            if let Err(e) = compiled_schema.validate_value(&parsed_val) {
+                return err_json(&format!(
+                    "candidate '{}' violated json_schema ({e}): {gen_text}",
+                    spec.label
+                ));
+            }
+
+            // 3. Live Oracle Verification
+            let (oracle_passed, rank_score, oracle_raw_text, oracle_metrics, oracle_tool_args) =
+                if let Some(tool_name) = oracle.strip_prefix("fieldsmith:") {
+                    // Extract either flat args or nested `arguments` object
+                    let arg_obj = parsed_val
+                        .get("arguments")
+                        .and_then(|v| v.as_object())
+                        .or_else(|| parsed_val.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    let r_mm = arg_obj
+                        .get("r_mm")
+                        .or_else(|| arg_obj.get("radius_mm"))
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(10.0)
+                        .abs()
+                        .max(0.1);
+                    let force_n = arg_obj
+                        .get("force_n")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(50.0)
+                        .abs()
+                        .max(0.1);
+                    let yield_mpa = arg_obj
+                        .get("yield_target_mpa")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(276.0);
+
+                    let mut ha = BTreeMap::new();
+                    ha.insert("mode".into(), Json::Str("point".into()));
+                    ha.insert("r_mm".into(), Json::Number(r_mm));
+                    ha.insert("force_n".into(), Json::Number(force_n));
+                    ha.insert("e_indenter_mpa".into(), Json::Number(210000.0));
+                    ha.insert("nu_indenter".into(), Json::Number(0.30));
+                    ha.insert("e_target_mpa".into(), Json::Number(70000.0));
+                    ha.insert("nu_target".into(), Json::Number(0.33));
+                    ha.insert("yield_target_mpa".into(), Json::Number(yield_mpa));
+                    ha.insert("persist_to_doc".into(), Json::Bool(false));
+                    let ha_json = Json::Object(ha);
+                    let ha_str = ha_json.to_compact_string();
+
+                    let call_res = {
+                        let mut g = self.inner.lock().unwrap();
+                        if let Err(e) = g.consent.authorize_tier3(
+                            "call_bridge",
+                            "fieldsmith-mcp",
+                            policy_id.as_deref(),
+                        ) {
+                            return err_json(&e);
+                        }
+                        g.bridges
+                            .call_bridge_tool("fieldsmith-mcp", tool_name, &ha_json)
+                    };
+                    match call_res {
+                        Ok(r) => {
+                            let inner_j = parse_json(&r.text).unwrap_or(Json::Null);
+                            let p0 = inner_j
+                                .as_obj()
+                                .and_then(|o| o.get("p0_mpa"))
+                                .and_then(|v| match v {
+                                    Json::Number(n) => Some(*n),
+                                    _ => None,
+                                })
+                                .unwrap_or(f64::INFINITY);
+                            let ysf = inner_j
+                                .as_obj()
+                                .and_then(|o| o.get("yield_sf"))
+                                .and_then(|v| match v {
+                                    Json::Number(n) => Some(*n),
+                                    _ => None,
+                                })
+                                .unwrap_or(0.0);
+                            let bsf = inner_j
+                                .as_obj()
+                                .and_then(|o| o.get("brinell_sf"))
+                                .and_then(|v| match v {
+                                    Json::Number(n) => Some(*n),
+                                    _ => None,
+                                })
+                                .unwrap_or(0.0);
+                            let brinells = inner_j
+                                .as_obj()
+                                .and_then(|o| o.get("brinells"))
+                                .and_then(Json::as_bool)
+                                .unwrap_or(true);
+                            let passed = !r.is_error && !brinells && ysf >= 1.0 && bsf >= 1.0;
+                            let score = if passed {
+                                ysf + bsf
+                            } else {
+                                ysf - 10.0
+                            };
+                            let mut om = BTreeMap::new();
+                            om.insert("r_mm".into(), Json::Number(r_mm));
+                            om.insert("force_n".into(), Json::Number(force_n));
+                            om.insert("p0_mpa".into(), Json::Number(p0));
+                            om.insert("yield_sf".into(), Json::Number(ysf));
+                            om.insert("brinell_sf".into(), Json::Number(bsf));
+                            om.insert("brinells".into(), Json::Bool(brinells));
+                            om.insert("rank_score".into(), Json::Number(score));
+                            (passed, score, r.text, om, ha_str)
+                        }
+                        Err(e) => return err_json(&format!("live fieldsmith oracle failed: {e}")),
+                    }
+                } else if let Some(wasm_spec) = oracle.strip_prefix("wasm:") {
+                    let tool_name = if wasm_spec.contains("kv-stats") {
+                        "kv-stats"
+                    } else {
+                        wasm_spec
+                    };
+                    // Extract numeric values from generated JSON for kv-stats.wasm stdin
+                    let mut nums = Vec::new();
+                    collect_json_numbers(&parsed_val, &mut nums);
+                    if nums.is_empty() {
+                        nums.push(1.0);
+                    }
+                    let stdin_s = nums
+                        .iter()
+                        .map(|n| format!("{n:.4}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    match self.sandbox.run_tool(tool_name, &[], stdin_s.as_bytes()) {
+                        Ok(r) => {
+                            let mean_val: f64 = nums.iter().sum::<f64>() / (nums.len() as f64);
+                            let mut om = BTreeMap::new();
+                            om.insert("wasm_ok".into(), Json::Bool(r.ok));
+                            om.insert("instantiate_us".into(), Json::Number(r.instantiate_us));
+                            om.insert("mean_input".into(), Json::Number(mean_val));
+                            (r.ok, if r.ok { mean_val } else { -1e9 }, r.stdout, om, stdin_s)
+                        }
+                        Err(e) => return err_json(&format!("WASIp2 oracle failed: {e}")),
+                    }
+                } else {
+                    return err_json(&format!(
+                        "unsupported oracle '{oracle}' (expected fieldsmith:<tool> or wasm:<tool>)"
+                    ));
+                };
+
+            outcomes.push(CandOutcome {
+                label: spec.label.clone(),
+                branch_id,
+                state_fingerprint: state_fp,
+                fork_us,
+                extra_slabs_at_fork,
+                generated_text: gen_text,
+                parsed_json: parsed_val,
+                grammar_backend,
+                mask_total_us,
+                oracle_passed,
+                rank_score,
+                oracle_raw_text,
+                oracle_metrics,
+                oracle_tool_args,
+            });
+        }
+
+        // 4. Deterministic ranking: passed DESC, rank_score DESC, branch_id ASC
+        outcomes.sort_by(|a, b| {
+            b.oracle_passed
+                .cmp(&a.oracle_passed)
+                .then_with(|| b.rank_score.total_cmp(&a.rank_score))
+                .then_with(|| a.branch_id.cmp(&b.branch_id))
+        });
+
+        let winner = &outcomes[0];
+        let losers = &outcomes[1..];
+
+        // 5. Automatic rollback of all losing branches
+        let mut rolled_back_json = Vec::new();
+        let mut total_reclaimed = 0u64;
+        let mut neural_reclaimed_total = 0u64;
+        {
+            let mut g = self.inner.lock().unwrap();
+            for loser in losers {
+                let tree_rec = g.tree.rollback(&loser.branch_id).unwrap_or(0);
+                let mut neural_rec = 0u64;
+                if let Some(ref mut nb) = g.neural {
+                    if let Some(mut nkv) = nb.branch_kv.remove(&loser.branch_id) {
+                        neural_rec = nkv.release_all().unwrap_or(0);
+                    }
+                }
+                total_reclaimed += tree_rec + neural_rec;
+                neural_reclaimed_total += neural_rec;
+                let mut m = BTreeMap::new();
+                m.insert("label".into(), Json::Str(loser.label.clone()));
+                m.insert("branch_id".into(), Json::Str(loser.branch_id.clone()));
+                m.insert("oracle_passed".into(), Json::Bool(loser.oracle_passed));
+                m.insert("rank_score".into(), Json::Number(loser.rank_score));
+                m.insert("reclaimed_slabs".into(), Json::Number((tree_rec + neural_rec) as f64));
+                m.insert("neural_slabs_reclaimed".into(), Json::Number(neural_rec as f64));
+                rolled_back_json.push(Json::Object(m));
+            }
+        }
+
+        // 6. Automatic Contract #4 paired preference JSONL emission (worst loser vs winner)
+        let worst = losers.last().unwrap();
+        let git_rev = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into());
+        let exe_sha = env::current_exe()
+            .ok()
+            .and_then(|p| fs::read(p).ok())
+            .map(|b| digest_to_hex(&sha256_bytes(&b)))
+            .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"crucible-runtime")));
+        let pair_id = format!(
+            "pair-explore-{}",
+            &digest_to_hex(&sha256_bytes(
+                format!("{}:{}", winner.branch_id, worst.branch_id).as_bytes()
+            ))[..12]
+        );
+
+        let mut rej_metrics = worst.oracle_metrics.clone();
+        rej_metrics.insert("fork_us".into(), Json::Number(worst.fork_us));
+        rej_metrics.insert("extra_slabs_at_fork".into(), Json::Number(worst.extra_slabs_at_fork as f64));
+        rej_metrics.insert("mask_total_us".into(), Json::Number(worst.mask_total_us));
+        rej_metrics.insert("branch_fingerprint".into(), Json::Str(worst.state_fingerprint.clone()));
+        rej_metrics.insert("reclaimed_slabs".into(), Json::Number(total_reclaimed as f64));
+
+        let mut acc_metrics = winner.oracle_metrics.clone();
+        acc_metrics.insert("fork_us".into(), Json::Number(winner.fork_us));
+        acc_metrics.insert("extra_slabs_at_fork".into(), Json::Number(winner.extra_slabs_at_fork as f64));
+        acc_metrics.insert("mask_total_us".into(), Json::Number(winner.mask_total_us));
+        acc_metrics.insert("branch_fingerprint".into(), Json::Str(winner.state_fingerprint.clone()));
+
+        let mut rec_rejected = TrajectoryRecord {
+            id: format!("traj-explore-{}-rejected", worst.label),
+            schema_version: SCHEMA_VERSION.into(),
+            timestamp: "2026-12-02T01:30:00Z".into(),
+            pair_kind: PairKind::Preference,
+            fork_role: Some(ForkRole::Rejected),
+            pair_id: Some(pair_id.clone()),
+            messages: vec![
+                Message {
+                    role: "system".into(),
+                    content: format!("Crucible autonomous explore_branches runtime (oracle={oracle}, PDA JSON-Schema AVX-512 constrained decode)."),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: "user".into(),
+                    content: base_prompt.clone(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: "assistant".into(),
+                    content: String::new(),
+                    reasoning: Some(format!("Candidate '{}' generated schema-constrained JSON {} on CoW branch '{}' (fork {:.1} us).", worst.label, worst.generated_text, worst.branch_id, worst.fork_us)),
+                    tool_calls: vec![ToolCall {
+                        id: "tc_explore_rej".into(),
+                        name: oracle.clone(),
+                        arguments: worst.oracle_tool_args.clone(),
+                    }],
+                    tool_call_id: None,
+                },
+                Message {
+                    role: "tool".into(),
+                    content: worst.oracle_raw_text.clone(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("tc_explore_rej".into()),
+                },
+                Message {
+                    role: "assistant".into(),
+                    content: format!("Candidate '{}' lost oracle ranking (passed={}, score={:.3}); rolled back branch '{}' reclaiming {} slabs ({} neural KV).", worst.label, worst.oracle_passed, worst.rank_score, worst.branch_id, total_reclaimed, neural_reclaimed_total),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ],
+            oracle: OracleVerdict {
+                verifier: format!("crucible-runtime explore_branches + {oracle}"),
+                passed: worst.oracle_passed,
+                metrics: rej_metrics,
+                git_rev: git_rev.clone(),
+                artifact_sha256: exe_sha.clone(),
+            },
+        };
+
+        let mut rec_accepted = TrajectoryRecord {
+            id: format!("traj-explore-{}-accepted", winner.label),
+            schema_version: SCHEMA_VERSION.into(),
+            timestamp: "2026-12-02T01:30:01Z".into(),
+            pair_kind: PairKind::Preference,
+            fork_role: Some(ForkRole::Accepted),
+            pair_id: Some(pair_id),
+            messages: vec![
+                Message {
+                    role: "system".into(),
+                    content: format!("Crucible autonomous explore_branches runtime (oracle={oracle}, PDA JSON-Schema AVX-512 constrained decode)."),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: "user".into(),
+                    content: base_prompt.clone(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: "assistant".into(),
+                    content: String::new(),
+                    reasoning: Some(format!("Candidate '{}' generated schema-constrained JSON {} on CoW branch '{}' (fork {:.1} us).", winner.label, winner.generated_text, winner.branch_id, winner.fork_us)),
+                    tool_calls: vec![ToolCall {
+                        id: "tc_explore_acc".into(),
+                        name: oracle.clone(),
+                        arguments: winner.oracle_tool_args.clone(),
+                    }],
+                    tool_call_id: None,
+                },
+                Message {
+                    role: "tool".into(),
+                    content: winner.oracle_raw_text.clone(),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some("tc_explore_acc".into()),
+                },
+                Message {
+                    role: "assistant".into(),
+                    content: format!("Candidate '{}' won oracle ranking (passed={}, score={:.3}) with validated JSON {}.", winner.label, winner.oracle_passed, winner.rank_score, winner.generated_text),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ],
+            oracle: OracleVerdict {
+                verifier: format!("crucible-runtime explore_branches + {oracle}"),
+                passed: winner.oracle_passed,
+                metrics: acc_metrics,
+                git_rev,
+                artifact_sha256: exe_sha,
+            },
+        };
+
+        rec_rejected.scrub_and_normalize();
+        rec_accepted.scrub_and_normalize();
+        let mut traj_body = String::new();
+        traj_body.push_str(&rec_rejected.to_json().to_compact_string());
+        traj_body.push('\n');
+        traj_body.push_str(&rec_accepted.to_json().to_compact_string());
+        traj_body.push('\n');
+        let traj_valid = validate_jsonl(&traj_body).is_ok();
+        let mut traj_written = None;
+        if let Some(ref out_p) = trajectory_out {
+            let p = Path::new(out_p);
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if fs::write(p, &traj_body).is_ok() {
+                traj_written = Some(out_p.clone());
+            }
+        }
+
+        // 7. Gated Tier 4 promote_head if requested (missing/invalid token MUST fail without mutating HEAD!)
+        let mut promoted = false;
+        let mut promoted_ledger_hash = None;
+        let mut promote_denied_err = None;
+        if auto_promote_tier4 {
+            let mut g = self.inner.lock().unwrap();
+            match g
+                .consent
+                .authorize_tier4("promote_head", &app_name, approval_token.as_deref())
+            {
+                Err(e) => {
+                    promote_denied_err = Some(e);
+                }
+                Ok(()) => {
+                    let summary_content = format!(
+                        "explore_branches winner '{}' ({}): oracle={} passed={} score={:.3}",
+                        winner.label,
+                        winner.generated_text,
+                        oracle,
+                        winner.oracle_passed,
+                        winner.rank_score,
+                    );
+                    let old_head = g.tree.apps.get(&app_name).map(|a| a.head_branch_id.clone());
+                    match g.tree.promote_head(
+                        &app_name,
+                        &winner.branch_id,
+                        "explore_branches_winner",
+                        &summary_content,
+                    ) {
+                        Ok((new_head, new_lhash)) => {
+                            let slabs = Arc::clone(&g.tree.slabs);
+                            let ledger_text =
+                                render_ledger_text(&app_name, &g.tree.apps[&app_name].active_ledger);
+                            if let Some(ref mut nb) = g.neural {
+                                let tokens = nb.tokenizer.encode(&ledger_text, false);
+                                let mut kv = NeuralKvBranch::new(
+                                    slabs,
+                                    nb.model.cfg.n_layer,
+                                    nb.model.cfg.n_kv_embd,
+                                );
+                                if let Ok(logits) = nb.model.prefill(&tokens, &mut kv) {
+                                    let _ = kv.commit_all_tails();
+                                    if let Some(ref dir) = nb.slab_dir {
+                                        let _ = save_cold_manifest(
+                                            dir,
+                                            &nb.model,
+                                            &app_name,
+                                            &ledger_text,
+                                            &mut kv,
+                                            &logits,
+                                        );
+                                    }
+                                    if let Some(mut old_p) = nb.branch_kv.insert(new_head.clone(), kv) {
+                                        let _ = old_p.release_all();
+                                    }
+                                    if let Some(ref oh) = old_head {
+                                        if oh != &new_head {
+                                            if let Some(mut old_h) = nb.branch_kv.remove(oh) {
+                                                let _ = old_h.release_all();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            promoted = true;
+                            promoted_ledger_hash = Some(new_lhash);
+                        }
+                        Err(e) => {
+                            promote_denied_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        let cand_arr: Vec<Json> = outcomes
+            .iter()
+            .map(|c| {
+                let mut m = BTreeMap::new();
+                m.insert("label".into(), Json::Str(c.label.clone()));
+                m.insert("branch_id".into(), Json::Str(c.branch_id.clone()));
+                m.insert("fork_us".into(), Json::Number(c.fork_us));
+                m.insert("extra_slabs_at_fork".into(), Json::Number(c.extra_slabs_at_fork as f64));
+                m.insert("generated_text".into(), Json::Str(c.generated_text.clone()));
+                m.insert("grammar_backend".into(), Json::Str(c.grammar_backend.clone()));
+                m.insert("mask_total_us".into(), Json::Number(c.mask_total_us));
+                m.insert("oracle_passed".into(), Json::Bool(c.oracle_passed));
+                m.insert("rank_score".into(), Json::Number(c.rank_score));
+                m.insert("oracle_metrics".into(), Json::Object(c.oracle_metrics.clone()));
+                let _ = &c.parsed_json;
+                Json::Object(m)
+            })
+            .collect();
+
+        let mut out = BTreeMap::new();
+        out.insert("app_name".into(), Json::Str(app_name));
+        out.insert("oracle".into(), Json::Str(oracle));
+        out.insert("winner_label".into(), Json::Str(winner.label.clone()));
+        out.insert("winner_branch_id".into(), Json::Str(winner.branch_id.clone()));
+        out.insert("winner_passed".into(), Json::Bool(winner.oracle_passed));
+        out.insert("winner_rank_score".into(), Json::Number(winner.rank_score));
+        out.insert("winner_generated_text".into(), Json::Str(winner.generated_text.clone()));
+        out.insert("candidates".into(), Json::Array(cand_arr));
+        out.insert("rolled_back".into(), Json::Array(rolled_back_json));
+        out.insert("total_reclaimed_slabs".into(), Json::Number(total_reclaimed as f64));
+        out.insert(
+            "neural_slabs_reclaimed".into(),
+            Json::Number(neural_reclaimed_total as f64),
+        );
+        out.insert("trajectory_valid".into(), Json::Bool(traj_valid));
+        out.insert(
+            "trajectory_out".into(),
+            traj_written.map(Json::Str).unwrap_or(Json::Null),
+        );
+        out.insert("promoted".into(), Json::Bool(promoted));
+        out.insert("head_mutated".into(), Json::Bool(promoted));
+        out.insert(
+            "new_ledger_hash".into(),
+            promoted_ledger_hash.map(Json::Str).unwrap_or(Json::Null),
+        );
+        if let Some(err_msg) = promote_denied_err {
+            out.insert("error".into(), Json::Str(err_msg));
+            return (true, Json::Object(out));
+        }
+        (false, Json::Object(out))
+    }
+}
+
+fn collect_json_numbers(v: &serde_json::Value, out: &mut Vec<f64>) {
+    match v {
+        serde_json::Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                out.push(f);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for x in a {
+                collect_json_numbers(x, out);
+            }
+        }
+        serde_json::Value::Object(m) => {
+            for x in m.values() {
+                collect_json_numbers(x, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Handle to a running background Streamable HTTP MCP server.
@@ -1667,6 +2470,19 @@ fn bridge_to_json(b: BridgeDescriptor) -> Json {
     m.insert("transport".into(), Json::Str(b.transport));
     m.insert("description".into(), Json::Str(b.description));
     m.insert("consent_tier".into(), Json::Str(b.consent_tier.as_str().into()));
+    m.insert("reachable".into(), Json::Bool(b.reachable));
+    m.insert(
+        "http_status".into(),
+        b.http_status
+            .map(|n| Json::Number(n as f64))
+            .unwrap_or(Json::Null),
+    );
+    m.insert(
+        "jsonrpc_error_code".into(),
+        b.jsonrpc_error_code
+            .map(|n| Json::Number(n as f64))
+            .unwrap_or(Json::Null),
+    );
     m.insert(
         "discovered_tools".into(),
         b.discovered_tools
@@ -1676,6 +2492,10 @@ fn bridge_to_json(b: BridgeDescriptor) -> Json {
     m.insert(
         "server_name".into(),
         b.server_name.map(Json::Str).unwrap_or(Json::Null),
+    );
+    m.insert(
+        "error".into(),
+        b.last_error.map(Json::Str).unwrap_or(Json::Null),
     );
     Json::Object(m)
 }
@@ -1696,10 +2516,11 @@ fn tool_definitions() -> Vec<Json> {
         tool_def("list_apps", "Tier 1: List registered two-layer KV-cache apps and compiled (model_sha256, ledger_hash) heads."),
         tool_def("inspect_tree", "Tier 1: Inspect Hybrid KV+SSM state tree branches and tiered DDR5/NVMe slab telemetry."),
         tool_def("inspect_ledger", "Tier 1: Inspect an app's Canonical Replay Ledger (human-readable constitution + history)."),
-        tool_def("list_bridges", "Tier 1: List registered external Environment Bridges (MCP organs, sensors, verifiers)."),
+        tool_def("list_bridges", "Tier 1: Live-probe and list registered external Environment Bridges (fieldsmith, haven, etc.)."),
         tool_def("fork_branch", "Tier 2: O(1) copy-on-write fork of an app head or branch across all neural KV and SSM slabs."),
         tool_def("rollback_branch", "Tier 2: Discard an unpromoted speculative branch and reclaim unshared neural KV+SSM slabs."),
-        tool_def("generate", "Tier 2: Autoregressive neural decode from an app/branch's compiled KV slabs with optional AVX-512 JSON grammar masking."),
+        tool_def("generate", "Tier 2: Autoregressive neural decode from an app/branch's compiled KV slabs with PDA JSON + JSON-Schema AVX-512 masking."),
+        tool_def("explore_branches", "Tier 2/3/4: Autonomous multi-branch CoW fork, PDA schema-constrained decode, live oracle verify, rank, rollback losers, emit Contract #4 pair, and optional Tier 4 promote."),
         tool_def("run_wasm_tool", "Tier 2: Execute an in-loop W^X WASIp2 tool with zero ambient FS/net authority."),
         tool_def("append_ledger", "Tier 3: Append a verified measurement or session log entry to an app's Canonical Replay Ledger and sync neural KV slabs."),
         tool_def("call_bridge", "Tier 3: Invoke a tool across a registered external Bridge under a rate-limited standing policy."),

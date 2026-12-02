@@ -14,6 +14,7 @@ use crate::sha256::{digest_to_hex, Sha256};
 const PROT_READ: i32 = 0x1;
 const MAP_PRIVATE: i32 = 0x02;
 const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
+const MADV_DONTNEED: i32 = 4;
 
 unsafe extern "C" {
     fn mmap(
@@ -25,6 +26,7 @@ unsafe extern "C" {
         offset: isize,
     ) -> *mut u8;
     fn munmap(addr: *mut u8, length: usize) -> i32;
+    fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
 }
 
 /// GGML tensor data types defined by GGUF v3.
@@ -116,6 +118,7 @@ impl GgmlType {
             Self::Q5K => Some((256, 176)),
             Self::Q6K => Some((256, 210)),
             Self::Q8K => Some((256, 292)),
+            Self::Iq4Nl => Some((32, 18)),
             Self::I8 => Some((1, 1)),
             Self::I16 => Some((1, 2)),
             Self::I32 => Some((1, 4)),
@@ -523,6 +526,25 @@ impl GgufFile {
 
     pub fn raw_bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.base, self.len) }
+    }
+
+    /// Advise the Linux kernel (`MADV_DONTNEED`) to release private read-only page-table mappings
+    /// for `[off..off+len]` inside this `mmap` so streaming through a `106 GiB` checkpoint stays
+    /// far below a `16 GiB` cgroup `MemoryMax` cap.
+    pub fn evict_range(&self, off: usize, len: usize) {
+        const PAGE: usize = 4096;
+        let end = off.saturating_add(len).min(self.len);
+        let aligned_start = (off + PAGE - 1) & !(PAGE - 1);
+        let aligned_end = end & !(PAGE - 1);
+        if aligned_end > aligned_start {
+            unsafe {
+                let _ = madvise(
+                    self.base.add(aligned_start),
+                    aligned_end - aligned_start,
+                    MADV_DONTNEED,
+                );
+            }
+        }
     }
 
     pub fn tensor_bytes(&self, name: &str) -> Result<(&GgufTensorInfo, &[u8]), String> {

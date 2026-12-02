@@ -8,10 +8,12 @@
 pub mod bridge;
 pub mod consent;
 pub mod gguf;
+pub mod grammar;
 pub mod io_uring;
 pub mod mcp_server;
 pub mod quant_k;
 pub mod qwen4_block;
+pub mod qwen4_full;
 pub mod qwen_engine;
 pub mod sandbox;
 pub mod sha256;
@@ -19,4 +21,5 @@ pub mod simd_tok;
 pub mod slab;
 pub mod state_tree;
 pub mod v10_verify;
+pub mod v11_verify;
 pub mod v9_verify;
