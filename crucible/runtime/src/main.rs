@@ -21,6 +21,7 @@ use crucible_runtime::slab::{SlabKind, SlabStore};
 use crucible_runtime::state_tree::{
     DomainCanary, HybridModelProfile, HybridStateTree, LedgerEntryKind,
 };
+use crucible_runtime::v10_verify::cmd_verify_v10;
 use crucible_runtime::v9_verify::{
     cmd_cold_compile, cmd_cold_wake, cmd_verify_v9, DEFAULT_LLAMA_BIN_DIR, DEFAULT_MODEL_05B,
     DEFAULT_MODEL_106G, DEFAULT_MODEL_15B,
@@ -36,9 +37,10 @@ fn usage() {
         "crucible-runtime — Horizon 3 resident tensor substrate (CoW Hybrid KV+SSM State Trees, AVX-512 grammar masker, in-loop W^X WASIp2, native Streamable HTTP MCP)
 
 USAGE:
-  crucible-runtime serve [--bind 127.0.0.1:18790] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/runtime-slabs]
+  crucible-runtime serve [--bind 127.0.0.1:18790] [--model <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/runtime-slabs] [--grant-policy id:action:target:max_calls] [--issue-tier4 action:target]
   crucible-runtime verify-v8 [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v8-slabs] [--trajectory-out forge/trajectories/horizon3-v8.jsonl]
   crucible-runtime verify-v9 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--slab-dir .cache/v9-cold-slabs] [--trajectory-out forge/trajectories/horizon3-v9.jsonl]
+  crucible-runtime verify-v10 [--model-05b <GGUF>] [--model-106g <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v10-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v10.jsonl]
   crucible-runtime cold-compile --model <GGUF> --slab-dir <DIR> [--app app/bench]
   crucible-runtime cold-wake --model <GGUF> --slab-dir <DIR> [--app app/bench]"
     );
@@ -115,18 +117,71 @@ fn build_runtime(
 
 fn cmd_serve(
     bind_addr: &str,
+    model_opt: Option<&Path>,
     wasm_path: &Path,
     fieldsmith_endpoint: &str,
     slab_dir: Option<PathBuf>,
+    grant_policies: &[String],
+    issue_tier4: &[String],
 ) -> Result<(), String> {
+    use std::io::Write;
     let (runtime, (w_len, cw_len, aot_ms), (srv_name, tool_cnt)) =
-        build_runtime(wasm_path, fieldsmith_endpoint, slab_dir)?;
+        build_runtime(wasm_path, fieldsmith_endpoint, slab_dir.clone())?;
+
+    // Optional real neural GGUF backend (compiles ledger or cold-wakes from io_uring NVMe manifest)
+    let neural_report = if let Some(mp) = model_opt {
+        Some(runtime.attach_neural_model(mp, slab_dir, 8)?)
+    } else {
+        None
+    };
+
+    // Apply operator-granted Tier 3 policies and Tier 4 approval tokens from local CLI
+    {
+        let mut g = runtime.inner.lock().unwrap();
+        for spec in grant_policies {
+            let parts: Vec<&str> = spec.split(':').collect();
+            if parts.len() != 4 {
+                return Err(format!(
+                    "invalid --grant-policy '{spec}', expected id:action:target:max_calls"
+                ));
+            }
+            let max_calls: u32 = parts[3]
+                .parse()
+                .map_err(|_| format!("invalid max_calls in --grant-policy '{spec}'"))?;
+            g.consent
+                .grant_standing_policy(parts[0], parts[1], parts[2], max_calls, 600);
+        }
+        for spec in issue_tier4 {
+            let Some((action, target)) = spec.split_once(':') else {
+                return Err(format!(
+                    "invalid --issue-tier4 '{spec}', expected action:target"
+                ));
+            };
+            let tok = g.consent.issue_tier4_approval(action, target);
+            println!("TIER4_TOKEN {action} {target} {tok}");
+        }
+    }
+
     let handle = spawn_mcp_server(runtime, bind_addr)?;
     let maps = inspect_proc_self_maps()?;
     println!(
-        "crucible-runtime listening on {} (healthz={}) | wasm={} B -> {} B AOT ({:.2} ms) | bridge fieldsmith-mcp='{}' ({} tools) | maps clean={} (rwxp={}, libcuda={}, libpython={})",
+        "READY {} {} {}",
         handle.endpoint_url(),
         handle.healthz_url(),
+        std::process::id(),
+    );
+    let neural_desc = match neural_report {
+        Some(r) => format!(
+            "neural='{}' (woke_nvme={}, wake_ms={:.2}, slabs={}, head_toks={})",
+            r.model_name, r.woke_from_nvme, r.cold_wake_ms, r.cold_wake_slabs, r.head_tokens_committed
+        ),
+        None => "neural=off".to_string(),
+    };
+    println!(
+        "crucible-runtime listening on {} (healthz={}) | {} | wasm={} B -> {} B AOT ({:.2} ms) | bridge fieldsmith-mcp='{}' ({} tools) | maps clean={} (rwxp={}, libcuda={}, libpython={})",
+        handle.endpoint_url(),
+        handle.healthz_url(),
+        neural_desc,
         w_len,
         cw_len,
         aot_ms,
@@ -137,6 +192,7 @@ fn cmd_serve(
         maps.libcuda_mappings,
         maps.libpython_mappings,
     );
+    let _ = std::io::stdout().flush();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
@@ -935,13 +991,16 @@ fn main() {
     let mut bind_addr = "127.0.0.1:18790".to_string();
     let mut wasm_path = PathBuf::from("artifacts/kv-stats.wasm");
     let mut fieldsmith_url = "http://127.0.0.1:18789/mcp".to_string();
-    let mut slab_dir = PathBuf::from(if sub == "verify-v9" {
-        ".cache/v9-cold-slabs"
-    } else {
-        ".cache/v8-slabs"
+    let mut slab_dir = PathBuf::from(match sub {
+        "verify-v9" => ".cache/v9-cold-slabs",
+        "verify-v10" => ".cache/v10-serve-slabs",
+        _ => ".cache/v8-slabs",
     });
     let mut traj_out: Option<PathBuf> = None;
     let mut model_path = PathBuf::from(DEFAULT_MODEL_05B);
+    let mut serve_model_opt: Option<PathBuf> = None;
+    let mut grant_policies: Vec<String> = Vec::new();
+    let mut issue_tier4: Vec<String> = Vec::new();
     let mut model_05b = PathBuf::from(DEFAULT_MODEL_05B);
     let mut model_15b = PathBuf::from(DEFAULT_MODEL_15B);
     let mut model_106g = PathBuf::from(DEFAULT_MODEL_106G);
@@ -983,6 +1042,19 @@ fn main() {
                 i += 1;
                 if let Some(v) = rest.get(i) {
                     model_path = PathBuf::from(v);
+                    serve_model_opt = Some(PathBuf::from(v));
+                }
+            }
+            "--grant-policy" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    grant_policies.push(v.clone());
+                }
+            }
+            "--issue-tier4" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    issue_tier4.push(v.clone());
                 }
             }
             "--model-05b" => {
@@ -1028,13 +1100,29 @@ fn main() {
     }
 
     let res = match sub {
-        "serve" => cmd_serve(&bind_addr, &wasm_path, &fieldsmith_url, Some(slab_dir)),
+        "serve" => cmd_serve(
+            &bind_addr,
+            serve_model_opt.as_deref(),
+            &wasm_path,
+            &fieldsmith_url,
+            Some(slab_dir),
+            &grant_policies,
+            &issue_tier4,
+        ),
         "verify-v8" => cmd_verify_v8(&wasm_path, &fieldsmith_url, slab_dir, traj_out),
         "verify-v9" => cmd_verify_v9(
             &model_05b,
             &model_15b,
             &model_106g,
             &llama_bin_dir,
+            &slab_dir,
+            traj_out.as_deref(),
+        ),
+        "verify-v10" => cmd_verify_v10(
+            &model_05b,
+            &model_106g,
+            &wasm_path,
+            &fieldsmith_url,
             &slab_dir,
             traj_out.as_deref(),
         ),
