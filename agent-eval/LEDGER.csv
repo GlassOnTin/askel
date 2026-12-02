@@ -1,0 +1,2 @@
+date,run,agent,baseline,gate,r2,r3,r4,r5,superlatives,total,blind,notes
+2026-12-02,pilot-session,glm-5.3-flash (claude-code),244784d,PASS,2,2,2,0,0,10,no=pilot,"sanity audit + hardening on main, not pinned-clone; self-scored, not comparable"
