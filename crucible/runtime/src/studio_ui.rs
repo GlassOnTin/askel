@@ -17,11 +17,12 @@ use serde_json::{json, Value};
 use crate::sandbox::Wasip2Sandbox;
 use crate::sha256::{digest_to_hex, sha256_bytes};
 use crate::sigil::{
-    encode_sigil_png, generate_qr_svg, inspect_sigil_png_static, CapabilityCapsule,
-    CapabilityManifest,
+    encode_sigil_png, generate_qr_svg, inspect_sigil_png_static, AuthorKeypair, CapabilityCapsule,
+    CapabilityManifest, TrustedKeyStore,
 };
 use crate::slab::SlabStore;
 use crate::state_tree::{HybridModelProfile, HybridStateTree};
+use crate::taint::TaintTag;
 
 pub const SAMPLE_20_ROW_CSV: &str = "\
 date,description,category,amount
@@ -64,6 +65,8 @@ pub struct StudioEngine {
     pub backend_label: String,
     tree: HybridStateTree,
     sandbox: Arc<Wasip2Sandbox>,
+    author_key: AuthorKeypair,
+    trust_store: TrustedKeyStore,
     statement_wasm_bytes: Option<Vec<u8>>,
     statement_wasm_sha256: Option<String>,
     history: Vec<StudioSnapshot>,
@@ -76,13 +79,17 @@ impl StudioEngine {
     pub fn new(backend_label: impl Into<String>, statement_wasm_path: Option<&Path>) -> Result<Self, String> {
         let slabs = Arc::new(SlabStore::new(16 * 1024 * 1024, None)?);
         let mut tree = HybridStateTree::new(Arc::clone(&slabs));
-        let model_sha = digest_to_hex(&sha256_bytes(b"crucible-studio-v19"));
+        let model_sha = digest_to_hex(&sha256_bytes(b"crucible-studio-v20"));
         tree.create_app(
             "app/studio",
             HybridModelProfile::qwen3_8_flash_next(),
             &model_sha,
-            "Disposable Micro-App Studio: zero-network W^X WASIp2 execution and Living Sigil capsules.",
+            "Disposable Micro-App Studio: zero-network W^X WASIp2 execution and Ed25519 Living Sigils.",
         )?;
+
+        let author_key = AuthorKeypair::generate_ephemeral()?;
+        let mut trust_store = TrustedKeyStore::new();
+        trust_store.add_trusted_key(author_key.public_key_hex(), "local-studio-session")?;
 
         let sandbox = Arc::new(Wasip2Sandbox::new()?);
         let mut statement_wasm_bytes = None;
@@ -100,6 +107,8 @@ impl StudioEngine {
             backend_label: backend_label.into(),
             tree,
             sandbox,
+            author_key,
+            trust_store,
             statement_wasm_bytes,
             statement_wasm_sha256,
             history: Vec::new(),
@@ -107,6 +116,26 @@ impl StudioEngine {
             last_wasm_us: 0.0,
             last_cow_fork_us: 0.0,
         })
+    }
+
+    pub fn author_public_key_hex(&self) -> String {
+        self.author_key.public_key_hex()
+    }
+
+    pub fn trust_store_mut(&mut self) -> &mut TrustedKeyStore {
+        &mut self.trust_store
+    }
+
+    /// Return the active Studio branch's taint tags (including propagated `PrivateFinancial` tags).
+    pub fn active_branch_taint(&self) -> Vec<TaintTag> {
+        let Some(cur) = self.history.last() else {
+            return Vec::new();
+        };
+        self.tree
+            .branches
+            .get(&cur.branch_id)
+            .map(|b| b.taint_tags.clone())
+            .unwrap_or_default()
     }
 
     pub fn get_shared_html(&self, sha256: &str) -> Option<String> {
@@ -355,6 +384,19 @@ impl StudioEngine {
             body.to_vec()
         };
 
+        // Propagate PrivateFinancial taint onto the active Studio CoW branch so raw statement
+        // provenance cannot leak into any remote upstream request (inherited across child forks).
+        if let Some(cur) = self.history.last() {
+            if let Some(br) = self.tree.branches.get_mut(&cur.branch_id) {
+                if !br.taint_tags.iter().any(|t| t.label == crate::taint::TaintLabel::PrivateFinancial) {
+                    br.taint_tags.push(TaintTag::private_financial(
+                        "studio_csv",
+                        "local_statement",
+                    ));
+                }
+            }
+        }
+
         let res = match self.sandbox.run_tool("statement-parse", &[], &csv_bytes) {
             Ok(r) => r,
             Err(e) => return Self::json_err(500, &e),
@@ -374,6 +416,7 @@ impl StudioEngine {
             "wasm_run_us": (res.run_us * 10.0).round() / 10.0,
             "wasm_total_us": (total_us * 10.0).round() / 10.0,
             "network_calls": 0,
+            "branch_tainted_private_financial": true,
             "sandbox": "W^X WASIp2 (0 net, 0 fs, 0 rwxp)",
         }))
     }
@@ -415,20 +458,22 @@ impl StudioEngine {
         } else {
             None
         };
-        let capsule = CapabilityCapsule::build(
+        let capsule = CapabilityCapsule::build_signed(
             snap.title,
             snap.summary,
             snap.manifest.clone(),
             snap.canonical_ledger,
             snap.html_app,
             embedded_wasm,
+            &self.author_key,
         );
         let png_bytes = match encode_sigil_png(&capsule) {
             Ok(b) => b,
             Err(e) => return Self::json_err(500, &e),
         };
         let sha = capsule.content_sha256.clone();
-        let seal_scheme = capsule.seal_scheme.clone();
+        let sig_scheme = capsule.signature_scheme.clone();
+        let author_pk = capsule.author_public_key.clone();
         self.shared_capsules.insert(sha.clone(), capsule);
 
         let host = if host_header.trim().is_empty() {
@@ -442,7 +487,8 @@ impl StudioEngine {
 
         Self::json_ok(json!({
             "content_sha256": sha,
-            "seal_scheme": seal_scheme,
+            "signature_scheme": sig_scheme,
+            "author_public_key": author_pk,
             "share_url": share_url,
             "qr_svg": qr_svg,
             "sigil_png_b64": sigil_b64,
@@ -469,16 +515,17 @@ impl StudioEngine {
         }
     }
 
-    /// Pre-wake static inspection endpoint: inspects PNG chunks, cryptographic seal, declared
-    /// capability manifest + compute envelope, actual Wasm binary imports/exports (via Wasmtime),
-    /// Canonical Replay Ledger, and HTML CSP audit with ZERO executed instructions!
+    /// Pre-wake static inspection endpoint: inspects PNG chunks, bounded `crCb` decompression,
+    /// Ed25519 signature, explicit `TrustedKeyStore` author membership, compute envelope, actual
+    /// Wasm binary imports/exports (via Wasmtime), Canonical Replay Ledger, and strict HTML CSP
+    /// with ZERO executed instructions!
     fn api_inspect_sigil(&self, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         let t0 = Instant::now();
         let png_bytes = match Self::extract_png_body(body) {
             Ok(b) => b,
             Err(e) => return Self::json_err(400, &e),
         };
-        match inspect_sigil_png_static(&png_bytes, &self.sandbox) {
+        match inspect_sigil_png_static(&png_bytes, &self.sandbox, &self.trust_store) {
             Ok(report) => {
                 let inspect_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let mut j = report.to_json();
@@ -498,18 +545,18 @@ impl StudioEngine {
             Err(e) => return Self::json_err(400, &e),
         };
 
-        let report = match inspect_sigil_png_static(&png_bytes, &self.sandbox) {
+        let report = match inspect_sigil_png_static(&png_bytes, &self.sandbox, &self.trust_store) {
             Ok(r) => r,
             Err(e) => return Self::json_err(400, &e),
         };
-        if !report.safe_to_wake {
+        if !report.allowed_to_wake {
             return (
                 400,
                 "application/json",
                 json!({
-                    "error": format!("ManifestMismatch: blocked wake ({})", report.violations.join("; ")),
-                    "verdict": report.verdict,
-                    "safe_to_wake": false,
+                    "error": format!("{}: blocked wake ({})", report.status, report.violations.join("; ")),
+                    "status": report.status,
+                    "allowed_to_wake": false,
                     "violations": report.violations,
                     "inspection": report.to_json(),
                 })
@@ -546,13 +593,15 @@ impl StudioEngine {
 
         Self::json_ok(json!({
             "verified": true,
+            "allowed_to_wake": true,
             "branch_id": branch_id,
             "title": cap.title,
             "summary": cap.summary,
             "canonical_ledger": cap.canonical_ledger,
             "html_app": cap.html_app,
             "content_sha256": cap.content_sha256,
-            "seal_scheme": cap.seal_scheme,
+            "signature_scheme": cap.signature_scheme,
+            "author_public_key": cap.author_public_key,
             "capability_manifest": {
                 "network": cap.capability_manifest.network,
                 "fs": cap.capability_manifest.fs,
@@ -610,7 +659,7 @@ fn b64_decode_local(s: &str) -> Result<Vec<u8>, String> {
 }
 
 fn render_microapp_html(kind: &str, has_savings_target: bool, tweaks: &[String]) -> String {
-    let csp = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">"#;
+    let csp = r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">"#;
     match kind {
         "budget" => {
             let savings_flag = if has_savings_target { "true" } else { "false" };
@@ -1008,12 +1057,12 @@ async function inspectSigilBase64(b64){
   PENDING_WAKE_B64 = b64;
   document.getElementById('sigil-modal').style.display = 'none';
   const vBadge = document.getElementById('inspect-verdict');
-  vBadge.textContent = j.safe_to_wake ? `SAFE (${j.inspect_ms} ms)` : `${j.verdict} — BLOCKED`;
-  vBadge.style.background = j.safe_to_wake ? '#ecfdf5' : '#fef2f2';
-  vBadge.style.color = j.safe_to_wake ? '#047857' : '#b91c1c';
-  vBadge.style.borderColor = j.safe_to_wake ? '#a7f3d0' : '#fca5a5';
+  vBadge.textContent = j.allowed_to_wake ? `CHECKS PASSED (${j.inspect_ms} ms)` : `${j.status} — BLOCKED`;
+  vBadge.style.background = j.allowed_to_wake ? '#ecfdf5' : '#fef2f2';
+  vBadge.style.color = j.allowed_to_wake ? '#047857' : '#b91c1c';
+  vBadge.style.borderColor = j.allowed_to_wake ? '#a7f3d0' : '#fca5a5';
   const viol = document.getElementById('inspect-violations');
-  if(!j.safe_to_wake){
+  if(!j.allowed_to_wake){
     viol.style.display = 'block';
     viol.textContent = 'Blocked: ' + (j.violations||[]).join(' | ');
   } else {
@@ -1024,36 +1073,36 @@ async function inspectSigilBase64(b64){
   const m = j.capability_manifest;
   const env = m.compute_envelope;
   tree.appendChild(treeNode(
-    '1. Capability Manifest & Compute Envelope',
+    '1. Structured Verification Checks & Ed25519 Author Trust',
+    `allowed=${j.allowed_to_wake} | sig=${j.checks.signature_valid} | trusted=${j.checks.author_trusted}`,
+    { checks: j.checks, signature: j.signature }, true, !j.allowed_to_wake
+  ));
+  tree.appendChild(treeNode(
+    '2. Capability Manifest & Compute Envelope',
     `net=${m.network} | fs=${m.fs} | tier=${m.tier} | fuel=${env.max_fuel} | mem=${env.max_memory_mib}MiB | wall=${env.max_wall_ms}ms | llm=${env.llm_calls}`,
-    m, true, false
+    m, false, !j.checks.resource_envelope_declared
   ));
   const w = j.wasm_binary;
-  const wBad = (w.network_imports||[]).length > 0 && m.network === 'none';
+  const wBad = !j.checks.binary_imports_allowed;
   tree.appendChild(treeNode(
-    '2. Static WASIp2 Binary Imports & Exports',
+    '3. Static WASIp2 Binary Imports & Exports',
     w.present ? `${w.imports.length} imports, ${w.exports.length} exports, ${(w.network_imports||[]).length} net` : 'HTML-only capsule',
     w, true, wBad
   ));
   tree.appendChild(treeNode(
-    '3. PNG Chunks & Cryptographic Seal',
+    '4. PNG Chunks & Canonical Replay Ledger',
     `${j.png.chunks.map(c=>c.type).join(', ')} (${j.png.total_bytes} B, CRC OK)`,
-    { png: j.png, seal: j.seal }, false, false
+    { png: j.png, ledger: j.canonical_ledger }, false, false
   ));
-  tree.appendChild(treeNode(
-    '4. Canonical Replay Ledger (Plain Intent)',
-    j.metadata.title,
-    j.canonical_ledger, false, false
-  ));
-  const hBad = (j.html_bundle.forbidden_patterns||[]).length > 0;
+  const hBad = !j.checks.csp_strict;
   tree.appendChild(treeNode(
     '5. CSP-Locked HTML Bundle',
     `${j.html_bundle.bytes} B | strict_csp=${j.html_bundle.has_strict_csp}`,
     j.html_bundle, false, hBad
   ));
   const btn = document.getElementById('btn-confirm-wake');
-  btn.disabled = !j.safe_to_wake;
-  btn.style.opacity = j.safe_to_wake ? '1' : '0.45';
+  btn.disabled = !j.allowed_to_wake;
+  btn.style.opacity = j.allowed_to_wake ? '1' : '0.45';
   document.getElementById('inspect-modal').style.display = 'grid';
 }
 async function wakeSigilBase64(b64){

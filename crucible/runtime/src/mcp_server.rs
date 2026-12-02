@@ -2406,12 +2406,174 @@ impl Drop for McpServerHandle {
     }
 }
 
-/// Spawn the native Streamable HTTP MCP server bound to `bind_addr` (e.g. `127.0.0.1:18790` or
-/// `127.0.0.1:0` for an ephemeral port).
+/// Hard cap on inbound HTTP request body size (`2 MiB`) enforced BEFORE buffer allocation.
+pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Strict HTTP `Content-Security-Policy` applied to every `GET /share/<sha256>` standalone response.
+pub const SHARE_CSP_HEADER: &str = "sandbox allow-scripts; default-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:";
+
+/// HTTP surface security policy shared between `crucible-runtime` and `crucible-serve`.
+#[derive(Debug, Clone)]
+pub struct HttpSecurityPolicy {
+    pub allow_non_loopback: bool,
+    pub auth_token: Option<String>,
+    pub max_body_bytes: usize,
+}
+
+impl Default for HttpSecurityPolicy {
+    fn default() -> Self {
+        Self {
+            allow_non_loopback: false,
+            auth_token: None,
+            max_body_bytes: MAX_HTTP_BODY_BYTES,
+        }
+    }
+}
+
+/// Returns true iff `bind_addr` targets a loopback interface (`127.0.0.1`, `localhost`, `::1`).
+pub fn is_loopback_bind(bind_addr: &str) -> bool {
+    let s = bind_addr.trim();
+    if let Ok(sa) = s.parse::<SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    let host = if let Some(rest) = s.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        s.rsplit_once(':').map(|(h, _)| h).unwrap_or(s)
+    };
+    let h = host.to_ascii_lowercase();
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+/// Enforce loopback-only bind by default: non-loopback addresses (e.g. `0.0.0.0` or LAN IP) are
+/// rejected unless BOTH `allow_non_loopback == true` AND a non-empty `auth_token` are configured.
+pub fn validate_bind_policy(bind_addr: &str, policy: &HttpSecurityPolicy) -> Result<(), String> {
+    if is_loopback_bind(bind_addr) {
+        return Ok(());
+    }
+    if !policy.allow_non_loopback {
+        return Err(format!(
+            "BindPolicyDenied: refusing non-loopback bind '{bind_addr}' without --allow-non-loopback AND --auth-token (or CRUCIBLE_AUTH_TOKEN)"
+        ));
+    }
+    let has_tok = policy
+        .auth_token
+        .as_deref()
+        .map(|t| !t.trim().is_empty())
+        .unwrap_or(false);
+    if !has_tok {
+        return Err(format!(
+            "BindPolicyDenied: refusing non-loopback bind '{bind_addr}' without non-empty --auth-token (or CRUCIBLE_AUTH_TOKEN)"
+        ));
+    }
+    Ok(())
+}
+
+fn extract_host_no_port(raw: &str) -> String {
+    let t = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = t.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_string();
+    }
+    match t.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h.to_string(),
+        _ => t,
+    }
+}
+
+fn is_allowed_host_for_addr(host: &str, bound_addr: SocketAddr, allow_non_loopback: bool) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+        return true;
+    }
+    if allow_non_loopback {
+        let bound_ip = bound_addr.ip().to_string().to_ascii_lowercase();
+        if h == bound_ip || bound_addr.ip().is_unspecified() {
+            return true;
+        }
+    }
+    false
+}
+
+/// DNS-rebinding defense: validate the HTTP `Host` header against the bound loopback/interface host.
+pub fn validate_host_header(
+    host_header: Option<&str>,
+    bound_addr: SocketAddr,
+    allow_non_loopback: bool,
+) -> Result<(), String> {
+    let Some(raw) = host_header.filter(|s| !s.trim().is_empty()) else {
+        return Err("HostHeaderRejected: missing HTTP Host header".into());
+    };
+    let host = extract_host_no_port(raw);
+    if !is_allowed_host_for_addr(&host, bound_addr, allow_non_loopback) {
+        return Err(format!(
+            "HostHeaderRejected: Host '{raw}' is not allowed for bound address {bound_addr}"
+        ));
+    }
+    Ok(())
+}
+
+/// CSRF defense: on mutating requests (`POST`, `PUT`, `DELETE`, `PATCH`), if an `Origin` header is
+/// present, validate its host matches loopback / bound host.
+pub fn validate_origin_header(
+    method: &str,
+    origin_header: Option<&str>,
+    bound_addr: SocketAddr,
+    allow_non_loopback: bool,
+) -> Result<(), String> {
+    if !matches!(method, "POST" | "PUT" | "DELETE" | "PATCH") {
+        return Ok(());
+    }
+    let Some(raw) = origin_header.filter(|s| !s.trim().is_empty()) else {
+        return Ok(());
+    };
+    let stripped = raw
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| raw.trim().strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = stripped.split('/').next().unwrap_or("");
+    let host = extract_host_no_port(authority);
+    if host.is_empty() || !is_allowed_host_for_addr(&host, bound_addr, allow_non_loopback) {
+        return Err(format!(
+            "OriginHeaderRejected: cross-origin '{raw}' rejected on {method}"
+        ));
+    }
+    Ok(())
+}
+
+/// Require `Authorization: Bearer <token>` on API/MCP requests when `auth_token` is configured.
+pub fn check_bearer_auth(
+    auth_header: Option<&str>,
+    required_token: Option<&str>,
+) -> Result<(), String> {
+    let Some(req_tok) = required_token.filter(|t| !t.trim().is_empty()) else {
+        return Ok(());
+    };
+    let provided = auth_header
+        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
+    if provided != req_tok {
+        return Err("Unauthorized: valid Authorization: Bearer <token> required".into());
+    }
+    Ok(())
+}
+
+/// Spawn the native Streamable HTTP MCP server bound to `bind_addr` (loopback-only default policy).
 pub fn spawn_mcp_server(
     runtime: Arc<CrucibleRuntime>,
     bind_addr: &str,
 ) -> Result<McpServerHandle, String> {
+    spawn_mcp_server_with_policy(runtime, bind_addr, HttpSecurityPolicy::default())
+}
+
+/// Spawn the native Streamable HTTP MCP server with an explicit [`HttpSecurityPolicy`].
+pub fn spawn_mcp_server_with_policy(
+    runtime: Arc<CrucibleRuntime>,
+    bind_addr: &str,
+    policy: HttpSecurityPolicy,
+) -> Result<McpServerHandle, String> {
+    validate_bind_policy(bind_addr, &policy)?;
     let listener = TcpListener::bind(bind_addr)
         .map_err(|e| format!("failed to bind MCP server at {bind_addr}: {e}"))?;
     let addr = listener
@@ -2421,6 +2583,7 @@ pub fn spawn_mcp_server(
     let stop_bg = Arc::clone(&stop);
     let requests_served = Arc::new(AtomicU64::new(0));
     let req_bg = Arc::clone(&requests_served);
+    let policy_arc = Arc::new(policy);
 
     let join = thread::Builder::new()
         .name("crucible-mcp-http".into())
@@ -2434,8 +2597,9 @@ pub fn spawn_mcp_server(
                 };
                 let rt = Arc::clone(&runtime);
                 let rc = Arc::clone(&req_bg);
+                let pol = Arc::clone(&policy_arc);
                 thread::spawn(move || {
-                    let _ = handle_http_connection(stream, &rt, &rc);
+                    let _ = handle_http_connection(stream, &rt, &rc, addr, &pol);
                 });
             }
         })
@@ -2453,6 +2617,8 @@ fn handle_http_connection(
     mut stream: TcpStream,
     runtime: &CrucibleRuntime,
     counter: &AtomicU64,
+    bound_addr: SocketAddr,
+    policy: &HttpSecurityPolicy,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
     let mut req_line = String::new();
@@ -2478,10 +2644,51 @@ fn handle_http_connection(
         }
     }
 
+    // 1. DNS-rebinding & CSRF protection (BEFORE reading request body!)
+    if let Err(msg) = validate_host_header(
+        headers.get("host").map(String::as_str),
+        bound_addr,
+        policy.allow_non_loopback,
+    ) {
+        let body = format!(r#"{{"error":"{}"}}"#, msg.replace('"', "'"));
+        return write_http_response(&mut stream, 403, None, Some(&body));
+    }
+    if let Err(msg) = validate_origin_header(
+        method,
+        headers.get("origin").map(String::as_str),
+        bound_addr,
+        policy.allow_non_loopback,
+    ) {
+        let body = format!(r#"{{"error":"{}"}}"#, msg.replace('"', "'"));
+        return write_http_response(&mut stream, 403, None, Some(&body));
+    }
+
+    // 2. Bearer auth token check when configured
+    let clean_path = path.split('?').next().unwrap_or(path);
+    let is_api_or_mcp = clean_path.starts_with("/api/") || clean_path == "/mcp";
+    if is_api_or_mcp {
+        if let Err(msg) = check_bearer_auth(
+            headers.get("authorization").map(String::as_str),
+            policy.auth_token.as_deref(),
+        ) {
+            let body = format!(r#"{{"error":"{}"}}"#, msg.replace('"', "'"));
+            return write_http_response(&mut stream, 401, None, Some(&body));
+        }
+    }
+
+    // 3. Hard request body size cap (reject with 413 Payload Too Large BEFORE allocating!)
     let content_len = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
+    if content_len > policy.max_body_bytes {
+        let body = format!(
+            r#"{{"error":"PayloadTooLarge: body {} B exceeds {} B limit"}}"#,
+            content_len, policy.max_body_bytes
+        );
+        return write_http_response(&mut stream, 413, None, Some(&body));
+    }
+
     let mut body_buf = vec![0u8; content_len];
     if content_len > 0 {
         reader
@@ -2490,13 +2697,17 @@ fn handle_http_connection(
     }
     let sid_hdr = headers.get("mcp-session-id").map(String::as_str);
     let host_hdr = headers.get("host").map(String::as_str).unwrap_or("127.0.0.1:18790");
-    let clean_path = path.split('?').next().unwrap_or(path);
 
     counter.fetch_add(1, Ordering::Relaxed);
 
     if let Ok(mut studio) = runtime.studio.lock() {
         if let Some((st, ct, bytes)) = studio.handle_http(method, clean_path, host_hdr, &body_buf) {
-            return write_raw_http_response(&mut stream, st, ct, &bytes);
+            let extra_csp = if clean_path.starts_with("/share/") && st == 200 {
+                Some(SHARE_CSP_HEADER)
+            } else {
+                None
+            };
+            return write_raw_http_response(&mut stream, st, ct, extra_csp, &bytes);
         }
     }
 
@@ -2567,6 +2778,7 @@ fn write_raw_http_response(
     stream: &mut TcpStream,
     status: u16,
     content_type: &str,
+    csp_header: Option<&str>,
     body: &[u8],
 ) -> Result<(), String> {
     let reason = match status {
@@ -2574,13 +2786,20 @@ fn write_raw_http_response(
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Internal Server Error",
     };
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         body.len()
     );
+    if let Some(csp) = csp_header {
+        resp.push_str(&format!("Content-Security-Policy: {csp}\r\n"));
+    }
+    resp.push_str("\r\n");
     stream
         .write_all(resp.as_bytes())
         .and_then(|_| stream.write_all(body))
@@ -2599,7 +2818,10 @@ fn write_http_response(
         202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     let payload = body.unwrap_or("");

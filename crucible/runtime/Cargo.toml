@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 crucible-gb202 = { path = "../gb202" }
 crucible-trajectories = { path = "../../forge/trajectories" }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast"] }
 serde_json = "1"
 wasmtime = { version = "51.0.0", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "pooling-allocator", "backtrace", "anyhow", "async"] }
 wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p2"] }

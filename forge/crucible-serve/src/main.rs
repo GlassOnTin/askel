@@ -12,38 +12,31 @@
 //! or Single-5090 (`20 GiB`) engine with an `O(1)` CoW `36×SSM + 12×KV` LRU prefix session cache.
 //! Defaults `CUDA_VISIBLE_DEVICES=0,1` before `dlopen("libcuda.so.1")` so `0000:49:00.0` stays `0 MiB`.
 
-#[allow(dead_code)]
-mod cuda_driver;
-#[allow(dead_code)]
-mod dual_engine;
-#[allow(dead_code)]
-mod engine;
-#[allow(dead_code)]
-mod hot_cache;
-#[allow(dead_code)]
-mod moe_pool;
-mod prefix_cache;
 mod protocol;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crucible_engine::cuda_driver::CudaContext;
+use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools, DUAL_SLOTS_PER_GPU};
+use crucible_engine::engine::{GpuSlabPool, HybridQwen4V17Engine, MAX_SEQ_LEN};
+use crucible_engine::prefix_cache::{
+    CowPrefixCache, ServerEngine, ServerPools, MAX_CACHED_PREFIXES,
+};
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
+use crucible_runtime::mcp_server::{
+    check_bearer_auth, validate_bind_policy, validate_host_header, validate_origin_header,
+    HttpSecurityPolicy, MAX_HTTP_BODY_BYTES, SHARE_CSP_HEADER,
+};
 use crucible_runtime::studio_ui::StudioEngine;
 use serde_json::{json, Value};
 
-use crate::cuda_driver::CudaContext;
-use crate::dual_engine::{DualQwen4V17Engine, DualSlabPools, DUAL_SLOTS_PER_GPU};
-use crate::engine::{GpuSlabPool, HybridQwen4V17Engine, MAX_SEQ_LEN};
-use crate::prefix_cache::{
-    CowPrefixCache, ServerEngine, ServerPools, MAX_CACHED_PREFIXES,
-};
 use crate::protocol::{
     build_anthropic_json_response, build_anthropic_sse_events, build_openai_json_response,
     format_anthropic_request, format_openai_request, parse_assistant_output, EOS_ENDOFTEXT,
@@ -100,27 +93,55 @@ struct TurnTelemetry {
 
 struct ServerConfig {
     bind: String,
+    allow_non_loopback: bool,
+    auth_token: Option<String>,
     gpus: String,
     max_ctx: usize,
     model_path: String,
     cubin_path: String,
 }
 
-fn parse_args() -> Result<ServerConfig, String> {
-    let mut cfg = ServerConfig {
-        bind: "127.0.0.1:18790".into(),
-        gpus: "0,1".into(),
-        max_ctx: 4096,
-        model_path: DEFAULT_MODEL_125B.into(),
-        cubin_path: DEFAULT_CUBIN_PATH.into(),
-    };
-    let args: Vec<String> = std::env::args().skip(1).collect();
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: "127.0.0.1:18790".into(),
+            allow_non_loopback: false,
+            auth_token: std::env::var("CRUCIBLE_AUTH_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            gpus: "0,1".into(),
+            max_ctx: 4096,
+            model_path: DEFAULT_MODEL_125B.into(),
+            cubin_path: DEFAULT_CUBIN_PATH.into(),
+        }
+    }
+}
+
+impl ServerConfig {
+    fn http_policy(&self) -> HttpSecurityPolicy {
+        HttpSecurityPolicy {
+            allow_non_loopback: self.allow_non_loopback,
+            auth_token: self.auth_token.clone(),
+            max_body_bytes: MAX_HTTP_BODY_BYTES,
+        }
+    }
+}
+
+fn parse_args_from(args: &[String]) -> Result<ServerConfig, String> {
+    let mut cfg = ServerConfig::default();
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--bind" => {
                 i += 1;
                 cfg.bind = args.get(i).ok_or("--bind requires an address")?.clone();
+            }
+            "--allow-non-loopback" => {
+                cfg.allow_non_loopback = true;
+            }
+            "--auth-token" => {
+                i += 1;
+                cfg.auth_token = Some(args.get(i).ok_or("--auth-token requires a token")?.clone());
             }
             "--gpus" => {
                 i += 1;
@@ -146,7 +167,7 @@ fn parse_args() -> Result<ServerConfig, String> {
             "-h" | "--help" => {
                 println!(
                     "crucible-serve — Resident 125B Qwen3.8-Flash-Next sm_120 SASS server\n\n\
-                     USAGE:\n  crucible-serve [--bind 127.0.0.1:18790] [--gpus 0,1] [--max-ctx 4096] [--model <GGUF>] [--cubin target/qwen4_sm120.cubin]"
+                     USAGE:\n  crucible-serve [--bind 127.0.0.1:18790] [--allow-non-loopback] [--auth-token <TOKEN>] [--gpus 0,1] [--max-ctx 4096] [--model <GGUF>] [--cubin target/qwen4_sm120.cubin]"
                 );
                 std::process::exit(0);
             }
@@ -157,29 +178,51 @@ fn parse_args() -> Result<ServerConfig, String> {
     Ok(cfg)
 }
 
+fn parse_args() -> Result<ServerConfig, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(&args)
+}
+
 struct HttpReq {
     method: String,
     path: String,
+    headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
+enum HttpReadErr {
+    EmptyOrIo,
+    Rejected(u16, &'static str, String),
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>, HttpReadErr> {
     let mut out = Vec::new();
     loop {
         let mut sz_line = String::new();
-        let n = reader.read_line(&mut sz_line).map_err(|e| e.to_string())?;
+        let n = reader
+            .read_line(&mut sz_line)
+            .map_err(|_| HttpReadErr::EmptyOrIo)?;
         if n == 0 {
             break;
         }
         let hex = sz_line.trim().split(';').next().unwrap_or("0");
-        let len = usize::from_str_radix(hex, 16).map_err(|e| format!("chunk size '{hex}': {e}"))?;
+        let len = usize::from_str_radix(hex, 16).map_err(|_| HttpReadErr::EmptyOrIo)?;
         if len == 0 {
             let mut tail = String::new();
             let _ = reader.read_line(&mut tail);
             break;
         }
+        if out.len().saturating_add(len) > max_bytes {
+            return Err(HttpReadErr::Rejected(
+                413,
+                "Payload Too Large",
+                format!("chunked body exceeds {max_bytes} B limit"),
+            ));
+        }
         let mut chunk = vec![0u8; len];
-        reader.read_exact(&mut chunk).map_err(|e| e.to_string())?;
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|_| HttpReadErr::EmptyOrIo)?;
         out.extend_from_slice(&chunk);
         let mut crlf = [0u8; 2];
         let _ = reader.read_exact(&mut crlf);
@@ -187,15 +230,21 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpReq, String> {
+fn read_http_request(
+    stream: &mut TcpStream,
+    bound_addr: SocketAddr,
+    policy: &HttpSecurityPolicy,
+) -> Result<HttpReq, HttpReadErr> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
-    let mut clone = stream.try_clone().map_err(|e| e.to_string())?;
+    let mut clone = stream.try_clone().map_err(|_| HttpReadErr::EmptyOrIo)?;
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line).map_err(|e| e.to_string())?;
+    let n = reader
+        .read_line(&mut req_line)
+        .map_err(|_| HttpReadErr::EmptyOrIo)?;
     if n == 0 {
-        return Err("empty connection".into());
+        return Err(HttpReadErr::EmptyOrIo);
     }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -205,12 +254,41 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpReq, String> {
     let mut headers = BTreeMap::new();
     loop {
         let mut line = String::new();
-        let m = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let m = reader
+            .read_line(&mut line)
+            .map_err(|_| HttpReadErr::EmptyOrIo)?;
         if m == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    // 1. DNS-rebinding & CSRF protection BEFORE reading body
+    if let Err(msg) = validate_host_header(
+        headers.get("host").map(String::as_str),
+        bound_addr,
+        policy.allow_non_loopback,
+    ) {
+        return Err(HttpReadErr::Rejected(403, "Forbidden", msg));
+    }
+    if let Err(msg) = validate_origin_header(
+        &method,
+        headers.get("origin").map(String::as_str),
+        bound_addr,
+        policy.allow_non_loopback,
+    ) {
+        return Err(HttpReadErr::Rejected(403, "Forbidden", msg));
+    }
+    // 2. Bearer auth token check when configured
+    let is_api = path.starts_with("/v1/") || path.starts_with("/api/") || path == "/slots";
+    if is_api {
+        if let Err(msg) = check_bearer_auth(
+            headers.get("authorization").map(String::as_str),
+            policy.auth_token.as_deref(),
+        ) {
+            return Err(HttpReadErr::Rejected(401, "Unauthorized", msg));
         }
     }
 
@@ -223,18 +301,28 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpReq, String> {
         let _ = clone.flush();
     }
 
+    // 3. Hard body size cap BEFORE allocation (`413 Payload Too Large`)
     let is_chunked = headers
         .get("transfer-encoding")
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false);
     let body = if is_chunked {
-        read_chunked_body(&mut reader)?
+        read_chunked_body(&mut reader, policy.max_body_bytes)?
     } else if let Some(cl) = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
     {
+        if cl > policy.max_body_bytes {
+            return Err(HttpReadErr::Rejected(
+                413,
+                "Payload Too Large",
+                format!("body {cl} B exceeds {} B limit", policy.max_body_bytes),
+            ));
+        }
         let mut buf = vec![0u8; cl];
-        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        reader
+            .read_exact(&mut buf)
+            .map_err(|_| HttpReadErr::EmptyOrIo)?;
         buf
     } else {
         Vec::new()
@@ -243,6 +331,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpReq, String> {
     Ok(HttpReq {
         method,
         path,
+        headers,
         body,
     })
 }
@@ -484,6 +573,9 @@ where
 
 fn main() -> Result<(), String> {
     let cfg = parse_args()?;
+    let http_policy = cfg.http_policy();
+    // Enforce loopback-only bind policy BEFORE initializing CUDA or loading 106 GiB weights!
+    validate_bind_policy(&cfg.bind, &http_policy)?;
     // Enforce GPU isolation BEFORE any `dlopen("libcuda.so.1")` / `cuInit(0)` so `0000:49:00.0`
     // remains untouched at `0 MiB` unless `--gpus` explicitly includes device 2.
     if std::env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
@@ -562,6 +654,9 @@ fn main() -> Result<(), String> {
 
     let listener = TcpListener::bind(&cfg.bind)
         .map_err(|e| format!("failed to bind {}: {e}", cfg.bind))?;
+    let bound_addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
     listener
         .set_nonblocking(true)
         .map_err(|e| format!("set_nonblocking failed: {e}"))?;
@@ -590,19 +685,40 @@ fn main() -> Result<(), String> {
         };
         let _ = stream.set_nonblocking(false);
 
-        let req = match read_http_request(&mut stream) {
+        let req = match read_http_request(&mut stream, bound_addr, &http_policy) {
             Ok(r) => r,
-            Err(_) => continue,
+            Err(HttpReadErr::Rejected(st, reason, msg)) => {
+                let err = json!({"error": {"message": msg}});
+                let _ = write_http_response(
+                    &mut stream,
+                    st,
+                    reason,
+                    "application/json",
+                    &[],
+                    err.to_string().as_bytes(),
+                );
+                continue;
+            }
+            Err(HttpReadErr::EmptyOrIo) => continue,
         };
 
-        if let Some((st, ct, bytes)) = studio.handle_http(&req.method, &req.path, &cfg.bind, &req.body) {
+        let host_hdr = req
+            .headers
+            .get("host")
+            .map(String::as_str)
+            .unwrap_or(&cfg.bind);
+        if let Some((st, ct, bytes)) = studio.handle_http(&req.method, &req.path, host_hdr, &req.body) {
             let reason = match st {
                 200 => "OK",
                 400 => "Bad Request",
                 404 => "Not Found",
                 _ => "Internal Server Error",
             };
-            let _ = write_http_response(&mut stream, st, reason, ct, &[], &bytes);
+            let mut extra = vec![("X-Content-Type-Options", "nosniff".to_string())];
+            if req.path.starts_with("/share/") && st == 200 {
+                extra.push(("Content-Security-Policy", SHARE_CSP_HEADER.to_string()));
+            }
+            let _ = write_http_response(&mut stream, st, reason, ct, &extra, &bytes);
             continue;
         }
 
@@ -640,8 +756,8 @@ fn main() -> Result<(), String> {
                     "hot_cache_slots": engine.hot_cache_slots(),
                     "hot_cache_occupied": engine.hot_cache_occupied(),
                     "cow_cached_prefixes": prefix_cache.len(),
-                    "prefix_cache_hits": prefix_cache.total_hits,
-                    "prefix_cache_misses": prefix_cache.total_misses,
+                    "prefix_cache_hits": prefix_cache.total_hits(),
+                    "prefix_cache_misses": prefix_cache.total_misses(),
                     "requests_served": requests_served,
                     "turns": turns_json,
                 });
@@ -1034,4 +1150,82 @@ fn main() -> Result<(), String> {
         return Err(format!("slab leak on shutdown: ({l0}, {l1})"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_bind_matches_cclaude_port_18790_loopback() {
+        let cfg = parse_args_from(&[]).expect("default args");
+        assert_eq!(cfg.bind, "127.0.0.1:18790");
+        assert!(!cfg.allow_non_loopback);
+        assert_eq!(cfg.max_ctx, 4096);
+        assert!(validate_bind_policy(&cfg.bind, &cfg.http_policy()).is_ok());
+    }
+
+    #[test]
+    fn bind_policy_rejects_non_loopback_without_flag_and_token() {
+        let cfg_raw = parse_args_from(&["--bind".into(), "0.0.0.0:18790".into()]).unwrap();
+        let err1 = validate_bind_policy(&cfg_raw.bind, &cfg_raw.http_policy()).unwrap_err();
+        assert!(err1.contains("BindPolicyDenied"), "got: {err1}");
+
+        let cfg_flag_only = parse_args_from(&[
+            "--bind".into(),
+            "0.0.0.0:18790".into(),
+            "--allow-non-loopback".into(),
+        ])
+        .unwrap();
+        let mut pol_no_tok = cfg_flag_only.http_policy();
+        pol_no_tok.auth_token = None;
+        let err2 = validate_bind_policy(&cfg_flag_only.bind, &pol_no_tok).unwrap_err();
+        assert!(err2.contains("BindPolicyDenied"), "got: {err2}");
+
+        let cfg_ok = parse_args_from(&[
+            "--bind".into(),
+            "0.0.0.0:18790".into(),
+            "--allow-non-loopback".into(),
+            "--auth-token".into(),
+            "secret-tok-123".into(),
+        ])
+        .unwrap();
+        assert!(validate_bind_policy(&cfg_ok.bind, &cfg_ok.http_policy()).is_ok());
+    }
+
+    #[test]
+    fn host_and_origin_validation_rejects_dns_rebinding_and_csrf() {
+        let bound: SocketAddr = "127.0.0.1:18790".parse().unwrap();
+        assert!(validate_host_header(Some("127.0.0.1:18790"), bound, false).is_ok());
+        assert!(validate_host_header(Some("localhost:18790"), bound, false).is_ok());
+        assert!(validate_host_header(Some("attacker.evil"), bound, false).is_err());
+        assert!(validate_host_header(None, bound, false).is_err());
+
+        assert!(validate_origin_header("POST", Some("http://127.0.0.1:18790"), bound, false).is_ok());
+        assert!(validate_origin_header("POST", Some("https://evil.example"), bound, false).is_err());
+        assert!(validate_origin_header("GET", Some("https://evil.example"), bound, false).is_ok());
+    }
+
+    #[test]
+    fn bearer_auth_rejects_missing_or_wrong_token() {
+        assert!(check_bearer_auth(None, None).is_ok());
+        assert!(check_bearer_auth(None, Some("tok-1")).is_err());
+        assert!(check_bearer_auth(Some("Bearer wrong"), Some("tok-1")).is_err());
+        assert!(check_bearer_auth(Some("Bearer tok-1"), Some("tok-1")).is_ok());
+    }
+
+    #[test]
+    fn chunked_body_reader_rejects_payload_exceeding_max_bytes() {
+        let mut raw = std::io::Cursor::new(b"10\r\n0123456789abcdef\r\n0\r\n\r\n".as_slice());
+        let ok = read_chunked_body(&mut raw, 32);
+        assert!(ok.is_ok());
+        assert_eq!(ok.ok().unwrap().len(), 16);
+
+        let mut raw_big = std::io::Cursor::new(b"10\r\n0123456789abcdef\r\n0\r\n\r\n".as_slice());
+        let err = read_chunked_body(&mut raw_big, 8);
+        match err {
+            Err(HttpReadErr::Rejected(413, _, _)) => {}
+            _ => panic!("expected 413 Payload Too Large"),
+        }
+    }
 }

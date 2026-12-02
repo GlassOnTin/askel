@@ -7,18 +7,43 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use wasmtime::component::{Component, Linker, ResourceTable};
-use wasmtime::{Config, Engine, InstanceAllocationStrategy, Module, PoolingAllocationConfig, Store, Trap};
+use wasmtime::{
+    Config, Engine, Instance, InstanceAllocationStrategy, Module, PoolingAllocationConfig, Store,
+    StoreLimits, StoreLimitsBuilder, Trap,
+};
 use wasmtime_wasi::p2::bindings::sync::CommandPre;
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+/// Resource limits enforced on every Wasm execution via Wasmtime fuel metering, `StoreLimits`,
+/// and epoch interruption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasmResourceLimits {
+    pub max_fuel: u64,
+    pub max_memory_mib: u32,
+    pub max_wall_ms: u32,
+}
+
+impl Default for WasmResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_fuel: 10_000_000,
+            max_memory_mib: 16,
+            max_wall_ms: 500,
+        }
+    }
+}
+
 struct SandboxState {
     table: ResourceTable,
     wasi: WasiCtx,
+    limits: StoreLimits,
 }
 
 impl WasiView for SandboxState {
@@ -119,17 +144,31 @@ struct LoadedTool {
     aot_compile_ms: f64,
 }
 
-/// Thread-safe resident `W^X` `WASIp2` AOT pooling sandbox host.
+/// Thread-safe resident `W^X` `WASIp2` AOT pooling sandbox host with fuel metering, `StoreLimits`,
+/// and background epoch-interruption enforcement.
 pub struct Wasip2Sandbox {
     engine: Engine,
     linker: Linker<SandboxState>,
     tools: Mutex<HashMap<String, LoadedTool>>,
+    epoch_stop: Arc<AtomicBool>,
+    epoch_thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Wasip2Sandbox {
+    fn drop(&mut self) {
+        self.epoch_stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.epoch_thread.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 impl Wasip2Sandbox {
     pub fn new() -> Result<Self, String> {
         let mut cfg = Config::new();
         cfg.wasm_component_model(true);
+        cfg.consume_fuel(true);
+        cfg.epoch_interruption(true);
         cfg.cranelift_opt_level(wasmtime::OptLevel::Speed);
         let mut pool = PoolingAllocationConfig::default();
         pool.total_component_instances(4);
@@ -144,10 +183,25 @@ impl Wasip2Sandbox {
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
             .map_err(|e| format!("add_to_linker_sync failed: {e}"))?;
 
+        let epoch_stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&epoch_stop);
+        let eng_bg = engine.clone();
+        let epoch_thread = thread::Builder::new()
+            .name("crucible-wasm-epoch".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(5));
+                    eng_bg.increment_epoch();
+                }
+            })
+            .map_err(|e| format!("failed to spawn wasm epoch ticker: {e}"))?;
+
         Ok(Self {
             engine,
             linker,
             tools: Mutex::new(HashMap::new()),
+            epoch_stop,
+            epoch_thread: Some(epoch_thread),
         })
     }
 
@@ -278,12 +332,24 @@ impl Wasip2Sandbox {
     }
 
     /// Instantiate and execute a precompiled WASIp2 component with strictly zero ambient FS/net/env
-    /// authority, capturing structured Wasm traps cleanly.
+    /// authority under default resource limits (`10M` fuel, `16 MiB` memory, `500 ms` wall clock).
     pub fn run_tool(
         &self,
         name: &str,
         args: &[&str],
         stdin_bytes: &[u8],
+    ) -> Result<WasmExecResult, String> {
+        self.run_tool_with_limits(name, args, stdin_bytes, WasmResourceLimits::default())
+    }
+
+    /// Instantiate and execute a precompiled WASIp2 component with explicit fuel, memory, and wall
+    /// clock epoch limits.
+    pub fn run_tool_with_limits(
+        &self,
+        name: &str,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        limits_cfg: WasmResourceLimits,
     ) -> Result<WasmExecResult, String> {
         let guard = self.tools.lock().map_err(|_| "sandbox lock poisoned".to_string())?;
         let tool = guard
@@ -302,11 +368,23 @@ impl Wasip2Sandbox {
         builder.stdout(stdout.clone());
         builder.stderr(stderr.clone());
 
+        let mem_cap = (limits_cfg.max_memory_mib as usize) * 1024 * 1024;
         let state = SandboxState {
             table: ResourceTable::new(),
             wasi: builder.build(),
+            limits: StoreLimitsBuilder::new()
+                .memory_size(mem_cap)
+                .instances(4)
+                .tables(4)
+                .build(),
         };
         let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+        store
+            .set_fuel(limits_cfg.max_fuel)
+            .map_err(|e| format!("set_fuel failed: {e}"))?;
+        let epoch_ticks = (limits_cfg.max_wall_ms as u64 / 5).max(1);
+        store.set_epoch_deadline(epoch_ticks);
 
         let t_inst = Instant::now();
         let command = tool
@@ -343,10 +421,12 @@ impl Wasip2Sandbox {
                 run_us,
             }),
             Err(e) => {
-                let trap_name = e
-                    .downcast_ref::<Trap>()
-                    .map(|t| format!("{t:?}"))
-                    .unwrap_or_else(|| format!("host_error:{e}"));
+                let trap_name = match e.downcast_ref::<Trap>() {
+                    Some(Trap::OutOfFuel) => "ResourceLimitExceeded::OutOfFuel".to_string(),
+                    Some(Trap::Interrupt) => "ResourceLimitExceeded::WallTimeout".to_string(),
+                    Some(t) => format!("{t:?}"),
+                    None => format!("host_error:{e}"),
+                };
                 Ok(WasmExecResult {
                     tool_name: name.to_string(),
                     ok: false,
@@ -359,6 +439,132 @@ impl Wasip2Sandbox {
             }
         }
     }
+
+    /// Execute a core Wasm module's exported `() -> i32` function inside strict Wasmtime fuel,
+    /// `StoreLimits` linear-memory cap, and epoch-interruption bounds. Used for adversarial
+    /// resource-bomb testing (infinite loops, `memory.grow` bombs, and wall-clock timeouts).
+    pub fn run_core_i32_bounded(
+        &self,
+        wasm_bytes: &[u8],
+        export_fn: &str,
+        limits_cfg: WasmResourceLimits,
+    ) -> Result<WasmExecResult, String> {
+        let module = Module::new(&self.engine, wasm_bytes)
+            .map_err(|e| format!("core Wasm compile failed: {e}"))?;
+        let mem_cap = (limits_cfg.max_memory_mib as usize) * 1024 * 1024;
+        let state = SandboxState {
+            table: ResourceTable::new(),
+            wasi: WasiCtxBuilder::new().build(),
+            limits: StoreLimitsBuilder::new()
+                .memory_size(mem_cap)
+                .instances(4)
+                .tables(4)
+                .build(),
+        };
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
+        store
+            .set_fuel(limits_cfg.max_fuel)
+            .map_err(|e| format!("set_fuel failed: {e}"))?;
+        let epoch_ticks = (limits_cfg.max_wall_ms as u64 / 5).max(1);
+        store.set_epoch_deadline(epoch_ticks);
+
+        let t_inst = Instant::now();
+        let inst = match Instance::new(&mut store, &module, &[]) {
+            Ok(i) => i,
+            Err(e) => {
+                let instantiate_us = t_inst.elapsed().as_secs_f64() * 1_000_000.0;
+                return Ok(WasmExecResult {
+                    tool_name: export_fn.to_string(),
+                    ok: false,
+                    stdout: String::new(),
+                    stderr: format!("{e}"),
+                    trap: Some("ResourceLimitExceeded::MemoryLimitExceeded".into()),
+                    instantiate_us,
+                    run_us: 0.0,
+                });
+            }
+        };
+        let instantiate_us = t_inst.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let func = inst
+            .get_typed_func::<(), i32>(&mut store, export_fn)
+            .map_err(|e| format!("missing exported () -> i32 function '{export_fn}': {e}"))?;
+
+        let t_run = Instant::now();
+        let res = func.call(&mut store, ());
+        let run_us = t_run.elapsed().as_secs_f64() * 1_000_000.0;
+
+        match res {
+            Ok(ret) => {
+                if ret < 0 {
+                    Ok(WasmExecResult {
+                        tool_name: export_fn.to_string(),
+                        ok: false,
+                        stdout: format!("{ret}"),
+                        stderr: String::new(),
+                        trap: Some("ResourceLimitExceeded::MemoryLimitExceeded".into()),
+                        instantiate_us,
+                        run_us,
+                    })
+                } else {
+                    Ok(WasmExecResult {
+                        tool_name: export_fn.to_string(),
+                        ok: true,
+                        stdout: format!("{ret}"),
+                        stderr: String::new(),
+                        trap: None,
+                        instantiate_us,
+                        run_us,
+                    })
+                }
+            }
+            Err(e) => {
+                let trap_name = match e.downcast_ref::<Trap>() {
+                    Some(Trap::OutOfFuel) => "ResourceLimitExceeded::OutOfFuel".to_string(),
+                    Some(Trap::Interrupt) => "ResourceLimitExceeded::WallTimeout".to_string(),
+                    Some(t) => format!("{t:?}"),
+                    None => format!("host_error:{e}"),
+                };
+                Ok(WasmExecResult {
+                    tool_name: export_fn.to_string(),
+                    ok: false,
+                    stdout: String::new(),
+                    stderr: format!("{e}"),
+                    trap: Some(trap_name),
+                    instantiate_us,
+                    run_us,
+                })
+            }
+        }
+    }
+}
+
+/// Build a valid ~37-byte core Wasm infinite-loop bomb: `(func (export "run") (result i32) (loop (br 0)) (i32.const 0))`.
+pub fn build_infinite_loop_bomb_wasm() -> Vec<u8> {
+    vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + v1
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // Type section: 1 func () -> i32
+        0x03, 0x02, 0x01, 0x00, // Function section: func 0 = type 0
+        0x07, 0x07, 0x01, 0x03, b'r', b'u', b'n', 0x00, 0x00, // Export "run" -> func 0
+        // Code section: body = 0 locals, loop (blocktype void=0x40), br 0, end, i32.const 0, end
+        0x0a, 0x0b, 0x01, 0x09, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00, 0x0b,
+    ]
+}
+
+/// Build a valid ~44-byte core Wasm memory-allocation bomb:
+/// `(memory 1) (func (export "run") (result i32) (memory.grow (i32.const 512)))`
+/// Attempts to allocate `512 × 64 KiB = 32 MiB > 16 MiB` cap; Wasmtime `StoreLimits` denies it (`-1`).
+pub fn build_memory_grow_bomb_wasm() -> Vec<u8> {
+    vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + v1
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // Type: () -> i32
+        0x03, 0x02, 0x01, 0x00, // Function: func 0 = type 0
+        0x05, 0x03, 0x01, 0x00, 0x01, // Memory section: min=1 page (64 KiB)
+        0x07, 0x07, 0x01, 0x03, b'r', b'u', b'n', 0x00, 0x00, // Export "run" -> func 0
+        // Code: 0 locals, i32.const 512 (LEB128: 0x80 0x04), memory.grow 0 (0x40 0x00), end
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x41, 0x80, 0x04, 0x40, 0x00, 0x0b,
+    ]
 }
 
 #[cfg(test)]
@@ -414,5 +620,40 @@ mod tests {
         assert!(med < 100.0, "warm instantiate median {med:.1} us >= 100 us");
         #[cfg(debug_assertions)]
         assert!(med < 1_000.0, "debug warm instantiate median {med:.1} us >= 1000 us");
+    }
+
+    #[test]
+    fn adversarial_wasm_infinite_loop_and_memory_grow_bombs_are_trapped() {
+        let sb = Wasip2Sandbox::new().expect("sandbox init");
+        let limits = WasmResourceLimits {
+            max_fuel: 200_000,
+            max_memory_mib: 16,
+            max_wall_ms: 100,
+        };
+
+        // 1. Infinite-loop bomb -> MUST trap cleanly with OutOfFuel in < 100 ms!
+        let loop_wasm = build_infinite_loop_bomb_wasm();
+        let t0 = Instant::now();
+        let r_loop = sb.run_core_i32_bounded(&loop_wasm, "run", limits).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!r_loop.ok, "infinite loop bomb unexpectedly succeeded");
+        assert_eq!(
+            r_loop.trap.as_deref(),
+            Some("ResourceLimitExceeded::OutOfFuel"),
+            "got trap: {:?}",
+            r_loop.trap
+        );
+        assert!(elapsed_ms < 100.0, "infinite loop took {elapsed_ms:.1} ms >= 100 ms");
+
+        // 2. Memory-grow bomb (requests +32 MiB > 16 MiB cap) -> MUST fail cleanly!
+        let mem_wasm = build_memory_grow_bomb_wasm();
+        let r_mem = sb.run_core_i32_bounded(&mem_wasm, "run", limits).unwrap();
+        assert!(!r_mem.ok, "memory grow bomb unexpectedly succeeded");
+        assert_eq!(
+            r_mem.trap.as_deref(),
+            Some("ResourceLimitExceeded::MemoryLimitExceeded"),
+            "got trap: {:?}",
+            r_mem.trap
+        );
     }
 }

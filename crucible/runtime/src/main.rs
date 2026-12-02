@@ -10,7 +10,9 @@ use crucible_runtime::bridge::{
     http_request, BridgeDescriptor, BridgeRegistry, StreamableHttpMcpClient,
 };
 use crucible_runtime::consent::{ConsentEnforcer, ConsentTier};
-use crucible_runtime::mcp_server::{spawn_mcp_server, CrucibleRuntime};
+use crucible_runtime::mcp_server::{
+    spawn_mcp_server, spawn_mcp_server_with_policy, CrucibleRuntime, HttpSecurityPolicy,
+};
 use crucible_runtime::sandbox::{inspect_proc_self_maps, Wasip2Sandbox};
 use crucible_runtime::sha256::{digest_to_hex, sha256_bytes};
 use crucible_runtime::simd_tok::{
@@ -26,6 +28,7 @@ use crucible_runtime::v10_verify::cmd_verify_v10;
 use crucible_runtime::v11_verify::cmd_verify_v11;
 use crucible_runtime::v18_verify::cmd_verify_v18;
 use crucible_runtime::v19_verify::cmd_verify_v19;
+use crucible_runtime::v20_verify::cmd_verify_v20;
 use crucible_runtime::v9_verify::{
     cmd_cold_compile, cmd_cold_wake, cmd_verify_v9, DEFAULT_LLAMA_BIN_DIR, DEFAULT_MODEL_05B,
     DEFAULT_MODEL_106G, DEFAULT_MODEL_15B,
@@ -41,13 +44,14 @@ fn usage() {
         "crucible-runtime — Horizon 3 resident tensor substrate (CoW Hybrid KV+SSM State Trees, AVX-512 PDA grammar masker, in-loop W^X WASIp2, native Streamable HTTP MCP)
 
 USAGE:
-  crucible-runtime serve [--bind 127.0.0.1:18790] [--model <GGUF>] [--upstream-url <URL>] [--upstream-format openai|anthropic] [--upstream-model <NAME>] [--upstream-api-key-env <ENV>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--bridge-extra id=url] [--slab-dir .cache/runtime-slabs] [--grant-policy id:action:target:max_calls] [--issue-tier4 action:target]
+  crucible-runtime serve [--bind 127.0.0.1:18790] [--allow-non-loopback] [--auth-token <TOKEN>] [--model <GGUF>] [--upstream-url http://...] [--upstream-format openai|anthropic] [--upstream-model <NAME>] [--upstream-api-key-env <ENV>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--bridge-extra id=url] [--slab-dir .cache/runtime-slabs] [--grant-policy id:action:target:max_calls] [--issue-tier4 action:target]
   crucible-runtime verify-v8 [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v8-slabs] [--trajectory-out forge/trajectories/horizon3-v8.jsonl]
   crucible-runtime verify-v9 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--slab-dir .cache/v9-cold-slabs] [--trajectory-out forge/trajectories/horizon3-v9.jsonl]
   crucible-runtime verify-v10 [--model-05b <GGUF>] [--model-106g <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v10-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v10.jsonl]
   crucible-runtime verify-v11 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--slab-dir .cache/v11-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v11.jsonl]
   crucible-runtime verify-v18 [--wasm artifacts/statement-parse.wasm]
   crucible-runtime verify-v19 [--wasm artifacts/statement-parse.wasm]
+  crucible-runtime verify-v20 [--wasm artifacts/statement-parse.wasm]
   crucible-runtime cold-compile --model <GGUF> --slab-dir <DIR> [--app app/bench]
   crucible-runtime cold-wake --model <GGUF> --slab-dir <DIR> [--app app/bench]"
     );
@@ -148,6 +152,7 @@ fn build_runtime(
 #[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     bind_addr: &str,
+    http_policy: HttpSecurityPolicy,
     model_opt: Option<&Path>,
     upstream_cfg: Option<UpstreamConfig>,
     wasm_path: &Path,
@@ -159,6 +164,8 @@ fn cmd_serve(
     issue_tier4: &[String],
 ) -> Result<(), String> {
     use std::io::Write;
+    // Enforce loopback-only bind policy BEFORE initializing runtime!
+    crucible_runtime::mcp_server::validate_bind_policy(bind_addr, &http_policy)?;
     let (runtime, (w_len, cw_len, aot_ms), (srv_name, tool_cnt)) =
         build_runtime_with_probe_mode(wasm_path, fieldsmith_endpoint, slab_dir.clone(), false)?;
     if let Some(ref ucfg) = upstream_cfg {
@@ -246,7 +253,7 @@ fn cmd_serve(
         }
     }
 
-    let handle = spawn_mcp_server(runtime, bind_addr)?;
+    let handle = spawn_mcp_server_with_policy(runtime, bind_addr, http_policy)?;
     let maps = inspect_proc_self_maps()?;
     println!(
         "READY {} {} {}",
@@ -1073,6 +1080,10 @@ fn main() {
     let rest = &args[2..];
 
     let mut bind_addr = "127.0.0.1:18790".to_string();
+    let mut allow_non_loopback = false;
+    let mut auth_token_opt: Option<String> = env::var("CRUCIBLE_AUTH_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut wasm_path = PathBuf::from("artifacts/kv-stats.wasm");
     let mut fieldsmith_url = "http://127.0.0.1:18789/mcp".to_string();
     let mut haven_url_opt: Option<String> = None;
@@ -1104,6 +1115,15 @@ fn main() {
             "--bind" => {
                 i += 1;
                 bind_addr = rest.get(i).cloned().unwrap_or_else(|| bind_addr.clone());
+            }
+            "--allow-non-loopback" => {
+                allow_non_loopback = true;
+            }
+            "--auth-token" => {
+                i += 1;
+                if let Some(v) = rest.get(i) {
+                    auth_token_opt = Some(v.clone());
+                }
             }
             "--wasm" => {
                 i += 1;
@@ -1243,8 +1263,14 @@ fn main() {
                 },
                 None => None,
             };
+            let http_policy = HttpSecurityPolicy {
+                allow_non_loopback,
+                auth_token: auth_token_opt,
+                ..HttpSecurityPolicy::default()
+            };
             cmd_serve(
                 &bind_addr,
+                http_policy,
                 serve_model_opt.as_deref(),
                 upstream_cfg,
                 &wasm_path,
@@ -1306,6 +1332,14 @@ fn main() {
                 wasm_path
             };
             cmd_verify_v19(&stmt_wasm)
+        }
+        "verify-v20" => {
+            let stmt_wasm = if wasm_path == PathBuf::from("artifacts/kv-stats.wasm") {
+                PathBuf::from("artifacts/statement-parse.wasm")
+            } else {
+                wasm_path
+            };
+            cmd_verify_v20(&stmt_wasm)
         }
         "cold-compile" => cmd_cold_compile(&model_path, &slab_dir, &app_name),
         "cold-wake" => cmd_cold_wake(&model_path, &slab_dir, &app_name),

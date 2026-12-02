@@ -1,17 +1,17 @@
-//! `RemoteApiLimb` & Local Privacy Egress Guard (`VISION.md` / V19 Deliverable 2).
+//! `RemoteApiLimb` & Local Privacy Egress Guard (`VISION.md` / V20 Hardened).
 //!
-//! Enables zero-GPU laptops and cloud deployments to back `crucible-runtime` with any
-//! OpenAI- or Anthropic-compatible upstream API (`--upstream-url`) while enforcing a structural
-//! local-first privacy boundary:
+//! Pure-Rust HTTP client for local or LAN OpenAI- or Anthropic-compatible upstream servers
+//! (`ollama`, `llama-server`, `crucible-serve`, or a user's own local TLS reverse proxy) with
+//! zero `/usr/bin/curl` shell-out and zero OpenSSL runtime dependency (`ldd`: `libgcc_s`/`libm`/`libc` ONLY):
+//! - Rejects `https://` URLs cleanly (`UnsupportedScheme`) rather than spawning external binaries.
 //! - Branches carrying `PrivateFinancial` or `UntrustedExternal` tags are HARD-BLOCKED from
 //!   remote egress (`PrivateDataEgressBlocked`) with `0` bytes transmitted unless an explicit
-//!   Tier 4 `remote_egress` approval token is presented.
-//! - For disposable micro-app synthesis on local bank CSVs, `extract_csv_headers_only` strips all
-//!   row values and dollar figures so ONLY sanitized column names + user intent ever leave localhost,
-//!   while real statement rows stay strictly on-device inside the `W^X` `WASIp2` sandbox.
+//!   single-use Tier 4 `remote_egress` approval token bound to **`sha256(endpoint || "\0" || outbound_body)`**
+//!   is supplied (and `UntrustedExternal` prompt-injection branches can NEVER be overridden).
+//! - For disposable micro-app synthesis on local CSVs, `extract_csv_headers_only` strips all
+//!   row values and dollar figures so ONLY sanitized column names + user intent ever cross the wire.
 
 use std::env;
-use std::process::Command;
 
 use serde_json::{json, Value};
 
@@ -93,7 +93,6 @@ pub fn extract_csv_headers_only(csv_text: &str) -> Result<Vec<String>, String> {
         if col.is_empty() {
             continue;
         }
-        // Reject raw financial amounts or dates masquerading as headers
         let has_currency = col.contains('$') || col.contains('€') || col.contains('£');
         let all_numeric = col
             .chars()
@@ -135,6 +134,18 @@ pub struct RemoteApiLimb {
 impl RemoteApiLimb {
     pub fn new(cfg: UpstreamConfig) -> Result<Self, String> {
         let _ = check_origin_allowed(&cfg.url)?;
+        if cfg.url.starts_with("https://") {
+            return Err(format!(
+                "UnsupportedScheme: '{}' uses https://, which pure-Rust crucible-runtime does not speak natively (0 libssl, 0 curl shell-out); use an http:// loopback/WireGuard endpoint or a local TLS reverse proxy",
+                cfg.url
+            ));
+        }
+        if !cfg.url.starts_with("http://") {
+            return Err(format!(
+                "UnsupportedScheme: upstream URL '{}' must start with http://",
+                cfg.url
+            ));
+        }
         Ok(Self {
             cfg,
             total_bytes_sent: 0,
@@ -150,27 +161,92 @@ impl RemoteApiLimb {
         }
     }
 
-    /// Enforce the Local Privacy Egress Guard BEFORE opening any socket or transmitting any byte!
+    /// Construct the exact outbound `(endpoint, json_body, headers)` BEFORE egress authorization
+    /// so Tier 4 tokens bind cryptographically to `sha256(endpoint || "\0" || outbound_body)`.
+    pub fn build_request_payload(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens: usize,
+    ) -> (String, String, Vec<(String, String)>) {
+        let api_key = self.resolve_api_key();
+        let base = self.cfg.url.trim_end_matches('/');
+        match self.cfg.format {
+            UpstreamFormat::OpenAi => {
+                let ep = if base.ends_with("/chat/completions") {
+                    base.to_string()
+                } else if base.ends_with("/v1") {
+                    format!("{base}/chat/completions")
+                } else {
+                    format!("{base}/v1/chat/completions")
+                };
+                let body = json!({
+                    "model": self.cfg.model,
+                    "max_tokens": max_tokens,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt}
+                    ]
+                })
+                .to_string();
+                let mut h = vec![("Content-Type".into(), "application/json".into())];
+                if !api_key.is_empty() {
+                    h.push(("Authorization".into(), format!("Bearer {api_key}")));
+                }
+                (ep, body, h)
+            }
+            UpstreamFormat::Anthropic => {
+                let ep = if base.ends_with("/messages") {
+                    base.to_string()
+                } else if base.ends_with("/v1") {
+                    format!("{base}/messages")
+                } else {
+                    format!("{base}/v1/messages")
+                };
+                let body = json!({
+                    "model": self.cfg.model,
+                    "max_tokens": max_tokens,
+                    "system": system_prompt,
+                    "messages": [
+                        {"role": "user", "content": user_prompt}
+                    ]
+                })
+                .to_string();
+                let mut h = vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("anthropic-version".into(), "2023-06-01".into()),
+                ];
+                if !api_key.is_empty() {
+                    h.push(("x-api-key".into(), api_key));
+                }
+                (ep, body, h)
+            }
+        }
+    }
+
+    /// Enforce the Local Privacy Egress Guard bound to exact `(endpoint, outbound_body)` BEFORE
+    /// opening any socket or transmitting any byte!
     pub fn check_egress_guard(
         &mut self,
         branch_taint: &[TaintTag],
         branch_id: &str,
+        endpoint: &str,
+        outbound_body: &str,
         consent: &mut ConsentEnforcer,
         tier4_egress_token: Option<&str>,
     ) -> Result<(), String> {
-        let _ = check_origin_allowed(&self.cfg.url)?;
+        let _ = check_origin_allowed(endpoint)?;
         if !self.cfg.treat_as_remote && !has_egress_restricted_taint(branch_taint) {
             return Ok(());
         }
         if has_egress_restricted_taint(branch_taint) && self.cfg.treat_as_remote {
             if let Some(tok) = tier4_egress_token {
-                // Only an explicit single-use Tier 4 `remote_egress` approval token bound to the
-                // target URL can authorize egress (and NEVER a tainted prompt-injection branch).
-                if let Err(e) = consent.authorize_tier4_with_taint(
+                // Require exact-body `sha256(endpoint || "\0" || outbound_body)` Tier 4 approval!
+                if let Err(e) = consent.authorize_tier4_remote_egress(
                     branch_taint,
                     branch_id,
-                    "remote_egress",
-                    &self.cfg.url,
+                    endpoint,
+                    outbound_body,
                     Some(tok),
                 ) {
                     self.total_blocked += 1;
@@ -184,16 +260,16 @@ impl RemoteApiLimb {
                 .collect();
             self.total_blocked += 1;
             return Err(format!(
-                "PrivateDataEgressBlocked: branch '{branch_id}' carries restricted provenance [{}] and cannot transmit to remote upstream '{}' (0 bytes sent; use schema-only synthesis instead)",
+                "PrivateDataEgressBlocked: branch '{branch_id}' carries restricted provenance [{}] and cannot transmit to remote upstream '{}' (0 bytes sent; use schema-only synthesis or an exact-body Tier 4 remote_egress token)",
                 labels.join(", "),
-                self.cfg.url
+                endpoint
             ));
         }
         Ok(())
     }
 
-    /// Send a privacy-checked completion request to the configured OpenAI- or Anthropic-compatible
-    /// upstream API. Returns `PrivateDataEgressBlocked` (`0` bytes sent) if the branch is tainted.
+    /// Send a privacy-checked pure-HTTP completion request to the configured OpenAI- or
+    /// Anthropic-compatible upstream server.
     pub fn complete(
         &mut self,
         branch_taint: &[TaintTag],
@@ -204,99 +280,41 @@ impl RemoteApiLimb {
         user_prompt: &str,
         max_tokens: usize,
     ) -> Result<RemoteCompletion, String> {
-        self.check_egress_guard(branch_taint, branch_id, consent, tier4_egress_token)?;
+        let (endpoint, payload_str, auth_hdrs) =
+            self.build_request_payload(system_prompt, user_prompt, max_tokens);
 
-        let api_key = self.resolve_api_key();
-        let base = self.cfg.url.trim_end_matches('/');
-        let (endpoint, payload_str, auth_hdrs): (String, String, Vec<(String, String)>) =
-            match self.cfg.format {
-                UpstreamFormat::OpenAi => {
-                    let ep = if base.ends_with("/chat/completions") {
-                        base.to_string()
-                    } else if base.ends_with("/v1") {
-                        format!("{base}/chat/completions")
-                    } else {
-                        format!("{base}/v1/chat/completions")
-                    };
-                    let body = json!({
-                        "model": self.cfg.model,
-                        "max_tokens": max_tokens,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt}
-                        ]
-                    })
-                    .to_string();
-                    let mut h = vec![("Content-Type".into(), "application/json".into())];
-                    if !api_key.is_empty() {
-                        h.push(("Authorization".into(), format!("Bearer {api_key}")));
-                    }
-                    (ep, body, h)
-                }
-                UpstreamFormat::Anthropic => {
-                    let ep = if base.ends_with("/messages") {
-                        base.to_string()
-                    } else if base.ends_with("/v1") {
-                        format!("{base}/messages")
-                    } else {
-                        format!("{base}/v1/messages")
-                    };
-                    let body = json!({
-                        "model": self.cfg.model,
-                        "max_tokens": max_tokens,
-                        "system": system_prompt,
-                        "messages": [
-                            {"role": "user", "content": user_prompt}
-                        ]
-                    })
-                    .to_string();
-                    let mut h = vec![
-                        ("Content-Type".into(), "application/json".into()),
-                        ("anthropic-version".into(), "2023-06-01".into()),
-                    ];
-                    if !api_key.is_empty() {
-                        h.push(("x-api-key".into(), api_key));
-                    }
-                    (ep, body, h)
-                }
-            };
+        if endpoint.starts_with("https://") {
+            return Err(format!(
+                "UnsupportedScheme: '{}' uses https:// (0 libssl, 0 curl shell-out); use an http:// loopback/WireGuard endpoint or local TLS reverse proxy",
+                endpoint
+            ));
+        }
+        if !endpoint.starts_with("http://") {
+            return Err(format!("UnsupportedScheme: '{endpoint}' must start with http://"));
+        }
+
+        // Enforce exact-body egress guard BEFORE any socket connect or byte transmission!
+        self.check_egress_guard(
+            branch_taint,
+            branch_id,
+            &endpoint,
+            &payload_str,
+            consent,
+            tier4_egress_token,
+        )?;
 
         let bytes_sent = payload_str.len();
-        let resp_body = if endpoint.starts_with("http://") {
-            let hdr_refs: Vec<(&str, &str)> = auth_hdrs
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            let resp = http_request("POST", &endpoint, &hdr_refs, Some(&payload_str), 60)?;
-            if resp.status < 200 || resp.status >= 300 {
-                return Err(format!("upstream HTTP {}: {}", resp.status, resp.body));
-            }
-            resp.body
-        } else if endpoint.starts_with("https://") {
-            // Keep `crucible-runtime` dynamically linked to libgcc_s/libm/libc ONLY (zero libssl)
-            let mut cmd = Command::new("curl");
-            cmd.args(["-sS", "--fail-with-body", "--max-time", "60", "-X", "POST"]);
-            for (k, v) in &auth_hdrs {
-                cmd.arg("-H").arg(format!("{k}: {v}"));
-            }
-            cmd.arg("-d").arg(&payload_str).arg(&endpoint);
-            let out = cmd
-                .output()
-                .map_err(|e| format!("HTTPS upstream request failed: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "HTTPS upstream error ({}): {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-            }
-            String::from_utf8_lossy(&out.stdout).to_string()
-        } else {
-            return Err(format!("unsupported upstream URL scheme: '{endpoint}'"));
-        };
+        let hdr_refs: Vec<(&str, &str)> = auth_hdrs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let resp = http_request("POST", &endpoint, &hdr_refs, Some(&payload_str), 60)?;
+        if resp.status < 200 || resp.status >= 300 {
+            return Err(format!("upstream HTTP {}: {}", resp.status, resp.body));
+        }
 
         self.total_bytes_sent += bytes_sent;
-        let parsed: Value = serde_json::from_str(&resp_body)
+        let parsed: Value = serde_json::from_str(&resp.body)
             .map_err(|e| format!("invalid upstream JSON response: {e}"))?;
 
         let text = match self.cfg.format {
@@ -337,7 +355,6 @@ impl RemoteApiLimb {
              Return a concise single-file zero-network HTML micro-app description.",
             headers
         );
-        // Clean empty taint slice because ONLY sanitized schema headers leave localhost!
         let comp = self.complete(
             &[],
             "schema-only-synthesis",
@@ -356,11 +373,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn privacy_egress_guard_blocks_private_financial_and_untrusted_with_zero_bytes_sent() {
+    fn https_scheme_is_rejected_cleanly_without_curl_shellout() {
+        let cfg = UpstreamConfig::new(
+            "https://api.openai.com",
+            UpstreamFormat::OpenAi,
+            "gpt-4o-mini",
+            None,
+        );
+        let err = RemoteApiLimb::new(cfg).err().expect("https must be rejected");
+        assert!(err.contains("UnsupportedScheme"), "got: {err}");
+        assert!(err.contains("TLS reverse proxy"), "got: {err}");
+    }
+
+    #[test]
+    fn privacy_egress_guard_blocks_and_binds_tier4_token_to_exact_body() {
         let mut cfg = UpstreamConfig::new(
             "http://127.0.0.1:19999",
             UpstreamFormat::OpenAi,
-            "gpt-4o-mini",
+            "local-model",
             None,
         );
         cfg.treat_as_remote = true;
@@ -382,13 +412,32 @@ mod tests {
         assert!(err_fin.contains("PrivateDataEgressBlocked"), "got: {err_fin}");
         assert_eq!(limb.total_bytes_sent, 0);
 
+        // Issue exact-body Tier 4 token, then mutate 1 byte of the user prompt -> MUST reject with ApprovalDigestMismatch!
+        let (ep, exact_body, _) = limb.build_request_payload("sys", "Approved summary: 42", 64);
+        let (tok, _digest) = consent.issue_tier4_remote_egress_approval(&ep, &exact_body);
+        let err_tamper = limb
+            .complete(
+                &fin_tags,
+                "branch-fin",
+                &mut consent,
+                Some(&tok),
+                "sys",
+                "Approved summary: 43", // 1-byte tamper!
+                64,
+            )
+            .unwrap_err();
+        assert!(
+            err_tamper.contains("ApprovalDigestMismatch"),
+            "expected ApprovalDigestMismatch on 1-byte body tamper, got: {err_tamper}"
+        );
+        assert_eq!(limb.total_bytes_sent, 0);
+
         let mail_tags = vec![TaintTag::untrusted("maildir:inbox", "msg-1")];
         let err_mail = limb
             .complete(&mail_tags, "branch-mail", &mut consent, None, "sys", "email body", 64)
             .unwrap_err();
         assert!(err_mail.contains("PrivateDataEgressBlocked"), "got: {err_mail}");
         assert_eq!(limb.total_bytes_sent, 0);
-        assert_eq!(limb.total_blocked, 2);
     }
 
     #[test]

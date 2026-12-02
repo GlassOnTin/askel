@@ -28,4 +28,5 @@ pub mod v10_verify;
 pub mod v11_verify;
 pub mod v18_verify;
 pub mod v19_verify;
+pub mod v20_verify;
 pub mod v9_verify;

@@ -154,30 +154,24 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
     }
 }
 
-struct CachedPrefix {
-    tokens: Vec<u32>,
-    branch: ServerBranch,
-    /// Last predicted token right after `tokens` (optional, when cached at generation boundary)
-    last_next_token: Option<u32>,
-    last_used: u64,
-}
-
-pub struct PrefixLookupHit {
-    pub hit_tokens: usize,
-    pub branch: ServerBranch,
+pub struct PrefixIndexEntry<V> {
+    pub tokens: Vec<u32>,
+    pub value: V,
     pub last_next_token: Option<u32>,
-    pub fork_us: f64,
+    pub last_used: u64,
 }
 
-pub struct CowPrefixCache {
-    entries: Vec<CachedPrefix>,
+/// Generic longest-prefix-match + LRU eviction index shared by [`CowPrefixCache`] and GPU-free
+/// unit tests.
+pub struct PrefixLruIndex<V> {
+    entries: Vec<PrefixIndexEntry<V>>,
     max_entries: usize,
     clock: u64,
     pub total_hits: u64,
     pub total_misses: u64,
 }
 
-impl CowPrefixCache {
+impl<V> PrefixLruIndex<V> {
     pub fn new(max_entries: usize) -> Self {
         Self {
             entries: Vec::with_capacity(max_entries),
@@ -192,18 +186,14 @@ impl CowPrefixCache {
         self.entries.len()
     }
 
-    /// Find the longest cached prefix `E` where `E.tokens.len() <= prompt_tokens.len()` and
-    /// `prompt_tokens[..E.tokens.len()] == E.tokens[..]`, and fork its `36×SSM + 12×KV` GPU branch
-    /// in O(1) (`0` extra VRAM slabs at fork!).
-    ///
-    /// Note: if `E.tokens.len() == prompt_tokens.len()` and `E.last_next_token.is_none()`, we need
-    /// at least 1 token to run with `compute_lm_head = true`, so we only use exact-length matches
-    /// that already carry `last_next_token`, or strictly shorter prefixes (`E.tokens.len() < prompt_tokens.len()`).
-    pub fn lookup_and_fork(
-        &mut self,
-        prompt_tokens: &[u32],
-        pools: &mut ServerPools<'_, '_>,
-    ) -> Option<PrefixLookupHit> {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Find the longest prefix entry `E` with `E.tokens.len() <= prompt_tokens.len()` and
+    /// `prompt_tokens[..E.tokens.len()] == E.tokens[..]`, requiring `last_next_token.is_some()` on
+    /// exact-length matches. Updates LRU timestamp and hit/miss counters.
+    pub fn lookup_longest(&mut self, prompt_tokens: &[u32]) -> Option<(usize, &V, Option<u32>)> {
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;
         for (i, entry) in self.entries.iter().enumerate() {
@@ -226,12 +216,102 @@ impl CowPrefixCache {
         self.clock += 1;
         self.entries[idx].last_used = self.clock;
         self.total_hits += 1;
+        let entry = &self.entries[idx];
+        Some((best_len, &entry.value, entry.last_next_token))
+    }
+
+    /// Insert or refresh a prefix entry, returning any evicted LRU value so the caller can release
+    /// its backing GPU slabs cleanly (`0` leaks).
+    pub fn insert_or_evict(
+        &mut self,
+        tokens: Vec<u32>,
+        value: V,
+        last_next_token: Option<u32>,
+    ) -> Option<V> {
+        if tokens.is_empty() {
+            return None;
+        }
+        self.clock += 1;
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.tokens == tokens) {
+            existing.last_used = self.clock;
+            if last_next_token.is_some() {
+                existing.last_next_token = last_next_token;
+            }
+            return Some(value);
+        }
+        let mut evicted_val = None;
+        if self.entries.len() >= self.max_entries {
+            if let Some((evict_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                evicted_val = Some(self.entries.swap_remove(evict_idx).value);
+            }
+        }
+        self.entries.push(PrefixIndexEntry {
+            tokens,
+            value,
+            last_next_token,
+            last_used: self.clock,
+        });
+        evicted_val
+    }
+
+    pub fn drain_values(&mut self) -> Vec<V> {
+        self.entries.drain(..).map(|e| e.value).collect()
+    }
+}
+
+pub struct PrefixLookupHit {
+    pub hit_tokens: usize,
+    pub branch: ServerBranch,
+    pub last_next_token: Option<u32>,
+    pub fork_us: f64,
+}
+
+pub struct CowPrefixCache {
+    index: PrefixLruIndex<ServerBranch>,
+}
+
+impl CowPrefixCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            index: PrefixLruIndex::new(max_entries),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn total_hits(&self) -> u64 {
+        self.index.total_hits
+    }
+
+    pub fn total_misses(&self) -> u64 {
+        self.index.total_misses
+    }
+
+    /// Find the longest cached prefix `E` where `E.tokens.len() <= prompt_tokens.len()` and
+    /// `prompt_tokens[..E.tokens.len()] == E.tokens[..]`, and fork its `36×SSM + 12×KV` GPU branch
+    /// in O(1) (`0` extra VRAM slabs at fork!).
+    pub fn lookup_and_fork(
+        &mut self,
+        prompt_tokens: &[u32],
+        pools: &mut ServerPools<'_, '_>,
+    ) -> Option<PrefixLookupHit> {
+        let (hit_tokens, branch_ref, last_next_token) = self.index.lookup_longest(prompt_tokens)?;
         let t0 = Instant::now();
-        let forked = self.entries[idx].branch.fork(pools);
+        let forked = branch_ref.fork(pools);
         let fork_us = t0.elapsed().as_secs_f64() * 1e6;
-        let last_next_token = self.entries[idx].last_next_token;
         Some(PrefixLookupHit {
-            hit_tokens: best_len,
+            hit_tokens,
             branch: forked,
             last_next_token,
             fork_us,
@@ -250,38 +330,99 @@ impl CowPrefixCache {
         if tokens.is_empty() {
             return;
         }
-        self.clock += 1;
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.tokens == tokens) {
-            existing.last_used = self.clock;
-            if last_next_token.is_some() {
-                existing.last_next_token = last_next_token;
-            }
-            return;
-        }
-        if self.entries.len() >= self.max_entries {
-            if let Some((evict_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_used)
-            {
-                let mut evicted = self.entries.swap_remove(evict_idx);
-                evicted.branch.release(pools);
-            }
-        }
         let snap = branch.fork(pools);
-        self.entries.push(CachedPrefix {
-            tokens,
-            branch: snap,
-            last_next_token,
-            last_used: self.clock,
-        });
+        if let Some(mut evicted) = self.index.insert_or_evict(tokens, snap, last_next_token) {
+            evicted.release(pools);
+        }
     }
 
     /// Release all cached prefix branches cleanly before shutdown (`0` leaked slabs!).
     pub fn clear(&mut self, pools: &mut ServerPools<'_, '_>) {
-        for mut e in self.entries.drain(..) {
-            e.branch.release(pools);
+        for mut b in self.index.drain_values() {
+            b.release(pools);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_index_longest_match_beats_shorter_prefix() {
+        let mut idx = PrefixLruIndex::new(8);
+        assert!(idx.insert_or_evict(vec![1, 2], "short", None).is_none());
+        assert!(idx.insert_or_evict(vec![1, 2, 3, 4], "long", None).is_none());
+        assert!(idx.insert_or_evict(vec![1, 2, 9], "other", None).is_none());
+
+        let (hit_len, val, next) = idx.lookup_longest(&[1, 2, 3, 4, 5]).unwrap();
+        assert_eq!(hit_len, 4);
+        assert_eq!(*val, "long");
+        assert_eq!(next, None);
+        assert_eq!(idx.total_hits, 1);
+        assert_eq!(idx.total_misses, 0);
+    }
+
+    #[test]
+    fn prefix_index_exact_length_requires_last_next_token() {
+        let mut idx = PrefixLruIndex::new(8);
+        idx.insert_or_evict(vec![10, 20, 30], "no-next", None);
+        // Exact-length match without last_next_token must be skipped
+        assert!(idx.lookup_longest(&[10, 20, 30]).is_none());
+        assert_eq!(idx.total_misses, 1);
+
+        // Upgrading with last_next_token unlocks exact-length hit
+        let dup = idx.insert_or_evict(vec![10, 20, 30], "dup", Some(99));
+        assert_eq!(dup, Some("dup"));
+        let (hit_len, val, next) = idx.lookup_longest(&[10, 20, 30]).unwrap();
+        assert_eq!(hit_len, 3);
+        assert_eq!(*val, "no-next");
+        assert_eq!(next, Some(99));
+    }
+
+    #[test]
+    fn prefix_index_lru_eviction_releases_least_recently_used() {
+        let mut idx = PrefixLruIndex::new(2);
+        assert!(idx.insert_or_evict(vec![1], "a", Some(11)).is_none());
+        assert!(idx.insert_or_evict(vec![2], "b", Some(22)).is_none());
+        // Inserting 3rd evicts "a" (LRU)
+        let evicted = idx.insert_or_evict(vec![3], "c", Some(33));
+        assert_eq!(evicted, Some("a"));
+        assert_eq!(idx.len(), 2);
+        assert!(idx.lookup_longest(&[1, 9]).is_none());
+        assert_eq!(idx.lookup_longest(&[2, 9]).unwrap().1, &"b");
+    }
+
+    #[test]
+    fn prefix_index_touch_on_hit_promotes_entry_in_lru() {
+        let mut idx = PrefixLruIndex::new(2);
+        idx.insert_or_evict(vec![1], "a", Some(11));
+        idx.insert_or_evict(vec![2], "b", Some(22));
+        // Touch "a" so "b" becomes LRU
+        assert_eq!(idx.lookup_longest(&[1, 5]).unwrap().1, &"a");
+        let evicted = idx.insert_or_evict(vec![3], "c", Some(33));
+        assert_eq!(evicted, Some("b"));
+        assert_eq!(idx.lookup_longest(&[1, 5]).unwrap().1, &"a");
+    }
+
+    #[test]
+    fn prefix_index_ignores_empty_and_drains_cleanly() {
+        let mut idx = PrefixLruIndex::new(4);
+        assert!(idx.insert_or_evict(vec![], "empty", None).is_none());
+        assert!(idx.is_empty());
+        idx.insert_or_evict(vec![7, 8], "x", None);
+        idx.insert_or_evict(vec![9, 10], "y", None);
+        let drained = idx.drain_values();
+        assert_eq!(drained.len(), 2);
+        assert!(idx.is_empty());
+    }
+
+    #[test]
+    fn prefix_index_does_not_match_divergent_token_sequence() {
+        let mut idx = PrefixLruIndex::new(4);
+        idx.insert_or_evict(vec![1, 2, 3], "abc", Some(4));
+        assert!(idx.lookup_longest(&[1, 2, 9, 4]).is_none());
+        assert!(idx.lookup_longest(&[1, 2]).is_none());
+        assert_eq!(idx.total_misses, 2);
     }
 }

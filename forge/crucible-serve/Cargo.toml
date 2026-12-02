@@ -3,7 +3,7 @@ name = "crucible-serve"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Resident 125B Qwen3.8-Flash-Next sm_120 SASS server speaking Anthropic /v1/messages, OpenAI /v1/chat/completions, and /slots with O(1) CoW 36xSSM + 12xKV prefix session caching"
+description = "Thin HTTP/Anthropic/OpenAI/Studio server backed by crucible-engine with loopback/Host/Origin/413 hardening"
 
 [[bin]]
 name = "crucible-serve"
@@ -14,5 +14,6 @@ name = "crucible-v18-verify"
 path = "src/v18_verify.rs"
 
 [dependencies]
+crucible-engine = { path = "../crucible-engine" }
 crucible-runtime = { path = "../../crucible/runtime" }
 serde_json = "1"

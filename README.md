@@ -1,54 +1,63 @@
 # Crucible
 
-Ask for a small private tool in plain language, run it offline on your own data, and share it as a single image or link.
+Experimental Rust tensor runtime and `W^X` `WASIp2` sandbox built for single-owner Linux workstations (`AVX-512`, `sm_120` Blackwell GPUs, copy-on-write `36×SSM + 12×KV` state trees, and a local micro-app Studio).
 
-![Crucible Disposable Micro-App Demo](artifacts/demo-microapp.gif)
+![Crucible Local Studio Demo](artifacts/demo-microapp.gif)
 
-## Why Crucible Exists
+*Captured from local `crucible-runtime serve` running the built-in CSV Budget Explorer template with on-device `W^X` `WASIp2` statement parsing.*
 
-People already have a shared language for intent: plain English. What has been missing is a universal, permission-checked language for small executable actions that you can actually trust with personal files.
+## Current Status and Honest Performance
 
-Crucible pairs plain-language intent (a human-readable Canonical Replay Ledger) with hardware `W^X` `WASIp2` modules for computation and single-file HTML for the interface. When you need a quick budget explorer for a bank CSV, a workshop torque calculator, or a visual schedule scratchpad, you describe what you want in Crucible Studio, drop in your local file, tweak the result in seconds, and keep or discard the tool when you are done.
+Crucible is under active engineering (`V20`) and is not yet a drop-in daily-driver replacement for `llama-server` on cold prompts. Here is what has been measured and what still needs work:
 
-When a tool turns out useful enough to share, Crucible mints it into a **Living Sigil** (a `512 × 512` geometric `.png` file, like [artifacts/sample-sigil.png](artifacts/sample-sigil.png)). Inside that image live two layers:
+| Subsystem | Measured in Crucible | Reference (`llama-server`) | Status |
+| :--- | :--- | :--- | :--- |
+| `W^X` `WASIp2` CSV/OFX statement parser | `19.9 µs` warm median with fuel/memory/epoch limits (`0` net/FS imports, `0` `rwxp` pages) | N/A | Working and verified (`V18`/`V20`) |
+| `O(1)` CoW `36×SSM + 12×KV` GPU prefix fork | `2.05-2.68 µs` (`98.4%` hit on multi-turn `Read` tool loop) | Re-prefills hybrid SSM layers | Working and verified (`V18`) |
+| Warm single-token `125B` `cuGraphExec` decode | `55-68 tok/s` on cached experts (`sm_120` SASS) | `109-154 tok/s` with MTP | Working on cached experts (`V17`) |
+| Cold `2,220`-token prefill (`crucible-serve`) | `~152 s` (token-by-token GEMV) | `~1 s` (batched GEMM) | **Not daily-driver ready** (batched prefill is `V21`) |
+| Early uncached USB4 eGPU decode | `2.4-4.0 tok/s` while cold experts warm | `109-154 tok/s` | **Not daily-driver ready** |
+| `crucible-serve` context limit | `4,096` tokens | `16k+` tokens | **Limited** (`16k` context planned in `V21`) |
+| Offline Studio micro-app synthesis | `3` fixed built-in templates (Budget, Workshop, Schedule) | Open-ended generation | Template-based unless attached to an HTTP LLM endpoint |
 
-- A lossless `crCb` PNG chunk carrying the signed Capability Capsule (plain-language intent, compute budget, standalone CSP-locked HTML, and optional `WASIp2` binary) so dragging the PNG into Crucible wakes the tool offline with zero server.
-- A Reed-Solomon `RS(48,32)` visual hash ring woven directly into the outer geometric tiles so the content digest survives lossy JPEG compression or messaging apps that strip metadata.
+## Security Boundaries Enforced in Code
 
-Before a single WebAssembly or HTML instruction runs, Crucible opens an interactive **Pre-Wake Sigil Inspection Tree** that statically inspects the embedded binary's actual WASI imports, compute limits, PNG chunks, and Content Security Policy. If a Sigil claims `network: "none"` while hiding a socket import, Crucible flags it red and refuses to wake it. For friends who do not have Crucible installed yet, every minted Sigil also comes with a plain browser link and standard QR code that opens the zero-network `.html` tool directly in any browser.
+All security checks below are backed by adversarial negative tests in `crucible-runtime verify-v20` and `verify-v18`:
 
-## Start on Whatever Hardware You Have
+- Experimental Living Sigil `.png` capsules carry an Ed25519 signature (`ed25519-dalek`) verified against an explicit `TrustedKeyStore` allowlist. Untrusted keys fail with `UntrustedAuthor`, 1-byte tampering fails with `InvalidSignature`, and static pre-wake inspection returns per-check booleans (`integrity_hash_ok`, `signature_valid`, `author_trusted`, `binary_imports_allowed`, `csp_strict`, `resource_envelope_declared`) rather than a single blanket label.
+- `Wasip2Sandbox` enforces Wasmtime fuel metering (`OutOfFuel` trap in `< 1 ms` on infinite-loop bombs), `StoreLimits` linear-memory caps (`16 MiB` limit rejecting `+32 MiB` `memory.grow` bombs), and background epoch deadlines. PNG `crCb` chunk inflation is hard-capped at `4 MiB` (`DecompressionLimitExceeded`).
+- Both `crucible-runtime serve` and `crucible-serve` bind to `127.0.0.1:18790` by default and refuse non-loopback binds unless both `--allow-non-loopback` and `--auth-token` (or `CRUCIBLE_AUTH_TOKEN`) are supplied. Both servers enforce `Host` validation (`403`), `Origin` validation on mutating requests (`403`), a `2 MiB` pre-allocation request body cap (`413`), and strict HTTP `Content-Security-Policy` (`sandbox allow-scripts; default-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'`) on `GET /share/<sha>`.
+- `RemoteApiLimb` speaks pure `http://` only (zero `libssl`, zero `curl` shell-out; point `--upstream-url` at a local HTTP server or your own local TLS reverse proxy). Raw `PrivateFinancial` and `UntrustedExternal` branches are blocked from remote egress with `0` bytes sent unless overridden by a single-use Tier 4 token bound to exact `sha256(endpoint || "\0" || outbound_body)` (`UntrustedExternal` can never be overridden). A compiled banking-origin deny-list blocks banking domains at the bridge layer.
 
-You do not need a multi-GPU workstation to try Crucible. The pure-Rust `crucible-runtime` binary has zero CUDA, zero Python, and zero OpenSSL runtime dependencies.
+## Experimental Living Sigils
 
-| Setup | Best For | Quickstart |
-| :--- | :--- | :--- |
-| **No-GPU Laptop + Remote API Key** | Trying Crucible Studio right away while keeping private CSVs strictly on-device | `cargo run --release -p crucible-runtime -- serve --bind 127.0.0.1:18790 --upstream-url https://api.openai.com --upstream-format openai --upstream-model gpt-4o-mini --upstream-api-key-env OPENAI_API_KEY` |
-| **CPU-Only Local Laptop** | 100% offline Studio with built-in micro-app synthesis and `W^X` `WASIp2` execution | `cargo run --release -p crucible-runtime -- serve --bind 127.0.0.1:18790` then open `http://127.0.0.1:18790` |
-| **One-Click Docker / Cloud Deploy** | Spinning up a self-hosted container locally or on Fly.io / Railway | `docker compose up` (or deploy with [Dockerfile](Dockerfile), [host/deploy/fly.toml](host/deploy/fly.toml), or [host/deploy/railway.json](host/deploy/railway.json)) |
-| **Multi-GPU Workstation (`125B` `sm_120`)** | Running local `125B` hybrid SSM+MoE inference on Blackwell GPUs with `O(1)` CoW prefix caching | `cargo run --release -p crucible-serve -- --bind 127.0.0.1:18791 --gpus 0,1 --max-ctx 4096` (or container template [Dockerfile.gpu](Dockerfile.gpu)) |
+Crucible includes an experimental PNG container (`crucible/runtime/src/sigil.rs`) for offline local capsules. A minted `512 × 512` `.png` stores a zlib-compressed, Ed25519-signed capsule inside an ancillary `crCb` chunk alongside an optional `GF(2^8)` `RS(48,32)` visual hash ring in the outer geometric tiles. Lossy JPEG recompression strips the `crCb` capsule payload and leaves only the 32-byte content digest pointer (with active Reed-Solomon repair verified against 4 corrupted ring bytes after JPEG quality-75 decode).
 
-## Safety and Everyday Life
+## Verified Commands
 
-Most people do not want an AI agent anywhere near their banking login or raw financial records. Crucible enforces those boundaries in compiled code rather than polite prompt instructions.
-
-Your regular Linux browser stays separate for authenticated banking and hardware 2FA sessions. A compiled, non-overridable banking-origin deny-list blocks payment and banking domains at the bridge layer, even if a higher-tier approval token is present.
-
-Exported bank CSV or OFX statements never leave your machine. When you use Crucible with a remote API key, the local privacy egress guard blocks any branch marked with private financial data (`PrivateFinancial`) or untrusted external text (`UntrustedExternal`) with zero bytes sent over the wire. During micro-app synthesis on a local CSV, only the sanitized column names (such as `date`, `description`, `category`, `amount`) go upstream while the actual rows stay on-device inside a zero-network, zero-filesystem `W^X` `WASIp2` sandbox (`14.4 µs` median parse time).
-
-Untrusted external text, such as incoming email bodies, automatically taints its copy-on-write state branch. Prompt injections inside a tainted branch can draft text in isolation, but structural taint checks block them from sending email, invoking standing-policy bridges, or promoting state. Rolling back to the clean parent branch restores an untainted session in microseconds.
-
-## Under the Hood and Empirical Proof
-
-Crucible is licensed under AGPL-3.0-or-later and built in Rust from the bare-metal GPU queues up to the Studio front door. Every capability is backed by a numbered, reproducible verification report before it graduates into daily use:
-
-- Architecture, hardware topology, four-tier consent ladder, and horizon roadmap: [VISION.md](VISION.md)
-- Reproducible verification reports (`V1` through `V19`): [forge/verification/](forge/verification/)
-- Latest front-door and Living Sigil verification report: [forge/verification/V19.md](forge/verification/V19.md)
-- Live sample Living Sigil you can inspect or drag into Studio: [artifacts/sample-sigil.png](artifacts/sample-sigil.png)
-
-To run the pure-Rust front-door verification suite locally (Living Sigil roundtrip, lossy JPEG quality-75 Reed-Solomon recovery, malicious socket-import `ManifestMismatch` rejection, remote privacy egress guard, live Studio HTTP endpoints, and `/proc/self/maps` `W^X` check):
+The pure-Rust `crucible-runtime` binary links only `libgcc_s`, `libm`, and `libc` (`0` `libcuda`, `0` `libpython`, `0` `libssl`, `0` `rwxp` mappings). Every command below was executed and verified in `V20`:
 
 ```bash
-cargo run --release -p crucible-runtime -- verify-v19
+# Run all workspace unit tests (crucible-runtime, crucible-engine, crucible-serve, host, bindgen, gb202, trajectories)
+cargo test --workspace
+
+# Run V20 adversarial security verification (Ed25519, TrustedKeyStore, Wasm/decompression bombs, HTTP hardening, exact-body egress)
+cargo run --release -p crucible-runtime -- verify-v20
+
+# Run V18 email taint, digest-bound send, banking deny-list, and W^X WASIp2 statement parser verification
+cargo run --release -p crucible-runtime -- verify-v18
+
+# Start local loopback Studio & MCP server on http://127.0.0.1:18790 (zero GPU required)
+cargo run --release -p crucible-runtime -- serve --bind 127.0.0.1:18790
+
+# Inspect GPU server flags (defaults to --bind 127.0.0.1:18790 matching host/bin/cclaude)
+cargo run --release -p crucible-serve -- --help
 ```
+
+## Architecture and Verification Reports
+
+Crucible is licensed under AGPL-3.0-or-later. Detailed architecture and numbered empirical verification logs live in:
+
+- [VISION.md](VISION.md): hardware topology, four-tier consent ladder, and horizon roadmap
+- [forge/verification/](forge/verification/): reproducible verification reports (`V1` through `V20`)
+- [forge/verification/V20.md](forge/verification/V20.md): red-team security hardening and `crucible-engine` consolidation report

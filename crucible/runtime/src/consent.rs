@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sha256::{digest_to_hex, sha256_bytes};
-use crate::taint::{check_taint_for_tier, email_send_digest, TaintTag};
+use crate::taint::{check_taint_for_tier, email_send_digest, remote_egress_digest, TaintTag};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsentTier {
@@ -146,6 +146,33 @@ impl ConsentEnforcer {
                 token: tok.clone(),
                 action: "email:send".to_string(),
                 target: recipient.to_string(),
+                payload_digest: Some(digest.clone()),
+                used: false,
+                issued_epoch_s: now,
+            },
+        );
+        (tok, digest)
+    }
+
+    /// Issue a single-use Tier 4 human approval token for `remote_egress` cryptographically bound
+    /// to exact `sha256(endpoint || "\0" || outbound_body)`. Returns `(token, digest_sha256)`.
+    pub fn issue_tier4_remote_egress_approval(
+        &mut self,
+        endpoint: &str,
+        outbound_body: &str,
+    ) -> (String, String) {
+        let now = now_epoch_s();
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let digest = remote_egress_digest(endpoint, outbound_body);
+        let preimage = format!("crucible-tier4-egress:{seq}:{now}:{digest}");
+        let tok = format!("t4r-{}", &digest_to_hex(&sha256_bytes(preimage.as_bytes()))[..24]);
+        self.approval_tokens.insert(
+            tok.clone(),
+            ApprovalToken {
+                token: tok.clone(),
+                action: "remote_egress".to_string(),
+                target: endpoint.to_string(),
                 payload_digest: Some(digest.clone()),
                 used: false,
                 issued_epoch_s: now,
@@ -469,6 +496,80 @@ impl ConsentEnforcer {
                     expected, entry.target, actual_digest, recipient
                 );
                 self.record(ConsentTier::Tier4Constitutional, "email:send", recipient, false, &msg);
+                Err(msg)
+            }
+        }
+    }
+
+    /// Digest-bound Tier 4 authorization for `remote_egress` override.
+    /// Enforces BOTH:
+    /// 1. `UntrustedExternal` prompt-injection branches are ALWAYS denied (`TaintEscalationDenied`),
+    /// 2. Exact cryptographic binding `sha256(endpoint || "\0" || outbound_body)` (`ApprovalDigestMismatch`
+    ///    on ANY 1-byte endpoint or outbound body tamper after token issuance!).
+    pub fn authorize_tier4_remote_egress(
+        &mut self,
+        branch_taint: &[TaintTag],
+        branch_id: &str,
+        endpoint: &str,
+        outbound_body: &str,
+        approval_token: Option<&str>,
+    ) -> Result<String, String> {
+        if let Err(msg) = check_taint_for_tier(
+            branch_taint,
+            ConsentTier::Tier4Constitutional,
+            branch_id,
+            "remote_egress",
+            endpoint,
+        ) {
+            self.record(ConsentTier::Tier4Constitutional, "remote_egress", endpoint, false, &msg);
+            return Err(msg);
+        }
+
+        let Some(tok_str) = approval_token.filter(|s| !s.trim().is_empty()) else {
+            let msg = format!(
+                "Tier 4 denied: exact-body approval token required for remote_egress to '{endpoint}'"
+            );
+            self.record(ConsentTier::Tier4Constitutional, "remote_egress", endpoint, false, &msg);
+            return Err(msg);
+        };
+
+        let actual_digest = remote_egress_digest(endpoint, outbound_body);
+        let Some(entry) = self.approval_tokens.get_mut(tok_str) else {
+            let msg = format!("Tier 4 denied: unknown remote_egress approval token '{tok_str}'");
+            self.record(ConsentTier::Tier4Constitutional, "remote_egress", endpoint, false, &msg);
+            return Err(msg);
+        };
+        if entry.used {
+            let msg = format!("Tier 4 denied: approval token '{tok_str}' was already consumed");
+            self.record(ConsentTier::Tier4Constitutional, "remote_egress", endpoint, false, &msg);
+            return Err(msg);
+        }
+        if entry.action != "remote_egress" {
+            let msg = format!(
+                "Tier 4 denied: token '{tok_str}' is for '{}', not 'remote_egress'",
+                entry.action
+            );
+            self.record(ConsentTier::Tier4Constitutional, "remote_egress", endpoint, false, &msg);
+            return Err(msg);
+        }
+        match entry.payload_digest.as_deref() {
+            Some(expected) if expected == actual_digest && entry.target == endpoint => {
+                entry.used = true;
+                self.record(
+                    ConsentTier::Tier4Constitutional,
+                    "remote_egress",
+                    endpoint,
+                    true,
+                    &format!("exact-body Tier 4 remote_egress token={tok_str} verified sha256={actual_digest}"),
+                );
+                Ok(actual_digest)
+            }
+            expected => {
+                let msg = format!(
+                    "ApprovalDigestMismatch: remote_egress token '{tok_str}' expected digest {:?} (endpoint='{}'), got '{}' (endpoint='{}')",
+                    expected, entry.target, actual_digest, endpoint
+                );
+                self.record(ConsentTier::Tier4Constitutional, "remote_egress", endpoint, false, &msg);
                 Err(msg)
             }
         }

@@ -972,4 +972,90 @@ mod tests {
         assert!(f2.full_prompt_text.starts_with(&f1.history_prefix_text));
         assert!(f2.full_prompt_text.starts_with(&f1.full_prompt_text));
     }
+
+    #[test]
+    fn openai_request_formatting_handles_system_messages_stop_and_stream() {
+        let req = json!({
+            "model": "qwen3.8-flash-next",
+            "stream": true,
+            "max_tokens": 128,
+            "stop": ["END", "STOP"],
+            "messages": [
+                {"role": "system", "content": "Answer in MPa."},
+                {"role": "user", "content": "Yield of 6061-T6?"}
+            ]
+        });
+        let fp = format_openai_request(&req, 512).unwrap();
+        assert_eq!(fp.model, "qwen3.8-flash-next");
+        assert!(fp.stream);
+        assert_eq!(fp.max_tokens, 128);
+        assert_eq!(fp.stop_sequences, vec!["END", "STOP"]);
+        assert!(fp.full_prompt_text.contains("Answer in MPa."));
+        assert!(fp.full_prompt_text.contains("Yield of 6061-T6?"));
+    }
+
+    #[test]
+    fn openai_request_rejects_missing_messages() {
+        let bad = json!({"model": "qwen3.8-flash-next"});
+        assert!(format_openai_request(&bad, 256).is_err());
+    }
+
+    #[test]
+    fn parse_assistant_output_handles_plain_text_and_thinking_toggle() {
+        let raw = "<think>Compute 6061 yield</think>\n276 MPa<|im_end|>";
+        let p_no_think = parse_assistant_output(raw, false);
+        assert_eq!(p_no_think.text, "276 MPa");
+        assert_eq!(p_no_think.thinking.as_deref(), Some("Compute 6061 yield"));
+        assert!(p_no_think.tool_calls.is_empty());
+
+        let p_plain = parse_assistant_output("Paris<|endoftext|>", false);
+        assert_eq!(p_plain.text, "Paris");
+        assert!(p_plain.thinking.is_none());
+    }
+
+    #[test]
+    fn anthropic_json_response_emits_tool_use_and_stop_reason() {
+        let parsed = parse_assistant_output(
+            "<tool_call>{\"name\":\"Read\",\"arguments\":{\"file_path\":\"/tmp/a.txt\"}}</tool_call>",
+            false,
+        );
+        let resp = build_anthropic_json_response("msg_1", "qwen3.8-flash-next", &parsed, 100, 20, false);
+        assert_eq!(resp["id"], "msg_1");
+        assert_eq!(resp["stop_reason"], "tool_use");
+        assert_eq!(resp["content"][0]["type"], "tool_use");
+        assert_eq!(resp["content"][0]["name"], "Read");
+        assert_eq!(resp["usage"]["input_tokens"], 100);
+        assert_eq!(resp["usage"]["output_tokens"], 20);
+    }
+
+    #[test]
+    fn anthropic_sse_events_emit_ordered_lifecycle_frames() {
+        let parsed = parse_assistant_output("276 MPa", false);
+        let sse = build_anthropic_sse_events("msg_sse", "qwen3.8-flash-next", &parsed, 40, 5, false);
+        assert!(sse.contains("event: message_start\n"));
+        assert!(sse.contains("event: content_block_start\n"));
+        assert!(sse.contains("event: content_block_delta\n"));
+        assert!(sse.contains("276 MPa"));
+        assert!(sse.contains("event: content_block_stop\n"));
+        assert!(sse.contains("event: message_delta\n"));
+        assert!(sse.contains("\"stop_reason\":\"end_turn\""));
+        assert!(sse.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
+    }
+
+    #[test]
+    fn openai_json_response_emits_tool_calls_and_finish_reason() {
+        let parsed = parse_assistant_output(
+            "<tool_call>{\"name\":\"Read\",\"arguments\":{\"file_path\":\"/tmp/b.txt\"}}</tool_call>",
+            false,
+        );
+        let resp = build_openai_json_response("chatcmpl_1", 1700000000, "qwen3.8-flash-next", &parsed, 50, 12, false);
+        assert_eq!(resp["object"], "chat.completion");
+        assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(resp["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "Read");
+        assert_eq!(resp["usage"]["total_tokens"], 62);
+
+        let plain = parse_assistant_output("Done", false);
+        let resp_len = build_openai_json_response("chatcmpl_2", 1700000001, "qwen3.8-flash-next", &plain, 10, 64, true);
+        assert_eq!(resp_len["choices"][0]["finish_reason"], "length");
+    }
 }

@@ -93,6 +93,16 @@ pub fn email_send_digest(recipient: &str, subject: &str, body: &str) -> String {
     digest_to_hex(&h.finalize())
 }
 
+/// Canonical digest binding Tier 4 `remote_egress` override tokens to exact endpoint + request body:
+/// `sha256(endpoint || "\0" || outbound_body)`.
+pub fn remote_egress_digest(endpoint: &str, outbound_body: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(endpoint.as_bytes());
+    h.update(&[0u8]);
+    h.update(outbound_body.as_bytes());
+    digest_to_hex(&h.finalize())
+}
+
 /// Returns true if the branch carries any `UntrustedExternal` taint provenance.
 pub fn has_untrusted_taint(tags: &[TaintTag]) -> bool {
     tags.iter()

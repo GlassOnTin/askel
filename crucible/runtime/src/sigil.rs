@@ -1,32 +1,156 @@
-//! Living Sigil PNG Codec, Capability Capsules, GF(2^8) RS(48,32) Visual ECC Ring & Standard QR SVG
-//! (`VISION.md` / V19 Deliverable 1).
+//! Living Sigil PNG Codec, Ed25519-Signed Capability Capsules, GF(2^8) RS(48,32) Visual Hash
+//! Ring, Decompression Bomb Guard & Standard QR SVG (`VISION.md` / V20 Hardening).
 //!
 //! Pure Rust, zero external C libraries:
+//! - `AuthorKeypair` & `TrustedKeyStore`: genuine RFC 8032 Ed25519 (`ed25519-dalek`, strict
+//!   verification) with explicit author public-key allowlisting. Zero hardcoded HMAC secrets.
 //! - `CapabilityCapsule`: self-contained shareable micro-app bundle (`capability_manifest`,
-//!   plain-language `canonical_ledger`, standalone `html_app`, optional `wasm_bytes`,
-//!   `content_sha256`, and keyed `hmac-sha256-v1` integrity seal).
+//!   plain-language `canonical_ledger`, standalone CSP-locked `html_app`, optional `wasm_bytes`,
+//!   `content_sha256`, `author_public_key`, and Ed25519 `signature_hex`).
 //! - `encode_sigil_png` / `decode_sigil_png`:
-//!   - Renders a deterministic `512 × 512` abstract geometric Living Sigil PNG colored by
-//!     capability tier (cool teal/cyan for `network: none` pure math, warm amber for local
-//!     read-only file parsing, crimson warning ring for elevated tiers).
-//!   - **Layer A (`crCb` PNG ancillary chunk):** embeds the full `CapabilityCapsule` losslessly
-//!     inside the `.png` so dragging the image onto Crucible wakes the app 100% offline.
+//!   - Renders a deterministic `512 × 512` abstract geometric PNG colored by capability tier.
+//!   - **Layer A (`crCb` PNG ancillary chunk):** embeds the zlib-compressed `CapabilityCapsule`
+//!     bounded by `MAX_CAPSULE_DECOMPRESSED_BYTES` (`4 MiB`, rejecting decompression bombs with
+//!     `DecompressionLimitExceeded`).
 //!   - **Layer B (Visual GF(2^8) RS(48, 32) ECC Ring):** bakes the `32`-byte `content_sha256` +
-//!     `16`-byte Reed-Solomon parity (`384` bits across 4 concentric 96-tile astrolabe rings,
-//!     correcting up to 8 full symbol byte errors) directly into the artwork pixels so even
-//!     lossy JPEG quality-75 recompression (which strips all PNG chunks) recovers the exact
-//!     `32`-byte `content_sha256` with `0` bit errors.
-//! - `generate_qr_svg`: pure-Rust ISO/IEC 18004 QR Code (Byte mode, ECC Level M, Versions 1–6)
-//!   generating crisp standalone SVG fallback codes for standard browser `/share/<sha256>` links.
+//!     `16`-byte Reed-Solomon parity (`384` bits across 4 concentric 96-tile rings, correcting up
+//!     to 8 corrupted bytes) directly into the artwork pixels. Note: lossy JPEG recompression strips
+//!     the `crCb` capsule payload and preserves only this 32-byte digest pointer.
 
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 
-use crate::sha256::{digest_to_hex, sha256_bytes, Sha256};
+use crate::sha256::{digest_to_hex, Sha256};
 
 pub const SIGIL_DIM: usize = 512;
 pub const SIGIL_CHUNK_TYPE: [u8; 4] = *b"crCb";
-pub const CAPSULE_SEAL_SCHEME: &str = "hmac-sha256-v1";
-const DEFAULT_SEAL_KEY: &[u8] = b"crucible-living-sigil-capsule-v1-seal";
+pub const CAPSULE_SIG_SCHEME: &str = "ed25519-v1";
+pub const MAX_CAPSULE_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap
+const CRCB_ZLIB_MAGIC: [u8; 4] = *b"ZLIB";
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return Err("invalid hex length".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = hex_nibble(b[i])?;
+        let lo = hex_nibble(b[i + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(c: u8) -> Result<u8, String> {
+    match c {
+        b'0'..=b'9' => Ok(c - b'0'),
+        b'a'..=b'f' => Ok(c - b'a' + 10),
+        b'A'..=b'F' => Ok(c - b'A' + 10),
+        _ => Err(format!("invalid hex char '{}'", c as char)),
+    }
+}
+
+/// Real Ed25519 author signing keypair (backed by constant-time `ed25519-dalek`).
+#[derive(Clone)]
+pub struct AuthorKeypair {
+    signing_key: SigningKey,
+}
+
+impl AuthorKeypair {
+    /// Generate a fresh ephemeral Ed25519 keypair from OS CSPRNG (`/dev/urandom`).
+    pub fn generate_ephemeral() -> Result<Self, String> {
+        let mut seed = [0u8; 32];
+        let mut f = File::open("/dev/urandom")
+            .map_err(|e| format!("failed to open /dev/urandom for Ed25519 keygen: {e}"))?;
+        f.read_exact(&mut seed)
+            .map_err(|e| format!("failed to read 32 random bytes from /dev/urandom: {e}"))?;
+        Ok(Self::from_seed(seed))
+    }
+
+    pub fn from_seed(seed: [u8; 32]) -> Self {
+        Self {
+            signing_key: SigningKey::from_bytes(&seed),
+        }
+    }
+
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    pub fn public_key_hex(&self) -> String {
+        encode_hex(&self.public_key_bytes())
+    }
+
+    pub fn sign_bytes(&self, msg: &[u8]) -> String {
+        let sig: Signature = self.signing_key.sign(msg);
+        encode_hex(&sig.to_bytes())
+    }
+}
+
+/// Explicit allowlist of trusted Ed25519 author public keys. Empty by default (deny-all).
+#[derive(Debug, Clone, Default)]
+pub struct TrustedKeyStore {
+    keys: BTreeMap<String, String>, // lowercase 64-char hex pubkey -> human label
+}
+
+impl TrustedKeyStore {
+    pub fn new() -> Self {
+        Self {
+            keys: BTreeMap::new(),
+        }
+    }
+
+    pub fn add_trusted_key(
+        &mut self,
+        public_key_hex: impl Into<String>,
+        label: impl Into<String>,
+    ) -> Result<(), String> {
+        let pk_hex = public_key_hex.into().trim().to_ascii_lowercase();
+        let pk_bytes = decode_hex(&pk_hex)?;
+        let pk_arr: [u8; 32] = pk_bytes
+            .try_into()
+            .map_err(|_| "Ed25519 public key must be exactly 32 bytes (64 hex chars)".to_string())?;
+        let _ = VerifyingKey::from_bytes(&pk_arr)
+            .map_err(|e| format!("invalid Ed25519 public key point: {e}"))?;
+        self.keys.insert(pk_hex, label.into());
+        Ok(())
+    }
+
+    pub fn is_trusted(&self, public_key_hex: &str) -> bool {
+        self.keys
+            .contains_key(&public_key_hex.trim().to_ascii_lowercase())
+    }
+
+    pub fn label_for(&self, public_key_hex: &str) -> Option<&str> {
+        self.keys
+            .get(&public_key_hex.trim().to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComputeEnvelope {
@@ -44,6 +168,17 @@ impl Default for ComputeEnvelope {
             max_wall_ms: 500,
             llm_calls: 0,
         }
+    }
+}
+
+impl ComputeEnvelope {
+    pub fn is_valid_bounded(&self) -> bool {
+        self.max_fuel > 0
+            && self.max_fuel <= 500_000_000
+            && self.max_memory_mib > 0
+            && self.max_memory_mib <= 64
+            && self.max_wall_ms > 0
+            && self.max_wall_ms <= 30_000
     }
 }
 
@@ -88,33 +223,9 @@ pub struct CapabilityCapsule {
     pub html_app: String,
     pub wasm_bytes: Option<Vec<u8>>,
     pub content_sha256: String,
-    pub seal_scheme: String,
-    pub seal_hex: String,
-}
-
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let kh = sha256_bytes(key);
-        k_block[..32].copy_from_slice(&kh);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(msg);
-    let ih = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&ih);
-    outer.finalize()
+    pub signature_scheme: String,
+    pub author_public_key: String,
+    pub signature_hex: String,
 }
 
 fn compute_capsule_content_sha256(
@@ -141,6 +252,11 @@ fn compute_capsule_content_sha256(
         h.update(ws.as_bytes());
     }
     h.update(&[0]);
+    h.update(&manifest.compute_envelope.max_fuel.to_le_bytes());
+    h.update(&manifest.compute_envelope.max_memory_mib.to_le_bytes());
+    h.update(&manifest.compute_envelope.max_wall_ms.to_le_bytes());
+    h.update(&manifest.compute_envelope.llm_calls.to_le_bytes());
+    h.update(&[0]);
     h.update(canonical_ledger.as_bytes());
     h.update(&[0]);
     h.update(html_app.as_bytes());
@@ -152,28 +268,33 @@ fn compute_capsule_content_sha256(
     h.finalize()
 }
 
-fn compute_capsule_seal(content_sha256: &str, manifest: &CapabilityManifest) -> String {
-    let payload = format!(
-        "{}:{}:{}:{}:{}",
-        content_sha256,
+fn build_ed25519_signing_message(content_sha256: &str, manifest: &CapabilityManifest) -> Vec<u8> {
+    let env = &manifest.compute_envelope;
+    format!(
+        "crucible-capsule-ed25519-v1\0{content_sha256}\0{}\0{}\0{}\0{}\0{}:{}:{}:{}",
         manifest.network,
         manifest.fs,
         manifest.tier,
-        manifest.wasm_sha256.as_deref().unwrap_or("")
-    );
-    digest_to_hex(&hmac_sha256(DEFAULT_SEAL_KEY, payload.as_bytes()))
+        manifest.wasm_sha256.as_deref().unwrap_or(""),
+        env.max_fuel,
+        env.max_memory_mib,
+        env.max_wall_ms,
+        env.llm_calls,
+    )
+    .into_bytes()
 }
 
 impl CapabilityCapsule {
-    pub fn build(
+    pub fn build_signed(
         title: impl Into<String>,
         summary: impl Into<String>,
         capability_manifest: CapabilityManifest,
         canonical_ledger: impl Into<String>,
         html_app: impl Into<String>,
         wasm_bytes: Option<Vec<u8>>,
+        author_key: &AuthorKeypair,
     ) -> Self {
-        let version = 1u32;
+        let version = 2u32;
         let title = title.into();
         let summary = summary.into();
         let canonical_ledger = canonical_ledger.into();
@@ -188,7 +309,9 @@ impl CapabilityCapsule {
             wasm_bytes.as_deref(),
         );
         let content_sha256 = digest_to_hex(&digest);
-        let seal_hex = compute_capsule_seal(&content_sha256, &capability_manifest);
+        let sign_msg = build_ed25519_signing_message(&content_sha256, &capability_manifest);
+        let author_public_key = author_key.public_key_hex();
+        let signature_hex = author_key.sign_bytes(&sign_msg);
         Self {
             version,
             title,
@@ -198,12 +321,13 @@ impl CapabilityCapsule {
             html_app,
             wasm_bytes,
             content_sha256,
-            seal_scheme: CAPSULE_SEAL_SCHEME.into(),
-            seal_hex,
+            signature_scheme: CAPSULE_SIG_SCHEME.into(),
+            author_public_key,
+            signature_hex,
         }
     }
 
-    pub fn verify_integrity(&self) -> Result<[u8; 32], String> {
+    pub fn verify_hash(&self) -> Result<[u8; 32], String> {
         let recomputed = compute_capsule_content_sha256(
             self.version,
             &self.title,
@@ -216,17 +340,39 @@ impl CapabilityCapsule {
         let hex = digest_to_hex(&recomputed);
         if hex != self.content_sha256 {
             return Err(format!(
-                "SigilIntegrityError: capsule content_sha256 mismatch (expected {}, got {hex})",
+                "InvalidSignature: capsule content_sha256 mismatch (expected {}, got {hex})",
                 self.content_sha256
             ));
         }
-        let expected_seal = compute_capsule_seal(&self.content_sha256, &self.capability_manifest);
-        if expected_seal != self.seal_hex {
+        Ok(recomputed)
+    }
+
+    pub fn verify_signature(&self) -> Result<[u8; 32], String> {
+        let recomputed = self.verify_hash()?;
+        if self.signature_scheme != CAPSULE_SIG_SCHEME {
             return Err(format!(
-                "SigilIntegrityError: capsule seal verification failed (scheme={})",
-                self.seal_scheme
+                "InvalidSignature: unsupported signature_scheme '{}' (expected '{}')",
+                self.signature_scheme, CAPSULE_SIG_SCHEME
             ));
         }
+        let pk_bytes = decode_hex(&self.author_public_key)
+            .map_err(|e| format!("InvalidSignature: bad author_public_key hex: {e}"))?;
+        let pk_arr: [u8; 32] = pk_bytes
+            .try_into()
+            .map_err(|_| "InvalidSignature: author_public_key must be 32 bytes".to_string())?;
+        let vk = VerifyingKey::from_bytes(&pk_arr)
+            .map_err(|e| format!("InvalidSignature: malformed Ed25519 public key: {e}"))?;
+
+        let sig_bytes = decode_hex(&self.signature_hex)
+            .map_err(|e| format!("InvalidSignature: bad signature_hex: {e}"))?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| "InvalidSignature: Ed25519 signature must be 64 bytes".to_string())?;
+        let sig = Signature::from_bytes(&sig_arr);
+
+        let sign_msg = build_ed25519_signing_message(&self.content_sha256, &self.capability_manifest);
+        vk.verify_strict(&sign_msg, &sig)
+            .map_err(|e| format!("InvalidSignature: Ed25519 verify_strict failed: {e}"))?;
         Ok(recomputed)
     }
 
@@ -252,13 +398,16 @@ impl CapabilityCapsule {
             "html_app": self.html_app,
             "wasm_b64": wasm_b64,
             "content_sha256": self.content_sha256,
-            "seal_scheme": self.seal_scheme,
-            "seal_hex": self.seal_hex,
+            "signature_scheme": self.signature_scheme,
+            "author_public_key": self.author_public_key,
+            "signature_hex": self.signature_hex,
         });
         v.to_string().into_bytes()
     }
 
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+    /// Parse JSON without rejecting invalid signatures yet (used by static inspector to populate
+    /// structured check booleans). Call `verify_signature()` to enforce validity.
+    pub fn parse_json_unchecked(bytes: &[u8]) -> Result<Self, String> {
         let v: Value = serde_json::from_slice(bytes)
             .map_err(|e| format!("SigilIntegrityError: malformed capsule JSON: {e}"))?;
         let obj = v
@@ -280,27 +429,23 @@ impl CapabilityCapsule {
             .and_then(Value::as_object)
             .ok_or("SigilIntegrityError: missing capability_manifest")?;
         let env_obj = m_obj.get("compute_envelope").and_then(Value::as_object);
-        let def_env = ComputeEnvelope::default();
         let compute_envelope = ComputeEnvelope {
-            max_fuel: env_obj
-                .and_then(|e| e.get("max_fuel"))
-                .and_then(Value::as_u64)
-                .unwrap_or(def_env.max_fuel),
+            max_fuel: env_obj.and_then(|e| e.get("max_fuel")).and_then(Value::as_u64).unwrap_or(0),
             max_memory_mib: env_obj
                 .and_then(|e| e.get("max_memory_mib"))
                 .and_then(Value::as_u64)
                 .map(|v| v as u32)
-                .unwrap_or(def_env.max_memory_mib),
+                .unwrap_or(0),
             max_wall_ms: env_obj
                 .and_then(|e| e.get("max_wall_ms"))
                 .and_then(Value::as_u64)
                 .map(|v| v as u32)
-                .unwrap_or(def_env.max_wall_ms),
+                .unwrap_or(0),
             llm_calls: env_obj
                 .and_then(|e| e.get("llm_calls"))
                 .and_then(Value::as_u64)
                 .map(|v| v as u32)
-                .unwrap_or(def_env.llm_calls),
+                .unwrap_or(0),
         };
         let capability_manifest = CapabilityManifest {
             network: m_obj
@@ -339,17 +484,22 @@ impl CapabilityCapsule {
             .and_then(Value::as_str)
             .ok_or("SigilIntegrityError: missing content_sha256")?
             .to_string();
-        let seal_scheme = obj
-            .get("seal_scheme")
+        let signature_scheme = obj
+            .get("signature_scheme")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let seal_hex = obj
-            .get("seal_hex")
+        let author_public_key = obj
+            .get("author_public_key")
             .and_then(Value::as_str)
-            .ok_or("SigilIntegrityError: missing seal_hex")?
+            .unwrap_or("")
             .to_string();
-        let cap = Self {
+        let signature_hex = obj
+            .get("signature_hex")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok(Self {
             version,
             title,
             summary,
@@ -358,10 +508,15 @@ impl CapabilityCapsule {
             html_app,
             wasm_bytes,
             content_sha256,
-            seal_scheme,
-            seal_hex,
-        };
-        cap.verify_integrity()?;
+            signature_scheme,
+            author_public_key,
+            signature_hex,
+        })
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let cap = Self::parse_json_unchecked(bytes)?;
+        cap.verify_signature()?;
         Ok(cap)
     }
 }
@@ -992,8 +1147,45 @@ pub fn decode_sigil_visual_hash_rgb(rgb: &[u8], width: usize, height: usize) -> 
     rs48_32_decode(&cw)
 }
 
+/// Deliberately invert all pixels belonging to the specified codeword byte indices (`0..48`) inside
+/// the 4 concentric `RS(48,32)` visual rings of an RGB image buffer. Used to empirically prove that
+/// `decode_sigil_visual_hash_rgb` actively repairs corrupted bytes (`rs_corrected >= k`).
+pub fn corrupt_sigil_ring_bytes_rgb(rgb: &mut [u8], dim: usize, byte_indices: &[usize]) {
+    let cx = (dim as f32) * 0.5;
+    let cy = (dim as f32) * 0.5;
+    let scale = (dim as f32) / (SIGIL_DIM as f32);
+    let tile_step = std::f32::consts::TAU / (TILES_PER_RING as f32);
+
+    for y in 0..dim {
+        for x in 0..dim {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = fx - cx;
+            let dy = fy - cy;
+            let r = (dx * dx + dy * dy).sqrt() / scale;
+            let mut ang = dy.atan2(dx);
+            if ang < 0.0 {
+                ang += std::f32::consts::TAU;
+            }
+            for (ring_i, &(r0, r1)) in RING_RADII.iter().enumerate() {
+                if r >= r0 && r <= r1 {
+                    let tile_idx = ((ang / tile_step).floor() as usize) % TILES_PER_RING;
+                    let bit_idx = ring_i * TILES_PER_RING + tile_idx;
+                    let byte_idx = bit_idx >> 3;
+                    if byte_indices.contains(&byte_idx) {
+                        let off = (y * dim + x) * 3;
+                        rgb[off] = 255u8.saturating_sub(rgb[off]);
+                        rgb[off + 1] = 255u8.saturating_sub(rgb[off + 1]);
+                        rgb[off + 2] = 255u8.saturating_sub(rgb[off + 2]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
-// Pure-Rust PNG Encoder & Decoder (CRC32 + Zlib Stored/RLE Deflate + `crCb`)
+// Pure-Rust PNG Encoder & Decoder (CRC32 + Bounded Zlib Deflate/Inflate + `crCb`)
 // ============================================================================
 
 fn crc32(data: &[u8]) -> u32 {
@@ -1019,7 +1211,7 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// Pure-Rust zlib fixed-Huffman LZ77 encoder (compact, valid RFC 1950 + RFC 1951 stream).
-fn zlib_compress(input: &[u8]) -> Vec<u8> {
+pub fn zlib_compress(input: &[u8]) -> Vec<u8> {
     struct BitWriter {
         bytes: Vec<u8>,
         cur: u32,
@@ -1166,6 +1358,291 @@ fn zlib_compress(input: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Pure-Rust bounded RFC 1950 + RFC 1951 zlib decompressor supporting stored (BTYPE=00), fixed
+/// Huffman (BTYPE=01), and dynamic Huffman (BTYPE=10) blocks. Aborts immediately with
+/// `DecompressionLimitExceeded` if output would exceed `max_bytes` (decompression-bomb guard).
+pub fn zlib_decompress_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    if input.len() < 6 {
+        return Err("SigilIntegrityError: truncated zlib stream".into());
+    }
+    let cmf = input[0];
+    let flg = input[1];
+    if (cmf & 0x0F) != 8 || (((cmf as u16) << 8 | flg as u16) % 31) != 0 {
+        return Err("SigilIntegrityError: invalid zlib header".into());
+    }
+    if (flg & 0x20) != 0 {
+        return Err("SigilIntegrityError: preset zlib dictionary unsupported".into());
+    }
+    let data = &input[2..input.len() - 4];
+    let expected_adler = u32::from_be_bytes(input[input.len() - 4..].try_into().unwrap());
+
+    struct BitReader<'a> {
+        data: &'a [u8],
+        byte_pos: usize,
+        bit_buf: u32,
+        bit_cnt: u32,
+    }
+    impl<'a> BitReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self {
+                data,
+                byte_pos: 0,
+                bit_buf: 0,
+                bit_cnt: 0,
+            }
+        }
+        fn fill(&mut self, need: u32) -> Result<(), String> {
+            while self.bit_cnt < need {
+                if self.byte_pos >= self.data.len() {
+                    return Err("SigilIntegrityError: unexpected EOF in deflate stream".into());
+                }
+                self.bit_buf |= (self.data[self.byte_pos] as u32) << self.bit_cnt;
+                self.byte_pos += 1;
+                self.bit_cnt += 8;
+            }
+            Ok(())
+        }
+        fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+            if n == 0 {
+                return Ok(0);
+            }
+            self.fill(n)?;
+            let v = self.bit_buf & ((1u32 << n) - 1);
+            self.bit_buf >>= n;
+            self.bit_cnt -= n;
+            Ok(v)
+        }
+        fn align_byte(&mut self) {
+            let rem = self.bit_cnt & 7;
+            if rem > 0 {
+                self.bit_buf >>= rem;
+                self.bit_cnt -= rem;
+            }
+        }
+        fn read_u16_le(&mut self) -> Result<u16, String> {
+            self.align_byte();
+            let lo = self.read_bits(8)? as u16;
+            let hi = self.read_bits(8)? as u16;
+            Ok(lo | (hi << 8))
+        }
+    }
+
+    struct HuffTree {
+        counts: [u16; 16],
+        symbols: Vec<u16>,
+    }
+    impl HuffTree {
+        fn build(lengths: &[u8]) -> Result<Self, String> {
+            let mut counts = [0u16; 16];
+            for &l in lengths {
+                if l as usize >= 16 {
+                    return Err("SigilIntegrityError: invalid Huffman code length".into());
+                }
+                if l > 0 {
+                    counts[l as usize] += 1;
+                }
+            }
+            let mut offsets = [0usize; 16];
+            let mut total = 0usize;
+            for bits in 1..16 {
+                offsets[bits] = total;
+                total += counts[bits] as usize;
+            }
+            let mut symbols = vec![0u16; total];
+            for (sym, &l) in lengths.iter().enumerate() {
+                if l > 0 {
+                    symbols[offsets[l as usize]] = sym as u16;
+                    offsets[l as usize] += 1;
+                }
+            }
+            Ok(Self { counts, symbols })
+        }
+        fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, String> {
+            let mut code: i32 = 0;
+            let mut first: i32 = 0;
+            let mut index: usize = 0;
+            for len in 1..16 {
+                code |= br.read_bits(1)? as i32;
+                let count = self.counts[len] as i32;
+                if code - count < first {
+                    return Ok(self.symbols[index + (code - first) as usize]);
+                }
+                index += count as usize;
+                first = (first + count) << 1;
+                code <<= 1;
+            }
+            Err("SigilIntegrityError: invalid Huffman code in deflate stream".into())
+        }
+    }
+
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EX: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EX: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let mut br = BitReader::new(data);
+    let mut out = Vec::with_capacity(input.len().min(max_bytes));
+
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                let len = br.read_u16_le()? as usize;
+                let nlen = br.read_u16_le()? as usize;
+                if (len ^ 0xFFFF) != nlen {
+                    return Err("SigilIntegrityError: stored block length complement mismatch".into());
+                }
+                if out.len().saturating_add(len) > max_bytes {
+                    return Err(format!(
+                        "DecompressionLimitExceeded: crCb payload exceeds {max_bytes} B cap"
+                    ));
+                }
+                for _ in 0..len {
+                    out.push(br.read_bits(8)? as u8);
+                }
+            }
+            1 | 2 => {
+                let (lit_tree, dist_tree) = if btype == 1 {
+                    let mut lit_lens = [0u8; 288];
+                    for i in 0..=143 {
+                        lit_lens[i] = 8;
+                    }
+                    for i in 144..=255 {
+                        lit_lens[i] = 9;
+                    }
+                    for i in 256..=279 {
+                        lit_lens[i] = 7;
+                    }
+                    for i in 280..=287 {
+                        lit_lens[i] = 8;
+                    }
+                    let dist_lens = [5u8; 32];
+                    (HuffTree::build(&lit_lens)?, HuffTree::build(&dist_lens)?)
+                } else {
+                    let hlit = br.read_bits(5)? as usize + 257;
+                    let hdist = br.read_bits(5)? as usize + 1;
+                    let hclen = br.read_bits(4)? as usize + 4;
+                    const CL_ORDER: [usize; 19] = [
+                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                    ];
+                    let mut cl_lens = [0u8; 19];
+                    for k in 0..hclen {
+                        cl_lens[CL_ORDER[k]] = br.read_bits(3)? as u8;
+                    }
+                    let cl_tree = HuffTree::build(&cl_lens)?;
+                    let mut all_lens = Vec::with_capacity(hlit + hdist);
+                    while all_lens.len() < hlit + hdist {
+                        let sym = cl_tree.decode(&mut br)?;
+                        if sym < 16 {
+                            all_lens.push(sym as u8);
+                        } else if sym == 16 {
+                            let rep = br.read_bits(2)? as usize + 3;
+                            let prev = *all_lens
+                                .last()
+                                .ok_or("SigilIntegrityError: repeat code with no previous length")?;
+                            for _ in 0..rep {
+                                all_lens.push(prev);
+                            }
+                        } else if sym == 17 {
+                            let rep = br.read_bits(3)? as usize + 3;
+                            all_lens.resize(all_lens.len() + rep, 0);
+                        } else if sym == 18 {
+                            let rep = br.read_bits(7)? as usize + 11;
+                            all_lens.resize(all_lens.len() + rep, 0);
+                        } else {
+                            return Err("SigilIntegrityError: invalid dynamic Huffman code".into());
+                        }
+                    }
+                    if all_lens.len() > hlit + hdist {
+                        return Err("SigilIntegrityError: dynamic Huffman table overflow".into());
+                    }
+                    (
+                        HuffTree::build(&all_lens[..hlit])?,
+                        HuffTree::build(&all_lens[hlit..])?,
+                    )
+                };
+
+                loop {
+                    let sym = lit_tree.decode(&mut br)? as usize;
+                    if sym < 256 {
+                        if out.len() >= max_bytes {
+                            return Err(format!(
+                                "DecompressionLimitExceeded: crCb payload exceeds {max_bytes} B cap"
+                            ));
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else if sym <= 285 {
+                        let li = sym - 257;
+                        let length = LEN_BASE[li] + br.read_bits(LEN_EX[li])? as usize;
+                        let di = dist_tree.decode(&mut br)? as usize;
+                        if di >= 30 {
+                            return Err("SigilIntegrityError: invalid LZ77 distance code".into());
+                        }
+                        let dist = DIST_BASE[di] + br.read_bits(DIST_EX[di])? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err("SigilIntegrityError: LZ77 distance out of bounds".into());
+                        }
+                        if out.len().saturating_add(length) > max_bytes {
+                            return Err(format!(
+                                "DecompressionLimitExceeded: crCb payload exceeds {max_bytes} B cap"
+                            ));
+                        }
+                        for _ in 0..length {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    } else {
+                        return Err("SigilIntegrityError: invalid literal/length symbol".into());
+                    }
+                }
+            }
+            _ => return Err("SigilIntegrityError: reserved deflate block type 3".into()),
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+
+    let actual_adler = adler32(&out);
+    if actual_adler != expected_adler {
+        return Err(format!(
+            "SigilIntegrityError: zlib Adler-32 mismatch (expected {expected_adler:#010x}, got {actual_adler:#010x})"
+        ));
+    }
+    Ok(out)
+}
+
+fn decode_crcb_chunk_payload(raw_chunk: &[u8]) -> Result<Vec<u8>, String> {
+    if raw_chunk.len() > MAX_CAPSULE_DECOMPRESSED_BYTES {
+        return Err(format!(
+            "DecompressionLimitExceeded: raw crCb chunk {} B exceeds {} B cap",
+            raw_chunk.len(),
+            MAX_CAPSULE_DECOMPRESSED_BYTES
+        ));
+    }
+    if raw_chunk.len() > 4 && raw_chunk[..4] == CRCB_ZLIB_MAGIC {
+        zlib_decompress_bounded(&raw_chunk[4..], MAX_CAPSULE_DECOMPRESSED_BYTES)
+    } else if raw_chunk.len() >= 6 && raw_chunk[0] == 0x78 {
+        zlib_decompress_bounded(raw_chunk, MAX_CAPSULE_DECOMPRESSED_BYTES)
+    } else {
+        Ok(raw_chunk.to_vec())
+    }
+}
+
 fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     let start = out.len();
@@ -1175,11 +1652,29 @@ fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&c.to_be_bytes());
 }
 
-/// Encode a `CapabilityCapsule` into a crisp `512 × 512` Living Sigil `.png` carrying BOTH:
-/// - Layer A: lossless embedded capsule in ancillary `crCb` chunk, AND
+/// Build a synthetic valid PNG carrying a custom raw `crCb` chunk payload (used in negative tests
+/// such as PNG `crCb` decompression-bomb verification).
+pub fn build_png_with_custom_crcb(crcb_data: &[u8]) -> Vec<u8> {
+    let mut png = Vec::with_capacity(crcb_data.len() + 128);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&1u32.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&1u32.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    push_png_chunk(&mut png, SIGIL_CHUNK_TYPE, crcb_data);
+    let idat = zlib_compress(&[0u8, 0, 0, 0]);
+    push_png_chunk(&mut png, *b"IDAT", &idat);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    png
+}
+
+/// Encode an Ed25519-signed `CapabilityCapsule` into a `512 × 512` Living Sigil `.png` carrying:
+/// - Layer A: zlib-compressed `crCb` ancillary chunk (guarded by `MAX_CAPSULE_DECOMPRESSED_BYTES`),
 /// - Layer B: `GF(2^8)` `RS(48, 32)` visual hash ring baked into the geometric artwork.
 pub fn encode_sigil_png(capsule: &CapabilityCapsule) -> Result<Vec<u8>, String> {
-    let hash32 = capsule.verify_integrity()?;
+    let hash32 = capsule.verify_signature()?;
     let rgb = render_sigil_rgb(&hash32, &capsule.capability_manifest);
 
     // PNG scanlines with Sub filter (type 1) for compact geometric compression
@@ -1208,9 +1703,13 @@ pub fn encode_sigil_png(capsule: &CapabilityCapsule) -> Result<Vec<u8>, String> 
     ihdr[12] = 0; // non-interlaced
     push_png_chunk(&mut png, *b"IHDR", &ihdr);
 
-    // Layer A: `crCb` ancillary chunk containing the serialized CapabilityCapsule JSON
+    // Layer A: `crCb` ancillary chunk containing `"ZLIB"` + zlib-compressed CapabilityCapsule JSON
     let cap_bytes = capsule.to_json_bytes();
-    push_png_chunk(&mut png, SIGIL_CHUNK_TYPE, &cap_bytes);
+    let compressed = zlib_compress(&cap_bytes);
+    let mut crcb_payload = Vec::with_capacity(4 + compressed.len());
+    crcb_payload.extend_from_slice(&CRCB_ZLIB_MAGIC);
+    crcb_payload.extend_from_slice(&compressed);
+    push_png_chunk(&mut png, SIGIL_CHUNK_TYPE, &crcb_payload);
 
     push_png_chunk(&mut png, *b"IDAT", &idat);
     push_png_chunk(&mut png, *b"IEND", &[]);
@@ -1218,13 +1717,14 @@ pub fn encode_sigil_png(capsule: &CapabilityCapsule) -> Result<Vec<u8>, String> 
 }
 
 /// Decode and cryptographically verify a Living Sigil `.png`'s embedded `crCb` `CapabilityCapsule`.
-/// Rejects any 1-byte tamper in `crCb`, CRC32, `content_sha256`, or seal with `SigilIntegrityError`.
+/// Enforces `MAX_CAPSULE_DECOMPRESSED_BYTES` (`DecompressionLimitExceeded`), PNG CRC32, canonical
+/// SHA-256, and strict Ed25519 signature verification (`InvalidSignature`).
 pub fn decode_sigil_png(png_bytes: &[u8]) -> Result<CapabilityCapsule, String> {
     if png_bytes.len() < 8 || png_bytes[0..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Err("SigilIntegrityError: invalid PNG signature".into());
     }
     let mut pos = 8usize;
-    let mut found_capsule: Option<Vec<u8>> = None;
+    let mut found_capsule: Option<&[u8]> = None;
     while pos + 12 <= png_bytes.len() {
         let len = u32::from_be_bytes(png_bytes[pos..pos + 4].try_into().unwrap()) as usize;
         let ctype: [u8; 4] = png_bytes[pos + 4..pos + 8].try_into().unwrap();
@@ -1239,21 +1739,22 @@ pub fn decode_sigil_png(png_bytes: &[u8]) -> Result<CapabilityCapsule, String> {
         let actual_crc = crc32(&png_bytes[pos + 4..data_end]);
         if stored_crc != actual_crc {
             return Err(format!(
-                "SigilIntegrityError: CRC32 mismatch in chunk {:?} (stored={stored_crc:#010x}, actual={actual_crc:#010x})",
+                "InvalidSignature: CRC32 mismatch in chunk {:?} (stored={stored_crc:#010x}, actual={actual_crc:#010x})",
                 String::from_utf8_lossy(&ctype)
             ));
         }
         if ctype == SIGIL_CHUNK_TYPE {
-            found_capsule = Some(png_bytes[data_start..data_end].to_vec());
+            found_capsule = Some(&png_bytes[data_start..data_end]);
         }
         pos = data_end + 4;
         if ctype == *b"IEND" {
             break;
         }
     }
-    let payload = found_capsule
+    let raw_chunk = found_capsule
         .ok_or_else(|| "SigilIntegrityError: PNG does not contain a crCb capsule chunk".to_string())?;
-    CapabilityCapsule::from_json_bytes(&payload)
+    let json_bytes = decode_crcb_chunk_payload(raw_chunk)?;
+    CapabilityCapsule::from_json_bytes(&json_bytes)
 }
 
 #[derive(Debug, Clone)]
@@ -1270,10 +1771,35 @@ pub struct HtmlCspAudit {
     pub forbidden_patterns: Vec<String>,
 }
 
+/// Explicit per-check verification breakdown (replaces overbroad `"SAFE"` label).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigilChecks {
+    pub integrity_hash_ok: bool,
+    pub signature_valid: bool,
+    pub author_trusted: bool,
+    pub binary_imports_allowed: bool,
+    pub csp_strict: bool,
+    pub resource_envelope_declared: bool,
+}
+
+impl SigilChecks {
+    pub fn all_passed(&self) -> bool {
+        self.integrity_hash_ok
+            && self.signature_valid
+            && self.author_trusted
+            && self.binary_imports_allowed
+            && self.csp_strict
+            && self.resource_envelope_declared
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SigilStaticReport {
-    pub safe_to_wake: bool,
-    pub verdict: String, // "SAFE" | "ManifestMismatch" | "SigilIntegrityError"
+    pub allowed_to_wake: bool,
+    pub status: String, // "ALLOWED" | "UntrustedAuthor" | "InvalidSignature" | "ManifestMismatch"
+    pub checks: SigilChecks,
+    pub author_public_key: String,
+    pub author_label: Option<String>,
     pub violations: Vec<String>,
     pub png_bytes: usize,
     pub png_chunks: Vec<PngChunkSummary>,
@@ -1316,19 +1842,30 @@ impl SigilStaticReport {
         };
         let m = &self.capsule.capability_manifest;
         json!({
-            "safe_to_wake": self.safe_to_wake,
-            "verdict": self.verdict,
+            "allowed_to_wake": self.allowed_to_wake,
+            "status": self.status,
+            "checks": {
+                "integrity_hash_ok": self.checks.integrity_hash_ok,
+                "signature_valid": self.checks.signature_valid,
+                "author_trusted": self.checks.author_trusted,
+                "binary_imports_allowed": self.checks.binary_imports_allowed,
+                "csp_strict": self.checks.csp_strict,
+                "resource_envelope_declared": self.checks.resource_envelope_declared,
+            },
             "violations": self.violations,
             "executed_instructions": 0,
             "png": {
                 "total_bytes": self.png_bytes,
                 "chunks": chunks,
             },
-            "seal": {
+            "signature": {
                 "content_sha256": self.capsule.content_sha256,
-                "scheme": self.capsule.seal_scheme,
-                "seal_hex_prefix": &self.capsule.seal_hex[..16.min(self.capsule.seal_hex.len())],
-                "integrity_verified": true,
+                "scheme": self.capsule.signature_scheme,
+                "author_public_key": self.author_public_key,
+                "author_label": self.author_label,
+                "signature_hex_prefix": &self.capsule.signature_hex[..16.min(self.capsule.signature_hex.len())],
+                "signature_valid": self.checks.signature_valid,
+                "author_trusted": self.checks.author_trusted,
             },
             "metadata": {
                 "version": self.capsule.version,
@@ -1359,20 +1896,21 @@ impl SigilStaticReport {
 }
 
 /// Statically inspect a Living Sigil `.png` BEFORE executing a single Wasm or HTML instruction:
-/// audits PNG chunks & CRC32, `crCb` cryptographic seal, declared capability manifest + compute
-/// envelope, actual embedded WASIp2 binary imports/exports via Wasmtime, Canonical Replay Ledger,
-/// and HTML CSP enforcement. Flags any mismatch between declared capabilities and actual binary
-/// imports or HTML network calls as `ManifestMismatch` (`safe_to_wake = false`).
+/// audits PNG chunks & CRC32, bounded `crCb` decompression (`<= 4 MiB`), Ed25519 signature,
+/// explicit `TrustedKeyStore` membership (`author_trusted`), declared `ComputeEnvelope`, actual
+/// embedded WASIp2 binary imports/exports via Wasmtime, Canonical Replay Ledger, and strict HTML
+/// CSP (`default-src 'none'`, `form-action 'none'`, `base-uri 'none'`).
 pub fn inspect_sigil_png_static(
     png_bytes: &[u8],
     sandbox: &crate::sandbox::Wasip2Sandbox,
+    trust_store: &TrustedKeyStore,
 ) -> Result<SigilStaticReport, String> {
     if png_bytes.len() < 8 || png_bytes[0..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Err("SigilIntegrityError: invalid PNG signature".into());
     }
     let mut pos = 8usize;
     let mut png_chunks = Vec::new();
-    let mut found_capsule: Option<Vec<u8>> = None;
+    let mut found_capsule: Option<&[u8]> = None;
     while pos + 12 <= png_bytes.len() {
         let len = u32::from_be_bytes(png_bytes[pos..pos + 4].try_into().unwrap()) as usize;
         let ctype: [u8; 4] = png_bytes[pos + 4..pos + 8].try_into().unwrap();
@@ -1393,31 +1931,68 @@ pub fn inspect_sigil_png_static(
         });
         if !crc_ok {
             return Err(format!(
-                "SigilIntegrityError: CRC32 mismatch in chunk {:?}",
+                "InvalidSignature: CRC32 mismatch in chunk {:?}",
                 String::from_utf8_lossy(&ctype)
             ));
         }
         if ctype == SIGIL_CHUNK_TYPE {
-            found_capsule = Some(png_bytes[data_start..data_end].to_vec());
+            found_capsule = Some(&png_bytes[data_start..data_end]);
         }
         pos = data_end + 4;
         if ctype == *b"IEND" {
             break;
         }
     }
-    let payload = found_capsule
+    let raw_chunk = found_capsule
         .ok_or_else(|| "SigilIntegrityError: PNG does not contain a crCb capsule chunk".to_string())?;
-    let capsule = CapabilityCapsule::from_json_bytes(&payload)?;
+    let json_bytes = decode_crcb_chunk_payload(raw_chunk)?;
+    let capsule = CapabilityCapsule::parse_json_unchecked(&json_bytes)?;
 
     let mut violations = Vec::new();
+    let integrity_hash_ok = match capsule.verify_hash() {
+        Ok(_) => true,
+        Err(e) => {
+            violations.push(e);
+            false
+        }
+    };
+    let signature_valid = match capsule.verify_signature() {
+        Ok(_) => true,
+        Err(e) => {
+            if integrity_hash_ok {
+                violations.push(e);
+            }
+            false
+        }
+    };
+    let author_label = trust_store
+        .label_for(&capsule.author_public_key)
+        .map(ToString::to_string);
+    let author_trusted = trust_store.is_trusted(&capsule.author_public_key);
+    if !author_trusted {
+        violations.push(format!(
+            "UntrustedAuthor: Ed25519 author key '{}' is not in TrustedKeyStore",
+            capsule.author_public_key
+        ));
+    }
+
     let manifest = &capsule.capability_manifest;
+    let resource_envelope_declared = manifest.compute_envelope.is_valid_bounded();
+    if !resource_envelope_declared {
+        violations.push(format!(
+            "ManifestMismatch: invalid or unbounded compute_envelope {:?}",
+            manifest.compute_envelope
+        ));
+    }
 
     // Static WASIp2 / core Wasm binary inspection (0 instructions executed!)
+    let mut binary_imports_allowed = true;
     let wasm_inspection = if let Some(ref wb) = capsule.wasm_bytes {
         match sandbox.inspect_binary_imports_exports(wb) {
             Ok(insp) => {
                 if let Some(ref declared_sha) = manifest.wasm_sha256 {
                     if declared_sha != &insp.sha256 {
+                        binary_imports_allowed = false;
                         violations.push(format!(
                             "ManifestMismatch: declared wasm_sha256 ({declared_sha}) does not match embedded Wasm binary sha256 ({})",
                             insp.sha256
@@ -1425,12 +2000,14 @@ pub fn inspect_sigil_png_static(
                     }
                 }
                 if manifest.network == "none" && !insp.network_imports.is_empty() {
+                    binary_imports_allowed = false;
                     violations.push(format!(
                         "ManifestMismatch: manifest claims network=\"none\" but embedded Wasm imports forbidden network interfaces: {:?}",
                         insp.network_imports
                     ));
                 }
                 if manifest.fs == "none" && !insp.filesystem_imports.is_empty() {
+                    binary_imports_allowed = false;
                     violations.push(format!(
                         "ManifestMismatch: manifest claims fs=\"none\" but embedded Wasm imports forbidden filesystem interfaces: {:?}",
                         insp.filesystem_imports
@@ -1439,6 +2016,7 @@ pub fn inspect_sigil_png_static(
                 Some(insp)
             }
             Err(e) => {
+                binary_imports_allowed = false;
                 violations.push(e);
                 None
             }
@@ -1447,39 +2025,70 @@ pub fn inspect_sigil_png_static(
         None
     };
 
-    // Static CSP-locked HTML bundle audit
+    // Static CSP-locked HTML bundle audit (closes form submission & base-uri exfiltration!)
     let html_lc = capsule.html_app.to_ascii_lowercase();
     let has_strict_csp = html_lc.contains("content-security-policy")
-        && html_lc.contains("default-src 'none'");
+        && html_lc.contains("default-src 'none'")
+        && html_lc.contains("form-action 'none'")
+        && html_lc.contains("base-uri 'none'");
     let mut forbidden_patterns = Vec::new();
     if manifest.network == "none" {
         if !has_strict_csp {
-            forbidden_patterns.push("missing strict CSP (default-src 'none')".to_string());
+            forbidden_patterns.push(
+                "missing strict CSP (requires default-src 'none'; form-action 'none'; base-uri 'none')"
+                    .to_string(),
+            );
         }
-        for pat in ["fetch(", "xmlhttprequest", "new websocket(", "<script src=", "navigator.sendbeacon"] {
+        for pat in [
+            "fetch(",
+            "xmlhttprequest",
+            "new websocket(",
+            "<script src=",
+            "navigator.sendbeacon",
+            "window.open(",
+            "location.href",
+            "location.assign(",
+        ] {
             if html_lc.contains(pat) {
-                forbidden_patterns.push(format!("forbidden HTML network primitive '{pat}'"));
+                forbidden_patterns.push(format!("forbidden HTML egress primitive '{pat}'"));
             }
         }
     }
+    let csp_strict = forbidden_patterns.is_empty() && has_strict_csp;
     if !forbidden_patterns.is_empty() {
         violations.push(format!(
-            "ManifestMismatch: HTML bundle violates network=\"none\" policy: {:?}",
+            "ManifestMismatch: HTML bundle violates strict zero-network policy: {:?}",
             forbidden_patterns
         ));
     }
 
-    let safe_to_wake = violations.is_empty();
-    let verdict = if safe_to_wake {
-        "SAFE".to_string()
+    let checks = SigilChecks {
+        integrity_hash_ok,
+        signature_valid,
+        author_trusted,
+        binary_imports_allowed,
+        csp_strict,
+        resource_envelope_declared,
+    };
+    let allowed_to_wake = checks.all_passed() && violations.is_empty();
+    let status = if allowed_to_wake {
+        "ALLOWED".to_string()
+    } else if !integrity_hash_ok || !signature_valid {
+        "InvalidSignature".to_string()
+    } else if !author_trusted {
+        "UntrustedAuthor".to_string()
     } else {
         "ManifestMismatch".to_string()
     };
 
+    let author_public_key = capsule.author_public_key.clone();
     let html_byte_len = capsule.html_app.len();
     Ok(SigilStaticReport {
-        safe_to_wake,
-        verdict,
+        allowed_to_wake,
+        status,
+        checks,
+        author_public_key,
+        author_label,
         violations,
         png_bytes: png_bytes.len(),
         png_chunks,
@@ -1726,38 +2335,84 @@ mod tests {
     }
 
     #[test]
-    fn sigil_png_roundtrip_visual_hash_and_1byte_tamper_rejection() {
-        let cap = CapabilityCapsule::build(
+    fn ed25519_sigil_roundtrip_untrusted_author_tamper_decompression_bomb_and_rs_damage() {
+        let trusted_key = AuthorKeypair::from_seed([0x11u8; 32]);
+        let attacker_key = AuthorKeypair::from_seed([0x99u8; 32]);
+        let mut trust_store = TrustedKeyStore::new();
+        trust_store
+            .add_trusted_key(trusted_key.public_key_hex(), "local-trusted-author")
+            .unwrap();
+
+        let strict_html = r#"<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;"></head><body><h1>Budget Explorer</h1></body></html>"#;
+        let cap = CapabilityCapsule::build_signed(
             "Private Bank CSV Budget Explorer",
             "Offline category chart parsed via W^X WASIp2.",
             CapabilityManifest::local_readonly_statement(Some("deadbeef".into())),
             "Intent: visualize monthly bank statement CSV offline with zero network egress.",
-            "<!doctype html><html><body><h1>Budget Explorer</h1></body></html>",
+            strict_html,
             None,
+            &trusted_key,
         );
-        let png = encode_sigil_png(&cap).expect("encode sigil png");
+        let png = encode_sigil_png(&cap).expect("encode ed25519 sigil png");
         assert!(png.len() > 4096);
 
-        // Layer A lossless decode
-        let decoded = decode_sigil_png(&png).expect("decode sigil png");
+        // Layer A lossless decode + signature check
+        let decoded = decode_sigil_png(&png).expect("decode ed25519 sigil png");
         assert_eq!(decoded, cap);
 
-        // Layer B visual ECC ring decode directly from pixels
-        let hash32 = cap.verify_integrity().unwrap();
-        let rgb = render_sigil_rgb(&hash32, &cap.capability_manifest);
+        // Trusted author static inspection -> allowed_to_wake = true
+        let sb = crate::sandbox::Wasip2Sandbox::new().expect("sandbox");
+        let rep = inspect_sigil_png_static(&png, &sb, &trust_store).expect("inspect trusted");
+        assert!(rep.allowed_to_wake, "violations={:?}", rep.violations);
+        assert!(rep.checks.all_passed());
+        assert_eq!(rep.status, "ALLOWED");
+
+        // Adversarial 1: Validly signed by UNTRUSTED attacker key -> UntrustedAuthor!
+        let evil_cap = CapabilityCapsule::build_signed(
+            "Untrusted Tool",
+            "Signed by unknown key",
+            CapabilityManifest::zero_network_wasm(None),
+            "Intent: untrusted",
+            strict_html,
+            None,
+            &attacker_key,
+        );
+        let evil_png = encode_sigil_png(&evil_cap).expect("encode untrusted");
+        let evil_rep = inspect_sigil_png_static(&evil_png, &sb, &trust_store).expect("inspect untrusted");
+        assert!(!evil_rep.allowed_to_wake);
+        assert_eq!(evil_rep.status, "UntrustedAuthor");
+        assert!(evil_rep.checks.signature_valid);
+        assert!(!evil_rep.checks.author_trusted);
+
+        // Adversarial 2: 1-byte tamper inside signed capsule JSON -> InvalidSignature!
+        let mut bad_cap = cap.clone();
+        bad_cap.title.push('!');
+        let bad_json = bad_cap.to_json_bytes();
+        let bad_crcb = {
+            let mut v = CRCB_ZLIB_MAGIC.to_vec();
+            v.extend_from_slice(&zlib_compress(&bad_json));
+            v
+        };
+        let bad_png = build_png_with_custom_crcb(&bad_crcb);
+        let err = decode_sigil_png(&bad_png).unwrap_err();
+        assert!(err.contains("InvalidSignature"), "got: {err}");
+
+        // Adversarial 3: PNG crCb decompression bomb (6 MiB zeros compressed into ~7 KiB) -> DecompressionLimitExceeded!
+        let bomb_raw = vec![b'A'; 6 * 1024 * 1024];
+        let mut bomb_crcb = CRCB_ZLIB_MAGIC.to_vec();
+        bomb_crcb.extend_from_slice(&zlib_compress(&bomb_raw));
+        assert!(bomb_crcb.len() < 128 * 1024, "bomb should be compact compressed");
+        let bomb_png = build_png_with_custom_crcb(&bomb_crcb);
+        let bomb_err = decode_sigil_png(&bomb_png).unwrap_err();
+        assert!(bomb_err.contains("DecompressionLimitExceeded"), "got: {bomb_err}");
+
+        // Adversarial 4: Real 4-byte visual damage correction inside RS(48,32) geometric ring!
+        let hash32 = cap.verify_signature().unwrap();
+        let mut rgb = render_sigil_rgb(&hash32, &cap.capability_manifest);
+        corrupt_sigil_ring_bytes_rgb(&mut rgb, SIGIL_DIM, &[2, 11, 25, 41]);
         let (vis_hash, n_corr) = decode_sigil_visual_hash_rgb(&rgb, SIGIL_DIM, SIGIL_DIM).unwrap();
         assert_eq!(vis_hash, hash32);
-        assert_eq!(n_corr, 0);
-
-        // Negative test: flip 1 byte inside `crCb` chunk -> MUST fail with SigilIntegrityError
-        let mut tampered = png.clone();
-        let marker_pos = tampered
-            .windows(4)
-            .position(|w| w == &SIGIL_CHUNK_TYPE)
-            .expect("crCb chunk present");
-        tampered[marker_pos + 12] ^= 0x01;
-        let err = decode_sigil_png(&tampered).unwrap_err();
-        assert!(err.contains("SigilIntegrityError"), "got: {err}");
+        assert!(n_corr >= 4, "expected >= 4 RS-corrected bytes, got {n_corr}");
 
         // Standard QR SVG fallback
         let qr = generate_qr_svg("http://127.0.0.1:18790/share/abcdef0123456789");
