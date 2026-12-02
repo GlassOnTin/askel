@@ -13,7 +13,16 @@ path = "src/main.rs"
 name = "crucible-v18-verify"
 path = "src/v18_verify.rs"
 
+[[bin]]
+name = "crucible-agent"
+path = "src/agent_main.rs"
+
+[[bin]]
+name = "crucible-v21-verify"
+path = "src/v21_verify.rs"
+
 [dependencies]
 crucible-engine = { path = "../crucible-engine" }
 crucible-runtime = { path = "../../crucible/runtime" }
+crucible-trajectories = { path = "../trajectories" }
 serde_json = "1"

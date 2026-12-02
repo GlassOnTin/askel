@@ -18,6 +18,13 @@ To get there without stalling real engineering work in the Blank-Slate OS Trap, 
 4. **Hardware Faults Are Closed-Loop Telemetry:** CPU traps (`#PF`, `#DE`, `#UD`), `WASIp2` capability traps, and GPU MMU (`GMMU`) faults inside experimental planes are captured as structured diagnostic records, fed back to the supervising agent, and cleared via channel teardown or sub-second PCIe Function-Level Reset (`FLR`) without dropping host networking or sibling workloads.
 5. **Empirical Closure Before Layer Retirement:** No runtime layer is retired on aesthetic grounds. Every native replacement must pass a pre-declared bit-exact or bounded-error parity test and a measured latency/throughput benchmark against the reference stack running beside it.
 
+### Non-Goals (Anti-Drift Guardrails)
+To keep engineering focused on the resident tensor substrate rather than rebuilding existing stacks:
+- Crucible is **not** a `llama-server` or `ollama` HTTP clone built to sit behind external Node.js harnesses or chat wrappers. The target is one resident process where the model's live `36×SSM + 12×KV` state tree, direct `sm_120` execution, token-level tool constraints, and `W^X` `WASIp2` sandboxes share the same inner loop.
+- Crucible is **not** a vector-embedding RAG wrapper around an external cloud LLM API.
+- Crucible does **not** replace Linux, KDE, web browsers, `rustc`, Git, or authenticated Plane A banking sessions.
+- Experimental Studio templates and PNG Sigils are secondary demos, not the primary product. The primary bar is Crucible's own native resident CoW loop solving real multi-file engineering work faster and cleaner than a linear chat harness.
+
 ---
 
 ## 2. Measured Hardware Substrate & Split-Plane Topology

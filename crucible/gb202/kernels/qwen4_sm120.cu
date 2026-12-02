@@ -3140,3 +3140,1281 @@ extern "C" __global__ void gemv_f32_t_add_sm120(
     }
     dx[col] += acc;
 }
+
+
+// ===========================================================================
+// V21: Batched Quantized Weight-Reuse GEMM (`B <= 64`, `TILE_B = 8` tokens/warp),
+//      Batched HC/Router/Indirect-Cached-MoE, and Lazy Paged FP16 KV + Live QSA Top-2048
+// ===========================================================================
+
+// 81. Batched Q8_0 GEMM (`out[t, row] = W[row] . x[t] + bias[row]`)
+//     Grid: [ceil(n_rows / 4), ceil(batch / 8), 1], Block: [128, 1, 1]
+extern "C" __global__ void gemm_batch_q8_0_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int n_rows,
+    int n_cols,
+    int batch
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const int t0 = blockIdx.y * 8;
+    if (row >= n_rows || t0 >= batch) return;
+    const int tn = (batch - t0 < 8) ? (batch - t0) : 8;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 34u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 34u;
+        const float wv = load_f16_le(blk) * (float)(int8_t)blk[2 + lane];
+        const int col = b * 32 + lane;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (k < tn) {
+                acc[k] += wv * x[(size_t)(t0 + k) * (size_t)n_cols + (size_t)col];
+            }
+        }
+    }
+    const float bv = bias ? bias[row] : 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < tn) {
+            float s = warp_reduce_sum(acc[k]);
+            if (lane == 0) out[(size_t)(t0 + k) * (size_t)n_rows + (size_t)row] = s + bv;
+        }
+    }
+}
+
+// 82. Batched Q4_K GEMM (loads each 144 B super-block ONCE across up to 8 tokens/warp)
+extern "C" __global__ void gemm_batch_q4_k_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n_rows,
+    int n_cols,
+    int batch
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const int t0 = blockIdx.y * 8;
+    if (row >= n_rows || t0 >= batch) return;
+    const int tn = (batch - t0 < 8) ? (batch - t0) : 8;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 144u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 144u;
+        const float d = load_f16_le(blk);
+        const float dmin = load_f16_le(blk + 2);
+        const uint8_t* scales = blk + 4;
+        const uint8_t* qs = blk + 16;
+
+        #pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4_dev(chunk * 2, scales, sc1, m1);
+            get_scale_min_k4_dev(chunk * 2 + 1, scales, sc2, m2);
+            const uint8_t qb = qs[chunk * 32 + lane];
+            const float w0 = d * (float)sc1 * (float)(qb & 0x0Fu) - dmin * (float)m1;
+            const float w1 = d * (float)sc2 * (float)(qb >> 4) - dmin * (float)m2;
+            const int c0 = b * 256 + chunk * 64 + lane;
+            const int c1 = c0 + 32;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < tn) {
+                    const float* xt = x + (size_t)(t0 + k) * (size_t)n_cols;
+                    acc[k] += w0 * xt[c0] + w1 * xt[c1];
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < tn) {
+            float s = warp_reduce_sum(acc[k]);
+            if (lane == 0) out[(size_t)(t0 + k) * (size_t)n_rows + (size_t)row] = s;
+        }
+    }
+}
+
+// 83. Batched Q5_0 GEMM
+extern "C" __global__ void gemm_batch_q5_0_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n_rows,
+    int n_cols,
+    int batch
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const int t0 = blockIdx.y * 8;
+    if (row >= n_rows || t0 >= batch) return;
+    const int tn = (batch - t0 < 8) ? (batch - t0) : 8;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 22u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+    const int j = lane & 15;
+    const int hi = lane >> 4;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 22u;
+        const float d = load_f16_le(blk);
+        const uint32_t qh = load_u32_le(blk + 2);
+        const uint8_t* qs = blk + 6;
+        const uint32_t nib = hi ? (uint32_t)(qs[j] >> 4) : (uint32_t)(qs[j] & 0x0Fu);
+        const uint32_t hb = hi ? ((qh >> (j + 12)) & 0x10u) : (((qh >> j) << 4) & 0x10u);
+        const float wv = d * (float)((int)(nib | hb) - 16);
+        const int col = b * 32 + lane;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (k < tn) {
+                acc[k] += wv * x[(size_t)(t0 + k) * (size_t)n_cols + (size_t)col];
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < tn) {
+            float s = warp_reduce_sum(acc[k]);
+            if (lane == 0) out[(size_t)(t0 + k) * (size_t)n_rows + (size_t)row] = s;
+        }
+    }
+}
+
+// 84. Batched Q5_1 GEMM
+extern "C" __global__ void gemm_batch_q5_1_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n_rows,
+    int n_cols,
+    int batch
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const int t0 = blockIdx.y * 8;
+    if (row >= n_rows || t0 >= batch) return;
+    const int tn = (batch - t0 < 8) ? (batch - t0) : 8;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 24u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+    const int j = lane & 15;
+    const int hi = lane >> 4;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 24u;
+        const float d = load_f16_le(blk);
+        const float m = load_f16_le(blk + 2);
+        const uint32_t qh = load_u32_le(blk + 4);
+        const uint8_t* qs = blk + 8;
+        const uint32_t nib = hi ? (uint32_t)(qs[j] >> 4) : (uint32_t)(qs[j] & 0x0Fu);
+        const uint32_t hb = hi ? ((qh >> (j + 12)) & 0x10u) : (((qh >> j) << 4) & 0x10u);
+        const float wv = (float)(nib | hb) * d + m;
+        const int col = b * 32 + lane;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (k < tn) {
+                acc[k] += wv * x[(size_t)(t0 + k) * (size_t)n_cols + (size_t)col];
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < tn) {
+            float s = warp_reduce_sum(acc[k]);
+            if (lane == 0) out[(size_t)(t0 + k) * (size_t)n_rows + (size_t)row] = s;
+        }
+    }
+}
+
+// 85. Batched Q5_K GEMM
+extern "C" __global__ void gemm_batch_q5_k_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n_rows,
+    int n_cols,
+    int batch
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const int t0 = blockIdx.y * 8;
+    if (row >= n_rows || t0 >= batch) return;
+    const int tn = (batch - t0 < 8) ? (batch - t0) : 8;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 176u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 176u;
+        const float d = load_f16_le(blk);
+        const float dmin = load_f16_le(blk + 2);
+        const uint8_t* scales = blk + 4;
+        const uint8_t qh_byte = blk[16 + lane];
+        const uint8_t* qs = blk + 48;
+
+        uint8_t u1 = 1u;
+        uint8_t u2 = 2u;
+        #pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            uint8_t sc1, m1, sc2, m2;
+            get_scale_min_k4_dev(chunk * 2, scales, sc1, m1);
+            get_scale_min_k4_dev(chunk * 2 + 1, scales, sc2, m2);
+            const uint8_t qb = qs[chunk * 32 + lane];
+            const int q0 = (int)(qb & 0x0Fu) + ((qh_byte & u1) ? 16 : 0);
+            const int q1 = (int)(qb >> 4) + ((qh_byte & u2) ? 16 : 0);
+            const float w0 = d * (float)sc1 * (float)q0 - dmin * (float)m1;
+            const float w1 = d * (float)sc2 * (float)q1 - dmin * (float)m2;
+            const int c0 = b * 256 + chunk * 64 + lane;
+            const int c1 = c0 + 32;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < tn) {
+                    const float* xt = x + (size_t)(t0 + k) * (size_t)n_cols;
+                    acc[k] += w0 * xt[c0] + w1 * xt[c1];
+                }
+            }
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < tn) {
+            float s = warp_reduce_sum(acc[k]);
+            if (lane == 0) out[(size_t)(t0 + k) * (size_t)n_rows + (size_t)row] = s;
+        }
+    }
+}
+
+// 86. Batched Q6_K GEMM
+extern "C" __global__ void gemm_batch_q6_k_sm120(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n_rows,
+    int n_cols,
+    int batch
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const int t0 = blockIdx.y * 8;
+    if (row >= n_rows || t0 >= batch) return;
+    const int tn = (batch - t0 < 8) ? (batch - t0) : 8;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 210u;
+    const uint8_t* w_row = w + (size_t)row * row_bytes;
+    const int is = lane >> 4;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = w_row + (size_t)b * 210u;
+        const float d = load_f16_le(blk + 208);
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t* ql = blk + half * 64;
+            const uint8_t* qh = blk + 128 + half * 32;
+            const int8_t* sc = (const int8_t*)(blk + 192 + half * 8);
+            const uint8_t qhl = qh[lane];
+            const float w1 = d * (float)sc[is + 0] * (float)((int)((ql[lane] & 0x0Fu) | ((qhl & 0x03u) << 4)) - 32);
+            const float w2 = d * (float)sc[is + 2] * (float)((int)((ql[lane + 32] & 0x0Fu) | (((qhl >> 2) & 0x03u) << 4)) - 32);
+            const float w3 = d * (float)sc[is + 4] * (float)((int)((ql[lane] >> 4) | (((qhl >> 4) & 0x03u) << 4)) - 32);
+            const float w4 = d * (float)sc[is + 6] * (float)((int)((ql[lane + 32] >> 4) | (((qhl >> 6) & 0x03u) << 4)) - 32);
+            const int base_c = b * 256 + half * 128 + lane;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < tn) {
+                    const float* xt = x + (size_t)(t0 + k) * (size_t)n_cols + (size_t)base_c;
+                    acc[k] += w1 * xt[0] + w2 * xt[32] + w3 * xt[64] + w4 * xt[96];
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < tn) {
+            float s = warp_reduce_sum(acc[k]);
+            if (lane == 0) out[(size_t)(t0 + k) * (size_t)n_rows + (size_t)row] = s;
+        }
+    }
+}
+
+// 87. Batched BF16 GEMM
+extern "C" __global__ void gemm_batch_bf16_sm120(
+    const uint16_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n_rows,
+    int n_cols,
+    int batch
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const int t0 = blockIdx.y * 8;
+    if (row >= n_rows || t0 >= batch) return;
+    const int tn = (batch - t0 < 8) ? (batch - t0) : 8;
+
+    const uint16_t* w_row = w + (size_t)row * (size_t)n_cols;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int c = lane; c < n_cols; c += 32) {
+        const float wv = __uint_as_float(((uint32_t)w_row[c]) << 16);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (k < tn) {
+                acc[k] += wv * x[(size_t)(t0 + k) * (size_t)n_cols + (size_t)c];
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < tn) {
+            float s = warp_reduce_sum(acc[k]);
+            if (lane == 0) out[(size_t)(t0 + k) * (size_t)n_rows + (size_t)row] = s;
+        }
+    }
+}
+
+// 88. Batched F32 GEMM
+extern "C" __global__ void gemm_batch_f32_sm120(
+    const float* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int n_rows,
+    int n_cols,
+    int batch
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    const int t0 = blockIdx.y * 8;
+    if (row >= n_rows || t0 >= batch) return;
+    const int tn = (batch - t0 < 8) ? (batch - t0) : 8;
+
+    const float* w_row = w + (size_t)row * (size_t)n_cols;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int c = lane; c < n_cols; c += 32) {
+        const float wv = w_row[c];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (k < tn) {
+                acc[k] += wv * x[(size_t)(t0 + k) * (size_t)n_cols + (size_t)c];
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < tn) {
+            float s = warp_reduce_sum(acc[k]);
+            if (lane == 0) out[(size_t)(t0 + k) * (size_t)n_rows + (size_t)row] = s;
+        }
+    }
+}
+
+// 89. Batched HC Broadcast Embd (`res_hc[t, s, i] = embd[t, i]`)
+//     Grid: [ceil(hc_dim / 256), batch, 1], Block: [256, 1, 1]
+extern "C" __global__ void hc_broadcast_embd_batch_sm120(
+    const float* __restrict__ embd,
+    float* __restrict__ res_hc,
+    int n_embd,
+    int hc_mult
+) {
+    const int t = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int hc_dim = n_embd * hc_mult;
+    if (idx < hc_dim) {
+        res_hc[(size_t)t * (size_t)hc_dim + (size_t)idx] = embd[(size_t)t * (size_t)n_embd + (size_t)(idx % n_embd)];
+    }
+}
+
+// 90. Batched 4-Stream RMSNorm (`grid = [hc_mult, batch, 1]`, `block = [256, 1, 1]`)
+extern "C" __global__ void hc_4stream_norm_batch_sm120(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int n_embd,
+    int hc_mult,
+    float eps
+) {
+    const int s = blockIdx.x;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const size_t base = (size_t)t * (size_t)(n_embd * hc_mult) + (size_t)s * (size_t)n_embd;
+    const float* xs = x + base;
+    float* os = out + base;
+    __shared__ float s_sum[8];
+
+    float local_sq = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        float v = xs[i];
+        local_sq += v * v;
+    }
+    float wsum = warp_reduce_sum(local_sq);
+    if ((tid & 31) == 0) s_sum[tid >> 5] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        for (int k = 0; k < (blockDim.x >> 5); ++k) total += s_sum[k];
+        s_sum[0] = rsqrtf(total / (float)n_embd + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_sum[0];
+    const float* ws = w + (size_t)s * (size_t)n_embd;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        os[i] = xs[i] * inv_rms * ws[i];
+    }
+}
+
+// 91. Batched HC SiLU Scale (`grid = [ceil(low_rank/256), batch, 1]`, `block = [256, 1, 1]`)
+extern "C" __global__ void hc_4stream_silu_scale_batch_sm120(
+    float* __restrict__ lo,
+    int low_rank,
+    float inv_hc
+) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < low_rank) {
+        size_t off = (size_t)t * (size_t)low_rank + (size_t)i;
+        lo[off] = dev_silu(lo[off] * inv_hc);
+    }
+}
+
+// 92. Batched HC Mix (`grid = [ceil(n_embd/256), batch, 1]`, `block = [256, 1, 1]`)
+extern "C" __global__ void hc_4stream_mix_batch_sm120(
+    const float* __restrict__ xn,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    int n_embd,
+    int hc_mult
+) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    const size_t base = (size_t)t * (size_t)(n_embd * hc_mult);
+    float acc = 0.0f;
+    for (int s = 0; s < hc_mult; ++s) {
+        size_t off = base + (size_t)s * (size_t)n_embd + (size_t)i;
+        acc += xn[off] * dev_sigmoid(gate[off]);
+    }
+    out[(size_t)t * (size_t)n_embd + (size_t)i] = acc / (float)hc_mult;
+}
+
+// 93. Batched HC Combine (`grid = [ceil(n_embd/256), batch, 1]`, `block = [256, 1, 1]`)
+extern "C" __global__ void hc_4stream_combine_batch_sm120(
+    float* __restrict__ res_hc,
+    const float* __restrict__ block_out,
+    const float* __restrict__ inject,
+    int n_embd,
+    int hc_mult
+) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_embd) return;
+    const float bo = block_out[(size_t)t * (size_t)n_embd + (size_t)i];
+    const size_t base = (size_t)t * (size_t)(n_embd * hc_mult);
+    const float* inj = inject + (size_t)t * (size_t)hc_mult;
+    const float inv_hc = 1.0f / (float)hc_mult;
+    for (int s = 0; s < hc_mult; ++s) {
+        const float w = 2.0f * dev_sigmoid(inj[s] * inv_hc);
+        res_hc[base + (size_t)s * (size_t)n_embd + (size_t)i] += w * bo;
+    }
+}
+
+// 94. Batched SwiGLU (`g[t, i] = silu(g[t, i]) * u[t, i]`, `grid = [ceil(n/256), batch, 1]`)
+extern "C" __global__ void swiglu_mul_batch_sm120(
+    float* __restrict__ g,
+    const float* __restrict__ u,
+    int n
+) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        size_t off = (size_t)t * (size_t)n + (size_t)i;
+        g[off] = dev_silu(g[off]) * u[off];
+    }
+}
+
+// 95. Batched 512-Expert Softmax Top-10 Router (`grid = [batch, 1, 1]`, `block = [256, 1, 1]`)
+extern "C" __global__ void moe_router_top10_batch_sm120(
+    const float* __restrict__ router_logits, // [batch * n_experts]
+    int32_t* __restrict__ top_ids,           // [batch * top_k]
+    float* __restrict__ top_weights,         // [batch * top_k]
+    int n_experts,
+    int top_k
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* rl = router_logits + (size_t)t * (size_t)n_experts;
+    int32_t* out_ids = top_ids + (size_t)t * (size_t)top_k;
+    float* out_wts = top_weights + (size_t)t * (size_t)top_k;
+
+    __shared__ float s_probs[512];
+    __shared__ float s_max[8];
+    __shared__ float s_sum[8];
+
+    float lmax = -1e38f;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        float v = rl[e];
+        if (v > lmax) lmax = v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float other = __shfl_down_sync(0xFFFFFFFFu, lmax, off);
+        if (other > lmax) lmax = other;
+    }
+    if ((tid & 31) == 0) s_max[tid >> 5] = lmax;
+    __syncthreads();
+    if (tid == 0) {
+        float m = s_max[0];
+        for (int w = 1; w < (blockDim.x >> 5); ++w) if (s_max[w] > m) m = s_max[w];
+        s_max[0] = m;
+    }
+    __syncthreads();
+    const float max_v = s_max[0];
+
+    float lsum = 0.0f;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        float ex = __expf(rl[e] - max_v);
+        s_probs[e] = ex;
+        lsum += ex;
+    }
+    lsum = warp_reduce_sum(lsum);
+    if ((tid & 31) == 0) s_sum[tid >> 5] = lsum;
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) sum += s_sum[w];
+        float inv_s = 1.0f / sum;
+        for (int e = 0; e < n_experts; ++e) s_probs[e] *= inv_s;
+
+        float top_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            int best_e = 0;
+            float best_p = -1.0f;
+            for (int e = 0; e < n_experts; ++e) {
+                float p = s_probs[e];
+                if (p > best_p) {
+                    best_p = p;
+                    best_e = e;
+                }
+            }
+            out_ids[k] = best_e;
+            out_wts[k] = best_p;
+            top_sum += best_p;
+            s_probs[best_e] = -2.0f;
+        }
+        float inv_top = (top_sum > 0.0f) ? (1.0f / top_sum) : 1.0f;
+        for (int k = 0; k < top_k; ++k) out_wts[k] *= inv_top;
+    }
+}
+
+// 96. Batched GPU Slot Lookup (`grid = [batch, 1, 1]`, `block = [32, 1, 1]`)
+extern "C" __global__ void moe_lookup_slots_batch_sm120(
+    const int32_t* __restrict__ top_ids,     // [batch * top_k]
+    const int32_t* __restrict__ slot_table,  // [512]
+    int32_t* __restrict__ hit_slots,         // [batch * top_k]
+    int32_t* __restrict__ miss_counts,       // [batch]
+    int top_k
+) {
+    const int t = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int32_t* ids = top_ids + (size_t)t * (size_t)top_k;
+    int32_t* slots = hit_slots + (size_t)t * (size_t)top_k;
+    int miss = 0;
+    if (lane < top_k) {
+        int s = slot_table[ids[lane]];
+        slots[lane] = s;
+        miss = (s < 0) ? 1 : 0;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) miss += __shfl_down_sync(0xFFFFFFFFu, miss, off);
+    if (lane == 0) miss_counts[t] = miss;
+}
+
+// 97. Batched 3D Indirect Cached MoE Gate+Up+SwiGLU (Q4_K)
+//     Grid: [ceil(n_ff / 4), top_k, batch], Block: [128, 1, 1]
+extern "C" __global__ void moe_indirect_gate_up_swiglu_batch_q4_k_sm120(
+    const uint8_t* __restrict__ arena,
+    uint64_t slot_stride,
+    uint64_t up_off_in_slot,
+    const int32_t* __restrict__ hit_slots, // [batch * top_k]
+    const float* __restrict__ x,           // [batch * n_cols]
+    float* __restrict__ inter,             // [batch * top_k * n_ff]
+    int n_ff,
+    int n_cols,
+    int top_k
+) {
+    const int t = blockIdx.z;
+    const int k = blockIdx.y;
+    const int slot = hit_slots[(size_t)t * (size_t)top_k + (size_t)k];
+    if (slot < 0) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_ff) return;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 144u;
+    const uint8_t* slot_base = arena + (size_t)slot * (size_t)slot_stride;
+    const uint8_t* g_row = slot_base + (size_t)row * row_bytes;
+    const uint8_t* u_row = slot_base + (size_t)up_off_in_slot + (size_t)row * row_bytes;
+    const float* xt = x + (size_t)t * (size_t)n_cols;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* gb = g_row + (size_t)b * 144u;
+        const uint8_t* ub = u_row + (size_t)b * 144u;
+        const float gd = load_f16_le(gb), gdmin = load_f16_le(gb + 2);
+        const float ud = load_f16_le(ub), udmin = load_f16_le(ub + 2);
+        const float* xb = xt + b * 256;
+        #pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            uint8_t gsc1, gm1, gsc2, gm2, usc1, um1, usc2, um2;
+            get_scale_min_k4_dev(chunk * 2, gb + 4, gsc1, gm1);
+            get_scale_min_k4_dev(chunk * 2 + 1, gb + 4, gsc2, gm2);
+            get_scale_min_k4_dev(chunk * 2, ub + 4, usc1, um1);
+            get_scale_min_k4_dev(chunk * 2 + 1, ub + 4, usc2, um2);
+            const uint8_t gq = gb[16 + chunk * 32 + lane];
+            const uint8_t uq = ub[16 + chunk * 32 + lane];
+            const float x_lo = xb[chunk * 64 + lane];
+            const float x_hi = xb[chunk * 64 + 32 + lane];
+            acc_g += (gd * (float)gsc1 * (float)(gq & 0x0Fu) - gdmin * (float)gm1) * x_lo;
+            acc_g += (gd * (float)gsc2 * (float)(gq >> 4) - gdmin * (float)gm2) * x_hi;
+            acc_u += (ud * (float)usc1 * (float)(uq & 0x0Fu) - udmin * (float)um1) * x_lo;
+            acc_u += (ud * (float)usc2 * (float)(uq >> 4) - udmin * (float)um2) * x_hi;
+        }
+    }
+    acc_g = warp_reduce_sum(acc_g);
+    acc_u = warp_reduce_sum(acc_u);
+    if (lane == 0) {
+        inter[((size_t)t * (size_t)top_k + (size_t)k) * (size_t)n_ff + (size_t)row] = dev_silu(acc_g) * acc_u;
+    }
+}
+
+// 98. Batched 3D Indirect Cached MoE Gate+Up+SwiGLU (Q5_K)
+extern "C" __global__ void moe_indirect_gate_up_swiglu_batch_q5_k_sm120(
+    const uint8_t* __restrict__ arena,
+    uint64_t slot_stride,
+    uint64_t up_off_in_slot,
+    const int32_t* __restrict__ hit_slots,
+    const float* __restrict__ x,
+    float* __restrict__ inter,
+    int n_ff,
+    int n_cols,
+    int top_k
+) {
+    const int t = blockIdx.z;
+    const int k = blockIdx.y;
+    const int slot = hit_slots[(size_t)t * (size_t)top_k + (size_t)k];
+    if (slot < 0) return;
+
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_ff) return;
+
+    const int nb = n_cols >> 8;
+    const size_t row_bytes = (size_t)nb * 176u;
+    const uint8_t* slot_base = arena + (size_t)slot * (size_t)slot_stride;
+    const uint8_t* g_row = slot_base + (size_t)row * row_bytes;
+    const uint8_t* u_row = slot_base + (size_t)up_off_in_slot + (size_t)row * row_bytes;
+    const float* xt = x + (size_t)t * (size_t)n_cols;
+
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* gb = g_row + (size_t)b * 176u;
+        const uint8_t* ub = u_row + (size_t)b * 176u;
+        const float gd = load_f16_le(gb), gdmin = load_f16_le(gb + 2);
+        const float ud = load_f16_le(ub), udmin = load_f16_le(ub + 2);
+        const uint8_t gqh = gb[16 + lane];
+        const uint8_t uqh = ub[16 + lane];
+        const float* xb = xt + b * 256;
+        uint8_t u1 = 1u, u2 = 2u;
+        #pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            uint8_t gsc1, gm1, gsc2, gm2, usc1, um1, usc2, um2;
+            get_scale_min_k4_dev(chunk * 2, gb + 4, gsc1, gm1);
+            get_scale_min_k4_dev(chunk * 2 + 1, gb + 4, gsc2, gm2);
+            get_scale_min_k4_dev(chunk * 2, ub + 4, usc1, um1);
+            get_scale_min_k4_dev(chunk * 2 + 1, ub + 4, usc2, um2);
+            const uint8_t gq = gb[48 + chunk * 32 + lane];
+            const uint8_t uq = ub[48 + chunk * 32 + lane];
+            const int g0 = (int)(gq & 0x0Fu) + ((gqh & u1) ? 16 : 0);
+            const int g1 = (int)(gq >> 4) + ((gqh & u2) ? 16 : 0);
+            const int v0 = (int)(uq & 0x0Fu) + ((uqh & u1) ? 16 : 0);
+            const int v1 = (int)(uq >> 4) + ((uqh & u2) ? 16 : 0);
+            const float x_lo = xb[chunk * 64 + lane];
+            const float x_hi = xb[chunk * 64 + 32 + lane];
+            acc_g += (gd * (float)gsc1 * (float)g0 - gdmin * (float)gm1) * x_lo;
+            acc_g += (gd * (float)gsc2 * (float)g1 - gdmin * (float)gm2) * x_hi;
+            acc_u += (ud * (float)usc1 * (float)v0 - udmin * (float)um1) * x_lo;
+            acc_u += (ud * (float)usc2 * (float)v1 - udmin * (float)um2) * x_hi;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    acc_g = warp_reduce_sum(acc_g);
+    acc_u = warp_reduce_sum(acc_u);
+    if (lane == 0) {
+        inter[((size_t)t * (size_t)top_k + (size_t)k) * (size_t)n_ff + (size_t)row] = dev_silu(acc_g) * acc_u;
+    }
+}
+
+// 99. Batched 2D Indirect Cached MoE Down + Weighted Reduce (Q5_1)
+//     Grid: [ceil(n_rows / 4), batch, 1], Block: [128, 1, 1]
+extern "C" __global__ void moe_indirect_down_reduce_batch_q5_1_sm120(
+    const uint8_t* __restrict__ arena,
+    uint64_t slot_stride,
+    uint64_t down_off_in_slot,
+    const int32_t* __restrict__ hit_slots,
+    const float* __restrict__ top_wts,
+    const float* __restrict__ inter,
+    float* __restrict__ out,
+    int top_k,
+    int n_rows,
+    int n_cols
+) {
+    const int t = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 24u;
+    const int j = lane & 15;
+    const int hi = lane >> 4;
+    const int32_t* slots = hit_slots + (size_t)t * (size_t)top_k;
+    const float* wts = top_wts + (size_t)t * (size_t)top_k;
+    const float* inter_t = inter + (size_t)t * (size_t)top_k * (size_t)n_cols;
+
+    float total = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const int slot = slots[k];
+        if (slot < 0) continue;
+        const uint8_t* d_row = arena + (size_t)slot * (size_t)slot_stride + (size_t)down_off_in_slot + (size_t)row * row_bytes;
+        const float* xk = inter_t + (size_t)k * (size_t)n_cols;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = d_row + (size_t)b * 24u;
+            const float d = load_f16_le(blk);
+            const float m = load_f16_le(blk + 2);
+            const uint32_t qh = load_u32_le(blk + 4);
+            const uint8_t* qs = blk + 8;
+            const uint32_t nib = hi ? (uint32_t)(qs[j] >> 4) : (uint32_t)(qs[j] & 0x0Fu);
+            const uint32_t hb = hi ? ((qh >> (j + 12)) & 0x10u) : (((qh >> j) << 4) & 0x10u);
+            acc += ((float)(nib | hb) * d + m) * xk[b * 32 + lane];
+        }
+        total += wts[k] * acc;
+    }
+    total = warp_reduce_sum(total);
+    if (lane == 0) out[(size_t)t * (size_t)n_rows + (size_t)row] = total;
+}
+
+// 100. Batched 2D Indirect Cached MoE Down + Weighted Reduce (Q8_0)
+extern "C" __global__ void moe_indirect_down_reduce_batch_q8_0_sm120(
+    const uint8_t* __restrict__ arena,
+    uint64_t slot_stride,
+    uint64_t down_off_in_slot,
+    const int32_t* __restrict__ hit_slots,
+    const float* __restrict__ top_wts,
+    const float* __restrict__ inter,
+    float* __restrict__ out,
+    int top_k,
+    int n_rows,
+    int n_cols
+) {
+    const int t = blockIdx.y;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_id;
+    if (row >= n_rows) return;
+
+    const int nb = n_cols >> 5;
+    const size_t row_bytes = (size_t)nb * 34u;
+    const int32_t* slots = hit_slots + (size_t)t * (size_t)top_k;
+    const float* wts = top_wts + (size_t)t * (size_t)top_k;
+    const float* inter_t = inter + (size_t)t * (size_t)top_k * (size_t)n_cols;
+
+    float total = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const int slot = slots[k];
+        if (slot < 0) continue;
+        const uint8_t* d_row = arena + (size_t)slot * (size_t)slot_stride + (size_t)down_off_in_slot + (size_t)row * row_bytes;
+        const float* xk = inter_t + (size_t)k * (size_t)n_cols;
+        float acc = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = d_row + (size_t)b * 34u;
+            const float d = load_f16_le(blk);
+            const int8_t q = (int8_t)blk[2 + lane];
+            acc += d * ((float)q * xk[b * 32 + lane]);
+        }
+        total += wts[k] * acc;
+    }
+    total = warp_reduce_sum(total);
+    if (lane == 0) out[(size_t)t * (size_t)n_rows + (size_t)row] = total;
+}
+
+// 101. Batched Shared-Expert Sigmoid Gate + GPU/CPU MoE Merge (`grid = [batch, 1, 1]`, `block = [256, 1, 1]`)
+extern "C" __global__ void moe_merge_shexp_batch_sm120(
+    const float* __restrict__ gate_inp, // [n_embd]
+    const float* __restrict__ cur,      // [batch * n_embd]
+    const float* __restrict__ shexp_d,  // [batch * n_embd]
+    const float* __restrict__ moe_gpu,  // [batch * n_embd]
+    const float* __restrict__ moe_cpu,  // [batch * n_embd]
+    float* __restrict__ out,            // [batch * n_embd]
+    int n_embd,
+    int has_gpu,
+    int has_cpu
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const size_t base = (size_t)t * (size_t)n_embd;
+    __shared__ float s_dot[8];
+    float local = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        local += gate_inp[i] * cur[base + (size_t)i];
+    }
+    float wsum = warp_reduce_sum(local);
+    if ((tid & 31) == 0) s_dot[tid >> 5] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_dot[w];
+        s_dot[0] = dev_sigmoid(tot);
+    }
+    __syncthreads();
+    const float sh_scale = s_dot[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        size_t off = base + (size_t)i;
+        float v = sh_scale * shexp_d[off];
+        if (has_gpu) v += moe_gpu[off];
+        if (has_cpu) v += moe_cpu[off];
+        out[off] = v;
+    }
+}
+
+// ===========================================================================
+// V21: Lazy Paged FP16 KV (`16` tokens/page = `24 KiB/tok` across 12 layers ->
+//      `6.0 GiB` @ 262k, `24.0 GiB` @ 1M) & Live QSA Top-2048 Sparse Indexer
+// ===========================================================================
+
+static __device__ __forceinline__ uint16_t float_to_f16_bits(float v) {
+    __half h = __float2half(v);
+    return *reinterpret_cast<const uint16_t*>(&h);
+}
+
+static __device__ __forceinline__ float f16_bits_to_float(uint16_t bits) {
+    __half h = *reinterpret_cast<const __half*>(&bits);
+    return __half2float(h);
+}
+
+// 102. Append K & V into 16-token FP16 Paged KV Slabs (`page = pos >> 4`, `off = pos & 15`)
+extern "C" __global__ void kv_append_paged_f16_sm120(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const uint64_t* __restrict__ k_page_ptrs,
+    const uint64_t* __restrict__ v_page_ptrs,
+    int kv_dim,
+    int pos
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < kv_dim) {
+        const int page = pos >> 4;
+        const int off = pos & 15;
+        uint16_t* kp = reinterpret_cast<uint16_t*>(k_page_ptrs[page]);
+        uint16_t* vp = reinterpret_cast<uint16_t*>(v_page_ptrs[page]);
+        const size_t idx = (size_t)off * (size_t)kv_dim + (size_t)i;
+        kp[idx] = float_to_f16_bits(k[i]);
+        vp[idx] = float_to_f16_bits(v[i]);
+    }
+}
+
+// 103. Indirect Dynamic-Pos Paged FP16 KV Append (for static `cuGraphExec`)
+extern "C" __global__ void kv_append_paged_f16_ind_sm120(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const uint64_t* __restrict__ k_page_ptrs,
+    const uint64_t* __restrict__ v_page_ptrs,
+    int kv_dim,
+    const int32_t* __restrict__ step_meta,
+    int meta_idx
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < kv_dim) {
+        const int pos = step_meta[meta_idx];
+        const int page = pos >> 4;
+        const int off = pos & 15;
+        uint16_t* kp = reinterpret_cast<uint16_t*>(k_page_ptrs[page]);
+        uint16_t* vp = reinterpret_cast<uint16_t*>(v_page_ptrs[page]);
+        const size_t idx = (size_t)off * (size_t)kv_dim + (size_t)i;
+        kp[idx] = float_to_f16_bits(k[i]);
+        vp[idx] = float_to_f16_bits(v[i]);
+    }
+}
+
+// 104. Paged FP16 QSA Pool-4 + RMSNorm + Partial RoPE (constant 4x128 raw tail buffer, optional YaRN scale)
+extern "C" __global__ void qsa_pool4_paged_f16_sm120(
+    const float* __restrict__ k_raw,         // [idx_dim = 128]
+    float* __restrict__ raw_tail_4,          // [kpool * idx_dim] (2 KiB ring!)
+    const uint64_t* __restrict__ idx_pages,  // each page holds 4 pooled blocks (16 tokens) in FP16
+    const float* __restrict__ k_norm,        // [idx_dim]
+    int idx_dim,
+    int kpool,
+    int pos,
+    int rope_dim,
+    float eps,
+    float freq_base,
+    float yarn_scale
+) {
+    const int tid = threadIdx.x;
+    __shared__ float s_mean[128];
+    __shared__ double s_red[4];
+
+    const int tail_slot = pos % kpool;
+    if (tid < idx_dim) {
+        raw_tail_4[(size_t)tail_slot * (size_t)idx_dim + (size_t)tid] = k_raw[tid];
+    }
+    __syncthreads();
+
+    const int total = pos + 1;
+    if ((total % kpool) != 0) return;
+
+    const int block_start = total - kpool;
+    const int block_idx = block_start / kpool;
+    float mean = 0.0f;
+    if (tid < idx_dim) {
+        for (int s = 0; s < kpool; ++s) {
+            mean += raw_tail_4[(size_t)s * (size_t)idx_dim + (size_t)tid];
+        }
+        mean /= (float)kpool;
+    }
+    double sq = (double)mean * (double)mean;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        s_red[0] = 1.0 / sqrt(tot / (double)idx_dim + (double)eps);
+    }
+    __syncthreads();
+    if (tid < idx_dim) s_mean[tid] = mean * (float)s_red[0] * k_norm[tid];
+    __syncthreads();
+
+    // 4 pooled blocks per 16-token page: page = block_idx >> 2, off_in_page = block_idx & 3
+    uint16_t* dst = reinterpret_cast<uint16_t*>(idx_pages[block_idx >> 2])
+                  + (size_t)(block_idx & 3) * (size_t)idx_dim;
+    const int half = rope_dim >> 1;
+    const double eff_pos = (double)block_start / (double)yarn_scale;
+    if (tid < half) {
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)tid) / (double)rope_dim);
+        double ang = eff_pos * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        float x0 = s_mean[tid];
+        float x1 = s_mean[tid + half];
+        dst[tid] = float_to_f16_bits(x0 * c - x1 * s);
+        dst[tid + half] = float_to_f16_bits(x0 * s + x1 * c);
+    } else if (tid >= rope_dim && tid < idx_dim) {
+        dst[tid] = float_to_f16_bits(s_mean[tid]);
+    }
+}
+
+// 105. Indirect Dynamic-Pos Paged FP16 QSA Pool-4 (for static `cuGraphExec`)
+extern "C" __global__ void qsa_pool4_paged_f16_ind_sm120(
+    const float* __restrict__ k_raw,
+    const uint64_t* __restrict__ raw_tail_ptrs,
+    int slot_idx,
+    const uint64_t* __restrict__ idx_pages,
+    const float* __restrict__ k_norm,
+    int idx_dim,
+    int kpool,
+    const int32_t* __restrict__ step_meta,
+    int meta_idx,
+    int rope_dim,
+    float eps,
+    float freq_base,
+    float yarn_scale
+) {
+    const int pos = step_meta[meta_idx];
+    float* raw_tail_4 = reinterpret_cast<float*>(raw_tail_ptrs[slot_idx]);
+    const int tid = threadIdx.x;
+    __shared__ float s_mean[128];
+    __shared__ double s_red[4];
+
+    const int tail_slot = pos % kpool;
+    if (tid < idx_dim) {
+        raw_tail_4[(size_t)tail_slot * (size_t)idx_dim + (size_t)tid] = k_raw[tid];
+    }
+    __syncthreads();
+
+    const int total = pos + 1;
+    if ((total % kpool) != 0) return;
+
+    const int block_start = total - kpool;
+    const int block_idx = block_start / kpool;
+    float mean = 0.0f;
+    if (tid < idx_dim) {
+        for (int s = 0; s < kpool; ++s) {
+            mean += raw_tail_4[(size_t)s * (size_t)idx_dim + (size_t)tid];
+        }
+        mean /= (float)kpool;
+    }
+    double sq = (double)mean * (double)mean;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        s_red[0] = 1.0 / sqrt(tot / (double)idx_dim + (double)eps);
+    }
+    __syncthreads();
+    if (tid < idx_dim) s_mean[tid] = mean * (float)s_red[0] * k_norm[tid];
+    __syncthreads();
+
+    uint16_t* dst = reinterpret_cast<uint16_t*>(idx_pages[block_idx >> 2])
+                  + (size_t)(block_idx & 3) * (size_t)idx_dim;
+    const int half = rope_dim >> 1;
+    const double eff_pos = (double)block_start / (double)yarn_scale;
+    if (tid < half) {
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)tid) / (double)rope_dim);
+        double ang = eff_pos * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        float x0 = s_mean[tid];
+        float x1 = s_mean[tid + half];
+        dst[tid] = float_to_f16_bits(x0 * c - x1 * s);
+        dst[tid + half] = float_to_f16_bits(x0 * s + x1 * c);
+    } else if (tid >= rope_dim && tid < idx_dim) {
+        dst[tid] = float_to_f16_bits(s_mean[tid]);
+    }
+}
+
+// 106. Paged FP16 QSA Sparse Indexer Block ReLU Scorer (`O(n_pool)`, grid = [ceil(n_pool/4), 1, 1])
+extern "C" __global__ void qsa_score_blocks_paged_f16_sm120(
+    const float* __restrict__ iq,           // [n_idx_h * idx_dim]
+    const uint64_t* __restrict__ idx_pages, // [ceil(n_pool / 4)]
+    float* __restrict__ block_scores,       // [n_pool]
+    int n_pool,
+    int n_idx_h,
+    int idx_dim
+) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.x * 4 + warp_id;
+    if (b >= n_pool) return;
+
+    const uint16_t* pk = reinterpret_cast<const uint16_t*>(idx_pages[b >> 2])
+                       + (size_t)(b & 3) * (size_t)idx_dim;
+    const float scale = rsqrtf((float)idx_dim);
+    float total = 0.0f;
+    for (int h = 0; h < n_idx_h; ++h) {
+        const float* qh = iq + (size_t)h * (size_t)idx_dim;
+        float dot = 0.0f;
+        for (int j = lane; j < idx_dim; j += 32) {
+            dot += qh[j] * f16_bits_to_float(pk[j]);
+        }
+        dot = warp_reduce_sum(dot);
+        if (lane == 0 && dot > 0.0f) {
+            total += dot * scale;
+        }
+    }
+    if (lane == 0) {
+        block_scores[b] = total;
+    }
+}
+
+// 107. Paged FP16 QSA Sparse Causal GQA (`O(1)` decode cost over winning `kept_blocks` when active!)
+//      When `kept_blocks == nullptr`: dense causal over `0..seq_len`.
+//      When `kept_blocks != nullptr`: attends ONLY to the `n_kept_blocks` winning blocks (`<= 2,048`
+//      tokens) PLUS incomplete tail tokens (`n_pool * kpool .. seq_len`)!
+extern "C" __global__ void qsa_sparse_gqa_paged_f16_sm120(
+    const float* __restrict__ q,
+    const uint64_t* __restrict__ k_page_ptrs,
+    const uint64_t* __restrict__ v_page_ptrs,
+    const int32_t* __restrict__ kept_blocks, // [n_kept_blocks] or nullptr for dense causal
+    int n_kept_blocks,
+    int kpool,
+    float* __restrict__ out,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    int seq_len
+) {
+    const int h = blockIdx.x;
+    if (h >= n_head) return;
+    const int tid = threadIdx.x;
+    const int kv_group = n_head / n_head_kv;
+    const int kv_h = h / kv_group;
+    const int kv_stride = n_head_kv * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    const float* qh = q + (size_t)h * (size_t)head_dim;
+
+    __shared__ float s_q[256];
+    __shared__ float s_dot[8];
+    __shared__ float s_scalars[4];
+
+    if (tid < head_dim) s_q[tid] = qh[tid];
+    if (tid == 0) {
+        s_scalars[0] = -1e38f;
+        s_scalars[1] = 0.0f;
+    }
+    __syncthreads();
+
+    const int n_pool = seq_len / kpool;
+    const int tail_start = n_pool * kpool;
+    const int tail_len = seq_len - tail_start;
+    const int total_steps = (kept_blocks == nullptr) ? seq_len : (n_kept_blocks * kpool + tail_len);
+
+    float acc = 0.0f;
+    for (int step = 0; step < total_steps; ++step) {
+        int t;
+        if (kept_blocks == nullptr) {
+            t = step;
+        } else if (step < n_kept_blocks * kpool) {
+            t = kept_blocks[step / kpool] * kpool + (step % kpool);
+        } else {
+            t = tail_start + (step - n_kept_blocks * kpool);
+        }
+        const int page = t >> 4;
+        const int off = t & 15;
+        const uint16_t* kp = reinterpret_cast<const uint16_t*>(k_page_ptrs[page]);
+        const uint16_t* kh = kp + (size_t)off * (size_t)kv_stride + (size_t)kv_h * (size_t)head_dim;
+        float partial = (tid < head_dim) ? (s_q[tid] * f16_bits_to_float(kh[tid])) : 0.0f;
+        float wsum = warp_reduce_sum(partial);
+        if ((tid & 31) == 0) s_dot[tid >> 5] = wsum;
+        __syncthreads();
+
+        if (tid == 0) {
+            float dot = 0.0f;
+            const int n_warps = blockDim.x >> 5;
+            for (int w = 0; w < n_warps; ++w) dot += s_dot[w];
+            float sc = dot * scale;
+            float old_m = s_scalars[0];
+            float new_m = (sc > old_m) ? sc : old_m;
+            float rescale = (s_scalars[1] == 0.0f) ? 0.0f : __expf(old_m - new_m);
+            float wt = __expf(sc - new_m);
+            s_scalars[0] = new_m;
+            s_scalars[1] = s_scalars[1] * rescale + wt;
+            s_scalars[2] = rescale;
+            s_scalars[3] = wt;
+        }
+        __syncthreads();
+
+        const float rescale = s_scalars[2];
+        const float wt = s_scalars[3];
+        if (tid < head_dim) {
+            const uint16_t* vp = reinterpret_cast<const uint16_t*>(v_page_ptrs[page]);
+            const uint16_t* vh = vp + (size_t)off * (size_t)kv_stride + (size_t)kv_h * (size_t)head_dim;
+            acc = acc * rescale + wt * f16_bits_to_float(vh[tid]);
+        }
+        __syncthreads();
+    }
+
+    if (tid < head_dim) {
+        float denom = s_scalars[1];
+        out[(size_t)h * (size_t)head_dim + (size_t)tid] = (denom > 0.0f) ? (acc / denom) : 0.0f;
+    }
+}
+
+// 108. Indirect Dynamic-SeqLen Paged FP16 Causal GQA (for static `cuGraphExec`, seq_len <= indexer_top_k)
+extern "C" __global__ void qsa_sparse_gqa_paged_f16_ind_sm120(
+    const float* __restrict__ q,
+    const uint64_t* __restrict__ k_page_ptrs,
+    const uint64_t* __restrict__ v_page_ptrs,
+    float* __restrict__ out,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    const int32_t* __restrict__ step_meta,
+    int meta_idx
+) {
+    const int h = blockIdx.x;
+    if (h >= n_head) return;
+    const int tid = threadIdx.x;
+    const int seq_len = step_meta[meta_idx] + 1;
+    const int kv_group = n_head / n_head_kv;
+    const int kv_h = h / kv_group;
+    const int kv_stride = n_head_kv * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    const float* qh = q + (size_t)h * (size_t)head_dim;
+
+    __shared__ float s_q[256];
+    __shared__ float s_dot[8];
+    __shared__ float s_scalars[4];
+
+    if (tid < head_dim) s_q[tid] = qh[tid];
+    if (tid == 0) {
+        s_scalars[0] = -1e38f;
+        s_scalars[1] = 0.0f;
+    }
+    __syncthreads();
+
+    float acc = 0.0f;
+    for (int t = 0; t < seq_len; ++t) {
+        const int page = t >> 4;
+        const int off = t & 15;
+        const uint16_t* kp = reinterpret_cast<const uint16_t*>(k_page_ptrs[page]);
+        const uint16_t* kh = kp + (size_t)off * (size_t)kv_stride + (size_t)kv_h * (size_t)head_dim;
+        float partial = (tid < head_dim) ? (s_q[tid] * f16_bits_to_float(kh[tid])) : 0.0f;
+        float wsum = warp_reduce_sum(partial);
+        if ((tid & 31) == 0) s_dot[tid >> 5] = wsum;
+        __syncthreads();
+        if (tid == 0) {
+            float dot = 0.0f;
+            const int n_warps = blockDim.x >> 5;
+            for (int w = 0; w < n_warps; ++w) dot += s_dot[w];
+            float sc = dot * scale;
+            float old_m = s_scalars[0];
+            float new_m = (sc > old_m) ? sc : old_m;
+            float rescale = (s_scalars[1] == 0.0f) ? 0.0f : __expf(old_m - new_m);
+            float wt = __expf(sc - new_m);
+            s_scalars[0] = new_m;
+            s_scalars[1] = s_scalars[1] * rescale + wt;
+            s_scalars[2] = rescale;
+            s_scalars[3] = wt;
+        }
+        __syncthreads();
+        const float rescale = s_scalars[2];
+        const float wt = s_scalars[3];
+        if (tid < head_dim) {
+            const uint16_t* vp = reinterpret_cast<const uint16_t*>(v_page_ptrs[page]);
+            const uint16_t* vh = vp + (size_t)off * (size_t)kv_stride + (size_t)kv_h * (size_t)head_dim;
+            acc = acc * rescale + wt * f16_bits_to_float(vh[tid]);
+        }
+        __syncthreads();
+    }
+    if (tid < head_dim) {
+        float denom = s_scalars[1];
+        out[(size_t)h * (size_t)head_dim + (size_t)tid] = (denom > 0.0f) ? (acc / denom) : 0.0f;
+    }
+}

@@ -428,6 +428,19 @@ impl CudaContext {
         )
     }
 
+    pub fn memset_u32_ptr_async(
+        &self,
+        dst_ptr: CUdeviceptr,
+        val: u32,
+        count: usize,
+        stream: CUstream,
+    ) -> Result<(), String> {
+        cu_check(
+            unsafe { (self.api.cu_memset_d32_async)(dst_ptr, val, count, stream) },
+            "cuMemsetD32Async",
+        )
+    }
+
     pub fn memset_zero(&self, dst: &DevBuf<'_>) -> Result<(), String> {
         cu_check(
             unsafe { (self.api.cu_memset_d8)(dst.ptr, 0, dst.len) },

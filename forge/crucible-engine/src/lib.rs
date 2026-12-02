@@ -19,4 +19,5 @@ pub mod engine;
 pub mod hot_cache;
 #[allow(dead_code)]
 pub mod moe_pool;
+pub mod paged_kv;
 pub mod prefix_cache;

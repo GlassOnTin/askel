@@ -44,50 +44,10 @@ pub struct FormattedPrompt {
     pub stop_sequences: Vec<String>,
 }
 
-fn compact_sentence(s: &str, max_chars: usize) -> String {
-    let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let first = clean
-        .split_once(". ")
-        .map(|(a, _)| a)
-        .unwrap_or(&clean);
-    if first.chars().count() <= max_chars {
-        first.to_string()
-    } else {
-        first.chars().take(max_chars).collect()
-    }
-}
-
-/// Deterministically strip oversized `<system-reminder>...</system-reminder>` blocks (`> 500` chars)
-/// injected by CLI wrappers (such as repo-wide CLAUDE.md walls) while preserving short reminders
-/// and 100% of the user's prompt and tool results.
-fn strip_oversized_system_reminders(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("<system-reminder>") {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + "<system-reminder>".len()..];
-        if let Some(end) = after_open.find("</system-reminder>") {
-            let inner = &after_open[..end];
-            if inner.len() <= 500 {
-                out.push_str("<system-reminder>");
-                out.push_str(inner);
-                out.push_str("</system-reminder>");
-            }
-            rest = &after_open[end + "</system-reminder>".len()..];
-        } else {
-            // Unclosed tag: keep as-is
-            out.push_str(&rest[start..]);
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out.trim().to_string()
-}
-
-/// Compact a tool schema (Anthropic `{name, description, input_schema}` or OpenAI
-/// `{type:"function", function:{name, description, parameters}}`) to a concise Qwen3.8 JSON
-/// declaration that preserves EVERY tool name, required field, and parameter type.
-fn compact_tool_decl(tool: &Value) -> Option<Value> {
+/// Normalize an Anthropic (`{name, description, input_schema}`) or OpenAI
+/// (`{type:"function", function:{name, description, parameters}}`) tool declaration
+/// losslessly into Qwen3.8 `<tools>` JSON without truncating descriptions or parameters.
+fn preserve_tool_decl(tool: &Value) -> Option<Value> {
     let obj = tool.as_object()?;
     let (name, desc, schema) = if let Some(func) = obj.get("function").and_then(Value::as_object) {
         (
@@ -102,40 +62,15 @@ fn compact_tool_decl(tool: &Value) -> Option<Value> {
             obj.get("input_schema").or_else(|| obj.get("parameters")),
         )
     };
-
-    let mut props_out = Map::new();
-    let mut req_out: Vec<Value> = Vec::new();
-    if let Some(s_obj) = schema.and_then(Value::as_object) {
-        if let Some(props) = s_obj.get("properties").and_then(Value::as_object) {
-            for (k, v) in props {
-                let mut p = Map::new();
-                if let Some(t) = v.get("type") {
-                    p.insert("type".into(), t.clone());
-                }
-                if let Some(d) = v.get("description").and_then(Value::as_str) {
-                    let cd = compact_sentence(d, 48);
-                    if !cd.is_empty() {
-                        p.insert("description".into(), Value::String(cd));
-                    }
-                }
-                props_out.insert(k.clone(), Value::Object(p));
-            }
-        }
-        if let Some(req) = s_obj.get("required").and_then(Value::as_array) {
-            req_out = req.clone();
-        }
-    }
-
+    let params = schema
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
     Some(json!({
         "type": "function",
         "function": {
             "name": name,
-            "description": compact_sentence(desc, 96),
-            "parameters": {
-                "type": "object",
-                "properties": Value::Object(props_out),
-                "required": req_out,
-            }
+            "description": desc.trim(),
+            "parameters": params,
         }
     }))
 }
@@ -160,16 +95,16 @@ fn format_qwen_tool_call_xml(name: &str, input: &Value) -> String {
 
 fn extract_text_content(val: &Value) -> String {
     match val {
-        Value::String(s) => strip_oversized_system_reminders(s),
+        Value::String(s) => s.trim().to_string(),
         Value::Array(arr) => {
             let mut parts = Vec::new();
             for item in arr {
                 if let Some(obj) = item.as_object() {
                     if obj.get("type").and_then(Value::as_str) == Some("text") {
                         if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                            let c = strip_oversized_system_reminders(t);
+                            let c = t.trim();
                             if !c.is_empty() {
-                                parts.push(c);
+                                parts.push(c.to_string());
                             }
                         }
                     }
@@ -186,9 +121,9 @@ fn build_system_header(system_raw: &str, tools: &[Value]) -> String {
     if !tools.is_empty() {
         out.push_str("# Tools\n\nYou have access to the following functions:\n\n<tools>");
         for t in tools {
-            if let Some(compact) = compact_tool_decl(t) {
+            if let Some(decl) = preserve_tool_decl(t) {
                 out.push('\n');
-                out.push_str(&compact.to_string());
+                out.push_str(&decl.to_string());
             }
         }
         out.push_str(
@@ -198,25 +133,14 @@ fn build_system_header(system_raw: &str, tools: &[Value]) -> String {
              - Required parameters MUST be specified\n- Do NOT wrap tool calls in markdown fences\n</IMPORTANT>\n\n",
         );
     }
-    let sys_clean = compact_system_text(system_raw, 900);
+    let sys_clean = system_raw.trim();
     if !sys_clean.is_empty() {
-        out.push_str(&sys_clean);
+        out.push_str(sys_clean);
     } else if tools.is_empty() {
         out.push_str("You are a helpful, precise assistant.");
     }
     out.push_str("<|im_end|>\n");
     out
-}
-
-fn compact_system_text(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    trimmed.chars().take(max_chars).collect()
 }
 
 /// Format an Anthropic `/v1/messages` JSON request into Qwen3.8 ChatML.
@@ -291,9 +215,9 @@ pub fn format_anthropic_request(req: &Value, default_max_tokens: usize) -> Resul
                             tool_results.push(body);
                         } else if btype == "text" {
                             if let Some(t) = blk.get("text").and_then(Value::as_str) {
-                                let c = strip_oversized_system_reminders(t);
+                                let c = t.trim();
                                 if !c.is_empty() {
-                                    text_parts.push(c);
+                                    text_parts.push(c.to_string());
                                 }
                             }
                         }

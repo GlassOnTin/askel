@@ -200,6 +200,38 @@ pub const QWEN4_V17_KERNEL_NAMES: [&str; 14] = [
     "gemv_f32_t_add_sm120",
 ];
 
+/// V21 batched prompt-chunk GEMM, batched HC/MoE, and lazy paged FP16 KV + live QSA Top-2048 kernels (`sm_120`).
+pub const QWEN4_V21_KERNEL_NAMES: [&str; 28] = [
+    "gemm_batch_q8_0_sm120",
+    "gemm_batch_q4_k_sm120",
+    "gemm_batch_q5_0_sm120",
+    "gemm_batch_q5_1_sm120",
+    "gemm_batch_q5_k_sm120",
+    "gemm_batch_q6_k_sm120",
+    "gemm_batch_bf16_sm120",
+    "gemm_batch_f32_sm120",
+    "hc_broadcast_embd_batch_sm120",
+    "hc_4stream_norm_batch_sm120",
+    "hc_4stream_silu_scale_batch_sm120",
+    "hc_4stream_mix_batch_sm120",
+    "hc_4stream_combine_batch_sm120",
+    "swiglu_mul_batch_sm120",
+    "moe_router_top10_batch_sm120",
+    "moe_lookup_slots_batch_sm120",
+    "moe_indirect_gate_up_swiglu_batch_q4_k_sm120",
+    "moe_indirect_gate_up_swiglu_batch_q5_k_sm120",
+    "moe_indirect_down_reduce_batch_q5_1_sm120",
+    "moe_indirect_down_reduce_batch_q8_0_sm120",
+    "moe_merge_shexp_batch_sm120",
+    "kv_append_paged_f16_sm120",
+    "kv_append_paged_f16_ind_sm120",
+    "qsa_pool4_paged_f16_sm120",
+    "qsa_pool4_paged_f16_ind_sm120",
+    "qsa_score_blocks_paged_f16_sm120",
+    "qsa_sparse_gqa_paged_f16_sm120",
+    "qsa_sparse_gqa_paged_f16_ind_sm120",
+];
+
 /// Constant-bank parameter slot decoded from `EIATTR_KPARAM_INFO`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sm120KernelParam {
@@ -596,22 +628,24 @@ mod tests {
     }
 
     #[test]
-    fn all_80_v17_sm120_kernel_names_are_unique_and_nonempty() {
+    fn all_108_v21_sm120_kernel_names_are_unique_and_nonempty() {
         let total = QWEN4_SM120_KERNEL_NAMES.len()
             + QWEN4_V14_K2_KERNEL_NAMES.len()
             + QWEN4_V15_KERNEL_NAMES.len()
             + QWEN4_V16_KERNEL_NAMES.len()
-            + QWEN4_V17_KERNEL_NAMES.len();
-        assert_eq!(total, 80);
+            + QWEN4_V17_KERNEL_NAMES.len()
+            + QWEN4_V21_KERNEL_NAMES.len();
+        assert_eq!(total, 108);
 
-        let all_lists: [&[&str]; 5] = [
+        let all_lists: [&[&str]; 6] = [
             &QWEN4_SM120_KERNEL_NAMES,
             &QWEN4_V14_K2_KERNEL_NAMES,
             &QWEN4_V15_KERNEL_NAMES,
             &QWEN4_V16_KERNEL_NAMES,
             &QWEN4_V17_KERNEL_NAMES,
+            &QWEN4_V21_KERNEL_NAMES,
         ];
-        let mut flat: [&str; 80] = [""; 80];
+        let mut flat: [&str; 108] = [""; 108];
         let mut idx = 0usize;
         for list in all_lists {
             for &name in list {
@@ -620,8 +654,8 @@ mod tests {
                 idx += 1;
             }
         }
-        for i in 0..80 {
-            for j in (i + 1)..80 {
+        for i in 0..108 {
+            for j in (i + 1)..108 {
                 assert_ne!(flat[i], flat[j], "duplicate kernel name {}", flat[i]);
             }
         }

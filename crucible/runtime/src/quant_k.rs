@@ -940,6 +940,162 @@ pub fn gemv_ggml_scalar(
     Ok(())
 }
 
+/// Fast AVX-512 FMA f32·f32 dot product over two L1-hot slices of equal length.
+#[inline]
+pub fn dot_f32_slice(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_quant() {
+            return unsafe { dot_f32_slice_avx512(a, b) };
+        }
+    }
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma")]
+unsafe fn dot_f32_slice_avx512(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut i = 0usize;
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    while i + 32 <= n {
+        let a0 = unsafe { _mm512_loadu_ps(ap.add(i)) };
+        let b0 = unsafe { _mm512_loadu_ps(bp.add(i)) };
+        let a1 = unsafe { _mm512_loadu_ps(ap.add(i + 16)) };
+        let b1 = unsafe { _mm512_loadu_ps(bp.add(i + 16)) };
+        acc0 = _mm512_fmadd_ps(a0, b0, acc0);
+        acc1 = _mm512_fmadd_ps(a1, b1, acc1);
+        i += 32;
+    }
+    while i + 16 <= n {
+        let a0 = unsafe { _mm512_loadu_ps(ap.add(i)) };
+        let b0 = unsafe { _mm512_loadu_ps(bp.add(i)) };
+        acc0 = _mm512_fmadd_ps(a0, b0, acc0);
+        i += 16;
+    }
+    let mut total = unsafe { hsum_m512(_mm512_add_ps(acc0, acc1)) };
+    while i < n {
+        total += a[i] * b[i];
+        i += 1;
+    }
+    total
+}
+
+/// Dequantize one GGML quantized row (`Q4_K`, `Q5_K`, `Q5_1`, `Q8_0`, `Q6_K`, `BF16`, `F32`) into
+/// an L1-resident `f32` buffer so batched CPU MoE reads each expert row ONCE from DDR5 and reuses
+/// it across all tokens routed to that expert.
+pub fn dequant_row_ggml(ggml_type: GgmlType, row_bytes: &[u8], out: &mut [f32]) -> Result<(), String> {
+    let n = out.len();
+    match ggml_type {
+        GgmlType::Q4K => {
+            dequant_q4_k_row(row_bytes, out);
+            Ok(())
+        }
+        GgmlType::Q5K => {
+            let nb = n / QK_K;
+            for b in 0..nb {
+                let blk = &row_bytes[b * Q5_K_BLOCK_BYTES..(b + 1) * Q5_K_BLOCK_BYTES];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let scales: &[u8; 12] = blk[4..16].try_into().unwrap();
+                let qh = &blk[16..48];
+                let qs = &blk[48..176];
+                let dst = &mut out[b * QK_K..(b + 1) * QK_K];
+                let mut u1 = 1u8;
+                let mut u2 = 2u8;
+                for chunk in 0..4 {
+                    let (sc1, m1) = get_scale_min_k4(chunk * 2, scales);
+                    let (sc2, m2) = get_scale_min_k4(chunk * 2 + 1, scales);
+                    let d1 = d * (sc1 as f32);
+                    let min1 = dmin * (m1 as f32);
+                    let d2 = d * (sc2 as f32);
+                    let min2 = dmin * (m2 as f32);
+                    let qsl = &qs[chunk * 32..chunk * 32 + 32];
+                    for l in 0..32 {
+                        let q0 = ((qsl[l] & 0x0F) as i32) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                        let q1 = ((qsl[l] >> 4) as i32) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                        dst[chunk * 64 + l] = d1 * (q0 as f32) - min1;
+                        dst[chunk * 64 + 32 + l] = d2 * (q1 as f32) - min2;
+                    }
+                    u1 <<= 2;
+                    u2 <<= 2;
+                }
+            }
+            Ok(())
+        }
+        GgmlType::Q5_1 => {
+            let nb = n / Q5_1_BLOCK_ELEMS;
+            for b in 0..nb {
+                let blk = &row_bytes[b * Q5_1_BLOCK_BYTES..(b + 1) * Q5_1_BLOCK_BYTES];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+                let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+                let qs = &blk[8..24];
+                let dst = &mut out[b * 32..b * 32 + 32];
+                for j in 0..16 {
+                    let xh0 = ((qh >> j) << 4) & 0x10;
+                    let xh1 = (qh >> (j + 12)) & 0x10;
+                    let q0 = (((qs[j] & 0x0F) as u32) | xh0) as f32;
+                    let q1 = (((qs[j] >> 4) as u32) | xh1) as f32;
+                    dst[j] = q0 * d + m;
+                    dst[j + 16] = q1 * d + m;
+                }
+            }
+            Ok(())
+        }
+        GgmlType::Q8_0 => {
+            let nb = n / 32;
+            for b in 0..nb {
+                let blk = &row_bytes[b * 34..(b + 1) * 34];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dst = &mut out[b * 32..b * 32 + 32];
+                for j in 0..32 {
+                    dst[j] = d * ((blk[2 + j] as i8) as f32);
+                }
+            }
+            Ok(())
+        }
+        GgmlType::Bf16 => {
+            for i in 0..n {
+                out[i] = bf16_to_f32(u16::from_le_bytes([row_bytes[i * 2], row_bytes[i * 2 + 1]]));
+            }
+            Ok(())
+        }
+        GgmlType::F32 => {
+            for i in 0..n {
+                let o = i * 4;
+                out[i] = f32::from_le_bytes([row_bytes[o], row_bytes[o + 1], row_bytes[o + 2], row_bytes[o + 3]]);
+            }
+            Ok(())
+        }
+        other => Err(format!("dequant_row_ggml unsupported type {other:?}")),
+    }
+}
+
+/// Compute `dots[k] = w_row . xs[k]` for all `k in 0..xs.len()` reading `w_row` ONCE from DDR5.
+#[inline]
+pub fn dot_ggml_row_multi(
+    ggml_type: GgmlType,
+    row_bytes: &[u8],
+    xs: &[&[f32]],
+    scratch_deq: &mut [f32],
+    dots_out: &mut [f32],
+) -> Result<(), String> {
+    if xs.len() == 1 {
+        dots_out[0] = dot_ggml_row(ggml_type, row_bytes, xs[0])?;
+        return Ok(());
+    }
+    dequant_row_ggml(ggml_type, row_bytes, scratch_deq)?;
+    for (k, &xk) in xs.iter().enumerate() {
+        dots_out[k] = dot_f32_slice(scratch_deq, xk);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

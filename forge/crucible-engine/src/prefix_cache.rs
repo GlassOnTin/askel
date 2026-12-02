@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use crate::dual_engine::{DualCowBranch, DualQwen4V17Engine, DualSlabPools};
-use crate::engine::{GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine};
+use crate::engine::{GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine, MtpDraftResult, MAX_PREFILL_BATCH};
 
 pub const MAX_CACHED_PREFIXES: usize = 8;
 
@@ -65,6 +65,11 @@ pub struct StepOut {
     pub next_token: u32,
 }
 
+pub struct K2Out {
+    pub target_1: u32,
+    pub bonus_2: u32,
+}
+
 impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
     pub fn new_branch(&self, pools: &mut ServerPools<'c0, 'c1>) -> Result<ServerBranch, String> {
         match (self, pools) {
@@ -85,6 +90,18 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         pools: &mut ServerPools<'c0, 'c1>,
         branch: &mut ServerBranch,
     ) -> Result<StepOut, String> {
+        let (out, _) = self.forward_token_with_logits(token_id, compute_lm_head, false, pools, branch)?;
+        Ok(out)
+    }
+
+    pub fn forward_token_with_logits(
+        &mut self,
+        token_id: u32,
+        compute_lm_head: bool,
+        download_full_logits: bool,
+        pools: &mut ServerPools<'c0, 'c1>,
+        branch: &mut ServerBranch,
+    ) -> Result<(StepOut, Option<Vec<f32>>), String> {
         match (self, pools, branch) {
             (ServerEngine::Single(e), ServerPools::Single(p), ServerBranch::Single(b)) => {
                 let st = e.forward_stage_k1_graph(
@@ -92,21 +109,150 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
                     None,
                     None,
                     compute_lm_head,
-                    false,
+                    download_full_logits,
                     p,
                     b,
                 )?;
-                Ok(StepOut {
-                    next_token: st.next_token,
-                })
+                Ok((
+                    StepOut {
+                        next_token: st.next_token,
+                    },
+                    st.logits,
+                ))
             }
             (ServerEngine::Dual(e), ServerPools::Dual(p), ServerBranch::Dual(b)) => {
-                let st = e.forward_token_serve(token_id, compute_lm_head, p, b)?;
-                Ok(StepOut {
-                    next_token: st.next_token,
-                })
+                let (st, logits) = e.forward_token_serve_opts(
+                    token_id,
+                    compute_lm_head,
+                    download_full_logits,
+                    p,
+                    b,
+                )?;
+                Ok((
+                    StepOut {
+                        next_token: st.next_token,
+                    },
+                    logits,
+                ))
             }
             _ => Err("mismatched ServerEngine / ServerPools / ServerBranch mode".into()),
+        }
+    }
+
+    /// V21 Batched Prompt-Chunk Prefill (`B <= 64`) across either single-5090 or dual-5090!
+    pub fn prefill_tokens_batched(
+        &mut self,
+        tokens: &[u32],
+        compute_last_lm_head: bool,
+        download_last_logits: bool,
+        pools: &mut ServerPools<'c0, 'c1>,
+        branch: &mut ServerBranch,
+    ) -> Result<(StepOut, Option<Vec<f32>>), String> {
+        if tokens.is_empty() {
+            return Err("prefill_tokens_batched requires >= 1 token".into());
+        }
+        match (self, pools, branch) {
+            (ServerEngine::Single(e), ServerPools::Single(p), ServerBranch::Single(b)) => {
+                let mut offset = 0usize;
+                let mut next_tok = 0u32;
+                let mut logits = None;
+                while offset < tokens.len() {
+                    let clen = (tokens.len() - offset).min(MAX_PREFILL_BATCH);
+                    let is_last = offset + clen == tokens.len();
+                    let st = e.forward_stage_prefill_batch(
+                        &tokens[offset..offset + clen],
+                        None,
+                        None,
+                        is_last && compute_last_lm_head,
+                        is_last && download_last_logits,
+                        p,
+                        b,
+                    )?;
+                    if is_last {
+                        next_tok = st.next_token;
+                        logits = st.logits;
+                    }
+                    offset += clen;
+                }
+                Ok((StepOut { next_token: next_tok }, logits))
+            }
+            (ServerEngine::Dual(e), ServerPools::Dual(p), ServerBranch::Dual(b)) => {
+                let res = e.prefill_tokens_batched(
+                    tokens,
+                    compute_last_lm_head,
+                    download_last_logits,
+                    p,
+                    b,
+                )?;
+                Ok((StepOut { next_token: res.next_token }, res.logits))
+            }
+            _ => Err("mismatched ServerEngine / ServerPools / ServerBranch mode".into()),
+        }
+    }
+
+    /// Zero-penalty `K=2` `MTP` verification step returning exact post-`tok0` CoW branch!
+    pub fn forward_k2_with_mid(
+        &mut self,
+        tok0: u32,
+        tok1: u32,
+        pools: &mut ServerPools<'c0, 'c1>,
+        branch: &mut ServerBranch,
+    ) -> Result<(K2Out, ServerBranch), String> {
+        match (self, pools, branch) {
+            (ServerEngine::Single(e), ServerPools::Single(p), ServerBranch::Single(b)) => {
+                let (st, mid) = e.forward_stage_k2_graph_with_mid(tok0, tok1, None, None, true, p, b)?;
+                Ok((
+                    K2Out {
+                        target_1: st.target_1,
+                        bonus_2: st.bonus_2,
+                    },
+                    ServerBranch::Single(mid),
+                ))
+            }
+            (ServerEngine::Dual(e), ServerPools::Dual(p), ServerBranch::Dual(b)) => {
+                let (st, mid) = e.forward_k2_serve_with_mid(tok0, tok1, p, b)?;
+                Ok((
+                    K2Out {
+                        target_1: st.target_1,
+                        bonus_2: st.bonus_2,
+                    },
+                    ServerBranch::Dual(mid),
+                ))
+            }
+            _ => Err("mismatched ServerEngine / ServerPools / ServerBranch mode".into()),
+        }
+    }
+
+    pub fn run_mtp_draft(
+        &mut self,
+        next_tok: u32,
+        res_slot: usize,
+        trunk_pos: usize,
+        pools: &mut ServerPools<'c0, 'c1>,
+        branch: &mut ServerBranch,
+    ) -> Result<MtpDraftResult, String> {
+        match (self, pools, branch) {
+            (ServerEngine::Single(e), ServerPools::Single(p), ServerBranch::Single(b)) => {
+                e.run_mtp_draft(next_tok, res_slot, trunk_pos, p, b)
+            }
+            (ServerEngine::Dual(e), ServerPools::Dual(p), ServerBranch::Dual(b)) => {
+                e.run_mtp_draft(next_tok, res_slot, trunk_pos, p, b)
+            }
+            _ => Err("mismatched ServerEngine / ServerPools / ServerBranch mode".into()),
+        }
+    }
+
+    pub fn flush_usb4_promotions(&mut self, max_per_turn: usize) -> Result<usize, String> {
+        match self {
+            ServerEngine::Single(e) => e.flush_pending_usb4_promotions(max_per_turn),
+            ServerEngine::Dual(e) => e.flush_usb4_promotions(max_per_turn),
+        }
+    }
+
+    pub fn qsa_eviction_stats(&self) -> (u64, u64) {
+        match self {
+            ServerEngine::Single(e) => (e.qsa_evicted_blocks_total, e.qsa_sparse_steps),
+            ServerEngine::Dual(e) => e.qsa_eviction_stats(),
         }
     }
 

@@ -15,7 +15,7 @@ use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::qwen4_block::current_vm_rss_mib;
 
 use crate::cuda_driver::{CudaContext, CudaModule, PinnedBuf};
-use crate::engine::{GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine};
+use crate::engine::{GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine, MtpDraftResult, MAX_PREFILL_BATCH};
 
 /// `5,632` × `4 MiB` = `22.0 GiB` per RTX 5090 (`44.0 GiB` / `11,264` slots combined),
 /// leaving `> 6 GiB` headroom per GPU for `MAX_SEQ_LEN = 4096` + `8` LRU CoW prefix cache branches.
@@ -77,11 +77,21 @@ pub struct DualK2Result {
     pub fast_path_hit: bool,
 }
 
+pub struct DualBatchPrefillResult {
+    pub next_token: u32,
+    pub total_ms: f64,
+    pub handoff_ms: f64,
+    pub peak_rss_mib: f64,
+    pub chunks: usize,
+    pub logits: Option<Vec<f32>>,
+}
+
 pub struct DualQwen4V17Engine<'c0, 'c1> {
     pub stage0: HybridQwen4V17Engine<'c0>,
     pub stage1: HybridQwen4V17Engine<'c1>,
     pin_handoff_k1: PinnedBuf<'c0, f32>,
     pin_handoff_k2: PinnedBuf<'c0, f32>,
+    pin_handoff_batch: PinnedBuf<'c0, f32>,
 }
 
 impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
@@ -108,9 +118,10 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         let hc_dim = stage0.hc_mult * stage0.cfg.n_embd;
         let pin_handoff_k1 = ctx0.alloc_pinned::<f32>(hc_dim)?;
         let pin_handoff_k2 = ctx0.alloc_pinned::<f32>(2 * hc_dim)?;
+        let pin_handoff_batch = ctx0.alloc_pinned::<f32>(MAX_PREFILL_BATCH * hc_dim)?;
 
         ctx1.set_current()?;
-        let stage1 = HybridQwen4V17Engine::load_stage(
+        let mut stage1 = HybridQwen4V17Engine::load_stage(
             ctx1,
             mod1,
             gguf,
@@ -120,12 +131,17 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
             48,
             true,
         )?;
+        // V21 USB4/TB5 cold-decode stall fix: on GPU 1 (`0000:19:00.0`), evaluate misses via
+        // 24-thread AVX-512 `MoeThreadPool` (`< 0.5 ms`, `10 KiB` H2D) and defer promotion until
+        // hit count >= 2 (flushed cleanly between turns), eliminating `5.5 ms/expert` USB4 stalls!
+        stage1.usb4_promote_threshold = 2;
 
         Ok(Self {
             stage0,
             stage1,
             pin_handoff_k1,
             pin_handoff_k2,
+            pin_handoff_batch,
         })
     }
 
@@ -152,12 +168,127 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         (hits, misses, occ, evicts, rate)
     }
 
-    /// USB4/TB5-aware serving step:
-    /// - During cold prefill (`!compute_lm_head`), GPU 0 (`Gen5×16`) promotes experts cleanly while
-    ///   GPU 1 (`USB4/TB5`) evaluates cache misses on the 24-thread AVX-512 `MoeThreadPool` (`10 KiB`
-    ///   H2D) instead of stalling `5.5 ms/expert` on USB4 promotions.
-    /// - During decode (`compute_lm_head`), both GPUs use static `cuGraphExec` with GPU 1 warming
-    ///   its `22 GiB` cache only for active decode experts.
+    /// V21 Batched Prompt-Chunk Prefill (`B <= 64`):
+    /// Processes `tokens` in `MAX_PREFILL_BATCH`-token chunks using weight-reuse `sm_120` GEMMs,
+    /// batched GPU indirect cached MoE, group-by-expert AVX-512 CPU MoE, and a single `<= 2.5 MiB`
+    /// pinned handoff per chunk between GPU 0 (`0..24`) and GPU 1 (`24..48`).
+    pub fn prefill_tokens_batched(
+        &mut self,
+        tokens: &[u32],
+        compute_last_lm_head: bool,
+        download_last_logits: bool,
+        pools: &mut DualSlabPools<'c0, 'c1>,
+        branch: &mut DualCowBranch,
+    ) -> Result<DualBatchPrefillResult, String> {
+        if tokens.is_empty() {
+            return Err("prefill_tokens_batched requires at least 1 token".into());
+        }
+        let t0 = Instant::now();
+        let hc_dim = self.stage0.hc_mult * self.stage0.cfg.n_embd;
+        let mut handoff_ms = 0.0f64;
+        let mut peak_rss = current_vm_rss_mib();
+        let mut next_token = 0u32;
+        let mut logits = None;
+        let mut chunks = 0usize;
+
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk_len = (tokens.len() - offset).min(MAX_PREFILL_BATCH);
+            let chunk = &tokens[offset..offset + chunk_len];
+            let is_last = offset + chunk_len == tokens.len();
+
+            if chunk_len == 1 {
+                let st = self.forward_token_serve_opts(
+                    chunk[0],
+                    is_last && compute_last_lm_head,
+                    is_last && download_last_logits,
+                    pools,
+                    branch,
+                )?;
+                peak_rss = peak_rss.max(st.0.peak_rss_mib);
+                handoff_ms += st.0.handoff_us / 1000.0;
+                if is_last {
+                    next_token = st.0.next_token;
+                    logits = st.1;
+                }
+            } else {
+                self.stage0.promote_on_miss = true;
+                let st0 = self.stage0.forward_stage_prefill_batch(
+                    chunk,
+                    None,
+                    None,
+                    false,
+                    false,
+                    &mut pools.p0,
+                    &mut branch.b0,
+                )?;
+
+                let t_h = Instant::now();
+                let slice_len = chunk_len * hc_dim;
+                self.stage0.copy_batch_res_hc_dtoh_sync(
+                    &mut self.pin_handoff_batch.as_mut_slice()[..slice_len],
+                )?;
+                self.stage1.copy_batch_res_hc_htod_sync(
+                    &self.pin_handoff_batch.as_slice()[..slice_len],
+                )?;
+                handoff_ms += t_h.elapsed().as_secs_f64() * 1000.0;
+
+                self.stage1.promote_on_miss = true;
+                let st1 = self.stage1.forward_stage_prefill_batch(
+                    chunk,
+                    Some(&self.pin_handoff_batch.as_slice()[..slice_len]),
+                    None,
+                    is_last && compute_last_lm_head,
+                    is_last && download_last_logits,
+                    &mut pools.p1,
+                    &mut branch.b1,
+                )?;
+                peak_rss = peak_rss
+                    .max(st0.peak_rss_mib)
+                    .max(st1.peak_rss_mib)
+                    .max(current_vm_rss_mib());
+                if is_last {
+                    next_token = st1.next_token;
+                    logits = st1.logits;
+                }
+            }
+
+            offset += chunk_len;
+            chunks += 1;
+        }
+
+        Ok(DualBatchPrefillResult {
+            next_token,
+            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            handoff_ms,
+            peak_rss_mib: peak_rss,
+            chunks,
+            logits,
+        })
+    }
+
+    pub fn flush_usb4_promotions(&mut self, max_per_turn: usize) -> Result<usize, String> {
+        self.stage1.flush_pending_usb4_promotions(max_per_turn)
+    }
+
+    pub fn qsa_eviction_stats(&self) -> (u64, u64) {
+        (
+            self.stage0.qsa_evicted_blocks_total + self.stage1.qsa_evicted_blocks_total,
+            self.stage0.qsa_sparse_steps + self.stage1.qsa_sparse_steps,
+        )
+    }
+
+    pub fn reset_qsa_eviction_stats(&mut self) {
+        self.stage0.qsa_evicted_blocks_total = 0;
+        self.stage1.qsa_evicted_blocks_total = 0;
+        self.stage0.qsa_sparse_steps = 0;
+        self.stage1.qsa_sparse_steps = 0;
+    }
+
+    /// USB4/TB5-aware serving step (eliminates cold-decode `5.5 ms/expert` USB4 stall!):
+    /// - GPU 0 (`Gen5×16`): promotes experts cleanly and runs `cuGraphExec` once warm.
+    /// - GPU 1 (`USB4/TB5`): evaluates misses on 24-thread AVX-512 `MoeThreadPool` (`< 0.5 ms`,
+    ///   `10 KiB` H2D) and only queues experts hit `>= 2` times for bounded between-turn flushing.
     pub fn forward_token_serve(
         &mut self,
         token_id: u32,
@@ -165,14 +296,21 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         pools: &mut DualSlabPools<'c0, 'c1>,
         branch: &mut DualCowBranch,
     ) -> Result<DualStepResult, String> {
-        if compute_lm_head {
-            self.stage0.promote_on_miss = true;
-            self.stage1.promote_on_miss = true;
-            return self.forward_token_graph(token_id, true, pools, branch);
-        }
+        let (res, _) = self.forward_token_serve_opts(token_id, compute_lm_head, false, pools, branch)?;
+        Ok(res)
+    }
+
+    pub fn forward_token_serve_opts(
+        &mut self,
+        token_id: u32,
+        compute_lm_head: bool,
+        download_full_logits: bool,
+        pools: &mut DualSlabPools<'c0, 'c1>,
+        branch: &mut DualCowBranch,
+    ) -> Result<(DualStepResult, Option<Vec<f32>>), String> {
         let t0 = Instant::now();
         self.stage0.promote_on_miss = true;
-        let st0 = if self.stage0.hot_cache.occupied() < 1500 {
+        let st0 = if self.stage0.hot_cache.occupied() < 1200 {
             self.stage0.forward_stage_k1_slow(
                 token_id,
                 None,
@@ -197,29 +335,132 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         let t_h = Instant::now();
         self.stage0.copy_res_hc_dtoh_sync(self.pin_handoff_k1.as_mut_slice())?;
         self.stage1.copy_res_hc_htod_sync(self.pin_handoff_k1.as_slice())?;
+        let handoff_us = t_h.elapsed().as_secs_f64() * 1000.0 * 1000.0;
+
+        self.stage1.promote_on_miss = true;
+        let st1 = if self.stage1.hot_cache.occupied() < 1500 {
+            // Avoid speculative graph rollback overhead while GPU 1's USB4 cache is cold;
+            // `usb4_promote_threshold = 2` evaluates misses via AVX-512 with 0 USB4 stalls!
+            self.stage1.forward_stage_k1_slow(
+                token_id,
+                Some(self.pin_handoff_k1.as_slice()),
+                None,
+                compute_lm_head,
+                download_full_logits,
+                &mut pools.p1,
+                &mut branch.b1,
+            )?
+        } else {
+            self.stage1.forward_stage_k1_graph(
+                token_id,
+                Some(self.pin_handoff_k1.as_slice()),
+                None,
+                compute_lm_head,
+                download_full_logits,
+                &mut pools.p1,
+                &mut branch.b1,
+            )?
+        };
+
+        Ok((
+            DualStepResult {
+                next_token: st1.next_token,
+                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                cpu_launch_ms: st0.cpu_launch_ms + st1.cpu_launch_ms,
+                graph_launch_us: st0.graph_launch_us + st1.graph_launch_us,
+                handoff_us,
+                peak_rss_mib: st0.peak_rss_mib.max(st1.peak_rss_mib).max(current_vm_rss_mib()),
+                fast_path_hit: st0.fast_path_hit && st1.fast_path_hit,
+            },
+            st1.logits,
+        ))
+    }
+
+    /// USB4-aware `K=2` `MTP` verification with zero-penalty post-`tok0` `DualCowBranch` reuse!
+    pub fn forward_k2_serve_with_mid(
+        &mut self,
+        tok0: u32,
+        tok1: u32,
+        pools: &mut DualSlabPools<'c0, 'c1>,
+        branch: &mut DualCowBranch,
+    ) -> Result<(DualK2Result, DualCowBranch), String> {
+        let t0 = Instant::now();
+        self.stage0.promote_on_miss = true;
+        let (st0, mid0) = if self.stage0.hot_cache.occupied() < 1200 {
+            self.stage0.forward_stage_k2_slow_with_mid(
+                tok0,
+                tok1,
+                None,
+                None,
+                false,
+                &mut pools.p0,
+                &mut branch.b0,
+            )?
+        } else {
+            self.stage0.forward_stage_k2_graph_with_mid(
+                tok0,
+                tok1,
+                None,
+                None,
+                false,
+                &mut pools.p0,
+                &mut branch.b0,
+            )?
+        };
+
+        let t_h = Instant::now();
+        self.stage0.copy_res_hc_k2_dtoh_sync(self.pin_handoff_k2.as_mut_slice())?;
+        self.stage1.copy_res_hc_k2_htod_sync(self.pin_handoff_k2.as_slice())?;
         let handoff_us = t_h.elapsed().as_secs_f64() * 1e6;
 
-        self.stage1.promote_on_miss = false;
-        let st1 = self.stage1.forward_stage_k1_slow(
-            token_id,
-            Some(self.pin_handoff_k1.as_slice()),
-            None,
-            false,
-            false,
-            &mut pools.p1,
-            &mut branch.b1,
-        )?;
         self.stage1.promote_on_miss = true;
+        let (st1, mid1) = if self.stage1.hot_cache.occupied() < 1500 {
+            self.stage1.forward_stage_k2_slow_with_mid(
+                tok0,
+                tok1,
+                Some(self.pin_handoff_k2.as_slice()),
+                None,
+                true,
+                &mut pools.p1,
+                &mut branch.b1,
+            )?
+        } else {
+            self.stage1.forward_stage_k2_graph_with_mid(
+                tok0,
+                tok1,
+                Some(self.pin_handoff_k2.as_slice()),
+                None,
+                true,
+                &mut pools.p1,
+                &mut branch.b1,
+            )?
+        };
 
-        Ok(DualStepResult {
-            next_token: st1.next_token,
-            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            cpu_launch_ms: st0.cpu_launch_ms + st1.cpu_launch_ms,
-            graph_launch_us: st0.graph_launch_us + st1.graph_launch_us,
-            handoff_us,
-            peak_rss_mib: st0.peak_rss_mib.max(st1.peak_rss_mib).max(current_vm_rss_mib()),
-            fast_path_hit: st0.fast_path_hit && st1.fast_path_hit,
-        })
+        Ok((
+            DualK2Result {
+                target_1: st1.target_1,
+                bonus_2: st1.bonus_2,
+                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                cpu_launch_ms: st0.cpu_launch_ms + st1.cpu_launch_ms,
+                graph_launch_us: st0.graph_launch_us + st1.graph_launch_us,
+                handoff_us,
+                peak_rss_mib: st0.peak_rss_mib.max(st1.peak_rss_mib).max(current_vm_rss_mib()),
+                fast_path_hit: st0.fast_path_hit && st1.fast_path_hit,
+            },
+            DualCowBranch { b0: mid0, b1: mid1 },
+        ))
+    }
+
+    pub fn run_mtp_draft(
+        &mut self,
+        next_tok: u32,
+        res_slot: usize,
+        trunk_pos: usize,
+        pools: &mut DualSlabPools<'c0, 'c1>,
+        branch: &mut DualCowBranch,
+    ) -> Result<MtpDraftResult, String> {
+        self.stage1
+            .run_mtp_draft(next_tok, res_slot, trunk_pos, &mut pools.p1, &mut branch.b1)
     }
 
     /// Execute 1 full `48`-layer `125B` token via static `cuGraphExec` across GPU 0 (`0..24`)

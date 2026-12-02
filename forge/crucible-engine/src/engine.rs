@@ -20,14 +20,19 @@ use crate::cuda_driver::{
     CudaStream, DevBuf, PinnedBuf,
 };
 use crate::hot_cache::{GpuHotExpertCache, EXPERT_SLOT_STRIDE};
-use crate::moe_pool::MoeThreadPool;
+use crate::moe_pool::{ExpertTokenGroup, MoeThreadPool};
+use crate::paged_kv::{
+    select_top_qsa_blocks, PagedKvSlot, KV_PAGE_TOKENS, NATIVE_MAX_CTX, NATIVE_MAX_PAGES,
+    QSA_BLOCKS_PER_PAGE, QSA_POOL_RATIO, QSA_TOP_K_BLOCKS,
+};
 
 const Q8_0_BLOCK_ELEMS: usize = 32;
 const Q8_0_BLOCK_BYTES: usize = 34;
 const IQ4_NL_BLOCK_ELEMS: usize = 32;
 const IQ4_NL_BLOCK_BYTES: usize = 18;
-pub const MAX_SEQ_LEN: usize = 4096;
-pub const MAX_QSA_BLOCKS: usize = MAX_SEQ_LEN / 4;
+pub const MAX_SEQ_LEN: usize = NATIVE_MAX_CTX;
+pub const MAX_QSA_BLOCKS: usize = MAX_SEQ_LEN / QSA_POOL_RATIO;
+pub const MAX_PREFILL_BATCH: usize = 256;
 
 // Static `cuGraphExec` indirect slab pointer table layout (`121 <= 128` u64s = 1 KiB).
 const MAX_GRAPH_SLABS: usize = 128;
@@ -197,10 +202,14 @@ pub struct HybridCowBranch {
     pub ssm_state_slabs: Vec<GpuSlabId>,
     pub ssm_conv_slabs: Vec<GpuSlabId>,
     pub ple_conv_slab: GpuSlabId,
-    pub kv_k_slabs: Vec<GpuSlabId>,
-    pub kv_v_slabs: Vec<GpuSlabId>,
-    pub idx_raw_k_slabs: Vec<GpuSlabId>,
-    pub idx_pooled_k_slabs: Vec<GpuSlabId>,
+    /// Lazy `16`-token `FP16` KV K pages per full-attention layer (`16 KiB`/page, `0` allocated upfront).
+    pub kv_k_pages: Vec<Vec<PagedKvSlot>>,
+    /// Lazy `16`-token `FP16` KV V pages per full-attention layer (`16 KiB`/page, `0` allocated upfront).
+    pub kv_v_pages: Vec<Vec<PagedKvSlot>>,
+    /// Constant `4 × 128 × 4 B = 2 KiB` raw QSA pooling tail ring per full-attention layer.
+    pub idx_raw_tail_slabs: Vec<GpuSlabId>,
+    /// Lazy `16`-token (`4`-block) `FP16` pooled QSA indexer pages (`1 KiB`/page, `0` allocated upfront).
+    pub idx_pooled_k_pages: Vec<Vec<PagedKvSlot>>,
     released: bool,
 }
 
@@ -217,10 +226,7 @@ impl HybridCowBranch {
         let qkv_dim = 2 * cfg.ssm_group_count * cfg.ssm_state_size + cfg.ssm_inner_size;
         let ssm_conv_b = cfg.ssm_conv_kernel * qkv_dim * 4;
         let ple_conv_b = 9 * hc_mult * cfg.n_embd * 4;
-        let kv_dim = cfg.n_head_kv * cfg.head_dim;
-        let kv_b = MAX_SEQ_LEN * kv_dim * 4;
-        let idx_raw_b = MAX_SEQ_LEN * 128 * 4;
-        let idx_pool_b = MAX_QSA_BLOCKS * 128 * 4;
+        let idx_raw_tail_b = QSA_POOL_RATIO * 128 * 4; // Constant 2 KiB/layer regardless of ctx!
 
         let mut ssm_state_slabs = Vec::with_capacity(n_ssm);
         let mut ssm_conv_slabs = Vec::with_capacity(n_ssm);
@@ -229,15 +235,9 @@ impl HybridCowBranch {
             ssm_conv_slabs.push(pool.alloc_zeroed(ctx, ssm_conv_b)?);
         }
         let ple_conv_slab = pool.alloc_zeroed(ctx, ple_conv_b)?;
-        let mut kv_k_slabs = Vec::with_capacity(n_kv_total);
-        let mut kv_v_slabs = Vec::with_capacity(n_kv_total);
-        let mut idx_raw_k_slabs = Vec::with_capacity(n_kv_total);
-        let mut idx_pooled_k_slabs = Vec::with_capacity(n_kv_total);
+        let mut idx_raw_tail_slabs = Vec::with_capacity(n_kv_total);
         for _ in 0..n_kv_total {
-            kv_k_slabs.push(pool.alloc_zeroed(ctx, kv_b)?);
-            kv_v_slabs.push(pool.alloc_zeroed(ctx, kv_b)?);
-            idx_raw_k_slabs.push(pool.alloc_zeroed(ctx, idx_raw_b)?);
-            idx_pooled_k_slabs.push(pool.alloc_zeroed(ctx, idx_pool_b)?);
+            idx_raw_tail_slabs.push(pool.alloc_zeroed(ctx, idx_raw_tail_b)?);
         }
 
         Ok(Self {
@@ -247,12 +247,166 @@ impl HybridCowBranch {
             ssm_state_slabs,
             ssm_conv_slabs,
             ple_conv_slab,
-            kv_k_slabs,
-            kv_v_slabs,
-            idx_raw_k_slabs,
-            idx_pooled_k_slabs,
+            kv_k_pages: (0..n_kv_total).map(|_| Vec::new()).collect(),
+            kv_v_pages: (0..n_kv_total).map(|_| Vec::new()).collect(),
+            idx_raw_tail_slabs,
+            idx_pooled_k_pages: (0..n_kv_total).map(|_| Vec::new()).collect(),
             released: false,
         })
+    }
+
+    /// Ensure pages `0..=page_idx` exist and are resident in GDDR7, and ensure ONLY the tail page
+    /// `page_idx` is exclusively mutable (`16 KiB` CoW instead of `16 MiB` full-slab copy!).
+    pub fn ensure_page_mutable_kv<'ctx>(
+        &mut self,
+        ctx: &'ctx CudaContext,
+        stream: CUstream,
+        pool: &mut GpuSlabPool<'ctx>,
+        kv_slot: usize,
+        page_idx: usize,
+        kv_dim: usize,
+        idx_dim: usize,
+    ) -> Result<(CUdeviceptr, CUdeviceptr, CUdeviceptr), String> {
+        let kv_page_b = KV_PAGE_TOKENS * kv_dim * 2; // 16 * 512 * 2 = 16 KiB FP16
+        let idx_page_b = QSA_BLOCKS_PER_PAGE * idx_dim * 2; // 4 * 128 * 2 = 1 KiB FP16
+
+        // 1. Lazily allocate missing pages up through `page_idx`.
+        while self.kv_k_pages[kv_slot].len() <= page_idx {
+            let k_id = pool.alloc_zeroed(ctx, kv_page_b)?;
+            let v_id = pool.alloc_zeroed(ctx, kv_page_b)?;
+            let i_id = pool.alloc_zeroed(ctx, idx_page_b)?;
+            self.kv_k_pages[kv_slot].push(PagedKvSlot::Resident(k_id));
+            self.kv_v_pages[kv_slot].push(PagedKvSlot::Resident(v_id));
+            self.idx_pooled_k_pages[kv_slot].push(PagedKvSlot::Resident(i_id));
+        }
+
+        // 2. Hydrate any spilled cold host pages back into GDDR7 before kernel execution.
+        for p in 0..=page_idx {
+            if let PagedKvSlot::SpilledHost(ref host_k) = self.kv_k_pages[kv_slot][p] {
+                let k_id = pool.alloc_zeroed(ctx, kv_page_b)?;
+                ctx.copy_htod_async(pool.slab_ptr(k_id), host_k.as_slice(), stream)?;
+                self.kv_k_pages[kv_slot][p] = PagedKvSlot::Resident(k_id);
+            }
+            if let PagedKvSlot::SpilledHost(ref host_v) = self.kv_v_pages[kv_slot][p] {
+                let v_id = pool.alloc_zeroed(ctx, kv_page_b)?;
+                ctx.copy_htod_async(pool.slab_ptr(v_id), host_v.as_slice(), stream)?;
+                self.kv_v_pages[kv_slot][p] = PagedKvSlot::Resident(v_id);
+            }
+            if let PagedKvSlot::SpilledHost(ref host_i) = self.idx_pooled_k_pages[kv_slot][p] {
+                let i_id = pool.alloc_zeroed(ctx, idx_page_b)?;
+                ctx.copy_htod_async(pool.slab_ptr(i_id), host_i.as_slice(), stream)?;
+                self.idx_pooled_k_pages[kv_slot][p] = PagedKvSlot::Resident(i_id);
+            }
+        }
+
+        // 3. Ensure ONLY tail page `page_idx` is mutable (`refcount == 1`).
+        let mut k_id = self.kv_k_pages[kv_slot][page_idx].resident_id().unwrap();
+        let k_ptr = pool.ensure_mutable(ctx, stream, &mut k_id)?;
+        self.kv_k_pages[kv_slot][page_idx] = PagedKvSlot::Resident(k_id);
+
+        let mut v_id = self.kv_v_pages[kv_slot][page_idx].resident_id().unwrap();
+        let v_ptr = pool.ensure_mutable(ctx, stream, &mut v_id)?;
+        self.kv_v_pages[kv_slot][page_idx] = PagedKvSlot::Resident(v_id);
+
+        let mut i_id = self.idx_pooled_k_pages[kv_slot][page_idx].resident_id().unwrap();
+        let i_ptr = pool.ensure_mutable(ctx, stream, &mut i_id)?;
+        self.idx_pooled_k_pages[kv_slot][page_idx] = PagedKvSlot::Resident(i_id);
+
+        Ok((k_ptr, v_ptr, i_ptr))
+    }
+
+    /// Ensure pages `0..=end_page` exist and are resident in GDDR7, and ensure pages `start_page..=end_page`
+    /// are exclusively mutable (`refcount == 1`). Used once per batched prefill chunk so page tables
+    /// are uploaded ONCE per chunk rather than once per token!
+    pub fn ensure_pages_mutable_range_kv<'ctx>(
+        &mut self,
+        ctx: &'ctx CudaContext,
+        stream: CUstream,
+        pool: &mut GpuSlabPool<'ctx>,
+        kv_slot: usize,
+        start_page: usize,
+        end_page: usize,
+        kv_dim: usize,
+        idx_dim: usize,
+    ) -> Result<(), String> {
+        for p in start_page..=end_page {
+            self.ensure_page_mutable_kv(ctx, stream, pool, kv_slot, p, kv_dim, idx_dim)?;
+        }
+        Ok(())
+    }
+
+    /// Replace one KV layer's page table with retained references from `src` (O(1) per page).
+    pub fn copy_kv_layer_from(
+        &mut self,
+        pool: &mut GpuSlabPool<'_>,
+        kv_slot: usize,
+        src: &HybridCowBranch,
+    ) {
+        for s in &src.kv_k_pages[kv_slot] {
+            s.retain_gpu(pool);
+        }
+        for s in &src.kv_v_pages[kv_slot] {
+            s.retain_gpu(pool);
+        }
+        for s in &src.idx_pooled_k_pages[kv_slot] {
+            s.retain_gpu(pool);
+        }
+        for s in self.kv_k_pages[kv_slot].drain(..) {
+            s.release_gpu(pool);
+        }
+        for s in self.kv_v_pages[kv_slot].drain(..) {
+            s.release_gpu(pool);
+        }
+        for s in self.idx_pooled_k_pages[kv_slot].drain(..) {
+            s.release_gpu(pool);
+        }
+        self.kv_k_pages[kv_slot] = src.kv_k_pages[kv_slot].clone();
+        self.kv_v_pages[kv_slot] = src.kv_v_pages[kv_slot].clone();
+        self.idx_pooled_k_pages[kv_slot] = src.idx_pooled_k_pages[kv_slot].clone();
+        pool.replace_retained(
+            &mut self.idx_raw_tail_slabs[kv_slot],
+            src.idx_raw_tail_slabs[kv_slot],
+        );
+    }
+
+    /// Spill cold KV pages older than the last `keep_tail_pages` pages to host DDR5 RAM.
+    pub fn spill_cold_pages_to_ddr5(
+        &mut self,
+        ctx: &CudaContext,
+        stream: CUstream,
+        pool: &mut GpuSlabPool<'_>,
+        kv_dim: usize,
+        keep_tail_pages: usize,
+    ) -> Result<usize, String> {
+        let mut spilled = 0usize;
+        let kv_elems = KV_PAGE_TOKENS * kv_dim;
+        for kv_slot in 0..self.kv_k_pages.len() {
+            let n = self.kv_k_pages[kv_slot].len();
+            let limit = n.saturating_sub(keep_tail_pages);
+            for p in 0..limit {
+                if let Some(k_id) = self.kv_k_pages[kv_slot][p].resident_id() {
+                    let mut hk = vec![0u16; kv_elems];
+                    ctx.copy_dtoh_async(&mut hk, pool.slab_ptr(k_id), stream)?;
+                    ctx.stream_sync(stream)?;
+                    self.kv_k_pages[kv_slot][p] = PagedKvSlot::SpilledHost(Arc::new(hk));
+                    pool.release(k_id);
+                    spilled += 1;
+                }
+                if let Some(v_id) = self.kv_v_pages[kv_slot][p].resident_id() {
+                    let mut hv = vec![0u16; kv_elems];
+                    ctx.copy_dtoh_async(&mut hv, pool.slab_ptr(v_id), stream)?;
+                    ctx.stream_sync(stream)?;
+                    self.kv_v_pages[kv_slot][p] = PagedKvSlot::SpilledHost(Arc::new(hv));
+                    pool.release(v_id);
+                    spilled += 1;
+                }
+            }
+        }
+        Ok(spilled)
+    }
+
+    pub fn total_allocated_kv_pages(&self) -> usize {
+        self.kv_k_pages.iter().map(|v| v.len()).sum()
     }
 
     pub fn fork(&self, pool: &mut GpuSlabPool<'_>) -> Self {
@@ -263,17 +417,23 @@ impl HybridCowBranch {
             pool.retain(id);
         }
         pool.retain(self.ple_conv_slab);
-        for &id in &self.kv_k_slabs {
+        for &id in &self.idx_raw_tail_slabs {
             pool.retain(id);
         }
-        for &id in &self.kv_v_slabs {
-            pool.retain(id);
+        for layer in &self.kv_k_pages {
+            for s in layer {
+                s.retain_gpu(pool);
+            }
         }
-        for &id in &self.idx_raw_k_slabs {
-            pool.retain(id);
+        for layer in &self.kv_v_pages {
+            for s in layer {
+                s.retain_gpu(pool);
+            }
         }
-        for &id in &self.idx_pooled_k_slabs {
-            pool.retain(id);
+        for layer in &self.idx_pooled_k_pages {
+            for s in layer {
+                s.retain_gpu(pool);
+            }
         }
         Self {
             tokens_committed: self.tokens_committed,
@@ -282,10 +442,10 @@ impl HybridCowBranch {
             ssm_state_slabs: self.ssm_state_slabs.clone(),
             ssm_conv_slabs: self.ssm_conv_slabs.clone(),
             ple_conv_slab: self.ple_conv_slab,
-            kv_k_slabs: self.kv_k_slabs.clone(),
-            kv_v_slabs: self.kv_v_slabs.clone(),
-            idx_raw_k_slabs: self.idx_raw_k_slabs.clone(),
-            idx_pooled_k_slabs: self.idx_pooled_k_slabs.clone(),
+            kv_k_pages: self.kv_k_pages.clone(),
+            kv_v_pages: self.kv_v_pages.clone(),
+            idx_raw_tail_slabs: self.idx_raw_tail_slabs.clone(),
+            idx_pooled_k_pages: self.idx_pooled_k_pages.clone(),
             released: false,
         }
     }
@@ -302,17 +462,23 @@ impl HybridCowBranch {
             pool.release(id);
         }
         pool.release(self.ple_conv_slab);
-        for &id in &self.kv_k_slabs {
+        for &id in &self.idx_raw_tail_slabs {
             pool.release(id);
         }
-        for &id in &self.kv_v_slabs {
-            pool.release(id);
+        for layer in &mut self.kv_k_pages {
+            for s in layer.drain(..) {
+                s.release_gpu(pool);
+            }
         }
-        for &id in &self.idx_raw_k_slabs {
-            pool.release(id);
+        for layer in &mut self.kv_v_pages {
+            for s in layer.drain(..) {
+                s.release_gpu(pool);
+            }
         }
-        for &id in &self.idx_pooled_k_slabs {
-            pool.release(id);
+        for layer in &mut self.idx_pooled_k_pages {
+            for s in layer.drain(..) {
+                s.release_gpu(pool);
+            }
         }
     }
 }
@@ -378,6 +544,39 @@ struct GpuFullAttnWeights<'ctx> {
     indexer_q_norm: DevBuf<'ctx>,
     indexer_k_norm: DevBuf<'ctx>,
     compress_ratio: usize,
+}
+
+#[derive(Clone, Copy)]
+struct FullAttnRefs {
+    attn_q: (CUdeviceptr, GgmlType),
+    attn_k: (CUdeviceptr, GgmlType),
+    attn_v: (CUdeviceptr, GgmlType),
+    attn_q_norm: CUdeviceptr,
+    attn_k_norm: CUdeviceptr,
+    attn_output: (CUdeviceptr, GgmlType),
+    indexer_q_proj: (CUdeviceptr, GgmlType),
+    indexer_k_proj: (CUdeviceptr, GgmlType),
+    indexer_q_norm: CUdeviceptr,
+    indexer_k_norm: CUdeviceptr,
+    compress_ratio: usize,
+}
+
+impl<'ctx> GpuFullAttnWeights<'ctx> {
+    fn refs(&self) -> FullAttnRefs {
+        FullAttnRefs {
+            attn_q: (self.attn_q.buf.ptr, self.attn_q.ggml_type),
+            attn_k: (self.attn_k.buf.ptr, self.attn_k.ggml_type),
+            attn_v: (self.attn_v.buf.ptr, self.attn_v.ggml_type),
+            attn_q_norm: self.attn_q_norm.ptr,
+            attn_k_norm: self.attn_k_norm.ptr,
+            attn_output: (self.attn_output.buf.ptr, self.attn_output.ggml_type),
+            indexer_q_proj: (self.indexer_q_proj.buf.ptr, self.indexer_q_proj.ggml_type),
+            indexer_k_proj: (self.indexer_k_proj.buf.ptr, self.indexer_k_proj.ggml_type),
+            indexer_q_norm: self.indexer_q_norm.ptr,
+            indexer_k_norm: self.indexer_k_norm.ptr,
+            compress_ratio: self.compress_ratio,
+        }
+    }
 }
 
 enum GpuMixer<'ctx> {
@@ -479,6 +678,68 @@ struct Kernels {
     copy_slab_ind: CUfunction,
     lora_fwd_a: CUfunction,
     lora_fwd_b_add: CUfunction,
+    // V21 batched prompt-chunk prefill GEMM, HC/MoE, and lazy paged FP16 KV + QSA Top-2048 kernels
+    gemm_b_q8_0: CUfunction,
+    gemm_b_q4_k: CUfunction,
+    gemm_b_q5_0: CUfunction,
+    gemm_b_q5_1: CUfunction,
+    gemm_b_q5_k: CUfunction,
+    gemm_b_q6_k: CUfunction,
+    gemm_b_bf16: CUfunction,
+    gemm_b_f32: CUfunction,
+    hc_bcast_b: CUfunction,
+    hc_norm_b: CUfunction,
+    hc_silu_b: CUfunction,
+    hc_mix_b: CUfunction,
+    hc_combine_b: CUfunction,
+    swiglu_b: CUfunction,
+    moe_router_b: CUfunction,
+    moe_lookup_b: CUfunction,
+    moe_ind_gu_b_q4k: CUfunction,
+    moe_ind_gu_b_q5k: CUfunction,
+    moe_ind_dn_b_q51: CUfunction,
+    moe_ind_dn_b_q80: CUfunction,
+    moe_merge_b: CUfunction,
+    kv_append_pf16: CUfunction,
+    kv_append_pf16_ind: CUfunction,
+    qsa_pool4_pf16: CUfunction,
+    qsa_pool4_pf16_ind: CUfunction,
+    qsa_score_pf16: CUfunction,
+    qsa_gqa_pf16: CUfunction,
+    qsa_gqa_pf16_ind: CUfunction,
+}
+
+struct BatchScratch<'ctx> {
+    embd: DevBuf<'ctx>,
+    res_hc: DevBuf<'ctx>,
+    hc_xn: DevBuf<'ctx>,
+    hc_lo: DevBuf<'ctx>,
+    hc_gate: DevBuf<'ctx>,
+    cur: DevBuf<'ctx>,
+    inject: DevBuf<'ctx>,
+    qkv: DevBuf<'ctx>,
+    z_gate: DevBuf<'ctx>,
+    alpha: DevBuf<'ctx>,
+    beta: DevBuf<'ctx>,
+    y_inner: DevBuf<'ctx>,
+    q_and_gate: DevBuf<'ctx>,
+    k: DevBuf<'ctx>,
+    v: DevBuf<'ctx>,
+    attn_out: DevBuf<'ctx>,
+    idx_k: DevBuf<'ctx>,
+    layer_out: DevBuf<'ctx>,
+    router_logits: DevBuf<'ctx>,
+    top_ids: DevBuf<'ctx>,
+    top_wts: DevBuf<'ctx>,
+    hit_slots: DevBuf<'ctx>,
+    miss_cnts: DevBuf<'ctx>,
+    shexp_g: DevBuf<'ctx>,
+    shexp_u: DevBuf<'ctx>,
+    shexp_d: DevBuf<'ctx>,
+    ind_inter: DevBuf<'ctx>,
+    moe_gpu_acc: DevBuf<'ctx>,
+    moe_cpu: DevBuf<'ctx>,
+    ple_emb: DevBuf<'ctx>,
 }
 
 struct DualBuf<'ctx> {
@@ -520,7 +781,13 @@ struct Scratch<'ctx> {
     idx_k: DualBuf<'ctx>,
     idx_q: DevBuf<'ctx>,
     idx_scores: DevBuf<'ctx>,
-    allow_mask: DevBuf<'ctx>,
+    kept_blocks: DevBuf<'ctx>,
+    kv_k_ptrs0: Vec<DevBuf<'ctx>>,
+    kv_v_ptrs0: Vec<DevBuf<'ctx>>,
+    idx_ptrs0: Vec<DevBuf<'ctx>>,
+    kv_k_ptrs1: Vec<DevBuf<'ctx>>,
+    kv_v_ptrs1: Vec<DevBuf<'ctx>>,
+    idx_ptrs1: Vec<DevBuf<'ctx>>,
     layer_out: DualBuf<'ctx>,
     router_logits: DualBuf<'ctx>,
     top_ids: DualBuf<'ctx>,
@@ -555,6 +822,7 @@ struct Scratch<'ctx> {
     mtp_hnorm: DevBuf<'ctx>,
     mtp_eh_cat: DevBuf<'ctx>,
     mtp_res_hc: DevBuf<'ctx>,
+    batch: BatchScratch<'ctx>,
 }
 
 struct PinnedBounce<'ctx> {
@@ -572,6 +840,22 @@ struct PinnedBounce<'ctx> {
     ptrs_snap: PinnedBuf<'ctx, u64>,
     ptrs0: PinnedBuf<'ctx, u64>,
     ptrs1: PinnedBuf<'ctx, u64>,
+    kv_k_ptrs0: Vec<PinnedBuf<'ctx, u64>>,
+    kv_v_ptrs0: Vec<PinnedBuf<'ctx, u64>>,
+    idx_ptrs0: Vec<PinnedBuf<'ctx, u64>>,
+    kv_k_ptrs1: Vec<PinnedBuf<'ctx, u64>>,
+    kv_v_ptrs1: Vec<PinnedBuf<'ctx, u64>>,
+    idx_ptrs1: Vec<PinnedBuf<'ctx, u64>>,
+    idx_scores: PinnedBuf<'ctx, f32>,
+    kept_blocks: PinnedBuf<'ctx, i32>,
+    b_embd: PinnedBuf<'ctx, f32>,
+    b_ple_emb: PinnedBuf<'ctx, f32>,
+    b_cur_ffn: PinnedBuf<'ctx, f32>,
+    b_moe_out: PinnedBuf<'ctx, f32>,
+    b_top_ids: PinnedBuf<'ctx, i32>,
+    b_top_wts: PinnedBuf<'ctx, f32>,
+    b_hit_slots: PinnedBuf<'ctx, i32>,
+    b_miss_cnts: PinnedBuf<'ctx, i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -681,6 +965,17 @@ pub struct HybridQwen4V17Engine<'ctx> {
     moe_pool: MoeThreadPool,
     touched_moe_ranges: Vec<(usize, usize)>,
     pub promote_on_miss: bool,
+    /// Optional YaRN RoPE scale (`1.0` for native `262,144`-token context).
+    pub yarn_scale: f32,
+    /// Total QSA blocks evicted by live Top-2048 sparse selection (`seq_len > 2,048`).
+    pub qsa_evicted_blocks_total: u64,
+    /// Number of attention steps where live QSA Top-2048 sparse eviction was active.
+    pub qsa_sparse_steps: u64,
+    /// On USB4/TB5 GPUs (`threshold > 0`), evaluate misses on AVX-512 CPU (`10 KiB` H2D)
+    /// and defer promotion until hit count `>= usb4_promote_threshold`, eliminating `5.5 ms/expert` stalls!
+    pub usb4_promote_threshold: u16,
+    usb4_miss_counts: Vec<u16>,
+    pending_usb4_promotions: Vec<(u16, u16)>,
 }
 
 fn align256(n: usize) -> usize {
@@ -969,6 +1264,34 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             copy_slab_ind: module.get_fn("copy_slab_ind_sm120")?,
             lora_fwd_a: module.get_fn("lora_fwd_a_sm120")?,
             lora_fwd_b_add: module.get_fn("lora_fwd_b_add_sm120")?,
+            gemm_b_q8_0: module.get_fn("gemm_batch_q8_0_sm120")?,
+            gemm_b_q4_k: module.get_fn("gemm_batch_q4_k_sm120")?,
+            gemm_b_q5_0: module.get_fn("gemm_batch_q5_0_sm120")?,
+            gemm_b_q5_1: module.get_fn("gemm_batch_q5_1_sm120")?,
+            gemm_b_q5_k: module.get_fn("gemm_batch_q5_k_sm120")?,
+            gemm_b_q6_k: module.get_fn("gemm_batch_q6_k_sm120")?,
+            gemm_b_bf16: module.get_fn("gemm_batch_bf16_sm120")?,
+            gemm_b_f32: module.get_fn("gemm_batch_f32_sm120")?,
+            hc_bcast_b: module.get_fn("hc_broadcast_embd_batch_sm120")?,
+            hc_norm_b: module.get_fn("hc_4stream_norm_batch_sm120")?,
+            hc_silu_b: module.get_fn("hc_4stream_silu_scale_batch_sm120")?,
+            hc_mix_b: module.get_fn("hc_4stream_mix_batch_sm120")?,
+            hc_combine_b: module.get_fn("hc_4stream_combine_batch_sm120")?,
+            swiglu_b: module.get_fn("swiglu_mul_batch_sm120")?,
+            moe_router_b: module.get_fn("moe_router_top10_batch_sm120")?,
+            moe_lookup_b: module.get_fn("moe_lookup_slots_batch_sm120")?,
+            moe_ind_gu_b_q4k: module.get_fn("moe_indirect_gate_up_swiglu_batch_q4_k_sm120")?,
+            moe_ind_gu_b_q5k: module.get_fn("moe_indirect_gate_up_swiglu_batch_q5_k_sm120")?,
+            moe_ind_dn_b_q51: module.get_fn("moe_indirect_down_reduce_batch_q5_1_sm120")?,
+            moe_ind_dn_b_q80: module.get_fn("moe_indirect_down_reduce_batch_q8_0_sm120")?,
+            moe_merge_b: module.get_fn("moe_merge_shexp_batch_sm120")?,
+            kv_append_pf16: module.get_fn("kv_append_paged_f16_sm120")?,
+            kv_append_pf16_ind: module.get_fn("kv_append_paged_f16_ind_sm120")?,
+            qsa_pool4_pf16: module.get_fn("qsa_pool4_paged_f16_sm120")?,
+            qsa_pool4_pf16_ind: module.get_fn("qsa_pool4_paged_f16_ind_sm120")?,
+            qsa_score_pf16: module.get_fn("qsa_score_blocks_paged_f16_sm120")?,
+            qsa_gqa_pf16: module.get_fn("qsa_sparse_gqa_paged_f16_sm120")?,
+            qsa_gqa_pf16_ind: module.get_fn("qsa_sparse_gqa_paged_f16_ind_sm120")?,
         };
 
         let (output_hc, output_weight) = if has_lm_and_mtp {
@@ -1147,6 +1470,57 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let qkv_dim = 2 * ssm_group_count * ssm_state_size + ssm_inner_size;
         let q_dim = n_head * head_dim;
         let kv_dim = n_head_kv * head_dim;
+        let n_kv_total = kv_slot + if has_lm_and_mtp { 1 } else { 0 };
+        let bmax = MAX_PREFILL_BATCH;
+
+        let mut kv_k_ptrs0 = Vec::with_capacity(n_kv_total);
+        let mut kv_v_ptrs0 = Vec::with_capacity(n_kv_total);
+        let mut idx_ptrs0 = Vec::with_capacity(n_kv_total);
+        let mut kv_k_ptrs1 = Vec::with_capacity(n_kv_total);
+        let mut kv_v_ptrs1 = Vec::with_capacity(n_kv_total);
+        let mut idx_ptrs1 = Vec::with_capacity(n_kv_total);
+        let page_tbl_bytes = NATIVE_MAX_PAGES * std::mem::size_of::<u64>();
+        for _ in 0..n_kv_total {
+            kv_k_ptrs0.push(ctx.alloc_zeroed(page_tbl_bytes)?);
+            kv_v_ptrs0.push(ctx.alloc_zeroed(page_tbl_bytes)?);
+            idx_ptrs0.push(ctx.alloc_zeroed(page_tbl_bytes)?);
+            kv_k_ptrs1.push(ctx.alloc_zeroed(page_tbl_bytes)?);
+            kv_v_ptrs1.push(ctx.alloc_zeroed(page_tbl_bytes)?);
+            idx_ptrs1.push(ctx.alloc_zeroed(page_tbl_bytes)?);
+        }
+
+        let batch = BatchScratch {
+            embd: ctx.alloc_zeroed(bmax * n_embd * 4)?,
+            res_hc: ctx.alloc_zeroed(bmax * hc_dim * 4)?,
+            hc_xn: ctx.alloc_zeroed(bmax * hc_dim * 4)?,
+            hc_lo: ctx.alloc_zeroed(bmax * hc_low_rank * 4)?,
+            hc_gate: ctx.alloc_zeroed(bmax * hc_dim * 4)?,
+            cur: ctx.alloc_zeroed(bmax * n_embd * 4)?,
+            inject: ctx.alloc_zeroed(bmax * hc_mult * 4)?,
+            qkv: ctx.alloc_zeroed(bmax * qkv_dim * 4)?,
+            z_gate: ctx.alloc_zeroed(bmax * ssm_inner_size * 4)?,
+            alpha: ctx.alloc_zeroed(bmax * ssm_time_step_rank * 4)?,
+            beta: ctx.alloc_zeroed(bmax * ssm_time_step_rank * 4)?,
+            y_inner: ctx.alloc_zeroed(bmax * ssm_inner_size * 4)?,
+            q_and_gate: ctx.alloc_zeroed(bmax * q_dim * 2 * 4)?,
+            k: ctx.alloc_zeroed(bmax * kv_dim * 4)?,
+            v: ctx.alloc_zeroed(bmax * kv_dim * 4)?,
+            attn_out: ctx.alloc_zeroed(bmax * q_dim * 4)?,
+            idx_k: ctx.alloc_zeroed(bmax * indexer_head_size * 4)?,
+            layer_out: ctx.alloc_zeroed(bmax * n_embd * 4)?,
+            router_logits: ctx.alloc_zeroed(bmax * expert_count * 4)?,
+            top_ids: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
+            top_wts: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
+            hit_slots: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
+            miss_cnts: ctx.alloc_zeroed(bmax * 4)?,
+            shexp_g: ctx.alloc_zeroed(bmax * n_ff_shexp * 4)?,
+            shexp_u: ctx.alloc_zeroed(bmax * n_ff_shexp * 4)?,
+            shexp_d: ctx.alloc_zeroed(bmax * n_embd * 4)?,
+            ind_inter: ctx.alloc_zeroed(bmax * expert_used_count * n_ff_exp * 4)?,
+            moe_gpu_acc: ctx.alloc_zeroed(bmax * n_embd * 4)?,
+            moe_cpu: ctx.alloc_zeroed(bmax * n_embd * 4)?,
+            ple_emb: ctx.alloc_zeroed(bmax * n_embd * 4)?,
+        };
 
         let sc = Scratch {
             embd: DualBuf::alloc(ctx, n_embd * 4)?,
@@ -1171,7 +1545,13 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             idx_k: DualBuf::alloc(ctx, indexer_head_size * 4)?,
             idx_q: ctx.alloc_zeroed(indexer_n_head * indexer_head_size * 4)?,
             idx_scores: ctx.alloc_zeroed(MAX_QSA_BLOCKS * 4)?,
-            allow_mask: ctx.alloc_zeroed(MAX_SEQ_LEN)?,
+            kept_blocks: ctx.alloc_zeroed(QSA_TOP_K_BLOCKS * 4)?,
+            kv_k_ptrs0,
+            kv_v_ptrs0,
+            idx_ptrs0,
+            kv_k_ptrs1,
+            kv_v_ptrs1,
+            idx_ptrs1,
             layer_out: DualBuf::alloc(ctx, n_embd * 4)?,
             router_logits: DualBuf::alloc(ctx, expert_count * 4)?,
             top_ids: DualBuf::alloc(ctx, expert_used_count * 4)?,
@@ -1206,7 +1586,23 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             mtp_hnorm: ctx.alloc_zeroed(hc_dim * 4)?,
             mtp_eh_cat: ctx.alloc_zeroed(2 * n_embd * 4)?,
             mtp_res_hc: ctx.alloc_zeroed(hc_dim * 4)?,
+            batch,
         };
+
+        let mut pin_kv_k_ptrs0 = Vec::with_capacity(n_kv_total);
+        let mut pin_kv_v_ptrs0 = Vec::with_capacity(n_kv_total);
+        let mut pin_idx_ptrs0 = Vec::with_capacity(n_kv_total);
+        let mut pin_kv_k_ptrs1 = Vec::with_capacity(n_kv_total);
+        let mut pin_kv_v_ptrs1 = Vec::with_capacity(n_kv_total);
+        let mut pin_idx_ptrs1 = Vec::with_capacity(n_kv_total);
+        for _ in 0..n_kv_total {
+            pin_kv_k_ptrs0.push(ctx.alloc_pinned(NATIVE_MAX_PAGES)?);
+            pin_kv_v_ptrs0.push(ctx.alloc_pinned(NATIVE_MAX_PAGES)?);
+            pin_idx_ptrs0.push(ctx.alloc_pinned(NATIVE_MAX_PAGES)?);
+            pin_kv_k_ptrs1.push(ctx.alloc_pinned(NATIVE_MAX_PAGES)?);
+            pin_kv_v_ptrs1.push(ctx.alloc_pinned(NATIVE_MAX_PAGES)?);
+            pin_idx_ptrs1.push(ctx.alloc_pinned(NATIVE_MAX_PAGES)?);
+        }
 
         let pin = PinnedBounce {
             embd: [ctx.alloc_pinned(n_embd)?, ctx.alloc_pinned(n_embd)?],
@@ -1223,6 +1619,22 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ptrs_snap: ctx.alloc_pinned(MAX_GRAPH_SLABS)?,
             ptrs0: ctx.alloc_pinned(MAX_GRAPH_SLABS)?,
             ptrs1: ctx.alloc_pinned(MAX_GRAPH_SLABS)?,
+            kv_k_ptrs0: pin_kv_k_ptrs0,
+            kv_v_ptrs0: pin_kv_v_ptrs0,
+            idx_ptrs0: pin_idx_ptrs0,
+            kv_k_ptrs1: pin_kv_k_ptrs1,
+            kv_v_ptrs1: pin_kv_v_ptrs1,
+            idx_ptrs1: pin_idx_ptrs1,
+            idx_scores: ctx.alloc_pinned(MAX_QSA_BLOCKS)?,
+            kept_blocks: ctx.alloc_pinned(QSA_TOP_K_BLOCKS)?,
+            b_embd: ctx.alloc_pinned(bmax * n_embd)?,
+            b_ple_emb: ctx.alloc_pinned(bmax * n_embd)?,
+            b_cur_ffn: ctx.alloc_pinned(bmax * n_embd)?,
+            b_moe_out: ctx.alloc_pinned(bmax * n_embd)?,
+            b_top_ids: ctx.alloc_pinned(bmax * expert_used_count)?,
+            b_top_wts: ctx.alloc_pinned(bmax * expert_used_count)?,
+            b_hit_slots: ctx.alloc_pinned(bmax * expert_used_count)?,
+            b_miss_cnts: ctx.alloc_pinned(bmax)?,
         };
 
         let cfg = Qwen4Config {
@@ -1286,6 +1698,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             moe_pool: MoeThreadPool::new(cpu_threads, expert_used_count, n_ff_exp),
             touched_moe_ranges: Vec::with_capacity(2048),
             promote_on_miss: true,
+            yarn_scale: 1.0,
+            qsa_evicted_blocks_total: 0,
+            qsa_sparse_steps: 0,
+            usb4_promote_threshold: 0,
+            usb4_miss_counts: vec![0u16; (layer_end - layer_start + 1) * expert_count],
+            pending_usb4_promotions: Vec::with_capacity(1024),
         })
     }
 
@@ -1334,6 +1752,18 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let hc_dim = self.hc_mult * self.cfg.n_embd;
         self.ctx.copy_htod_async(self.sc.res_hc.ptr(0), &src_k2[..hc_dim], self.stream.stream)?;
         self.ctx.copy_htod_async(self.sc.res_hc.ptr(1), &src_k2[hc_dim..2 * hc_dim], self.stream.stream)?;
+        self.ctx.stream_sync(self.stream.stream)
+    }
+
+    pub fn copy_batch_res_hc_dtoh_sync(&self, dst: &mut [f32]) -> Result<(), String> {
+        self.ctx.set_current()?;
+        self.ctx.copy_dtoh_async(dst, self.sc.batch.res_hc.ptr, self.stream.stream)?;
+        self.ctx.stream_sync(self.stream.stream)
+    }
+
+    pub fn copy_batch_res_hc_htod_sync(&self, src: &[f32]) -> Result<(), String> {
+        self.ctx.set_current()?;
+        self.ctx.copy_htod_async(self.sc.batch.res_hc.ptr, src, self.stream.stream)?;
         self.ctx.stream_sync(self.stream.stream)
     }
 
@@ -1397,9 +1827,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.ctx.launch_on(st, self.k.hc_bcast, [hc_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
         }
         self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[0].hc_attn, 0)?;
-        match &self.layers[0].mixer {
-            GpuMixer::Ssm { ssm_slot, w } => self.run_ssm_k1(*ssm_slot, w, pool, &mut tmp)?,
-            GpuMixer::FullAttn { kv_slot, w } => self.run_full_attn_k1(*kv_slot, w, pos, pos, pool, &mut tmp)?,
+        let full_attn = match &self.layers[0].mixer {
+            GpuMixer::Ssm { ssm_slot, w } => {
+                self.run_ssm_k1(*ssm_slot, w, pool, &mut tmp)?;
+                None
+            }
+            GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
+        };
+        if let Some((kv_slot, wr)) = full_attn {
+            self.run_full_attn_k1(kv_slot, wr, pos, pos, pool, &mut tmp)?;
         }
         self.launch_hc_combine(self.sc.res_hc.ptr(0), self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
         self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[0].hc_ffn, 0)?;
@@ -1445,15 +1881,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         Ok(())
     }
 
-    fn launch_gemv(
+    fn launch_gemv_raw(
         &self,
-        w: &GpuTensor<'ctx>,
+        w_ptr: CUdeviceptr,
+        ggml_type: GgmlType,
         x_ptr: CUdeviceptr,
         y_ptr: CUdeviceptr,
         n_rows: usize,
         n_cols: usize,
     ) -> Result<(), String> {
-        let mut pw = w.buf.ptr;
+        let mut pw = w_ptr;
         let mut px = x_ptr;
         let mut py = y_ptr;
         let mut nr = n_rows as i32;
@@ -1462,7 +1899,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let block = [128, 1, 1];
         let s = self.stream.stream;
 
-        if w.ggml_type == GgmlType::Q8_0 {
+        if ggml_type == GgmlType::Q8_0 {
             let mut pb = 0u64;
             let mut args: [*mut c_void; 6] = [
                 &mut pw as *mut _ as *mut c_void,
@@ -1475,7 +1912,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             return self.ctx.launch_on(s, self.k.gemv_q8_0, grid, block, 0, &mut args);
         }
 
-        let func = match w.ggml_type {
+        let func = match ggml_type {
             GgmlType::Q4K => self.k.gemv_q4_k,
             GgmlType::Q5_0 => self.k.gemv_q5_0,
             GgmlType::Q5_1 => self.k.gemv_q5_1,
@@ -1496,15 +1933,27 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.ctx.launch_on(s, func, grid, block, 0, &mut args)
     }
 
-    fn launch_gemv2(
+    fn launch_gemv(
         &self,
         w: &GpuTensor<'ctx>,
+        x_ptr: CUdeviceptr,
+        y_ptr: CUdeviceptr,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Result<(), String> {
+        self.launch_gemv_raw(w.buf.ptr, w.ggml_type, x_ptr, y_ptr, n_rows, n_cols)
+    }
+
+    fn launch_gemv2_raw(
+        &self,
+        w_ptr: CUdeviceptr,
+        ggml_type: GgmlType,
         x: &DualBuf<'ctx>,
         y: &DualBuf<'ctx>,
         n_rows: usize,
         n_cols: usize,
     ) -> Result<(), String> {
-        let mut pw = w.buf.ptr;
+        let mut pw = w_ptr;
         let mut px0 = x.ptr(0);
         let mut px1 = x.ptr(1);
         let mut py0 = y.ptr(0);
@@ -1513,7 +1962,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let mut nc = n_cols as i32;
         let grid = [n_rows.div_ceil(4) as u32, 1, 1];
         let block = [128, 1, 1];
-        let func = match w.ggml_type {
+        let func = match ggml_type {
             GgmlType::Q8_0 => self.k.gemv2_q8_0,
             GgmlType::Q4K => self.k.gemv2_q4_k,
             GgmlType::Q5_0 => self.k.gemv2_q5_0,
@@ -1534,6 +1983,83 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             &mut nc as *mut _ as *mut c_void,
         ];
         self.ctx.launch_on(self.stream.stream, func, grid, block, 0, &mut args)
+    }
+
+    fn launch_gemv2(
+        &self,
+        w: &GpuTensor<'ctx>,
+        x: &DualBuf<'ctx>,
+        y: &DualBuf<'ctx>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Result<(), String> {
+        self.launch_gemv2_raw(w.buf.ptr, w.ggml_type, x, y, n_rows, n_cols)
+    }
+
+    fn launch_gemm_batch_raw(
+        &self,
+        w_ptr: CUdeviceptr,
+        ggml_type: GgmlType,
+        x_ptr: CUdeviceptr,
+        y_ptr: CUdeviceptr,
+        n_rows: usize,
+        n_cols: usize,
+        batch: usize,
+    ) -> Result<(), String> {
+        let mut pw = w_ptr;
+        let mut px = x_ptr;
+        let mut py = y_ptr;
+        let mut nr = n_rows as i32;
+        let mut nc = n_cols as i32;
+        let mut bs = batch as i32;
+        let grid = [n_rows.div_ceil(4) as u32, batch.div_ceil(8) as u32, 1];
+        let block = [128, 1, 1];
+        let s = self.stream.stream;
+
+        if ggml_type == GgmlType::Q8_0 {
+            let mut pb = 0u64;
+            let mut args: [*mut c_void; 7] = [
+                &mut pw as *mut _ as *mut c_void,
+                &mut px as *mut _ as *mut c_void,
+                &mut pb as *mut _ as *mut c_void,
+                &mut py as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+                &mut bs as *mut _ as *mut c_void,
+            ];
+            return self.ctx.launch_on(s, self.k.gemm_b_q8_0, grid, block, 0, &mut args);
+        }
+        let func = match ggml_type {
+            GgmlType::Q4K => self.k.gemm_b_q4_k,
+            GgmlType::Q5_0 => self.k.gemm_b_q5_0,
+            GgmlType::Q5_1 => self.k.gemm_b_q5_1,
+            GgmlType::Q5K => self.k.gemm_b_q5_k,
+            GgmlType::Q6K => self.k.gemm_b_q6_k,
+            GgmlType::Bf16 => self.k.gemm_b_bf16,
+            GgmlType::F32 => self.k.gemm_b_f32,
+            other => return Err(format!("unsupported batched GPU GEMM format {other:?}")),
+        };
+        let mut args: [*mut c_void; 6] = [
+            &mut pw as *mut _ as *mut c_void,
+            &mut px as *mut _ as *mut c_void,
+            &mut py as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void,
+            &mut nc as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+        ];
+        self.ctx.launch_on(s, func, grid, block, 0, &mut args)
+    }
+
+    fn launch_gemm_batch(
+        &self,
+        w: &GpuTensor<'ctx>,
+        x_ptr: CUdeviceptr,
+        y_ptr: CUdeviceptr,
+        n_rows: usize,
+        n_cols: usize,
+        batch: usize,
+    ) -> Result<(), String> {
+        self.launch_gemm_batch_raw(w.buf.ptr, w.ggml_type, x_ptr, y_ptr, n_rows, n_cols, batch)
     }
 
     fn launch_hc_mix_k1(&self, res_hc_ptr: CUdeviceptr, hc: &GpuHcMixer<'ctx>, slot: usize) -> Result<(), String> {
@@ -1663,6 +2189,100 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.stream.stream,
             self.k.hc_combine,
             [self.cfg.n_embd.div_ceil(256) as u32, 1, 1],
+            [256, 1, 1],
+            0,
+            &mut a,
+        )
+    }
+
+    fn launch_hc_mix_batch(&self, hc: &GpuHcMixer<'ctx>, batch: usize) -> Result<(), String> {
+        let n_embd = self.cfg.n_embd;
+        let mult = self.hc_mult;
+        let hc_dim = n_embd * mult;
+        let st = self.stream.stream;
+
+        {
+            let mut px = self.sc.batch.res_hc.ptr;
+            let mut pw = hc.norm.ptr;
+            let mut po = self.sc.batch.hc_xn.ptr;
+            let mut ne = n_embd as i32;
+            let mut hm = mult as i32;
+            let mut eps = self.cfg.rms_eps;
+            let mut a: [*mut c_void; 6] = [
+                &mut px as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+                &mut hm as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.hc_norm_b, [mult as u32, batch as u32, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        self.launch_gemm_batch(&hc.down, self.sc.batch.hc_xn.ptr, self.sc.batch.hc_lo.ptr, self.hc_low_rank, hc_dim, batch)?;
+        {
+            let mut plo = self.sc.batch.hc_lo.ptr;
+            let mut n = self.hc_low_rank as i32;
+            let mut inv_hc = 1.0f32 / (mult as f32);
+            let mut a: [*mut c_void; 3] = [
+                &mut plo as *mut _ as *mut c_void,
+                &mut n as *mut _ as *mut c_void,
+                &mut inv_hc as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(
+                st,
+                self.k.hc_silu_b,
+                [self.hc_low_rank.div_ceil(256) as u32, batch as u32, 1],
+                [256, 1, 1],
+                0,
+                &mut a,
+            )?;
+        }
+        self.launch_gemm_batch(&hc.up, self.sc.batch.hc_lo.ptr, self.sc.batch.hc_gate.ptr, hc_dim, self.hc_low_rank, batch)?;
+        {
+            let mut pxn = self.sc.batch.hc_xn.ptr;
+            let mut pg = self.sc.batch.hc_gate.ptr;
+            let mut pm = self.sc.batch.cur.ptr;
+            let mut ne = n_embd as i32;
+            let mut hm = mult as i32;
+            let mut a: [*mut c_void; 5] = [
+                &mut pxn as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+                &mut hm as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(
+                st,
+                self.k.hc_mix_b,
+                [n_embd.div_ceil(256) as u32, batch as u32, 1],
+                [256, 1, 1],
+                0,
+                &mut a,
+            )?;
+        }
+        if let Some(ref inj) = hc.inject {
+            self.launch_gemm_batch(inj, self.sc.batch.hc_xn.ptr, self.sc.batch.inject.ptr, mult, hc_dim, batch)?;
+        }
+        Ok(())
+    }
+
+    fn launch_hc_combine_batch(&self, batch: usize) -> Result<(), String> {
+        let mut pr = self.sc.batch.res_hc.ptr;
+        let mut pb = self.sc.batch.layer_out.ptr;
+        let mut pi = self.sc.batch.inject.ptr;
+        let mut ne = self.cfg.n_embd as i32;
+        let mut hm = self.hc_mult as i32;
+        let mut a: [*mut c_void; 5] = [
+            &mut pr as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut pi as *mut _ as *mut c_void,
+            &mut ne as *mut _ as *mut c_void,
+            &mut hm as *mut _ as *mut c_void,
+        ];
+        self.ctx.launch_on(
+            self.stream.stream,
+            self.k.hc_combine_b,
+            [self.cfg.n_embd.div_ceil(256) as u32, batch as u32, 1],
             [256, 1, 1],
             0,
             &mut a,
@@ -1808,11 +2428,167 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.ctx.launch_on(st, self.k.ple_conv, [hc_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)
     }
 
-    fn run_ssm_recurrence_slot(
+    fn run_ple_gpu_batch(
+        &mut self,
+        tokens: &[u32],
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+    ) -> Result<(), String> {
+        let Some(ref ple) = self.ple else {
+            return Ok(());
+        };
+        let batch = tokens.len();
+        let n_embd = self.cfg.n_embd;
+        let hc = self.hc_mult;
+        let hc_dim = n_embd * hc;
+        let st = self.stream.stream;
+
+        let row_bytes = (ple.head_dim / IQ4_NL_BLOCK_ELEMS) * IQ4_NL_BLOCK_BYTES;
+        let raw = self.gguf.raw_bytes();
+        let table_bytes = &raw[ple.table_off..ple.table_off + ple.table_len];
+        let ple_all = self.pin.b_ple_emb.as_mut_slice();
+        let hist_len = branch.token_history.len();
+
+        for t_idx in 0..batch {
+            let mut ctx_toks = [ple.eos_token_id as u64; 8];
+            ctx_toks[0] = tokens[t_idx] as u64;
+            let mut cut = false;
+            let virt_len = hist_len + t_idx;
+            for s in 1..ple.ngram_size {
+                if !cut && virt_len >= s {
+                    let abs_pos = virt_len - s;
+                    let prev_t = if abs_pos < hist_len {
+                        branch.token_history[abs_pos]
+                    } else {
+                        tokens[abs_pos - hist_len]
+                    };
+                    if prev_t == ple.eos_token_id {
+                        cut = true;
+                    } else {
+                        ctx_toks[s] = prev_t as u64;
+                    }
+                } else {
+                    cut = true;
+                }
+            }
+            let ple_dst = &mut ple_all[t_idx * n_embd..(t_idx + 1) * n_embd];
+            for n in 2..=ple.ngram_size {
+                let mut mixed = ctx_toks[0].wrapping_mul(ple.multipliers[0]);
+                for j in 1..n {
+                    mixed ^= ctx_toks[j].wrapping_mul(ple.multipliers[j]);
+                }
+                let base = (n - 2) * ple.heads_per_ngram;
+                for g in 0..ple.heads_per_ngram {
+                    let h_i = base + g;
+                    let row_idx = ((mixed % ple.head_vocab_sizes[h_i]) + ple.head_offsets[h_i]) as usize;
+                    let roff = row_idx * row_bytes;
+                    dequant_iq4_nl_row(
+                        &table_bytes[roff..roff + row_bytes],
+                        &mut ple_dst[h_i * ple.head_dim..(h_i + 1) * ple.head_dim],
+                    );
+                }
+            }
+        }
+        // Single race-free H2D for all `batch` PLE embeddings!
+        self.ctx.copy_htod_async(
+            self.sc.batch.ple_emb.ptr,
+            &self.pin.b_ple_emb.as_slice()[..batch * n_embd],
+            st,
+        )?;
+
+        let mut ne = n_embd as i32;
+        let mut eps = self.cfg.rms_eps;
+        let mut hd = hc_dim as i32;
+        let mut kern = ple.conv_kernel as i32;
+        let mut dil = ple.ngram_size as i32;
+        let mut p_conv = pool.ensure_mutable(self.ctx, st, &mut branch.ple_conv_slab)?;
+
+        for t_idx in 0..batch {
+            let ple_t_ptr = self.sc.batch.ple_emb.ptr + (t_idx * n_embd * 4) as u64;
+            let res_hc_t_ptr = self.sc.batch.res_hc.ptr + (t_idx * hc_dim * 4) as u64;
+            self.launch_gemv(&ple.ple_key, ple_t_ptr, self.sc.ple_key_raw.ptr, hc_dim, n_embd)?;
+            self.launch_gemv(&ple.ple_value, ple_t_ptr, self.sc.ple_val_raw.ptr, n_embd, n_embd)?;
+            {
+                let mut px = self.sc.ple_key_raw.ptr;
+                let mut pw = ple.ple_norm_key.ptr;
+                let mut po = self.sc.ple_key.ptr;
+                let mut a: [*mut c_void; 5] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_norm, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            {
+                let mut px = res_hc_t_ptr;
+                let mut pw = ple.ple_norm_query.ptr;
+                let mut po = self.sc.ple_query.ptr;
+                let mut a: [*mut c_void; 5] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_norm, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            {
+                let mut pk = self.sc.ple_key.ptr;
+                let mut pq = self.sc.ple_query.ptr;
+                let mut pv = self.sc.ple_val_raw.ptr;
+                let mut pg = self.sc.ple_gated.ptr;
+                let mut a: [*mut c_void; 5] = [
+                    &mut pk as *mut _ as *mut c_void,
+                    &mut pq as *mut _ as *mut c_void,
+                    &mut pv as *mut _ as *mut c_void,
+                    &mut pg as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.ple_gate, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            {
+                let mut px = self.sc.ple_gated.ptr;
+                let mut pw = ple.ple_norm_conv.ptr;
+                let mut po = self.sc.ple_normed.ptr;
+                let mut a: [*mut c_void; 5] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_norm, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            let mut pg = self.sc.ple_gated.ptr;
+            let mut pn = self.sc.ple_normed.ptr;
+            let mut pw = ple.ple_conv1d.ptr;
+            let mut pr = res_hc_t_ptr;
+            let mut a: [*mut c_void; 8] = [
+                &mut p_conv as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut pn as *mut _ as *mut c_void,
+                &mut pw as *mut _ as *mut c_void,
+                &mut pr as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut kern as *mut _ as *mut c_void,
+                &mut dil as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.ple_conv, [hc_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        Ok(())
+    }
+
+    fn run_ssm_recurrence_ptr(
         &self,
         ssm_slot: usize,
         w: &GpuSsmWeights<'ctx>,
-        slot: usize,
+        qkv_ptr: CUdeviceptr,
+        z_ptr: CUdeviceptr,
+        alpha_ptr: CUdeviceptr,
+        beta_ptr: CUdeviceptr,
+        y_ptr: CUdeviceptr,
         pool: &mut GpuSlabPool<'ctx>,
         branch: &mut HybridCowBranch,
     ) -> Result<(), String> {
@@ -1824,7 +2600,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let mut p_state = pool.ensure_mutable(self.ctx, st, &mut branch.ssm_state_slabs[ssm_slot])?;
 
         {
-            let mut pqkv = self.sc.qkv.ptr(slot);
+            let mut pqkv = qkv_ptr;
             let mut pcw = w.ssm_conv1d.ptr;
             let mut pco = self.sc.conv_out.ptr;
             let mut qd = qkv_dim as i32;
@@ -1844,13 +2620,13 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             let mut pq = self.sc.conv_out.ptr;
             let mut pk = self.sc.conv_out.ptr + qk_bytes;
             let mut pv = self.sc.conv_out.ptr + 2 * qk_bytes;
-            let mut pz = self.sc.z_gate.ptr(slot);
-            let mut pa = self.sc.alpha.ptr(slot);
-            let mut pb = self.sc.beta.ptr(slot);
+            let mut pz = z_ptr;
+            let mut pa = alpha_ptr;
+            let mut pb = beta_ptr;
             let mut psa = w.ssm_a.ptr;
             let mut pdt = w.ssm_dt_bias.ptr;
             let mut psn = w.ssm_norm.ptr;
-            let mut py = self.sc.y_inner.ptr(slot);
+            let mut py = y_ptr;
             let mut ng = c.ssm_group_count as i32;
             let mut eps = c.rms_eps;
             let mut a: [*mut c_void; 13] = [
@@ -1877,6 +2653,27 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 &mut a,
             )
         }
+    }
+
+    fn run_ssm_recurrence_slot(
+        &self,
+        ssm_slot: usize,
+        w: &GpuSsmWeights<'ctx>,
+        slot: usize,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+    ) -> Result<(), String> {
+        self.run_ssm_recurrence_ptr(
+            ssm_slot,
+            w,
+            self.sc.qkv.ptr(slot),
+            self.sc.z_gate.ptr(slot),
+            self.sc.alpha.ptr(slot),
+            self.sc.beta.ptr(slot),
+            self.sc.y_inner.ptr(slot),
+            pool,
+            branch,
+        )
     }
 
     fn run_ssm_k1(
@@ -1921,42 +2718,158 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.launch_gemv2(&w.ssm_out, &self.sc.y_inner, &self.sc.layer_out, c.n_embd, c.ssm_inner_size)
     }
 
-    fn run_full_attn_state_slot(
-        &self,
+    /// Upload active `0..n_pages` device addresses for one KV layer into `kv_k_ptrs0/1`, `kv_v_ptrs0/1`,
+    /// `idx_ptrs0/1` using dedicated per-layer, per-slot pinned staging buffers (zero async DMA races!).
+    fn upload_kv_page_tables(
+        &mut self,
         kv_slot: usize,
-        w: &GpuFullAttnWeights<'ctx>,
-        slot: usize,
+        slot_tbl: usize,
+        pool: &GpuSlabPool<'ctx>,
+        branch: &HybridCowBranch,
+    ) -> Result<(), String> {
+        let st = self.stream.stream;
+        let n_pages = branch.kv_k_pages[kv_slot].len();
+        if n_pages == 0 {
+            return Ok(());
+        }
+        let (dk, dv, di, pk_buf, pv_buf, pi_buf) = if slot_tbl == 0 {
+            (
+                self.sc.kv_k_ptrs0[kv_slot].ptr,
+                self.sc.kv_v_ptrs0[kv_slot].ptr,
+                self.sc.idx_ptrs0[kv_slot].ptr,
+                &mut self.pin.kv_k_ptrs0[kv_slot],
+                &mut self.pin.kv_v_ptrs0[kv_slot],
+                &mut self.pin.idx_ptrs0[kv_slot],
+            )
+        } else {
+            (
+                self.sc.kv_k_ptrs1[kv_slot].ptr,
+                self.sc.kv_v_ptrs1[kv_slot].ptr,
+                self.sc.idx_ptrs1[kv_slot].ptr,
+                &mut self.pin.kv_k_ptrs1[kv_slot],
+                &mut self.pin.kv_v_ptrs1[kv_slot],
+                &mut self.pin.idx_ptrs1[kv_slot],
+            )
+        };
+        {
+            let pbuf = &mut pk_buf.as_mut_slice()[..n_pages];
+            for p in 0..n_pages {
+                let id = branch.kv_k_pages[kv_slot][p]
+                    .resident_id()
+                    .ok_or("unhydrated K page in upload_kv_page_tables")?;
+                pbuf[p] = pool.slab_ptr(id);
+            }
+            self.ctx.copy_htod_async(dk, pbuf, st)?;
+        }
+        {
+            let pbuf = &mut pv_buf.as_mut_slice()[..n_pages];
+            for p in 0..n_pages {
+                let id = branch.kv_v_pages[kv_slot][p]
+                    .resident_id()
+                    .ok_or("unhydrated V page in upload_kv_page_tables")?;
+                pbuf[p] = pool.slab_ptr(id);
+            }
+            self.ctx.copy_htod_async(dv, pbuf, st)?;
+        }
+        {
+            let pbuf = &mut pi_buf.as_mut_slice()[..n_pages];
+            for p in 0..n_pages {
+                let id = branch.idx_pooled_k_pages[kv_slot][p]
+                    .resident_id()
+                    .ok_or("unhydrated idx page in upload_kv_page_tables")?;
+                pbuf[p] = pool.slab_ptr(id);
+            }
+            self.ctx.copy_htod_async(di, pbuf, st)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_full_attn_state_ptr(
+        &mut self,
+        kv_slot: usize,
+        w: FullAttnRefs,
+        cur_ptr: CUdeviceptr,
+        q_and_gate_ptr: CUdeviceptr,
+        k_ptr: CUdeviceptr,
+        v_ptr: CUdeviceptr,
+        idx_k_ptr: CUdeviceptr,
+        attn_out_ptr: CUdeviceptr,
         rope_pos: usize,
         kv_write_pos: usize,
+        slot_tbl: usize,
+        preuploaded_pages: bool,
         pool: &mut GpuSlabPool<'ctx>,
         branch: &mut HybridCowBranch,
     ) -> Result<(), String> {
-        let c = &self.cfg;
-        let q_dim = c.n_head * c.head_dim;
-        let kv_dim = c.n_head_kv * c.head_dim;
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let n_head = self.cfg.n_head;
+        let n_head_kv = self.cfg.n_head_kv;
+        let head_dim = self.cfg.head_dim;
+        let rope_dim = self.cfg.rope_dim;
+        let rms_eps = self.cfg.rms_eps;
+        let rope_freq_base = self.cfg.rope_freq_base as f32;
+        let n_embd = self.cfg.n_embd;
         let seq_len = kv_write_pos + 1;
+        let page_idx = kv_write_pos / KV_PAGE_TOKENS;
         let st = self.stream.stream;
 
-        let mut p_mask = 0u64;
+        if page_idx >= NATIVE_MAX_PAGES {
+            return Err(format!(
+                "kv_write_pos {kv_write_pos} exceeds native page table cap ({NATIVE_MAX_CTX})"
+            ));
+        }
+        if !preuploaded_pages {
+            branch.ensure_page_mutable_kv(
+                self.ctx,
+                st,
+                pool,
+                kv_slot,
+                page_idx,
+                kv_dim,
+                self.indexer_head_size,
+            )?;
+            self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
+        }
+
+        let (mut p_k_tbl, mut p_v_tbl, mut p_idx_tbl) = if slot_tbl == 0 {
+            (
+                self.sc.kv_k_ptrs0[kv_slot].ptr,
+                self.sc.kv_v_ptrs0[kv_slot].ptr,
+                self.sc.idx_ptrs0[kv_slot].ptr,
+            )
+        } else {
+            (
+                self.sc.kv_k_ptrs1[kv_slot].ptr,
+                self.sc.kv_v_ptrs1[kv_slot].ptr,
+                self.sc.idx_ptrs1[kv_slot].ptr,
+            )
+        };
+
+        let mut p_kept = 0u64;
+        let mut n_kept_blocks = 0i32;
+        let kpool_eff = w.compress_ratio.max(1);
         if w.compress_ratio > 0 {
             let idx_dim = self.indexer_head_size;
             let n_idx_h = self.indexer_n_head;
             let kpool = w.compress_ratio;
-            let mut p_raw_k = pool.ensure_mutable(self.ctx, st, &mut branch.idx_raw_k_slabs[kv_slot])?;
-            let mut p_pool_k = pool.ensure_mutable(self.ctx, st, &mut branch.idx_pooled_k_slabs[kv_slot])?;
+            let mut p_raw_tail =
+                pool.ensure_mutable(self.ctx, st, &mut branch.idx_raw_tail_slabs[kv_slot])?;
             {
-                let mut pk = self.sc.idx_k.ptr(slot);
-                let mut pkn = w.indexer_k_norm.ptr;
+                let mut pk = idx_k_ptr;
+                let mut pkn = w.indexer_k_norm;
                 let mut id = idx_dim as i32;
                 let mut kp = kpool as i32;
                 let mut pp = kv_write_pos as i32;
-                let mut rd = c.rope_dim as i32;
-                let mut eps = c.rms_eps;
-                let mut fb = c.rope_freq_base as f32;
-                let mut a: [*mut c_void; 10] = [
+                let mut rd = rope_dim as i32;
+                let mut eps = rms_eps;
+                let mut fb = rope_freq_base;
+                let mut ys = self.yarn_scale;
+                let mut a: [*mut c_void; 11] = [
                     &mut pk as *mut _ as *mut c_void,
-                    &mut p_raw_k as *mut _ as *mut c_void,
-                    &mut p_pool_k as *mut _ as *mut c_void,
+                    &mut p_raw_tail as *mut _ as *mut c_void,
+                    &mut p_idx_tbl as *mut _ as *mut c_void,
                     &mut pkn as *mut _ as *mut c_void,
                     &mut id as *mut _ as *mut c_void,
                     &mut kp as *mut _ as *mut c_void,
@@ -1964,20 +2877,36 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     &mut rd as *mut _ as *mut c_void,
                     &mut eps as *mut _ as *mut c_void,
                     &mut fb as *mut _ as *mut c_void,
+                    &mut ys as *mut _ as *mut c_void,
                 ];
-                self.ctx.launch_on(st, self.k.qsa_pool4, [1, 1, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
+                self.ctx.launch_on(
+                    st,
+                    self.k.qsa_pool4_pf16,
+                    [1, 1, 1],
+                    [idx_dim as u32, 1, 1],
+                    0,
+                    &mut a,
+                )?;
             }
             let n_pool = seq_len / kpool;
-            if seq_len > self.indexer_top_k && n_pool > 0 {
-                self.launch_gemv(&w.indexer_q_proj, self.sc.cur.ptr(slot), self.sc.idx_q.ptr, n_idx_h * idx_dim, c.n_embd)?;
+            let top_blocks = (self.indexer_top_k / kpool).min(QSA_TOP_K_BLOCKS);
+            if seq_len > self.indexer_top_k && n_pool > top_blocks {
+                self.launch_gemv_raw(
+                    w.indexer_q_proj.0,
+                    w.indexer_q_proj.1,
+                    cur_ptr,
+                    self.sc.idx_q.ptr,
+                    n_idx_h * idx_dim,
+                    n_embd,
+                )?;
                 {
                     let mut pq = self.sc.idx_q.ptr;
-                    let mut pqn = w.indexer_q_norm.ptr;
+                    let mut pqn = w.indexer_q_norm;
                     let mut id = idx_dim as i32;
-                    let mut rd = c.rope_dim as i32;
+                    let mut rd = rope_dim as i32;
                     let mut pp = rope_pos as i32;
-                    let mut eps = c.rms_eps;
-                    let mut fb = c.rope_freq_base as f32;
+                    let mut eps = rms_eps;
+                    let mut fb = rope_freq_base;
                     let mut a: [*mut c_void; 7] = [
                         &mut pq as *mut _ as *mut c_void,
                         &mut pqn as *mut _ as *mut c_void,
@@ -1987,7 +2916,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                         &mut eps as *mut _ as *mut c_void,
                         &mut fb as *mut _ as *mut c_void,
                     ];
-                    self.ctx.launch_on(st, self.k.head_rope, [n_idx_h as u32, 1, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
+                    self.ctx.launch_on(
+                        st,
+                        self.k.head_rope,
+                        [n_idx_h as u32, 1, 1],
+                        [idx_dim as u32, 1, 1],
+                        0,
+                        &mut a,
+                    )?;
                 }
                 {
                     let mut pq = self.sc.idx_q.ptr;
@@ -1997,45 +2933,53 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     let mut id = idx_dim as i32;
                     let mut a: [*mut c_void; 6] = [
                         &mut pq as *mut _ as *mut c_void,
-                        &mut p_pool_k as *mut _ as *mut c_void,
+                        &mut p_idx_tbl as *mut _ as *mut c_void,
                         &mut pbs as *mut _ as *mut c_void,
                         &mut np as *mut _ as *mut c_void,
                         &mut nih as *mut _ as *mut c_void,
                         &mut id as *mut _ as *mut c_void,
                     ];
-                    self.ctx.launch_on(st, self.k.qsa_score, [n_pool.div_ceil(4) as u32, 1, 1], [128, 1, 1], 0, &mut a)?;
+                    self.ctx.launch_on(
+                        st,
+                        self.k.qsa_score_pf16,
+                        [n_pool.div_ceil(4) as u32, 1, 1],
+                        [128, 1, 1],
+                        0,
+                        &mut a,
+                    )?;
                 }
-                {
-                    let mut pbs = self.sc.idx_scores.ptr;
-                    let mut pam = self.sc.allow_mask.ptr;
-                    let mut np = n_pool as i32;
-                    let mut nt = (self.indexer_top_k / kpool).min(n_pool) as i32;
-                    let mut kp = kpool as i32;
-                    let mut sl = seq_len as i32;
-                    let mut a: [*mut c_void; 6] = [
-                        &mut pbs as *mut _ as *mut c_void,
-                        &mut pam as *mut _ as *mut c_void,
-                        &mut np as *mut _ as *mut c_void,
-                        &mut nt as *mut _ as *mut c_void,
-                        &mut kp as *mut _ as *mut c_void,
-                        &mut sl as *mut _ as *mut c_void,
-                    ];
-                    self.ctx.launch_on(st, self.k.qsa_mask, [n_pool.div_ceil(256).max(1) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
-                }
-                p_mask = self.sc.allow_mask.ptr;
+                // Exact Top-512 (`<= 2,048` tokens) sparse block selection + live eviction counter!
+                self.ctx.copy_dtoh_async(
+                    &mut self.pin.idx_scores.as_mut_slice()[..n_pool],
+                    self.sc.idx_scores.ptr,
+                    st,
+                )?;
+                self.ctx.stream_sync(st)?;
+                let (kept, evicted) =
+                    select_top_qsa_blocks(&self.pin.idx_scores.as_slice()[..n_pool], top_blocks);
+                self.qsa_evicted_blocks_total += evicted as u64;
+                self.qsa_sparse_steps += 1;
+                let nk = kept.len();
+                self.pin.kept_blocks.as_mut_slice()[..nk].copy_from_slice(&kept);
+                self.ctx.copy_htod_sync(
+                    self.sc.kept_blocks.ptr,
+                    &self.pin.kept_blocks.as_slice()[..nk],
+                )?;
+                p_kept = self.sc.kept_blocks.ptr;
+                n_kept_blocks = nk as i32;
             }
         }
 
         {
-            let mut pqg = self.sc.q_and_gate.ptr(slot);
-            let mut pqn = w.attn_q_norm.ptr;
+            let mut pqg = q_and_gate_ptr;
+            let mut pqn = w.attn_q_norm;
             let mut pq = self.sc.q.ptr;
             let mut pg = self.sc.attn_gate.ptr;
-            let mut hd = c.head_dim as i32;
-            let mut rd = c.rope_dim as i32;
+            let mut hd = head_dim as i32;
+            let mut rd = rope_dim as i32;
             let mut pp = rope_pos as i32;
-            let mut eps = c.rms_eps;
-            let mut fb = c.rope_freq_base as f32;
+            let mut eps = rms_eps;
+            let mut fb = rope_freq_base;
             let mut a: [*mut c_void; 9] = [
                 &mut pqg as *mut _ as *mut c_void,
                 &mut pqn as *mut _ as *mut c_void,
@@ -2047,16 +2991,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 &mut eps as *mut _ as *mut c_void,
                 &mut fb as *mut _ as *mut c_void,
             ];
-            self.ctx.launch_on(st, self.k.split_q, [c.n_head as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
+            self.ctx.launch_on(st, self.k.split_q, [n_head as u32, 1, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
         }
         {
-            let mut pk = self.sc.k.ptr(slot);
-            let mut pkn = w.attn_k_norm.ptr;
-            let mut hd = c.head_dim as i32;
-            let mut rd = c.rope_dim as i32;
+            let mut pk = k_ptr;
+            let mut pkn = w.attn_k_norm;
+            let mut hd = head_dim as i32;
+            let mut rd = rope_dim as i32;
             let mut pp = rope_pos as i32;
-            let mut eps = c.rms_eps;
-            let mut fb = c.rope_freq_base as f32;
+            let mut eps = rms_eps;
+            let mut fb = rope_freq_base;
             let mut a: [*mut c_void; 7] = [
                 &mut pk as *mut _ as *mut c_void,
                 &mut pkn as *mut _ as *mut c_void,
@@ -2066,48 +3010,49 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 &mut eps as *mut _ as *mut c_void,
                 &mut fb as *mut _ as *mut c_void,
             ];
-            self.ctx.launch_on(st, self.k.head_rope, [c.n_head_kv as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
+            self.ctx.launch_on(st, self.k.head_rope, [n_head_kv as u32, 1, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
         }
 
-        let mut p_kc = pool.ensure_mutable(self.ctx, st, &mut branch.kv_k_slabs[kv_slot])?;
-        let mut p_vc = pool.ensure_mutable(self.ctx, st, &mut branch.kv_v_slabs[kv_slot])?;
         {
-            let mut pk = self.sc.k.ptr(slot);
-            let mut pv = self.sc.v.ptr(slot);
+            let mut pk = k_ptr;
+            let mut pv = v_ptr;
             let mut kvd = kv_dim as i32;
             let mut sp = kv_write_pos as i32;
             let mut a: [*mut c_void; 6] = [
                 &mut pk as *mut _ as *mut c_void,
                 &mut pv as *mut _ as *mut c_void,
-                &mut p_kc as *mut _ as *mut c_void,
-                &mut p_vc as *mut _ as *mut c_void,
+                &mut p_k_tbl as *mut _ as *mut c_void,
+                &mut p_v_tbl as *mut _ as *mut c_void,
                 &mut kvd as *mut _ as *mut c_void,
                 &mut sp as *mut _ as *mut c_void,
             ];
-            self.ctx.launch_on(st, self.k.kv_append, [kv_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            self.ctx.launch_on(st, self.k.kv_append_pf16, [kv_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
         }
         {
             let mut pq = self.sc.q.ptr;
-            let mut po = self.sc.attn_out.ptr(slot);
-            let mut nh = c.n_head as i32;
-            let mut nkv = c.n_head_kv as i32;
-            let mut hd = c.head_dim as i32;
+            let mut kp = kpool_eff as i32;
+            let mut po = attn_out_ptr;
+            let mut nh = n_head as i32;
+            let mut nkv = n_head_kv as i32;
+            let mut hd = head_dim as i32;
             let mut sl = seq_len as i32;
-            let mut a: [*mut c_void; 9] = [
+            let mut a: [*mut c_void; 11] = [
                 &mut pq as *mut _ as *mut c_void,
-                &mut p_kc as *mut _ as *mut c_void,
-                &mut p_vc as *mut _ as *mut c_void,
-                &mut p_mask as *mut _ as *mut c_void,
+                &mut p_k_tbl as *mut _ as *mut c_void,
+                &mut p_v_tbl as *mut _ as *mut c_void,
+                &mut p_kept as *mut _ as *mut c_void,
+                &mut n_kept_blocks as *mut _ as *mut c_void,
+                &mut kp as *mut _ as *mut c_void,
                 &mut po as *mut _ as *mut c_void,
                 &mut nh as *mut _ as *mut c_void,
                 &mut nkv as *mut _ as *mut c_void,
                 &mut hd as *mut _ as *mut c_void,
                 &mut sl as *mut _ as *mut c_void,
             ];
-            self.ctx.launch_on(st, self.k.qsa_gqa, [c.n_head as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
+            self.ctx.launch_on(st, self.k.qsa_gqa_pf16, [n_head as u32, 1, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
         }
         {
-            let mut po = self.sc.attn_out.ptr(slot);
+            let mut po = attn_out_ptr;
             let mut pg = self.sc.attn_gate.ptr;
             let mut n = q_dim as i32;
             let mut a: [*mut c_void; 3] = [
@@ -2120,56 +3065,105 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
     }
 
     fn run_full_attn_k1(
-        &self,
+        &mut self,
         kv_slot: usize,
-        w: &GpuFullAttnWeights<'ctx>,
+        w: FullAttnRefs,
         rope_pos: usize,
         kv_write_pos: usize,
         pool: &mut GpuSlabPool<'ctx>,
         branch: &mut HybridCowBranch,
     ) -> Result<(), String> {
-        let c = &self.cfg;
-        let q_dim = c.n_head * c.head_dim;
-        let kv_dim = c.n_head_kv * c.head_dim;
+        let n_embd = self.cfg.n_embd;
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
         if w.compress_ratio > 0 {
-            self.launch_gemv(&w.indexer_k_proj, self.sc.cur.ptr(0), self.sc.idx_k.ptr(0), self.indexer_head_size, c.n_embd)?;
+            self.launch_gemv_raw(
+                w.indexer_k_proj.0,
+                w.indexer_k_proj.1,
+                self.sc.cur.ptr(0),
+                self.sc.idx_k.ptr(0),
+                self.indexer_head_size,
+                n_embd,
+            )?;
         }
-        self.launch_gemv(&w.attn_q, self.sc.cur.ptr(0), self.sc.q_and_gate.ptr(0), q_dim * 2, c.n_embd)?;
-        self.launch_gemv(&w.attn_k, self.sc.cur.ptr(0), self.sc.k.ptr(0), kv_dim, c.n_embd)?;
-        self.launch_gemv(&w.attn_v, self.sc.cur.ptr(0), self.sc.v.ptr(0), kv_dim, c.n_embd)?;
-        self.run_full_attn_state_slot(kv_slot, w, 0, rope_pos, kv_write_pos, pool, branch)?;
-        self.launch_gemv(&w.attn_output, self.sc.attn_out.ptr(0), self.sc.layer_out.ptr(0), c.n_embd, q_dim)
+        self.launch_gemv_raw(w.attn_q.0, w.attn_q.1, self.sc.cur.ptr(0), self.sc.q_and_gate.ptr(0), q_dim * 2, n_embd)?;
+        self.launch_gemv_raw(w.attn_k.0, w.attn_k.1, self.sc.cur.ptr(0), self.sc.k.ptr(0), kv_dim, n_embd)?;
+        self.launch_gemv_raw(w.attn_v.0, w.attn_v.1, self.sc.cur.ptr(0), self.sc.v.ptr(0), kv_dim, n_embd)?;
+        self.run_full_attn_state_ptr(
+            kv_slot,
+            w,
+            self.sc.cur.ptr(0),
+            self.sc.q_and_gate.ptr(0),
+            self.sc.k.ptr(0),
+            self.sc.v.ptr(0),
+            self.sc.idx_k.ptr(0),
+            self.sc.attn_out.ptr(0),
+            rope_pos,
+            kv_write_pos,
+            0,
+            false,
+            pool,
+            branch,
+        )?;
+        self.launch_gemv_raw(w.attn_output.0, w.attn_output.1, self.sc.attn_out.ptr(0), self.sc.layer_out.ptr(0), n_embd, q_dim)
     }
 
     fn run_full_attn_k2_with_mid(
-        &self,
+        &mut self,
         kv_slot: usize,
-        w: &GpuFullAttnWeights<'ctx>,
+        w: FullAttnRefs,
         pos0: usize,
         pool: &mut GpuSlabPool<'ctx>,
         branch: &mut HybridCowBranch,
         branch_mid: &mut HybridCowBranch,
     ) -> Result<(), String> {
-        let c = &self.cfg;
-        let q_dim = c.n_head * c.head_dim;
-        let kv_dim = c.n_head_kv * c.head_dim;
+        let n_embd = self.cfg.n_embd;
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
         if w.compress_ratio > 0 {
-            self.launch_gemv2(&w.indexer_k_proj, &self.sc.cur, &self.sc.idx_k, self.indexer_head_size, c.n_embd)?;
+            self.launch_gemv2_raw(w.indexer_k_proj.0, w.indexer_k_proj.1, &self.sc.cur, &self.sc.idx_k, self.indexer_head_size, n_embd)?;
         }
-        self.launch_gemv2(&w.attn_q, &self.sc.cur, &self.sc.q_and_gate, q_dim * 2, c.n_embd)?;
-        self.launch_gemv2(&w.attn_k, &self.sc.cur, &self.sc.k, kv_dim, c.n_embd)?;
-        self.launch_gemv2(&w.attn_v, &self.sc.cur, &self.sc.v, kv_dim, c.n_embd)?;
+        self.launch_gemv2_raw(w.attn_q.0, w.attn_q.1, &self.sc.cur, &self.sc.q_and_gate, q_dim * 2, n_embd)?;
+        self.launch_gemv2_raw(w.attn_k.0, w.attn_k.1, &self.sc.cur, &self.sc.k, kv_dim, n_embd)?;
+        self.launch_gemv2_raw(w.attn_v.0, w.attn_v.1, &self.sc.cur, &self.sc.v, kv_dim, n_embd)?;
 
-        // Token 0 updates `branch` -> `branch_mid` captures exact post-tok0 KV/indexer slabs in O(1)!
-        self.run_full_attn_state_slot(kv_slot, w, 0, pos0, pos0, pool, branch)?;
-        pool.replace_retained(&mut branch_mid.kv_k_slabs[kv_slot], branch.kv_k_slabs[kv_slot]);
-        pool.replace_retained(&mut branch_mid.kv_v_slabs[kv_slot], branch.kv_v_slabs[kv_slot]);
-        pool.replace_retained(&mut branch_mid.idx_raw_k_slabs[kv_slot], branch.idx_raw_k_slabs[kv_slot]);
-        pool.replace_retained(&mut branch_mid.idx_pooled_k_slabs[kv_slot], branch.idx_pooled_k_slabs[kv_slot]);
+        // Token 0 uses `slot_tbl = 0` (`kv_k_ptrs0[kv_slot]`) -> `branch_mid` captures exact post-tok0 pages in O(1)!
+        self.run_full_attn_state_ptr(
+            kv_slot,
+            w,
+            self.sc.cur.ptr(0),
+            self.sc.q_and_gate.ptr(0),
+            self.sc.k.ptr(0),
+            self.sc.v.ptr(0),
+            self.sc.idx_k.ptr(0),
+            self.sc.attn_out.ptr(0),
+            pos0,
+            pos0,
+            0,
+            false,
+            pool,
+            branch,
+        )?;
+        branch_mid.copy_kv_layer_from(pool, kv_slot, branch);
 
-        // Token 1 advances `branch` via CoW
-        self.run_full_attn_state_slot(kv_slot, w, 1, pos0 + 1, pos0 + 1, pool, branch)?;
-        self.launch_gemv2(&w.attn_output, &self.sc.attn_out, &self.sc.layer_out, c.n_embd, q_dim)
+        // Token 1 uses `slot_tbl = 1` (`kv_k_ptrs1[kv_slot]`) so it NEVER races with tok0's in-flight page table!
+        self.run_full_attn_state_ptr(
+            kv_slot,
+            w,
+            self.sc.cur.ptr(1),
+            self.sc.q_and_gate.ptr(1),
+            self.sc.k.ptr(1),
+            self.sc.v.ptr(1),
+            self.sc.idx_k.ptr(1),
+            self.sc.attn_out.ptr(1),
+            pos0 + 1,
+            pos0 + 1,
+            1,
+            false,
+            pool,
+            branch,
+        )?;
+        self.launch_gemv2_raw(w.attn_output.0, w.attn_output.1, &self.sc.attn_out, &self.sc.layer_out, n_embd, q_dim)
     }
 
     fn launch_indirect_cached_moe_slot(
@@ -2332,8 +3326,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         let mut has_cpu_flag: i32 = 0;
         if n_misses > 0 {
-            if self.promote_on_miss {
-                // Promote missed experts into GDDR7 first, then execute ALL 10 via indirect `sm_120` SASS
+            if self.promote_on_miss && self.usb4_promote_threshold == 0 {
+                // Gen5x16 GPU: promote missed experts into GDDR7 first, then execute ALL 10 via indirect `sm_120` SASS
                 // -> faster on Gen5x16 AND bit-exact (`0.0e0` diff) vs 100%-hit fast-path!
                 self.ctx.copy_dtoh_async(self.pin.top_ids[0].as_mut_slice(), self.sc.top_ids.ptr(0), st)?;
                 self.ctx.stream_sync(st)?;
@@ -2382,8 +3376,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.ctx.launch_on(st, self.k.moe_lookup_slots, [1, 1, 1], [32, 1, 1], 0, &mut a)?;
                 self.launch_indirect_cached_moe_slot(g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
             } else {
-                // USB4/TB5 cold-prefill fast path: run cached hits on GPU + evaluate misses on 24-thread
-                // AVX-512 CPU (`~0.7 ms` + `10 KiB` H2D instead of `5.5 ms/expert` USB4 promotion!).
+                // USB4/TB5 stall-free path: run cached hits on GPU + evaluate misses on 24-thread
+                // AVX-512 CPU (`< 0.5 ms` + `10 KiB` H2D instead of `5.5 ms/expert` USB4 promotion!).
                 self.launch_indirect_cached_moe_slot(g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
                 self.ctx.copy_dtoh_async(self.pin.top_ids[0].as_mut_slice(), self.sc.top_ids.ptr(0), st)?;
                 self.ctx.copy_dtoh_async(self.pin.top_wts[0].as_mut_slice(), self.sc.top_wts.ptr(0), st)?;
@@ -2400,6 +3394,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                         miss_ids[nm] = eid;
                         miss_wts[nm] = self.pin.top_wts[0].as_slice()[k];
                         nm += 1;
+                        if self.promote_on_miss && self.usb4_promote_threshold > 0 {
+                            let idx = cache_layer * n_exp + (eid as usize);
+                            if idx < self.usb4_miss_counts.len() {
+                                self.usb4_miss_counts[idx] = self.usb4_miss_counts[idx].saturating_add(1);
+                                if self.usb4_miss_counts[idx] == self.usb4_promote_threshold {
+                                    self.pending_usb4_promotions.push((cache_layer as u16, eid as u16));
+                                }
+                            }
+                        }
                     }
                 }
                 if nm > 0 {
@@ -2765,23 +3768,36 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     self.ctx.copy_htod_async(self.sc.moe_cpu.ptr(slot), self.pin.moe_out[slot].as_slice(), st)?;
                 }
             }
-            for ei in to_promote {
-                let e = ei as usize;
-                let g_off = g_view.off + e * g_eb;
-                let u_off = u_view.off + e * u_eb;
-                let d_off = d_view.off + e * d_eb;
-                self.hot_cache.promote(
-                    self.ctx,
-                    st,
-                    layer_idx as u16,
-                    ei as u16,
-                    &raw[g_off..g_off + g_eb],
-                    &raw[u_off..u_off + u_eb],
-                    &raw[d_off..d_off + d_eb],
-                )?;
-                self.touched_moe_ranges.push((g_off, g_eb));
-                self.touched_moe_ranges.push((u_off, u_eb));
-                self.touched_moe_ranges.push((d_off, d_eb));
+            if self.promote_on_miss && self.usb4_promote_threshold == 0 {
+                for ei in to_promote {
+                    let e = ei as usize;
+                    let g_off = g_view.off + e * g_eb;
+                    let u_off = u_view.off + e * u_eb;
+                    let d_off = d_view.off + e * d_eb;
+                    self.hot_cache.promote(
+                        self.ctx,
+                        st,
+                        layer_idx as u16,
+                        ei as u16,
+                        &raw[g_off..g_off + g_eb],
+                        &raw[u_off..u_off + u_eb],
+                        &raw[d_off..d_off + d_eb],
+                    )?;
+                    self.touched_moe_ranges.push((g_off, g_eb));
+                    self.touched_moe_ranges.push((u_off, u_eb));
+                    self.touched_moe_ranges.push((d_off, d_eb));
+                }
+            } else if self.promote_on_miss && self.usb4_promote_threshold > 0 {
+                // USB4/TB5: defer promotion until hit count >= threshold (flushed between turns!)
+                for ei in to_promote {
+                    let idx = layer_idx * n_exp + (ei as usize);
+                    if idx < self.usb4_miss_counts.len() {
+                        self.usb4_miss_counts[idx] = self.usb4_miss_counts[idx].saturating_add(1);
+                        if self.usb4_miss_counts[idx] == self.usb4_promote_threshold {
+                            self.pending_usb4_promotions.push((layer_idx as u16, ei as u16));
+                        }
+                    }
+                }
             }
         }
 
@@ -2814,6 +3830,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
     fn maybe_evict_cold_moe_pages(&mut self) -> f64 {
         let rss = current_vm_rss_mib();
         if rss > 11_500.0 && !self.touched_moe_ranges.is_empty() {
+            // Ensure all async H2D DMAs reading from mmap'd GGUF ranges have completed before MADV_DONTNEED!
+            let _ = self.ctx.stream_sync(self.stream.stream);
             for &(off, len) in &self.touched_moe_ranges {
                 self.gguf.evict_range(off, len);
             }
@@ -2964,13 +3982,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.run_ple_gpu_slot(token_id, None, 0, pool, branch)?;
             }
             self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[il].hc_attn, 0)?;
-            match &self.layers[il].mixer {
+            let full_attn = match &self.layers[il].mixer {
                 GpuMixer::Ssm { ssm_slot, w } => {
                     self.run_ssm_k1(*ssm_slot, w, pool, branch)?;
+                    None
                 }
-                GpuMixer::FullAttn { kv_slot, w } => {
-                    self.run_full_attn_k1(*kv_slot, w, pos, pos, pool, branch)?;
-                }
+                GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
+            };
+            if let Some((kv_slot, wr)) = full_attn {
+                self.run_full_attn_k1(kv_slot, wr, pos, pos, pool, branch)?;
             }
             self.launch_hc_combine(self.sc.res_hc.ptr(0), self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
             self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[il].hc_ffn, 0)?;
@@ -3082,13 +4102,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.run_ple_gpu_slot(token_id, None, 0, pool, branch)?;
             }
             self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[il].hc_attn, 0)?;
-            match &self.layers[il].mixer {
+            let full_attn = match &self.layers[il].mixer {
                 GpuMixer::Ssm { ssm_slot, w } => {
                     self.run_ssm_k1(*ssm_slot, w, pool, branch)?;
+                    None
                 }
-                GpuMixer::FullAttn { kv_slot, w } => {
-                    self.run_full_attn_k1(*kv_slot, w, pos, pos, pool, branch)?;
-                }
+                GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
+            };
+            if let Some((kv_slot, wr)) = full_attn {
+                self.run_full_attn_k1(kv_slot, wr, pos, pos, pool, branch)?;
             }
             self.launch_hc_combine(self.sc.res_hc.ptr(0), self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
             self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[il].hc_ffn, 0)?;
@@ -3242,13 +4264,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             }
 
             self.launch_hc_mix_k2(&self.layers[il].hc_attn)?;
-            match &self.layers[il].mixer {
+            let full_attn = match &self.layers[il].mixer {
                 GpuMixer::Ssm { ssm_slot, w } => {
                     self.run_ssm_k2_with_mid(*ssm_slot, w, pool, branch, &mut branch_mid)?;
+                    None
                 }
-                GpuMixer::FullAttn { kv_slot, w } => {
-                    self.run_full_attn_k2_with_mid(*kv_slot, w, pos0, pool, branch, &mut branch_mid)?;
-                }
+                GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
+            };
+            if let Some((kv_slot, wr)) = full_attn {
+                self.run_full_attn_k2_with_mid(kv_slot, wr, pos0, pool, branch, &mut branch_mid)?;
             }
             for slot in 0..2 {
                 self.launch_hc_combine(
@@ -3355,13 +4379,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             }
 
             self.launch_hc_mix_k2(&self.layers[il].hc_attn)?;
-            match &self.layers[il].mixer {
+            let full_attn = match &self.layers[il].mixer {
                 GpuMixer::Ssm { ssm_slot, w } => {
                     self.run_ssm_k2_with_mid(*ssm_slot, w, pool, branch, &mut branch_mid)?;
+                    None
                 }
-                GpuMixer::FullAttn { kv_slot, w } => {
-                    self.run_full_attn_k2_with_mid(*kv_slot, w, pos0, pool, branch, &mut branch_mid)?;
-                }
+                GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
+            };
+            if let Some((kv_slot, wr)) = full_attn {
+                self.run_full_attn_k2_with_mid(kv_slot, wr, pos0, pool, branch, &mut branch_mid)?;
             }
             for slot in 0..2 {
                 self.launch_hc_combine(
@@ -3484,17 +4510,19 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.launch_gemv(&mtp.eh_proj, self.sc.mtp_eh_cat.ptr, dst_ptr, n_embd, 2 * n_embd)?;
         }
 
-        {
+        let (mtp_kv_slot, mtp_wr) = {
             let mtp = self.mtp.as_ref().ok_or("stage has no MTP")?;
             self.launch_hc_mix_k1(self.sc.mtp_res_hc.ptr, &mtp.block.hc_attn, 0)?;
-            let mtp_kv_pos = branch.mtp_kv_len;
             match &mtp.block.mixer {
-                GpuMixer::FullAttn { kv_slot, w } => {
-                    self.run_full_attn_k1(*kv_slot, w, trunk_pos, mtp_kv_pos, pool, branch)?;
-                }
+                GpuMixer::FullAttn { kv_slot, w } => (*kv_slot, w.refs()),
                 _ => unreachable!(),
             }
-            branch.mtp_kv_len += 1;
+        };
+        let mtp_kv_pos = branch.mtp_kv_len;
+        self.run_full_attn_k1(mtp_kv_slot, mtp_wr, trunk_pos, mtp_kv_pos, pool, branch)?;
+        branch.mtp_kv_len += 1;
+        {
+            let mtp = self.mtp.as_ref().ok_or("stage has no MTP")?;
             self.launch_hc_combine(self.sc.mtp_res_hc.ptr, self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
             self.launch_hc_mix_k1(self.sc.mtp_res_hc.ptr, &mtp.block.hc_ffn, 0)?;
         }
@@ -3786,18 +4814,32 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let kv_dim = c.n_head_kv * c.head_dim;
         let st = self.stream.stream;
 
-        let kv_floats = MAX_SEQ_LEN * kv_dim;
-        let idx_raw_floats = MAX_SEQ_LEN * 128;
-        let idx_pool_floats = MAX_QSA_BLOCKS * 128;
+        // V21: copy ONLY the single active 16-token FP16 tail page (16 KiB KV / 1 KiB idx)
+        // + constant 2 KiB QSA raw tail ring instead of full MAX_SEQ_LEN slabs!
+        let kv_page_floats = (KV_PAGE_TOKENS * kv_dim) / 2;
+        let idx_raw_floats = QSA_POOL_RATIO * 128;
+        let idx_pool_page_floats = (QSA_BLOCKS_PER_PAGE * 128) / 2;
+        let (mut p_k_tbl, mut p_v_tbl, mut p_idx_tbl) = if slot == 0 {
+            (
+                self.sc.kv_k_ptrs0[kv_slot].ptr,
+                self.sc.kv_v_ptrs0[kv_slot].ptr,
+                self.sc.idx_ptrs0[kv_slot].ptr,
+            )
+        } else {
+            (
+                self.sc.kv_k_ptrs1[kv_slot].ptr,
+                self.sc.kv_v_ptrs1[kv_slot].ptr,
+                self.sc.idx_ptrs1[kv_slot].ptr,
+            )
+        };
 
         if w.compress_ratio > 0 {
             let idx_dim = self.indexer_head_size;
             let kpool = w.compress_ratio;
             self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_RAW_PTR_BASE + kv_slot, idx_raw_floats)?;
-            self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_POOL_PTR_BASE + kv_slot, idx_pool_floats)?;
+            self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_POOL_PTR_BASE + kv_slot, idx_pool_page_floats)?;
             let mut pk = self.sc.idx_k.ptr(slot);
             let mut p_raw_tbl = dst_ptrs + (IDX_RAW_PTR_BASE * 8) as u64;
-            let mut p_pool_tbl = dst_ptrs + (IDX_POOL_PTR_BASE * 8) as u64;
             let mut si = kv_slot as i32;
             let mut pkn = w.indexer_k_norm.ptr;
             let mut id = idx_dim as i32;
@@ -3807,11 +4849,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             let mut rd = c.rope_dim as i32;
             let mut eps = c.rms_eps;
             let mut fb = c.rope_freq_base as f32;
-            let mut a: [*mut c_void; 12] = [
+            let mut ys = self.yarn_scale;
+            let mut a: [*mut c_void; 13] = [
                 &mut pk as *mut _ as *mut c_void,
                 &mut p_raw_tbl as *mut _ as *mut c_void,
-                &mut p_pool_tbl as *mut _ as *mut c_void,
                 &mut si as *mut _ as *mut c_void,
+                &mut p_idx_tbl as *mut _ as *mut c_void,
                 &mut pkn as *mut _ as *mut c_void,
                 &mut id as *mut _ as *mut c_void,
                 &mut kp as *mut _ as *mut c_void,
@@ -3820,8 +4863,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 &mut rd as *mut _ as *mut c_void,
                 &mut eps as *mut _ as *mut c_void,
                 &mut fb as *mut _ as *mut c_void,
+                &mut ys as *mut _ as *mut c_void,
             ];
-            self.ctx.launch_on(st, self.k.qsa_pool4_ind, [1, 1, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
+            self.ctx.launch_on(st, self.k.qsa_pool4_pf16_ind, [1, 1, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
         }
 
         {
@@ -3871,43 +4915,37 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.ctx.launch_on(st, self.k.head_rope_dyn, [c.n_head_kv as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
         }
 
-        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_K_PTR_BASE + kv_slot, kv_floats)?;
-        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_V_PTR_BASE + kv_slot, kv_floats)?;
-        let mut p_kc_tbl = dst_ptrs + (KV_K_PTR_BASE * 8) as u64;
-        let mut p_vc_tbl = dst_ptrs + (KV_V_PTR_BASE * 8) as u64;
+        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_K_PTR_BASE + kv_slot, kv_page_floats)?;
+        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_V_PTR_BASE + kv_slot, kv_page_floats)?;
         {
             let mut pk = self.sc.k.ptr(slot);
             let mut pv = self.sc.v.ptr(slot);
-            let mut si = kv_slot as i32;
             let mut kvd = kv_dim as i32;
             let mut pmeta = self.sc.step_meta.ptr;
             let mut midx = meta_idx as i32;
-            let mut a: [*mut c_void; 8] = [
+            let mut a: [*mut c_void; 7] = [
                 &mut pk as *mut _ as *mut c_void,
                 &mut pv as *mut _ as *mut c_void,
-                &mut p_kc_tbl as *mut _ as *mut c_void,
-                &mut p_vc_tbl as *mut _ as *mut c_void,
-                &mut si as *mut _ as *mut c_void,
+                &mut p_k_tbl as *mut _ as *mut c_void,
+                &mut p_v_tbl as *mut _ as *mut c_void,
                 &mut kvd as *mut _ as *mut c_void,
                 &mut pmeta as *mut _ as *mut c_void,
                 &mut midx as *mut _ as *mut c_void,
             ];
-            self.ctx.launch_on(st, self.k.kv_append_ind, [kv_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            self.ctx.launch_on(st, self.k.kv_append_pf16_ind, [kv_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
         }
         {
             let mut pq = self.sc.q.ptr;
-            let mut si = kv_slot as i32;
             let mut po = self.sc.attn_out.ptr(slot);
             let mut nh = c.n_head as i32;
             let mut nkv = c.n_head_kv as i32;
             let mut hd = c.head_dim as i32;
             let mut pmeta = self.sc.step_meta.ptr;
             let mut midx = meta_idx as i32;
-            let mut a: [*mut c_void; 10] = [
+            let mut a: [*mut c_void; 9] = [
                 &mut pq as *mut _ as *mut c_void,
-                &mut p_kc_tbl as *mut _ as *mut c_void,
-                &mut p_vc_tbl as *mut _ as *mut c_void,
-                &mut si as *mut _ as *mut c_void,
+                &mut p_k_tbl as *mut _ as *mut c_void,
+                &mut p_v_tbl as *mut _ as *mut c_void,
                 &mut po as *mut _ as *mut c_void,
                 &mut nh as *mut _ as *mut c_void,
                 &mut nkv as *mut _ as *mut c_void,
@@ -3915,7 +4953,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 &mut pmeta as *mut _ as *mut c_void,
                 &mut midx as *mut _ as *mut c_void,
             ];
-            self.ctx.launch_on(st, self.k.qsa_gqa_ind, [c.n_head as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
+            self.ctx.launch_on(st, self.k.qsa_gqa_pf16_ind, [c.n_head as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
         }
         {
             let mut po = self.sc.attn_out.ptr(slot);
@@ -4091,7 +5129,31 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         pool: &mut GpuSlabPool<'ctx>,
         snap: &HybridCowBranch,
         branch: &mut HybridCowBranch,
+        pos: usize,
     ) -> Result<(), String> {
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let idx_dim = self.indexer_head_size;
+        let page0 = pos / KV_PAGE_TOKENS;
+        let st = self.stream.stream;
+
+        let mut kv_tail_ptrs: Vec<(u64, u64, u64, u64, u64)> = Vec::with_capacity(self.n_kv_layers);
+        for k in 0..self.n_kv_layers {
+            let (pk, pv, pi) = branch.ensure_page_mutable_kv(
+                self.ctx,
+                st,
+                pool,
+                k,
+                page0,
+                kv_dim,
+                idx_dim,
+            )?;
+            let raw_src = pool.slab_ptr(snap.idx_raw_tail_slabs[k]);
+            let raw_dst =
+                pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.idx_raw_tail_slabs[k])?;
+            kv_tail_ptrs.push((pk, pv, pi, raw_src, raw_dst));
+            self.upload_kv_page_tables(k, 0, pool, branch)?;
+        }
+
         let ps = self.pin.ptrs_snap.as_mut_slice();
         let p0 = self.pin.ptrs0.as_mut_slice();
         if self.ple.is_some() {
@@ -4104,15 +5166,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ps[SSM_STATE_PTR_BASE + s] = pool.slab_ptr(snap.ssm_state_slabs[s]);
             p0[SSM_STATE_PTR_BASE + s] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ssm_state_slabs[s])?;
         }
-        for k in 0..self.n_kv_layers {
-            ps[KV_K_PTR_BASE + k] = pool.slab_ptr(snap.kv_k_slabs[k]);
-            p0[KV_K_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.kv_k_slabs[k])?;
-            ps[KV_V_PTR_BASE + k] = pool.slab_ptr(snap.kv_v_slabs[k]);
-            p0[KV_V_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.kv_v_slabs[k])?;
-            ps[IDX_RAW_PTR_BASE + k] = pool.slab_ptr(snap.idx_raw_k_slabs[k]);
-            p0[IDX_RAW_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.idx_raw_k_slabs[k])?;
-            ps[IDX_POOL_PTR_BASE + k] = pool.slab_ptr(snap.idx_pooled_k_slabs[k]);
-            p0[IDX_POOL_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.idx_pooled_k_slabs[k])?;
+        for (k, &(pk, pv, pi, raw_src, raw_dst)) in kv_tail_ptrs.iter().enumerate() {
+            // `ensure_page_mutable_kv` already CoW-copied the 16 KiB tail page from `snap` when shared.
+            ps[KV_K_PTR_BASE + k] = pk;
+            p0[KV_K_PTR_BASE + k] = pk;
+            ps[KV_V_PTR_BASE + k] = pv;
+            p0[KV_V_PTR_BASE + k] = pv;
+            ps[IDX_RAW_PTR_BASE + k] = raw_src;
+            p0[IDX_RAW_PTR_BASE + k] = raw_dst;
+            ps[IDX_POOL_PTR_BASE + k] = pi;
+            p0[IDX_POOL_PTR_BASE + k] = pi;
         }
         Ok(())
     }
@@ -4123,7 +5186,49 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         snap: &HybridCowBranch,
         branch_mid: &mut HybridCowBranch,
         branch: &mut HybridCowBranch,
+        pos0: usize,
     ) -> Result<(), String> {
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let idx_dim = self.indexer_head_size;
+        let page0 = pos0 / KV_PAGE_TOKENS;
+        let page1 = (pos0 + 1) / KV_PAGE_TOKENS;
+        let same_page = page0 == page1;
+        let st = self.stream.stream;
+
+        let mut kv_tail_ptrs: Vec<(u64, u64, u64, u64, u64, u64, u64, u64, u64)> =
+            Vec::with_capacity(self.n_kv_layers);
+        for k in 0..self.n_kv_layers {
+            let (p0k, p0v, p0i) = branch_mid.ensure_page_mutable_kv(
+                self.ctx,
+                st,
+                pool,
+                k,
+                page0,
+                kv_dim,
+                idx_dim,
+            )?;
+            branch.copy_kv_layer_from(pool, k, branch_mid);
+            let (p1k, p1v, p1i) = branch.ensure_page_mutable_kv(
+                self.ctx,
+                st,
+                pool,
+                k,
+                page1,
+                kv_dim,
+                idx_dim,
+            )?;
+            let raw_src = pool.slab_ptr(snap.idx_raw_tail_slabs[k]);
+            let raw_mid = pool.alloc_recycled_mutable_no_copy(
+                self.ctx,
+                &mut branch_mid.idx_raw_tail_slabs[k],
+            )?;
+            let raw_b =
+                pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.idx_raw_tail_slabs[k])?;
+            kv_tail_ptrs.push((p0k, p0v, p0i, p1k, p1v, p1i, raw_src, raw_mid, raw_b));
+            self.upload_kv_page_tables(k, 0, pool, branch_mid)?;
+            self.upload_kv_page_tables(k, 1, pool, branch)?;
+        }
+
         let ps = self.pin.ptrs_snap.as_mut_slice();
         let p0 = self.pin.ptrs0.as_mut_slice();
         let p1 = self.pin.ptrs1.as_mut_slice();
@@ -4140,19 +5245,36 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             p0[SSM_STATE_PTR_BASE + s] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch_mid.ssm_state_slabs[s])?;
             p1[SSM_STATE_PTR_BASE + s] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ssm_state_slabs[s])?;
         }
-        for k in 0..self.n_kv_layers {
-            ps[KV_K_PTR_BASE + k] = pool.slab_ptr(snap.kv_k_slabs[k]);
-            p0[KV_K_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch_mid.kv_k_slabs[k])?;
-            p1[KV_K_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.kv_k_slabs[k])?;
-            ps[KV_V_PTR_BASE + k] = pool.slab_ptr(snap.kv_v_slabs[k]);
-            p0[KV_V_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch_mid.kv_v_slabs[k])?;
-            p1[KV_V_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.kv_v_slabs[k])?;
-            ps[IDX_RAW_PTR_BASE + k] = pool.slab_ptr(snap.idx_raw_k_slabs[k]);
-            p0[IDX_RAW_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch_mid.idx_raw_k_slabs[k])?;
-            p1[IDX_RAW_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.idx_raw_k_slabs[k])?;
-            ps[IDX_POOL_PTR_BASE + k] = pool.slab_ptr(snap.idx_pooled_k_slabs[k]);
-            p0[IDX_POOL_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch_mid.idx_pooled_k_slabs[k])?;
-            p1[IDX_POOL_PTR_BASE + k] = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.idx_pooled_k_slabs[k])?;
+        for (k, &(p0k, p0v, p0i, p1k, p1v, p1i, raw_src, raw_mid, raw_b)) in
+            kv_tail_ptrs.iter().enumerate()
+        {
+            if same_page {
+                // `tok0` writes into `p0*`; in-graph `tok1` copies `p0* -> p1*` (16 KiB) then appends `pos1`!
+                ps[KV_K_PTR_BASE + k] = p0k;
+                p0[KV_K_PTR_BASE + k] = p0k;
+                p1[KV_K_PTR_BASE + k] = p1k;
+                ps[KV_V_PTR_BASE + k] = p0v;
+                p0[KV_V_PTR_BASE + k] = p0v;
+                p1[KV_V_PTR_BASE + k] = p1v;
+                ps[IDX_POOL_PTR_BASE + k] = p0i;
+                p0[IDX_POOL_PTR_BASE + k] = p0i;
+                p1[IDX_POOL_PTR_BASE + k] = p1i;
+            } else {
+                // `pos0` is end of `page0` and `pos1` starts fresh `page1`: `branch`'s page table
+                // already shares `p0*` at `page0` and points to `p1*` at `page1`, so keep in-graph copies no-op!
+                ps[KV_K_PTR_BASE + k] = p1k;
+                p0[KV_K_PTR_BASE + k] = p1k;
+                p1[KV_K_PTR_BASE + k] = p1k;
+                ps[KV_V_PTR_BASE + k] = p1v;
+                p0[KV_V_PTR_BASE + k] = p1v;
+                p1[KV_V_PTR_BASE + k] = p1v;
+                ps[IDX_POOL_PTR_BASE + k] = p1i;
+                p0[IDX_POOL_PTR_BASE + k] = p1i;
+                p1[IDX_POOL_PTR_BASE + k] = p1i;
+            }
+            ps[IDX_RAW_PTR_BASE + k] = raw_src;
+            p0[IDX_RAW_PTR_BASE + k] = raw_mid;
+            p1[IDX_RAW_PTR_BASE + k] = raw_b;
         }
         Ok(())
     }
@@ -4199,7 +5321,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let st = self.stream.stream;
 
         let mut snap = branch.fork(pool);
-        self.populate_k1_ptrs(pool, &snap, branch)?;
+        self.populate_k1_ptrs(pool, &snap, branch, pos)?;
         self.pin.step_meta.as_mut_slice()[0] = pos as i32;
         self.pin.step_meta.as_mut_slice()[1] = pos as i32;
 
@@ -4362,13 +5484,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             }
 
             self.launch_hc_mix_k2(&self.layers[il].hc_attn)?;
-            match &self.layers[il].mixer {
+            let full_attn = match &self.layers[il].mixer {
                 GpuMixer::Ssm { ssm_slot, w } => {
                     self.run_ssm_k2_with_mid(*ssm_slot, w, pool, branch, &mut branch_mid)?;
+                    None
                 }
-                GpuMixer::FullAttn { kv_slot, w } => {
-                    self.run_full_attn_k2_with_mid(*kv_slot, w, pos0, pool, branch, &mut branch_mid)?;
-                }
+                GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
+            };
+            if let Some((kv_slot, wr)) = full_attn {
+                self.run_full_attn_k2_with_mid(kv_slot, wr, pos0, pool, branch, &mut branch_mid)?;
             }
             for slot in 0..2 {
                 self.launch_hc_combine(self.sc.res_hc.ptr(slot), self.sc.layer_out.ptr(slot), self.sc.inject.ptr(slot))?;
@@ -4469,7 +5593,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         let mut snap = branch.fork(pool);
         let mut branch_mid = branch.fork(pool);
-        self.populate_k2_ptrs(pool, &snap, &mut branch_mid, branch)?;
+        self.populate_k2_ptrs(pool, &snap, &mut branch_mid, branch, pos0)?;
         self.pin.step_meta.as_mut_slice()[0] = pos0 as i32;
         self.pin.step_meta.as_mut_slice()[1] = (pos0 + 1) as i32;
 
@@ -4682,13 +5806,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.ctx.stream_sync(st)?;
                 self.ctx.copy_dtoh_sync(&mut inject_attn, self.sc.inject.ptr(0))?;
             }
-            match &self.layers[il].mixer {
+            let full_attn = match &self.layers[il].mixer {
                 GpuMixer::Ssm { ssm_slot, w } => {
                     self.run_ssm_k1(*ssm_slot, w, pool, branch)?;
+                    None
                 }
-                GpuMixer::FullAttn { kv_slot, w } => {
-                    self.run_full_attn_k1(*kv_slot, w, pos, pos, pool, branch)?;
-                }
+                GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
+            };
+            if let Some((kv_slot, wr)) = full_attn {
+                self.run_full_attn_k1(kv_slot, wr, pos, pos, pool, branch)?;
             }
             if is_last_blk {
                 self.ctx.stream_sync(st)?;
@@ -4789,13 +5915,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.run_ple_gpu_slot(token_id, None, 0, pool, branch)?;
             }
             self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[il].hc_attn, 0)?;
-            match &self.layers[il].mixer {
+            let full_attn = match &self.layers[il].mixer {
                 GpuMixer::Ssm { ssm_slot, w } => {
                     self.run_ssm_k1(*ssm_slot, w, pool, branch)?;
+                    None
                 }
-                GpuMixer::FullAttn { kv_slot, w } => {
-                    self.run_full_attn_k1(*kv_slot, w, pos, pos, pool, branch)?;
-                }
+                GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
+            };
+            if let Some((kv_slot, wr)) = full_attn {
+                self.run_full_attn_k1(kv_slot, wr, pos, pos, pool, branch)?;
             }
             if is_last_blk {
                 self.launch_lora_add(
@@ -4882,6 +6010,654 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.ctx.stream_sync(st)?;
         }
 
+        Ok(StepTelemetry {
+            next_token,
+            total_ms: t_tot.elapsed().as_secs_f64() * 1000.0,
+            cpu_launch_ms: 0.0,
+            graph_launch_us: 0.0,
+            cpu_miss_ms,
+            sync_wait_ms,
+            peak_rss_mib: peak_rss,
+            fast_path_hit: false,
+            logits,
+        })
+    }
+
+    // =========================================================================
+    // V21: Batched Prompt-Chunk Prefill (`B <= 64`) & Deferred USB4 Promotions
+    // =========================================================================
+
+    /// Flush up to `max_promotions` hot experts queued on a USB4/TB5 GPU between turns,
+    /// keeping active decode completely free of `5.5 ms/expert` USB4 stalls.
+    pub fn flush_pending_usb4_promotions(&mut self, max_promotions: usize) -> Result<usize, String> {
+        if self.pending_usb4_promotions.is_empty() || max_promotions == 0 {
+            return Ok(0);
+        }
+        self.ctx.set_current()?;
+        let st = self.stream.stream;
+        let n_embd = self.cfg.n_embd;
+        let n_ff = self.cfg.n_ff_exp;
+        let raw = self.gguf.raw_bytes();
+        let mut promoted = 0usize;
+        let pending = std::mem::take(&mut self.pending_usb4_promotions);
+        let mut remaining = Vec::new();
+        for (layer_u16, eid_u16) in pending {
+            if promoted >= max_promotions {
+                remaining.push((layer_u16, eid_u16));
+                continue;
+            }
+            if self.hot_cache.is_resident(layer_u16, eid_u16).is_some() {
+                continue;
+            }
+            let layer_idx = layer_u16 as usize;
+            let moe = if layer_idx < self.layers.len() {
+                &self.layers[layer_idx].moe
+            } else if let Some(ref mtp) = self.mtp {
+                &mtp.block.moe
+            } else {
+                continue;
+            };
+            let g_eb = n_ff * moe.gate_exps.row_bytes;
+            let u_eb = n_ff * moe.up_exps.row_bytes;
+            let d_eb = n_embd * moe.down_exps.row_bytes;
+            let e = eid_u16 as usize;
+            let g_off = moe.gate_exps.off + e * g_eb;
+            let u_off = moe.up_exps.off + e * u_eb;
+            let d_off = moe.down_exps.off + e * d_eb;
+            self.hot_cache.promote(
+                self.ctx,
+                st,
+                layer_u16,
+                eid_u16,
+                &raw[g_off..g_off + g_eb],
+                &raw[u_off..u_off + u_eb],
+                &raw[d_off..d_off + d_eb],
+            )?;
+            self.touched_moe_ranges.push((g_off, g_eb));
+            self.touched_moe_ranges.push((u_off, u_eb));
+            self.touched_moe_ranges.push((d_off, d_eb));
+            promoted += 1;
+        }
+        self.pending_usb4_promotions = remaining;
+        if promoted > 0 {
+            self.ctx.stream_sync(st)?;
+            self.maybe_evict_cold_moe_pages();
+        }
+        Ok(promoted)
+    }
+
+    fn launch_indirect_cached_moe_batch(
+        &self,
+        gu_type: GgmlType,
+        dn_type: GgmlType,
+        up_off: u64,
+        down_off: u64,
+        batch: usize,
+    ) -> Result<(), String> {
+        let st = self.stream.stream;
+        let n_embd = self.cfg.n_embd;
+        let n_ff = self.cfg.n_ff_exp;
+        let top_k = self.cfg.expert_used_count;
+
+        let gu_fn = match gu_type {
+            GgmlType::Q4K => self.k.moe_ind_gu_b_q4k,
+            GgmlType::Q5K => self.k.moe_ind_gu_b_q5k,
+            other => return Err(format!("unsupported batched indirect MoE gate/up type {other:?}")),
+        };
+        let dn_fn = match dn_type {
+            GgmlType::Q5_1 => self.k.moe_ind_dn_b_q51,
+            GgmlType::Q8_0 => self.k.moe_ind_dn_b_q80,
+            other => return Err(format!("unsupported batched indirect MoE down type {other:?}")),
+        };
+        {
+            let mut pa = self.hot_cache.arena_ptr();
+            let mut ss = EXPERT_SLOT_STRIDE as u64;
+            let mut uo = up_off;
+            let mut psl = self.sc.batch.hit_slots.ptr;
+            let mut px = self.sc.batch.cur.ptr;
+            let mut pi = self.sc.batch.ind_inter.ptr;
+            let mut nf = n_ff as i32;
+            let mut nc = n_embd as i32;
+            let mut tk = top_k as i32;
+            let mut a: [*mut c_void; 9] = [
+                &mut pa as *mut _ as *mut c_void,
+                &mut ss as *mut _ as *mut c_void,
+                &mut uo as *mut _ as *mut c_void,
+                &mut psl as *mut _ as *mut c_void,
+                &mut px as *mut _ as *mut c_void,
+                &mut pi as *mut _ as *mut c_void,
+                &mut nf as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+                &mut tk as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(
+                st,
+                gu_fn,
+                [n_ff.div_ceil(4) as u32, top_k as u32, batch as u32],
+                [128, 1, 1],
+                0,
+                &mut a,
+            )?;
+        }
+        {
+            let mut pa = self.hot_cache.arena_ptr();
+            let mut ss = EXPERT_SLOT_STRIDE as u64;
+            let mut dno = down_off;
+            let mut psl = self.sc.batch.hit_slots.ptr;
+            let mut ptw = self.sc.batch.top_wts.ptr;
+            let mut pi = self.sc.batch.ind_inter.ptr;
+            let mut po = self.sc.batch.moe_gpu_acc.ptr;
+            let mut tk = top_k as i32;
+            let mut nr = n_embd as i32;
+            let mut nc = n_ff as i32;
+            let mut a: [*mut c_void; 10] = [
+                &mut pa as *mut _ as *mut c_void,
+                &mut ss as *mut _ as *mut c_void,
+                &mut dno as *mut _ as *mut c_void,
+                &mut psl as *mut _ as *mut c_void,
+                &mut ptw as *mut _ as *mut c_void,
+                &mut pi as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void,
+                &mut tk as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(
+                st,
+                dn_fn,
+                [n_embd.div_ceil(4) as u32, batch as u32, 1],
+                [128, 1, 1],
+                0,
+                &mut a,
+            )
+        }
+    }
+
+    fn run_hybrid_moe_batch(
+        &mut self,
+        layer_idx: usize,
+        batch: usize,
+        cpu_miss_ms: &mut f64,
+        sync_wait_ms: &mut f64,
+    ) -> Result<(), String> {
+        let n_embd = self.cfg.n_embd;
+        let n_exp = self.cfg.expert_count;
+        let n_ff = self.cfg.n_ff_exp;
+        let n_sh = self.cfg.n_ff_shexp;
+        let top_k = self.cfg.expert_used_count;
+        let st = self.stream.stream;
+
+        let (g_view, u_view, d_view, shexp_gi_ptr, up_off, down_off) = {
+            let moe = &self.layers[layer_idx].moe;
+            // 1. Batched Router GEMM + Top-10 + GPU-resident slot lookup across all `batch` tokens
+            self.launch_gemm_batch(
+                &moe.gate_inp,
+                self.sc.batch.cur.ptr,
+                self.sc.batch.router_logits.ptr,
+                n_exp,
+                n_embd,
+                batch,
+            )?;
+            {
+                let mut prl = self.sc.batch.router_logits.ptr;
+                let mut pti = self.sc.batch.top_ids.ptr;
+                let mut ptw = self.sc.batch.top_wts.ptr;
+                let mut ne = n_exp as i32;
+                let mut tk = top_k as i32;
+                let mut a: [*mut c_void; 5] = [
+                    &mut prl as *mut _ as *mut c_void,
+                    &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut tk as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.moe_router_b, [batch as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            {
+                let mut pti = self.sc.batch.top_ids.ptr;
+                let mut ptbl = self.hot_cache.layer_table_ptr(layer_idx);
+                let mut psl = self.sc.batch.hit_slots.ptr;
+                let mut pmc = self.sc.batch.miss_cnts.ptr;
+                let mut tk = top_k as i32;
+                let mut a: [*mut c_void; 5] = [
+                    &mut pti as *mut _ as *mut c_void,
+                    &mut ptbl as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void,
+                    &mut pmc as *mut _ as *mut c_void,
+                    &mut tk as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.moe_lookup_b, [batch as u32, 1, 1], [32, 1, 1], 0, &mut a)?;
+            }
+            self.ctx.copy_dtoh_async(
+                &mut self.pin.b_miss_cnts.as_mut_slice()[..batch],
+                self.sc.batch.miss_cnts.ptr,
+                st,
+            )?;
+            self.ctx.record_event(&self.ev_lookup, st)?;
+
+            // 2. Launch batched shared expert + batched GPU indirect cached MoE asynchronously!
+            self.launch_gemm_batch(&moe.shexp_gate, self.sc.batch.cur.ptr, self.sc.batch.shexp_g.ptr, n_sh, n_embd, batch)?;
+            self.launch_gemm_batch(&moe.shexp_up, self.sc.batch.cur.ptr, self.sc.batch.shexp_u.ptr, n_sh, n_embd, batch)?;
+            {
+                let mut pg = self.sc.batch.shexp_g.ptr;
+                let mut pu = self.sc.batch.shexp_u.ptr;
+                let mut n = n_sh as i32;
+                let mut a: [*mut c_void; 3] = [
+                    &mut pg as *mut _ as *mut c_void,
+                    &mut pu as *mut _ as *mut c_void,
+                    &mut n as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(
+                    st,
+                    self.k.swiglu_b,
+                    [n_sh.div_ceil(256) as u32, batch as u32, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut a,
+                )?;
+            }
+            self.launch_gemm_batch(&moe.shexp_down, self.sc.batch.shexp_g.ptr, self.sc.batch.shexp_d.ptr, n_embd, n_sh, batch)?;
+            (
+                moe.gate_exps,
+                moe.up_exps,
+                moe.down_exps,
+                moe.shexp_gate_inp.ptr,
+                moe.up_off_in_slot,
+                moe.down_off_in_slot,
+            )
+        };
+
+        self.launch_indirect_cached_moe_batch(
+            g_view.ggml_type,
+            d_view.ggml_type,
+            up_off,
+            down_off,
+            batch,
+        )?;
+
+        let t_sw = Instant::now();
+        self.ctx.sync_event(&self.ev_lookup)?;
+        *sync_wait_ms += t_sw.elapsed().as_secs_f64() * 1000.0;
+
+        let total_misses: usize = self.pin.b_miss_cnts.as_slice()[..batch]
+            .iter()
+            .map(|&m| m as usize)
+            .sum();
+        let total_slots = batch * top_k;
+        self.hot_cache.hits += (total_slots - total_misses) as u64;
+        self.hot_cache.misses += total_misses as u64;
+
+        let mut has_cpu_flag: i32 = 0;
+        if total_misses > 0 {
+            self.ctx.copy_dtoh_async(
+                &mut self.pin.b_top_ids.as_mut_slice()[..total_slots],
+                self.sc.batch.top_ids.ptr,
+                st,
+            )?;
+            self.ctx.copy_dtoh_async(
+                &mut self.pin.b_top_wts.as_mut_slice()[..total_slots],
+                self.sc.batch.top_wts.ptr,
+                st,
+            )?;
+            self.ctx.copy_dtoh_async(
+                &mut self.pin.b_hit_slots.as_mut_slice()[..total_slots],
+                self.sc.batch.hit_slots.ptr,
+                st,
+            )?;
+            self.ctx.copy_dtoh_async(
+                &mut self.pin.b_cur_ffn.as_mut_slice()[..batch * n_embd],
+                self.sc.batch.cur.ptr,
+                st,
+            )?;
+            self.ctx.stream_sync(st)?;
+
+            let t_p0 = Instant::now();
+            // Group all cache-missed `(tok_i, weight)` pairs by `expert_id` so each quantized
+            // expert matrix is read ONCE from DDR5 across all tokens in this chunk!
+            let mut per_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_exp];
+            let ids = &self.pin.b_top_ids.as_slice()[..total_slots];
+            let wts = &self.pin.b_top_wts.as_slice()[..total_slots];
+            let slots = &self.pin.b_hit_slots.as_slice()[..total_slots];
+            for t in 0..batch {
+                let base = t * top_k;
+                for k in 0..top_k {
+                    if slots[base + k] < 0 {
+                        let e = ids[base + k] as usize;
+                        per_expert[e].push((t, wts[base + k]));
+                    }
+                }
+            }
+            let groups: Vec<ExpertTokenGroup> = per_expert
+                .into_iter()
+                .enumerate()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(expert_id, tokens)| ExpertTokenGroup { expert_id, tokens })
+                .collect();
+
+            if !groups.is_empty() {
+                let raw = self.gguf.raw_bytes();
+                self.moe_pool.eval_grouped_batch(
+                    &self.pin.b_cur_ffn.as_slice()[..batch * n_embd],
+                    batch,
+                    &groups,
+                    &raw[g_view.off..g_view.off + g_view.len],
+                    &raw[u_view.off..u_view.off + u_view.len],
+                    &raw[d_view.off..d_view.off + d_view.len],
+                    g_view.ggml_type,
+                    u_view.ggml_type,
+                    d_view.ggml_type,
+                    g_view.row_bytes,
+                    u_view.row_bytes,
+                    d_view.row_bytes,
+                    n_embd,
+                    n_ff,
+                    &mut self.pin.b_moe_out.as_mut_slice()[..batch * n_embd],
+                );
+                self.ctx.copy_htod_async(
+                    self.sc.batch.moe_cpu.ptr,
+                    &self.pin.b_moe_out.as_slice()[..batch * n_embd],
+                    st,
+                )?;
+                has_cpu_flag = 1;
+
+                // Opportunistic promotion policy:
+                // - On Gen5x16 GPU 0 (`usb4_promote_threshold == 0`): promote only the hottest
+                //   multi-token experts (`len >= 3`, or `>= 2` while cold) so subsequent chunks hit GDDR7.
+                // - On USB4 GPU 1 (`usb4_promote_threshold > 0`): NEVER stall prefill; just accumulate
+                //   hit counts and queue hot experts for bounded between-turn flushing.
+                if self.promote_on_miss && self.usb4_promote_threshold == 0 {
+                    // Promote only genuinely hot experts while free cache headroom remains (avoid thrashing 5,632 slots on B=256!)
+                    let cap_limit = (self.hot_cache.capacity * 9) / 10;
+                    if self.hot_cache.occupied() < cap_limit {
+                        let min_hits = (batch / 32).max(3);
+                        let g_eb = n_ff * g_view.row_bytes;
+                        let u_eb = n_ff * u_view.row_bytes;
+                        let d_eb = n_embd * d_view.row_bytes;
+                        for grp in &groups {
+                            if self.hot_cache.occupied() >= cap_limit {
+                                break;
+                            }
+                            if grp.tokens.len() >= min_hits
+                                && self.hot_cache.is_resident(layer_idx as u16, grp.expert_id as u16).is_none()
+                            {
+                                let e = grp.expert_id;
+                                let g_off = g_view.off + e * g_eb;
+                                let u_off = u_view.off + e * u_eb;
+                                let d_off = d_view.off + e * d_eb;
+                                self.hot_cache.promote(
+                                    self.ctx,
+                                    st,
+                                    layer_idx as u16,
+                                    e as u16,
+                                    &raw[g_off..g_off + g_eb],
+                                    &raw[u_off..u_off + u_eb],
+                                    &raw[d_off..d_off + d_eb],
+                                )?;
+                                self.touched_moe_ranges.push((g_off, g_eb));
+                                self.touched_moe_ranges.push((u_off, u_eb));
+                                self.touched_moe_ranges.push((d_off, d_eb));
+                            }
+                        }
+                    }
+                } else if self.promote_on_miss && self.usb4_promote_threshold > 0 {
+                    for grp in &groups {
+                        let idx = layer_idx * n_exp + grp.expert_id;
+                        if idx < self.usb4_miss_counts.len() {
+                            let prev = self.usb4_miss_counts[idx];
+                            let next = prev.saturating_add(grp.tokens.len() as u16);
+                            self.usb4_miss_counts[idx] = next;
+                            if prev < self.usb4_promote_threshold && next >= self.usb4_promote_threshold {
+                                self.pending_usb4_promotions
+                                    .push((layer_idx as u16, grp.expert_id as u16));
+                            }
+                        }
+                    }
+                }
+            }
+            *cpu_miss_ms += t_p0.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        // 3. Batched shared-expert sigmoid gate + GPU/CPU MoE merge
+        let mut pgi = shexp_gi_ptr;
+        let mut pcur = self.sc.batch.cur.ptr;
+        let mut psh = self.sc.batch.shexp_d.ptr;
+        let mut pga = self.sc.batch.moe_gpu_acc.ptr;
+        let mut pcm = self.sc.batch.moe_cpu.ptr;
+        let mut pout = self.sc.batch.layer_out.ptr;
+        let mut ne = n_embd as i32;
+        let mut hg: i32 = 1;
+        let mut hc: i32 = has_cpu_flag;
+        let mut a: [*mut c_void; 9] = [
+            &mut pgi as *mut _ as *mut c_void,
+            &mut pcur as *mut _ as *mut c_void,
+            &mut psh as *mut _ as *mut c_void,
+            &mut pga as *mut _ as *mut c_void,
+            &mut pcm as *mut _ as *mut c_void,
+            &mut pout as *mut _ as *mut c_void,
+            &mut ne as *mut _ as *mut c_void,
+            &mut hg as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+        ];
+        self.ctx.launch_on(st, self.k.moe_merge_b, [batch as u32, 1, 1], [256, 1, 1], 0, &mut a)
+    }
+
+    /// Batched prompt-chunk prefill (`1 <= tokens.len() <= MAX_PREFILL_BATCH = 64`):
+    /// - All dense projections use weight-reuse `sm_120` GEMMs (`gemm_batch_*_sm120`)
+    /// - `36×SSM` & `12×QSA` causal state updates execute sequentially in exact token order
+    /// - GPU cached MoE runs via 3D indirect kernels; CPU misses run group-by-expert on AVX-512
+    /// - Copies the last token's `res_hc` into `sc.res_hc[0]` so `run_mtp_draft` works seamlessly!
+    pub fn forward_stage_prefill_batch(
+        &mut self,
+        tokens: &[u32],
+        incoming_res_hc: Option<&[f32]>,
+        export_res_hc: Option<&mut [f32]>,
+        compute_last_lm_head: bool,
+        download_last_logits: bool,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+    ) -> Result<StepTelemetry, String> {
+        let batch = tokens.len();
+        if batch == 0 || batch > MAX_PREFILL_BATCH {
+            return Err(format!("prefill batch size {batch} out of range 1..={MAX_PREFILL_BATCH}"));
+        }
+        if batch == 1 {
+            return self.forward_stage_k1_slow(
+                tokens[0],
+                incoming_res_hc,
+                export_res_hc,
+                compute_last_lm_head,
+                download_last_logits,
+                pool,
+                branch,
+            );
+        }
+
+        self.ctx.set_current()?;
+        let t_tot = Instant::now();
+        let pos_start = branch.tokens_committed;
+        let n_embd = self.cfg.n_embd;
+        let hc_dim = self.hc_mult * n_embd;
+        let qkv_dim = 2 * self.cfg.ssm_group_count * self.cfg.ssm_state_size + self.cfg.ssm_inner_size;
+        let ssm_inner = self.cfg.ssm_inner_size;
+        let ssm_tsr = self.cfg.ssm_time_step_rank;
+        let q_dim = self.cfg.n_head * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let idx_dim = self.indexer_head_size;
+        let st = self.stream.stream;
+
+        if let Some(in_hc) = incoming_res_hc {
+            if in_hc.len() < batch * hc_dim {
+                return Err("incoming_res_hc shorter than batch * hc_dim".into());
+            }
+            self.ctx.copy_htod_async(self.sc.batch.res_hc.ptr, &in_hc[..batch * hc_dim], st)?;
+        } else {
+            let row_bytes = (n_embd / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES;
+            let raw = self.gguf.raw_bytes();
+            let emb_slice = self.pin.b_embd.as_mut_slice();
+            for (t, &tid) in tokens.iter().enumerate() {
+                let row = &raw[self.token_embd_off + (tid as usize) * row_bytes
+                    ..self.token_embd_off + (tid as usize + 1) * row_bytes];
+                let dst = &mut emb_slice[t * n_embd..(t + 1) * n_embd];
+                for b in 0..(n_embd / Q8_0_BLOCK_ELEMS) {
+                    let blk = &row[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
+                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    for j in 0..32 {
+                        dst[b * 32 + j] = (blk[2 + j] as i8) as f32 * d;
+                    }
+                }
+            }
+            self.ctx.copy_htod_async(self.sc.batch.embd.ptr, &self.pin.b_embd.as_slice()[..batch * n_embd], st)?;
+            let mut pe = self.sc.batch.embd.ptr;
+            let mut pr = self.sc.batch.res_hc.ptr;
+            let mut ne = n_embd as i32;
+            let mut hm = self.hc_mult as i32;
+            let mut a: [*mut c_void; 4] = [
+                &mut pe as *mut _ as *mut c_void,
+                &mut pr as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+                &mut hm as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(
+                st,
+                self.k.hc_bcast_b,
+                [hc_dim.div_ceil(256) as u32, batch as u32, 1],
+                [256, 1, 1],
+                0,
+                &mut a,
+            )?;
+        }
+
+        let n_layers = self.layers.len();
+        let ple_layer_idx = self.ple.as_ref().map(|p| p.layer_idx);
+        let mut cpu_miss_ms = 0.0;
+        let mut sync_wait_ms = 0.0;
+        let mut peak_rss = current_vm_rss_mib();
+
+        for il in 0..n_layers {
+            if ple_layer_idx == Some(self.layer_start + il) {
+                self.run_ple_gpu_batch(tokens, pool, branch)?;
+            }
+
+            self.launch_hc_mix_batch(&self.layers[il].hc_attn, batch)?;
+
+            let full_attn = match &self.layers[il].mixer {
+                GpuMixer::Ssm { ssm_slot, w } => {
+                    self.launch_gemm_batch(&w.attn_qkv, self.sc.batch.cur.ptr, self.sc.batch.qkv.ptr, qkv_dim, n_embd, batch)?;
+                    self.launch_gemm_batch(&w.attn_gate, self.sc.batch.cur.ptr, self.sc.batch.z_gate.ptr, ssm_inner, n_embd, batch)?;
+                    self.launch_gemm_batch(&w.ssm_alpha, self.sc.batch.cur.ptr, self.sc.batch.alpha.ptr, ssm_tsr, n_embd, batch)?;
+                    self.launch_gemm_batch(&w.ssm_beta, self.sc.batch.cur.ptr, self.sc.batch.beta.ptr, ssm_tsr, n_embd, batch)?;
+                    for t in 0..batch {
+                        self.run_ssm_recurrence_ptr(
+                            *ssm_slot,
+                            w,
+                            self.sc.batch.qkv.ptr + (t * qkv_dim * 4) as u64,
+                            self.sc.batch.z_gate.ptr + (t * ssm_inner * 4) as u64,
+                            self.sc.batch.alpha.ptr + (t * ssm_tsr * 4) as u64,
+                            self.sc.batch.beta.ptr + (t * ssm_tsr * 4) as u64,
+                            self.sc.batch.y_inner.ptr + (t * ssm_inner * 4) as u64,
+                            pool,
+                            branch,
+                        )?;
+                    }
+                    self.launch_gemm_batch(&w.ssm_out, self.sc.batch.y_inner.ptr, self.sc.batch.layer_out.ptr, n_embd, ssm_inner, batch)?;
+                    None
+                }
+                GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
+            };
+
+            if let Some((kv_slot, wr)) = full_attn {
+                if wr.compress_ratio > 0 {
+                    self.launch_gemm_batch_raw(
+                        wr.indexer_k_proj.0,
+                        wr.indexer_k_proj.1,
+                        self.sc.batch.cur.ptr,
+                        self.sc.batch.idx_k.ptr,
+                        idx_dim,
+                        n_embd,
+                        batch,
+                    )?;
+                }
+                self.launch_gemm_batch_raw(wr.attn_q.0, wr.attn_q.1, self.sc.batch.cur.ptr, self.sc.batch.q_and_gate.ptr, q_dim * 2, n_embd, batch)?;
+                self.launch_gemm_batch_raw(wr.attn_k.0, wr.attn_k.1, self.sc.batch.cur.ptr, self.sc.batch.k.ptr, kv_dim, n_embd, batch)?;
+                self.launch_gemm_batch_raw(wr.attn_v.0, wr.attn_v.1, self.sc.batch.cur.ptr, self.sc.batch.v.ptr, kv_dim, n_embd, batch)?;
+                let start_page = pos_start / KV_PAGE_TOKENS;
+                let end_page = (pos_start + batch - 1) / KV_PAGE_TOKENS;
+                branch.ensure_pages_mutable_range_kv(
+                    self.ctx,
+                    st,
+                    pool,
+                    kv_slot,
+                    start_page,
+                    end_page,
+                    kv_dim,
+                    idx_dim,
+                )?;
+                self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
+                for t in 0..batch {
+                    let pos = pos_start + t;
+                    self.run_full_attn_state_ptr(
+                        kv_slot,
+                        wr,
+                        self.sc.batch.cur.ptr + (t * n_embd * 4) as u64,
+                        self.sc.batch.q_and_gate.ptr + (t * q_dim * 2 * 4) as u64,
+                        self.sc.batch.k.ptr + (t * kv_dim * 4) as u64,
+                        self.sc.batch.v.ptr + (t * kv_dim * 4) as u64,
+                        self.sc.batch.idx_k.ptr + (t * idx_dim * 4) as u64,
+                        self.sc.batch.attn_out.ptr + (t * q_dim * 4) as u64,
+                        pos,
+                        pos,
+                        0,
+                        true,
+                        pool,
+                        branch,
+                    )?;
+                }
+                self.launch_gemm_batch_raw(wr.attn_output.0, wr.attn_output.1, self.sc.batch.attn_out.ptr, self.sc.batch.layer_out.ptr, n_embd, q_dim, batch)?;
+            }
+
+            self.launch_hc_combine_batch(batch)?;
+            self.launch_hc_mix_batch(&self.layers[il].hc_ffn, batch)?;
+            self.run_hybrid_moe_batch(il, batch, &mut cpu_miss_ms, &mut sync_wait_ms)?;
+            self.launch_hc_combine_batch(batch)?;
+
+            if il % 6 == 5 {
+                peak_rss = peak_rss.max(self.maybe_evict_cold_moe_pages());
+            }
+        }
+
+        branch.token_history.extend_from_slice(tokens);
+        branch.tokens_committed += batch;
+
+        // Preserve final token's `res_hc` in `sc.res_hc[0]` so `run_mtp_draft` works seamlessly!
+        let last_res_ptr = self.sc.batch.res_hc.ptr + ((batch - 1) * hc_dim * 4) as u64;
+        self.ctx.copy_dtod_ptr_async(self.sc.res_hc.ptr(0), last_res_ptr, hc_dim * 4, st)?;
+
+        if let Some(dst_hc) = export_res_hc {
+            self.ctx.copy_dtoh_async(&mut dst_hc[..batch * hc_dim], self.sc.batch.res_hc.ptr, st)?;
+        }
+
+        let mut next_token = 0u32;
+        let mut logits = None;
+        if compute_last_lm_head {
+            let ohc = self.output_hc.as_ref().ok_or("stage has no output_hc")?;
+            let ow = self.output_weight.as_ref().ok_or("stage has no output_weight")?;
+            self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), ohc, 0)?;
+            self.launch_gemv(ow, self.sc.cur.ptr(0), self.sc.logits.ptr(0), self.cfg.vocab_size, n_embd)?;
+            self.launch_argmax_slot(0)?;
+            self.ctx.copy_dtoh_async(self.pin.arg_i[0].as_mut_slice(), self.sc.arg_out_i.ptr(0), st)?;
+            if download_last_logits {
+                self.ctx.copy_dtoh_async(self.pin.logits.as_mut_slice(), self.sc.logits.ptr(0), st)?;
+            }
+            self.ctx.stream_sync(st)?;
+            next_token = self.pin.arg_i[0].as_slice()[0] as u32;
+            if download_last_logits {
+                logits = Some(self.pin.logits.as_slice().to_vec());
+            }
+        } else {
+            self.ctx.stream_sync(st)?;
+        }
+
+        peak_rss = peak_rss.max(self.maybe_evict_cold_moe_pages());
         Ok(StepTelemetry {
             next_token,
             total_ms: t_tot.elapsed().as_secs_f64() * 1000.0,

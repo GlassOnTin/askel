@@ -126,10 +126,9 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
         if let Some(slot_idx) = self.map.remove(&(layer, expert_id)) {
             self.slots[slot_idx].key = None;
             self.slots[slot_idx].ref_bit = false;
-            let neg1 = [-1i32; 1];
             let va = self.d_slot_table.ptr
                 + ((layer as usize) * EXPERTS_PER_LAYER + (expert_id as usize)) as u64 * 4;
-            ctx.copy_htod_async(va, &neg1, stream)?;
+            ctx.memset_u32_ptr_async(va, 0xFFFF_FFFFu32, 1, stream)?;
             ctx.stream_sync(stream)?;
             Ok(true)
         } else {
@@ -192,11 +191,10 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
             };
             if let Some((old_l, old_e)) = self.slots[victim].key.take() {
                 self.map.remove(&(old_l, old_e));
-                // Clear evicted entry to `-1` in GPU-resident `d_slot_table`!
-                let neg1 = [-1i32; 1];
+                // Clear evicted entry to `-1` in GPU-resident `d_slot_table` directly via command stream!
                 let old_va = self.d_slot_table.ptr
                     + ((old_l as usize) * EXPERTS_PER_LAYER + (old_e as usize)) as u64 * 4;
-                ctx.copy_htod_async(old_va, &neg1, stream)?;
+                ctx.memset_u32_ptr_async(old_va, 0xFFFF_FFFFu32, 1, stream)?;
                 self.evictions += 1;
             }
             victim
@@ -211,10 +209,9 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
         ctx.copy_htod_async(up_va, up_bytes, stream)?;
         ctx.copy_htod_async(down_va, down_bytes, stream)?;
 
-        let slot_i32 = [slot_idx as i32; 1];
         let new_va = self.d_slot_table.ptr
             + ((layer as usize) * EXPERTS_PER_LAYER + (expert_id as usize)) as u64 * 4;
-        ctx.copy_htod_async(new_va, &slot_i32, stream)?;
+        ctx.memset_u32_ptr_async(new_va, slot_idx as u32, 1, stream)?;
 
         self.slots[slot_idx] = SlotMeta {
             key: Some((layer, expert_id)),

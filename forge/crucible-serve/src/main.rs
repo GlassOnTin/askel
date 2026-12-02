@@ -110,7 +110,7 @@ impl Default for ServerConfig {
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
             gpus: "0,1".into(),
-            max_ctx: 4096,
+            max_ctx: MAX_SEQ_LEN,
             model_path: DEFAULT_MODEL_125B.into(),
             cubin_path: DEFAULT_CUBIN_PATH.into(),
         }
@@ -167,7 +167,7 @@ fn parse_args_from(args: &[String]) -> Result<ServerConfig, String> {
             "-h" | "--help" => {
                 println!(
                     "crucible-serve — Resident 125B Qwen3.8-Flash-Next sm_120 SASS server\n\n\
-                     USAGE:\n  crucible-serve [--bind 127.0.0.1:18790] [--allow-non-loopback] [--auth-token <TOKEN>] [--gpus 0,1] [--max-ctx 4096] [--model <GGUF>] [--cubin target/qwen4_sm120.cubin]"
+                     USAGE:\n  crucible-serve [--bind 127.0.0.1:18790] [--allow-non-loopback] [--auth-token <TOKEN>] [--gpus 0,1] [--max-ctx 262144] [--model <GGUF>] [--cubin target/qwen4_sm120.cubin]"
                 );
                 std::process::exit(0);
             }
@@ -438,67 +438,91 @@ where
         prompt_tokens, prefix_hit_tokens, delta_prefill_tokens, cow_fork_us
     );
 
-    // 2. Prefill ONLY the uncached delta tokens!
+    // 2. Batched prompt-chunk prefill (`B <= 64`) for ONLY the uncached delta tokens!
     let mut next_tok: u32 = if delta_prefill_tokens == 0 {
         cached_first_tok.ok_or("exact prefix hit missing cached_first_tok")?
     } else {
-        let mut first_out = 0u32;
-        let sys_boundary = if !trimmed
+        let mut boundaries: Vec<usize> = Vec::with_capacity(3);
+        if !trimmed
             && sys_ids.len() > prefix_hit_tokens
             && sys_ids.len() < prompt_tokens
             && prompt_ids[..sys_ids.len()] == sys_ids[..]
         {
-            Some(sys_ids.len())
-        } else {
-            None
-        };
-        let hist_boundary = if !trimmed && hist_ids.len() > prefix_hit_tokens && hist_ids.len() < prompt_tokens && prompt_ids[..hist_ids.len()] == hist_ids[..] {
-            Some(hist_ids.len())
-        } else {
-            None
-        };
-        for idx in prefix_hit_tokens..prompt_tokens {
+            boundaries.push(sys_ids.len());
+        }
+        if !trimmed
+            && hist_ids.len() > prefix_hit_tokens
+            && hist_ids.len() < prompt_tokens
+            && prompt_ids[..hist_ids.len()] == hist_ids[..]
+            && !boundaries.contains(&hist_ids.len())
+        {
+            boundaries.push(hist_ids.len());
+        }
+        boundaries.sort_unstable();
+        boundaries.push(prompt_tokens);
+
+        let mut cursor = prefix_hit_tokens;
+        let mut first_out = 0u32;
+        for &end in &boundaries {
             if SHUTDOWN.load(Ordering::Relaxed) {
                 branch.release(pools);
                 return Err("server shutting down".into());
             }
-            let is_last = idx + 1 == prompt_tokens;
-            let st = engine.forward_token(prompt_ids[idx], is_last, pools, &mut branch)?;
-            if sys_boundary == Some(idx + 1) {
-                // Cache shared system + tool schema prefix across independent sessions!
-                prefix_cache.insert_fork(prompt_ids[..=idx].to_vec(), &branch, None, pools);
+            if end <= cursor {
+                continue;
             }
-            if hist_boundary == Some(idx + 1) {
-                // Cache the pre-assistant history boundary so future turns always hit even if
-                // thinking flags or assistant formatting differ!
-                prefix_cache.insert_fork(prompt_ids[..=idx].to_vec(), &branch, None, pools);
-            }
-            if is_last {
+            let is_final = end == prompt_tokens;
+            let (st, _) = engine.prefill_tokens_batched(
+                &prompt_ids[cursor..end],
+                is_final,
+                false,
+                pools,
+                &mut branch,
+            )?;
+            if is_final {
                 first_out = st.next_token;
+                prefix_cache.insert_fork(prompt_ids.clone(), &branch, Some(first_out), pools);
+            } else {
+                prefix_cache.insert_fork(prompt_ids[..end].to_vec(), &branch, None, pools);
             }
+            cursor = end;
         }
-        // Cache the full post-prefill state right before assistant generation
-        prefix_cache.insert_fork(prompt_ids.clone(), &branch, Some(first_out), pools);
         first_out
     };
 
     let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
 
-    // 3. Autoregressive Decode Loop
+    // 3. Autoregressive Decode Loop with Zero-Penalty `K=2` `MTP` Speculative Decoding!
     let mut gen_ids: Vec<u32> = Vec::with_capacity(max_gen.min(512));
     let mut raw_text = String::new();
     let mut hit_max_tokens = false;
     let mut stopped_on_eos = false;
+    let mut last_res_slot: usize = 0;
     let t_dec = Instant::now();
 
-    for step in 0..max_gen {
+    let mut emit_token = |tid: u32,
+                          gen_ids: &mut Vec<u32>,
+                          raw_text: &mut String|
+     -> Result<bool, String> {
+        gen_ids.push(tid);
+        let piece = tok.decode_token(tid);
+        raw_text.push_str(&piece);
+        on_token(&piece, prompt_tokens, prefix_hit_tokens, delta_prefill_tokens, cow_fork_us)?;
+        for seq in stop_sequences {
+            if !seq.is_empty() && raw_text.ends_with(seq.as_str()) {
+                raw_text.truncate(raw_text.len() - seq.len());
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+
+    while gen_ids.len() < max_gen {
         if SHUTDOWN.load(Ordering::Relaxed) {
             break;
         }
         if next_tok == EOS_IM_END || next_tok == EOS_ENDOFTEXT {
             stopped_on_eos = true;
-            // Advance branch with `<|im_end|>` + `\n` so Turn N+1 gets a 100% CoW hit over
-            // BOTH Turn N's prompt AND Turn N's assistant response!
             let mut full_turn_ids = prompt_ids.clone();
             full_turn_ids.extend_from_slice(&gen_ids);
             if branch.tokens_committed() + 2 <= max_ctx {
@@ -514,30 +538,48 @@ where
             break;
         }
 
-        gen_ids.push(next_tok);
-        let piece = tok.decode_token(next_tok);
-        raw_text.push_str(&piece);
-        on_token(&piece, prompt_tokens, prefix_hit_tokens, delta_prefill_tokens, cow_fork_us)?;
-
-        let mut hit_stop_seq = false;
-        for seq in stop_sequences {
-            if !seq.is_empty() && raw_text.ends_with(seq.as_str()) {
-                raw_text.truncate(raw_text.len() - seq.len());
-                hit_stop_seq = true;
-                break;
-            }
-        }
-        if hit_stop_seq {
+        if emit_token(next_tok, &mut gen_ids, &mut raw_text)? {
             break;
         }
-
-        if step + 1 >= max_gen || branch.tokens_committed() + 1 >= max_ctx {
+        if gen_ids.len() >= max_gen || branch.tokens_committed() + 1 >= max_ctx {
             hit_max_tokens = true;
             break;
         }
 
-        let st = engine.forward_token(next_tok, true, pools, &mut branch)?;
-        next_tok = st.next_token;
+        // Try zero-penalty `K=2` `MTP` when at least 2 tokens of headroom remain and we aren't
+        // coming off a zero-delta cached exact hit (which didn't populate `sc.res_hc`).
+        let can_mtp = (delta_prefill_tokens > 0 || gen_ids.len() > 1)
+            && gen_ids.len() + 1 < max_gen
+            && branch.tokens_committed() + 2 < max_ctx;
+        if can_mtp {
+            let trunk_pos = branch.tokens_committed().saturating_sub(1);
+            let draft = engine.run_mtp_draft(next_tok, last_res_slot, trunk_pos, pools, &mut branch)?;
+            let (k2, mut branch_mid) = engine.forward_k2_with_mid(next_tok, draft.draft_token, pools, &mut branch)?;
+            if k2.target_1 == draft.draft_token {
+                // ACCEPT: both `next_tok` and `draft_token` committed in one K=2 forward!
+                branch_mid.release(pools);
+                if k2.target_1 == EOS_IM_END || k2.target_1 == EOS_ENDOFTEXT {
+                    next_tok = k2.target_1;
+                    last_res_slot = 1;
+                    continue;
+                }
+                if emit_token(k2.target_1, &mut gen_ids, &mut raw_text)? {
+                    break;
+                }
+                next_tok = k2.bonus_2;
+                last_res_slot = 1;
+            } else {
+                // REJECT: zero-penalty O(1) CoW commit of `branch_mid` (0 K=1 re-execution!)
+                branch.release(pools);
+                branch = branch_mid;
+                next_tok = k2.target_1;
+                last_res_slot = 0;
+            }
+        } else {
+            let st = engine.forward_token(next_tok, true, pools, &mut branch)?;
+            next_tok = st.next_token;
+            last_res_slot = 0;
+        }
     }
 
     if !stopped_on_eos && !gen_ids.is_empty() && branch.tokens_committed() < max_ctx {
@@ -557,6 +599,8 @@ where
     };
 
     branch.release(pools);
+    // Warm hot USB4 experts cleanly between turns without stalling active decode!
+    let _ = engine.flush_usb4_promotions(64);
 
     Ok(GenOutcome {
         raw_text,
@@ -1161,7 +1205,7 @@ mod tests {
         let cfg = parse_args_from(&[]).expect("default args");
         assert_eq!(cfg.bind, "127.0.0.1:18790");
         assert!(!cfg.allow_non_loopback);
-        assert_eq!(cfg.max_ctx, 4096);
+        assert_eq!(cfg.max_ctx, 262_144);
         assert!(validate_bind_policy(&cfg.bind, &cfg.http_policy()).is_ok());
     }
 
