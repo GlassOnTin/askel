@@ -372,6 +372,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-v17-verify"
+version = "0.1.0"
+dependencies = [
+ "crucible-gb202",
+ "crucible-runtime",
+ "crucible-trajectories",
+ "serde_json",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

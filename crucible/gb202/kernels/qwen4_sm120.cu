@@ -2551,3 +2551,592 @@ extern "C" __global__ void rope_neox_bwd_sm120(
         d_k[base + i + half] = -g0 * s + g1 * c;
     }
 }
+
+// ===========================================================================
+// V17: Static `cuGraphExec` Indirect/Dynamic Wrappers + 125B `blk.47` Bwd
+// ===========================================================================
+
+// 67. Indirect-Slab PLE Dilated Conv1D + Residual Add (for static `cuGraphExec`)
+extern "C" __global__ void ple_dilated_conv_add_ind_sm120(
+    const uint64_t* __restrict__ conv_ptrs,
+    int slot_idx,
+    const float* __restrict__ gated,
+    const float* __restrict__ normed,
+    const float* __restrict__ ple_w,
+    float* __restrict__ res_hc,
+    int hc_dim,
+    int kern,
+    int dil
+) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= hc_dim) return;
+    float* ple_conv_buf = reinterpret_cast<float*>(conv_ptrs[slot_idx]);
+    const int hist = (kern - 1) * dil;
+    float acc = 0.0f;
+    const float* wc = ple_w + (size_t)ch * (size_t)kern;
+    for (int k = 0; k < kern; ++k) {
+        int pos_idx = hist - (kern - 1 - k) * dil;
+        float xv = (pos_idx == hist)
+            ? normed[ch]
+            : ple_conv_buf[(size_t)pos_idx * (size_t)hc_dim + (size_t)ch];
+        acc += wc[k] * xv;
+    }
+    for (int s = 0; s < hist - 1; ++s) {
+        ple_conv_buf[(size_t)s * (size_t)hc_dim + (size_t)ch] =
+            ple_conv_buf[(size_t)(s + 1) * (size_t)hc_dim + (size_t)ch];
+    }
+    ple_conv_buf[(size_t)(hist - 1) * (size_t)hc_dim + (size_t)ch] = normed[ch];
+    res_hc[ch] += gated[ch] + dev_silu(acc);
+}
+
+// 68. Indirect-Slab SSM Conv1D + SiLU (for static `cuGraphExec`)
+extern "C" __global__ void ssm_conv1d_silu_ind_sm120(
+    const uint64_t* __restrict__ conv_ptrs,
+    int slot_idx,
+    const float* __restrict__ qkv,
+    const float* __restrict__ conv_w,
+    float* __restrict__ conv_out,
+    int qkv_dim,
+    int conv_k
+) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= qkv_dim) return;
+    float* conv_buf = reinterpret_cast<float*>(conv_ptrs[slot_idx]);
+    for (int k = 0; k < conv_k - 1; ++k) {
+        conv_buf[(size_t)k * (size_t)qkv_dim + (size_t)ch] =
+            conv_buf[(size_t)(k + 1) * (size_t)qkv_dim + (size_t)ch];
+    }
+    conv_buf[(size_t)(conv_k - 1) * (size_t)qkv_dim + (size_t)ch] = qkv[ch];
+    float acc = 0.0f;
+    const float* wc = conv_w + (size_t)ch * (size_t)conv_k;
+    for (int k = 0; k < conv_k; ++k) {
+        acc += wc[k] * conv_buf[(size_t)k * (size_t)qkv_dim + (size_t)ch];
+    }
+    conv_out[ch] = dev_silu(acc);
+}
+
+// 69. Indirect-Slab GatedDeltaNet Recurrence (for static `cuGraphExec`)
+extern "C" __global__ void gdn_recurrence_ind_sm120(
+    const uint64_t* __restrict__ state_ptrs,
+    int slot_idx,
+    const float* __restrict__ q_raw,
+    const float* __restrict__ k_raw,
+    const float* __restrict__ v_raw,
+    const float* __restrict__ z_gate,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_norm,
+    float* __restrict__ y_out,
+    int num_k_heads,
+    float eps
+) {
+    float* ssm_state = reinterpret_cast<float*>(state_ptrs[slot_idx]);
+    const int h = blockIdx.x;
+    const int r = threadIdx.x;
+    const int grp = h % num_k_heads;
+
+    __shared__ float sq[128];
+    __shared__ float sk[128];
+    __shared__ float sy[128];
+    __shared__ float warp_tmp[4];
+
+    const float qv = q_raw[grp * 128 + r];
+    const float kv = k_raw[grp * 128 + r];
+    float qsq = warp_reduce_sum(qv * qv);
+    float ksq = warp_reduce_sum(kv * kv);
+    if ((r & 31) == 0) warp_tmp[r >> 5] = qsq;
+    __syncthreads();
+    if (r == 0) {
+        float t = warp_tmp[0] + warp_tmp[1] + warp_tmp[2] + warp_tmp[3];
+        warp_tmp[0] = rsqrtf(t + eps);
+    }
+    __syncthreads();
+    const float q_inv = warp_tmp[0] * rsqrtf(128.0f);
+    __syncthreads();
+    if ((r & 31) == 0) warp_tmp[r >> 5] = ksq;
+    __syncthreads();
+    if (r == 0) {
+        float t = warp_tmp[0] + warp_tmp[1] + warp_tmp[2] + warp_tmp[3];
+        warp_tmp[0] = rsqrtf(t + eps);
+    }
+    __syncthreads();
+    const float k_inv = warp_tmp[0];
+
+    sq[r] = qv * q_inv;
+    sk[r] = kv * k_inv;
+    __syncthreads();
+
+    const float decay = __expf(dev_softplus(alpha[h] + dt_bias[h]) * ssm_a[h]);
+    const float lr = dev_sigmoid(beta[h]);
+    const float vr = v_raw[h * 128 + r];
+
+    float* row = ssm_state + ((size_t)h * 128u + (size_t)r) * 128u;
+    float pred = 0.0f;
+    for (int c = 0; c < 128; ++c) {
+        float nv = row[c] * decay;
+        row[c] = nv;
+        pred += nv * sk[c];
+    }
+    const float delta = lr * (vr - pred);
+    float yr = 0.0f;
+    for (int c = 0; c < 128; ++c) {
+        float nv = row[c] + delta * sk[c];
+        row[c] = nv;
+        yr += nv * sq[c];
+    }
+    sy[r] = yr;
+    __syncthreads();
+
+    float ysq = warp_reduce_sum(yr * yr);
+    if ((r & 31) == 0) warp_tmp[r >> 5] = ysq;
+    __syncthreads();
+    if (r == 0) {
+        float t = warp_tmp[0] + warp_tmp[1] + warp_tmp[2] + warp_tmp[3];
+        warp_tmp[0] = rsqrtf(t / 128.0f + eps);
+    }
+    __syncthreads();
+    const float y_inv_rms = warp_tmp[0];
+    y_out[h * 128 + r] = (sy[r] * y_inv_rms * ssm_norm[r]) * dev_sigmoid(z_gate[h * 128 + r]);
+}
+
+// 70. Dynamic-Pos Split Q+Gate + RMSNorm + Partial NeoX RoPE (for static `cuGraphExec`)
+extern "C" __global__ void qwen4_split_q_gate_norm_rope_dyn_sm120(
+    const float* __restrict__ q_and_gate,
+    const float* __restrict__ q_norm,
+    float* __restrict__ q_out,
+    float* __restrict__ gate_out,
+    int head_dim,
+    int rope_dim,
+    const int32_t* __restrict__ step_meta,
+    int meta_idx,
+    float eps,
+    float freq_base
+) {
+    const int pos = step_meta[meta_idx];
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float s_buf[256];
+    __shared__ double s_red[8];
+
+    const float* src_q = q_and_gate + (size_t)h * (size_t)(2 * head_dim);
+    const float* src_g = src_q + head_dim;
+    float* dst_q = q_out + (size_t)h * (size_t)head_dim;
+    float* dst_g = gate_out + (size_t)h * (size_t)head_dim;
+
+    float qv = (tid < head_dim) ? src_q[tid] : 0.0f;
+    if (tid < head_dim) dst_g[tid] = src_g[tid];
+
+    double sq = (double)qv * (double)qv;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        s_red[0] = 1.0 / sqrt(tot / (double)head_dim + (double)eps);
+    }
+    __syncthreads();
+
+    if (tid < head_dim) s_buf[tid] = qv * (float)s_red[0] * q_norm[tid];
+    __syncthreads();
+
+    const int half = rope_dim >> 1;
+    if (tid < half) {
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)tid) / (double)rope_dim);
+        double ang = (double)pos * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        float x0 = s_buf[tid];
+        float x1 = s_buf[tid + half];
+        dst_q[tid] = x0 * c - x1 * s;
+        dst_q[tid + half] = x0 * s + x1 * c;
+    } else if (tid >= rope_dim && tid < head_dim) {
+        dst_q[tid] = s_buf[tid];
+    }
+}
+
+// 71. Dynamic-Pos Per-Head RMSNorm + Partial NeoX RoPE (for static `cuGraphExec`)
+extern "C" __global__ void head_rmsnorm_partial_rope_dyn_sm120(
+    float* __restrict__ vec,
+    const float* __restrict__ norm_w,
+    int head_dim,
+    int rope_dim,
+    const int32_t* __restrict__ step_meta,
+    int meta_idx,
+    float eps,
+    float freq_base
+) {
+    const int pos = step_meta[meta_idx];
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float s_buf[256];
+    __shared__ double s_red[8];
+
+    float* vh = vec + (size_t)h * (size_t)head_dim;
+    float v = (tid < head_dim) ? vh[tid] : 0.0f;
+    double sq = (double)v * (double)v;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        s_red[0] = 1.0 / sqrt(tot / (double)head_dim + (double)eps);
+    }
+    __syncthreads();
+
+    if (tid < head_dim) s_buf[tid] = v * (float)s_red[0] * norm_w[tid];
+    __syncthreads();
+
+    const int half = rope_dim >> 1;
+    if (tid < half) {
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)tid) / (double)rope_dim);
+        double ang = (double)pos * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        float x0 = s_buf[tid];
+        float x1 = s_buf[tid + half];
+        vh[tid] = x0 * c - x1 * s;
+        vh[tid + half] = x0 * s + x1 * c;
+    } else if (tid >= rope_dim && tid < head_dim) {
+        vh[tid] = s_buf[tid];
+    }
+}
+
+// 72. Indirect-Slab + Dynamic-Pos QSA Pool4 + RMSNorm + RoPE (for static `cuGraphExec`)
+extern "C" __global__ void qsa_pool4_norm_rope_ind_sm120(
+    const float* __restrict__ k_raw,
+    const uint64_t* __restrict__ raw_ptrs,
+    const uint64_t* __restrict__ pool_ptrs,
+    int slot_idx,
+    const float* __restrict__ k_norm,
+    int idx_dim,
+    int kpool,
+    const int32_t* __restrict__ step_meta,
+    int meta_idx,
+    int rope_dim,
+    float eps,
+    float freq_base
+) {
+    const int pos = step_meta[meta_idx];
+    float* raw_k_hist = reinterpret_cast<float*>(raw_ptrs[slot_idx]);
+    float* pooled_k_cache = reinterpret_cast<float*>(pool_ptrs[slot_idx]);
+    const int tid = threadIdx.x;
+    __shared__ float s_mean[128];
+    __shared__ double s_red[4];
+
+    if (tid < idx_dim) {
+        raw_k_hist[(size_t)pos * (size_t)idx_dim + (size_t)tid] = k_raw[tid];
+    }
+    __syncthreads();
+
+    const int total = pos + 1;
+    if ((total % kpool) != 0) return;
+
+    const int block_start = total - kpool;
+    const int block_idx = block_start / kpool;
+    float mean = 0.0f;
+    if (tid < idx_dim) {
+        for (int t = block_start; t < total; ++t) {
+            mean += raw_k_hist[(size_t)t * (size_t)idx_dim + (size_t)tid];
+        }
+        mean /= (float)kpool;
+    }
+    double sq = (double)mean * (double)mean;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        s_red[0] = 1.0 / sqrt(tot / (double)idx_dim + (double)eps);
+    }
+    __syncthreads();
+    if (tid < idx_dim) s_mean[tid] = mean * (float)s_red[0] * k_norm[tid];
+    __syncthreads();
+
+    float* dst = pooled_k_cache + (size_t)block_idx * (size_t)idx_dim;
+    const int half = rope_dim >> 1;
+    if (tid < half) {
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)tid) / (double)rope_dim);
+        double ang = (double)block_start * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        float x0 = s_mean[tid];
+        float x1 = s_mean[tid + half];
+        dst[tid] = x0 * c - x1 * s;
+        dst[tid + half] = x0 * s + x1 * c;
+    } else if (tid >= rope_dim && tid < idx_dim) {
+        dst[tid] = s_mean[tid];
+    }
+}
+
+// 73. Indirect-Slab + Dynamic-Pos KV Append (for static `cuGraphExec`)
+extern "C" __global__ void kv_append_ind_sm120(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const uint64_t* __restrict__ kc_ptrs,
+    const uint64_t* __restrict__ vc_ptrs,
+    int slot_idx,
+    int kv_dim,
+    const int32_t* __restrict__ step_meta,
+    int meta_idx
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < kv_dim) {
+        int slot_pos = step_meta[meta_idx];
+        float* k_cache = reinterpret_cast<float*>(kc_ptrs[slot_idx]);
+        float* v_cache = reinterpret_cast<float*>(vc_ptrs[slot_idx]);
+        size_t off = (size_t)slot_pos * (size_t)kv_dim + (size_t)i;
+        k_cache[off] = k[i];
+        v_cache[off] = v[i];
+    }
+}
+
+// 74. Indirect-Slab + Dynamic-SeqLen Causal GQA (for static `cuGraphExec`, seq_len <= indexer_top_k)
+extern "C" __global__ void qsa_sparse_gqa_ind_sm120(
+    const float* __restrict__ q,
+    const uint64_t* __restrict__ kc_ptrs,
+    const uint64_t* __restrict__ vc_ptrs,
+    int slot_idx,
+    float* __restrict__ out,
+    int n_head,
+    int n_head_kv,
+    int head_dim,
+    const int32_t* __restrict__ step_meta,
+    int meta_idx
+) {
+    const int h = blockIdx.x;
+    if (h >= n_head) return;
+    const int tid = threadIdx.x;
+    const int seq_len = step_meta[meta_idx] + 1;
+    const float* k_cache = reinterpret_cast<const float*>(kc_ptrs[slot_idx]);
+    const float* v_cache = reinterpret_cast<const float*>(vc_ptrs[slot_idx]);
+    const int kv_group = n_head / n_head_kv;
+    const int kv_h = h / kv_group;
+    const int kv_stride = n_head_kv * head_dim;
+    const float scale = rsqrtf((float)head_dim);
+    const float* qh = q + (size_t)h * (size_t)head_dim;
+
+    __shared__ float s_q[256];
+    __shared__ float s_dot[8];
+    __shared__ float s_scalars[4];
+
+    if (tid < head_dim) s_q[tid] = qh[tid];
+    if (tid == 0) {
+        s_scalars[0] = -1e38f;
+        s_scalars[1] = 0.0f;
+    }
+    __syncthreads();
+
+    float acc = 0.0f;
+    for (int t = 0; t < seq_len; ++t) {
+        const float* kh = k_cache + (size_t)t * (size_t)kv_stride + (size_t)kv_h * (size_t)head_dim;
+        float partial = (tid < head_dim) ? (s_q[tid] * kh[tid]) : 0.0f;
+        float wsum = warp_reduce_sum(partial);
+        if ((tid & 31) == 0) s_dot[tid >> 5] = wsum;
+        __syncthreads();
+        if (tid == 0) {
+            float dot = 0.0f;
+            const int n_warps = blockDim.x >> 5;
+            for (int w = 0; w < n_warps; ++w) dot += s_dot[w];
+            float sc = dot * scale;
+            float old_m = s_scalars[0];
+            float new_m = (sc > old_m) ? sc : old_m;
+            float rescale = (s_scalars[1] == 0.0f) ? 0.0f : __expf(old_m - new_m);
+            float wt = __expf(sc - new_m);
+            s_scalars[0] = new_m;
+            s_scalars[1] = s_scalars[1] * rescale + wt;
+            s_scalars[2] = rescale;
+            s_scalars[3] = wt;
+        }
+        __syncthreads();
+        const float rescale = s_scalars[2];
+        const float wt = s_scalars[3];
+        if (tid < head_dim) {
+            const float* vh = v_cache + (size_t)t * (size_t)kv_stride + (size_t)kv_h * (size_t)head_dim;
+            acc = acc * rescale + wt * vh[tid];
+        }
+        __syncthreads();
+    }
+    if (tid < head_dim) {
+        float denom = s_scalars[1];
+        out[(size_t)h * (size_t)head_dim + (size_t)tid] = (denom > 0.0f) ? (acc / denom) : 0.0f;
+    }
+}
+
+// 75. In-Graph Indirect Slab Copy (`dst_ptrs[slot] <- src_ptrs[slot]`, 4-float vectorized)
+//     Used inside K=2 `cuGraphExec` so `tok1` runs on exact post-`tok0` slab while preserving `branch_mid`!
+extern "C" __global__ void copy_slab_ind_sm120(
+    const uint64_t* __restrict__ dst_ptrs,
+    const uint64_t* __restrict__ src_ptrs,
+    int slot_idx,
+    int n_floats
+) {
+    float4* dst4 = reinterpret_cast<float4*>(dst_ptrs[slot_idx]);
+    const float4* src4 = reinterpret_cast<const float4*>(src_ptrs[slot_idx]);
+    const int n4 = n_floats >> 2;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = tid; i < n4; i += stride) {
+        dst4[i] = src4[i];
+    }
+}
+
+// 76. Exact Analytical 4-Stream HC Mix Backward
+//     Forward: `cur[i] = (1/hc) * sum_c hc_xn[c,i] * sigmoid(hc_gate[c,i])`
+extern "C" __global__ void hc_4stream_mix_bwd_sm120(
+    const float* __restrict__ d_cur,
+    const float* __restrict__ hc_xn,
+    const float* __restrict__ hc_gate,
+    float* __restrict__ d_hc_xn,
+    float* __restrict__ d_hc_gate,
+    int n_embd,
+    int hc_mult
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = n_embd * hc_mult;
+    if (idx >= total) return;
+    const int i = idx % n_embd;
+    const float dc = d_cur[i] / (float)hc_mult;
+    const float sg = dev_sigmoid(hc_gate[idx]);
+    d_hc_xn[idx] = dc * sg;
+    d_hc_gate[idx] = dc * hc_xn[idx] * sg * (1.0f - sg);
+}
+
+// 77. Exact Analytical HC SiLU*Scale Backward (`lo_out[i] = silu(lo_pre[i] * inv_hc)`)
+extern "C" __global__ void hc_4stream_silu_scale_bwd_sm120(
+    const float* __restrict__ d_lo_out,
+    const float* __restrict__ lo_pre,
+    float* __restrict__ d_lo_pre,
+    int n,
+    float inv_hc
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float u = lo_pre[i] * inv_hc;
+    const float sig = 1.0f / (1.0f + expf(-u));
+    d_lo_pre[i] = d_lo_out[i] * inv_hc * sig * (1.0f + u * (1.0f - sig));
+}
+
+// 78. Exact Analytical 4-Stream HC Combine Backward
+//     Forward: `res_out[c,i] = res_in[c,i] + 2 * sigmoid(inject[c] / hc_mult) * block_out[i]`
+//     `d_block_out[i] = sum_c (2 * sigmoid(inject[c]/hc)) * d_res_out[c,i]`
+//     `d_inject[c]    = (2 * s * (1 - s) / hc) * sum_i block_out[i] * d_res_out[c,i]`
+extern "C" __global__ void hc_4stream_combine_bwd_sm120(
+    const float* __restrict__ d_res_out,
+    const float* __restrict__ block_out,
+    const float* __restrict__ inject,
+    float* __restrict__ d_block_out,
+    float* __restrict__ d_inject,
+    int n_embd,
+    int hc_mult
+) {
+    __shared__ double s_inj[4][8];
+    const int tid = threadIdx.x;
+    const float inv_hc = 1.0f / (float)hc_mult;
+    float w_c[4];
+    float dw_c[4];
+    for (int c = 0; c < hc_mult; ++c) {
+        float s = dev_sigmoid(inject[c] * inv_hc);
+        w_c[c] = 2.0f * s;
+        dw_c[c] = 2.0f * s * (1.0f - s) * inv_hc;
+    }
+    double acc_inj[4] = {0.0, 0.0, 0.0, 0.0};
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        float db = 0.0f;
+        float bo = block_out[i];
+        for (int c = 0; c < hc_mult; ++c) {
+            float dr = d_res_out[(size_t)c * (size_t)n_embd + (size_t)i];
+            db += w_c[c] * dr;
+            acc_inj[c] += (double)bo * (double)dr;
+        }
+        d_block_out[i] = db;
+    }
+    for (int c = 0; c < hc_mult; ++c) {
+        double v = acc_inj[c];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if ((tid & 31) == 0) s_inj[c][tid >> 5] = v;
+    }
+    __syncthreads();
+    if (tid == 0 && d_inject != nullptr) {
+        for (int c = 0; c < hc_mult; ++c) {
+            double tot = 0.0;
+            for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_inj[c][w];
+            d_inject[c] = (float)(tot * (double)dw_c[c]);
+        }
+    }
+}
+
+// 79. Exact Analytical Shared-Expert Sigmoid Gate Backward
+//     Forward: `ffn_out[i] = moe_routed[i] + sigmoid(dot(gate_inp, cur)) * proj_sh[i]`
+//     Writes `d_proj_sh[i] = sh_scale * d_ffn_out[i]` and `d_cur_out[i] = d_sh_scale * sh_scale*(1-sh_scale) * gate_inp[i]`
+extern "C" __global__ void shexp_scale_bwd_sm120(
+    const float* __restrict__ d_ffn_out,
+    const float* __restrict__ gate_inp,
+    const float* __restrict__ cur,
+    const float* __restrict__ proj_sh,
+    float* __restrict__ d_proj_sh,
+    float* __restrict__ d_cur_out,
+    int n_embd
+) {
+    __shared__ double s_dot1[8];
+    __shared__ double s_dot2[8];
+    const int tid = threadIdx.x;
+    double l_g = 0.0;
+    double l_ds = 0.0;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        l_g += (double)gate_inp[i] * (double)cur[i];
+        l_ds += (double)d_ffn_out[i] * (double)proj_sh[i];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        l_g += __shfl_down_sync(0xFFFFFFFFu, l_g, off);
+        l_ds += __shfl_down_sync(0xFFFFFFFFu, l_ds, off);
+    }
+    if ((tid & 31) == 0) {
+        s_dot1[tid >> 5] = l_g;
+        s_dot2[tid >> 5] = l_ds;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double g = 0.0, ds = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) {
+            g += s_dot1[w];
+            ds += s_dot2[w];
+        }
+        double sig = 1.0 / (1.0 + exp(-g));
+        s_dot1[0] = sig;
+        s_dot2[0] = ds * sig * (1.0 - sig);
+    }
+    __syncthreads();
+    const float sh_scale = (float)s_dot1[0];
+    const float d_g = (float)s_dot2[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        d_proj_sh[i] = sh_scale * d_ffn_out[i];
+        d_cur_out[i] = d_g * gate_inp[i];
+    }
+}
+
+// 80. Transposed F32 GEMV Add (`dx[col] += sum_r W[r, col] * dy[r]`) for `hc_inject` backward
+extern "C" __global__ void gemv_f32_t_add_sm120(
+    const float* __restrict__ w,
+    const float* __restrict__ dy,
+    float* __restrict__ dx,
+    int n_rows,
+    int n_cols
+) {
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n_cols) return;
+    float acc = 0.0f;
+    for (int r = 0; r < n_rows; ++r) {
+        acc += w[(size_t)r * (size_t)n_cols + (size_t)col] * dy[r];
+    }
+    dx[col] += acc;
+}

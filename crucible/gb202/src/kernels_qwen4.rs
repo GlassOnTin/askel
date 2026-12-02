@@ -182,6 +182,24 @@ pub const QWEN4_V16_KERNEL_NAMES: [&str; 3] = [
     "rope_neox_bwd_sm120",
 ];
 
+/// V17 static `cuGraphExec` indirect/dynamic kernels & `125B` `blk.47` + `output_hc` backward kernels (`sm_120`).
+pub const QWEN4_V17_KERNEL_NAMES: [&str; 14] = [
+    "ple_dilated_conv_add_ind_sm120",
+    "ssm_conv1d_silu_ind_sm120",
+    "gdn_recurrence_ind_sm120",
+    "qwen4_split_q_gate_norm_rope_dyn_sm120",
+    "head_rmsnorm_partial_rope_dyn_sm120",
+    "qsa_pool4_norm_rope_ind_sm120",
+    "kv_append_ind_sm120",
+    "qsa_sparse_gqa_ind_sm120",
+    "copy_slab_ind_sm120",
+    "hc_4stream_mix_bwd_sm120",
+    "hc_4stream_silu_scale_bwd_sm120",
+    "hc_4stream_combine_bwd_sm120",
+    "shexp_scale_bwd_sm120",
+    "gemv_f32_t_add_sm120",
+];
+
 /// Constant-bank parameter slot decoded from `EIATTR_KPARAM_INFO`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sm120KernelParam {
@@ -575,5 +593,37 @@ mod tests {
         assert!(build_qwen4_qmd_v05(&spec, 0x2_1000_0010, 0x2_1101_0000, [1, 1, 1], [128, 1, 1]).is_err());
         assert!(build_qwen4_qmd_v05(&spec, 0x2_1000_0000, 0x2_1101_0080, [1, 1, 1], [128, 1, 1]).is_err());
         assert!(parse_cubin_kernel_spec(b"not-an-elf", "gemv_q8_0_sm120").is_err());
+    }
+
+    #[test]
+    fn all_80_v17_sm120_kernel_names_are_unique_and_nonempty() {
+        let total = QWEN4_SM120_KERNEL_NAMES.len()
+            + QWEN4_V14_K2_KERNEL_NAMES.len()
+            + QWEN4_V15_KERNEL_NAMES.len()
+            + QWEN4_V16_KERNEL_NAMES.len()
+            + QWEN4_V17_KERNEL_NAMES.len();
+        assert_eq!(total, 80);
+
+        let all_lists: [&[&str]; 5] = [
+            &QWEN4_SM120_KERNEL_NAMES,
+            &QWEN4_V14_K2_KERNEL_NAMES,
+            &QWEN4_V15_KERNEL_NAMES,
+            &QWEN4_V16_KERNEL_NAMES,
+            &QWEN4_V17_KERNEL_NAMES,
+        ];
+        let mut flat: [&str; 80] = [""; 80];
+        let mut idx = 0usize;
+        for list in all_lists {
+            for &name in list {
+                assert!(!name.is_empty());
+                flat[idx] = name;
+                idx += 1;
+            }
+        }
+        for i in 0..80 {
+            for j in (i + 1)..80 {
+                assert_ne!(flat[i], flat[j], "duplicate kernel name {}", flat[i]);
+            }
+        }
     }
 }
