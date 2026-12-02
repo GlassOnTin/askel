@@ -4,6 +4,7 @@ members = [
     "host",
     "bindgen",
     "crucible/gb202",
+    "crucible/runtime",
     "forge/trajectories",
 ]
 exclude = [

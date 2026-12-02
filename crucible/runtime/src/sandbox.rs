@@ -1,0 +1,338 @@
+//! In-loop `W^X` `WASIp2` Cranelift AOT pooling sandbox (`V4` engine embedded inside `crucible-runtime`).
+//!
+//! Precompiles `.wasm` WASIp2 components once into AOT machine code (`r-xp`, `0` `rwxp` mappings),
+//! pre-links `wasi:cli/command`, and instantiates fresh zero-authority sandboxes in `< 100 µs`
+//! with structured `Trap` capture.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use wasmtime::component::{Component, Linker, ResourceTable};
+use wasmtime::{Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store, Trap};
+use wasmtime_wasi::p2::bindings::sync::CommandPre;
+use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+struct SandboxState {
+    table: ResourceTable,
+    wasi: WasiCtx,
+}
+
+impl WasiView for SandboxState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WasmExecResult {
+    pub tool_name: String,
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub trap: Option<String>,
+    pub instantiate_us: f64,
+    pub run_us: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProcessMapsAudit {
+    pub pid: u32,
+    pub rwxp_mappings: usize,
+    pub rxp_mappings: usize,
+    pub libcuda_mappings: usize,
+    pub libpython_mappings: usize,
+    pub forbidden_lines: Vec<String>,
+}
+
+impl ProcessMapsAudit {
+    pub fn is_clean(&self) -> bool {
+        self.rwxp_mappings == 0 && self.libcuda_mappings == 0 && self.libpython_mappings == 0
+    }
+}
+
+/// Inspect `/proc/self/maps` empirically to verify `W^X` (`0` `rwxp`), `0` `libcuda.so`, and
+/// `0` `libpython*` inside the resident `crucible-runtime` address space.
+pub fn inspect_proc_self_maps() -> Result<ProcessMapsAudit, String> {
+    let maps = fs::read_to_string("/proc/self/maps")
+        .map_err(|e| format!("failed to read /proc/self/maps: {e}"))?;
+    let mut rwxp_mappings = 0usize;
+    let mut rxp_mappings = 0usize;
+    let mut libcuda_mappings = 0usize;
+    let mut libpython_mappings = 0usize;
+    let mut forbidden_lines = Vec::new();
+
+    for line in maps.lines() {
+        let perms = line.split_whitespace().nth(1).unwrap_or("");
+        let lower = line.to_ascii_lowercase();
+        let mut bad = false;
+        if perms.contains("rwx") {
+            rwxp_mappings += 1;
+            bad = true;
+        } else if perms.starts_with("r-x") {
+            rxp_mappings += 1;
+        }
+        if lower.contains("libcuda.so") || lower.contains("libcudart.so") {
+            libcuda_mappings += 1;
+            bad = true;
+        }
+        if lower.contains("libpython") {
+            libpython_mappings += 1;
+            bad = true;
+        }
+        if bad {
+            forbidden_lines.push(line.to_string());
+        }
+    }
+
+    Ok(ProcessMapsAudit {
+        pid: std::process::id(),
+        rwxp_mappings,
+        rxp_mappings,
+        libcuda_mappings,
+        libpython_mappings,
+        forbidden_lines,
+    })
+}
+
+struct LoadedTool {
+    cmd_pre: CommandPre<SandboxState>,
+    wasm_bytes_len: usize,
+    cwasm_bytes_len: usize,
+    aot_compile_ms: f64,
+}
+
+/// Thread-safe resident `W^X` `WASIp2` AOT pooling sandbox host.
+pub struct Wasip2Sandbox {
+    engine: Engine,
+    linker: Linker<SandboxState>,
+    tools: Mutex<HashMap<String, LoadedTool>>,
+}
+
+impl Wasip2Sandbox {
+    pub fn new() -> Result<Self, String> {
+        let mut cfg = Config::new();
+        cfg.wasm_component_model(true);
+        cfg.cranelift_opt_level(wasmtime::OptLevel::Speed);
+        let mut pool = PoolingAllocationConfig::default();
+        pool.total_component_instances(4);
+        pool.total_core_instances(8);
+        pool.total_memories(8);
+        pool.total_tables(8);
+        pool.max_memory_size(16 * 1024 * 1024);
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+
+        let engine = Engine::new(&cfg).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
+        let mut linker: Linker<SandboxState> = Linker::new(&engine);
+        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
+            .map_err(|e| format!("add_to_linker_sync failed: {e}"))?;
+
+        Ok(Self {
+            engine,
+            linker,
+            tools: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Load, validate WASIp2 component magic, AOT-precompile into `r-xp` code, and pre-link a
+    /// `.wasm` tool under `name`.
+    pub fn load_component_file(&self, name: &str, path: &Path) -> Result<(usize, usize, f64), String> {
+        let wasm_bytes = fs::read(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if wasm_bytes.len() < 8
+            || wasm_bytes[0..4] != [0x00, 0x61, 0x73, 0x6d]
+            || wasm_bytes[4..8] != [0x0d, 0x00, 0x01, 0x00]
+        {
+            return Err(format!(
+                "{} is not a valid WASIp2 component binary",
+                path.display()
+            ));
+        }
+
+        let t0 = Instant::now();
+        let cwasm_bytes = self
+            .engine
+            .precompile_component(&wasm_bytes)
+            .map_err(|e| format!("precompile_component({name}) failed: {e}"))?;
+        let aot_compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // SAFETY: `cwasm_bytes` was just produced by `self.engine.precompile_component` in-process.
+        let component = unsafe { Component::deserialize(&self.engine, &cwasm_bytes) }
+            .map_err(|e| format!("AOT Component::deserialize({name}) failed: {e}"))?;
+        let inst_pre = self
+            .linker
+            .instantiate_pre(&component)
+            .map_err(|e| format!("instantiate_pre({name}) failed: {e}"))?;
+        let cmd_pre = CommandPre::new(inst_pre)
+            .map_err(|e| format!("CommandPre::new({name}) failed: {e}"))?;
+
+        let meta = (wasm_bytes.len(), cwasm_bytes.len(), aot_compile_ms);
+        let mut guard = self.tools.lock().map_err(|_| "sandbox lock poisoned".to_string())?;
+        guard.insert(
+            name.to_string(),
+            LoadedTool {
+                cmd_pre,
+                wasm_bytes_len: wasm_bytes.len(),
+                cwasm_bytes_len: cwasm_bytes.len(),
+                aot_compile_ms,
+            },
+        );
+        Ok(meta)
+    }
+
+    pub fn loaded_tools(&self) -> Vec<(String, usize, usize, f64)> {
+        self.tools
+            .lock()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.wasm_bytes_len, v.cwasm_bytes_len, v.aot_compile_ms))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Instantiate and execute a precompiled WASIp2 component with strictly zero ambient FS/net/env
+    /// authority, capturing structured Wasm traps cleanly.
+    pub fn run_tool(
+        &self,
+        name: &str,
+        args: &[&str],
+        stdin_bytes: &[u8],
+    ) -> Result<WasmExecResult, String> {
+        let guard = self.tools.lock().map_err(|_| "sandbox lock poisoned".to_string())?;
+        let tool = guard
+            .get(name)
+            .ok_or_else(|| format!("WASIp2 tool '{name}' is not loaded"))?;
+
+        let stdout = MemoryOutputPipe::new(64 * 1024);
+        let stderr = MemoryOutputPipe::new(64 * 1024);
+        let mut builder = WasiCtxBuilder::new();
+        // Zero ambient authority: NO preopened_dir, NO inherit_network, NO inherit_env.
+        let mut full_args = Vec::with_capacity(args.len() + 1);
+        full_args.push(name);
+        full_args.extend_from_slice(args);
+        builder.args(&full_args);
+        builder.stdin(MemoryInputPipe::new(stdin_bytes.to_vec()));
+        builder.stdout(stdout.clone());
+        builder.stderr(stderr.clone());
+
+        let state = SandboxState {
+            table: ResourceTable::new(),
+            wasi: builder.build(),
+        };
+        let mut store = Store::new(&self.engine, state);
+
+        let t_inst = Instant::now();
+        let command = tool
+            .cmd_pre
+            .instantiate(&mut store)
+            .map_err(|e| format!("WASIp2 instantiate({name}) failed: {e}"))?;
+        let instantiate_us = t_inst.elapsed().as_secs_f64() * 1_000_000.0;
+
+        let t_run = Instant::now();
+        let call_res = command.wasi_cli_run().call_run(&mut store);
+        let run_us = t_run.elapsed().as_secs_f64() * 1_000_000.0;
+        drop(store);
+
+        let out_s = String::from_utf8_lossy(&stdout.contents()).trim().to_string();
+        let err_s = String::from_utf8_lossy(&stderr.contents()).trim().to_string();
+
+        match call_res {
+            Ok(Ok(())) => Ok(WasmExecResult {
+                tool_name: name.to_string(),
+                ok: true,
+                stdout: out_s,
+                stderr: err_s,
+                trap: None,
+                instantiate_us,
+                run_us,
+            }),
+            Ok(Err(())) => Ok(WasmExecResult {
+                tool_name: name.to_string(),
+                ok: false,
+                stdout: out_s,
+                stderr: err_s,
+                trap: Some("exit_nonzero".into()),
+                instantiate_us,
+                run_us,
+            }),
+            Err(e) => {
+                let trap_name = e
+                    .downcast_ref::<Trap>()
+                    .map(|t| format!("{t:?}"))
+                    .unwrap_or_else(|| format!("host_error:{e}"));
+                Ok(WasmExecResult {
+                    tool_name: name.to_string(),
+                    ok: false,
+                    stdout: out_s,
+                    stderr: err_s,
+                    trap: Some(trap_name),
+                    instantiate_us,
+                    run_us,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn in_loop_wasip2_wx_isolation_oob_trap_and_warm_latency() {
+        let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../artifacts/kv-stats.wasm");
+        assert!(
+            wasm_path.is_file(),
+            "missing artifacts/kv-stats.wasm at {}",
+            wasm_path.display()
+        );
+
+        let sb = Wasip2Sandbox::new().expect("sandbox init");
+        sb.load_component_file("kv-stats", &wasm_path)
+            .expect("load kv-stats");
+
+        let maps = inspect_proc_self_maps().expect("maps");
+        assert_eq!(maps.rwxp_mappings, 0, "W^X violation: {:?}", maps.forbidden_lines);
+        assert_eq!(maps.libcuda_mappings, 0, "libcuda loaded");
+        assert_eq!(maps.libpython_mappings, 0, "libpython loaded");
+
+        // Positive data transform
+        let r = sb.run_tool("kv-stats", &[], b"10 20 30 40").expect("run");
+        assert!(r.ok, "kv-stats failed: {r:?}");
+        assert!(r.stdout.contains("\"count\":4"));
+
+        // Negative tests: FS, net, and OOB trap containment
+        let r_fs = sb.run_tool("kv-stats", &["--probe-fs"], &[]).unwrap();
+        assert!(r_fs.ok && r_fs.stdout.contains("\"denied\":true"));
+
+        let r_net = sb.run_tool("kv-stats", &["--probe-net"], &[]).unwrap();
+        assert!(r_net.ok && r_net.stdout.contains("\"denied\":true"));
+
+        let r_oob = sb.run_tool("kv-stats", &["--probe-trap"], &[]).unwrap();
+        assert!(!r_oob.ok);
+        assert_eq!(r_oob.trap.as_deref(), Some("MemoryOutOfBounds"));
+
+        // Warm instantiation benchmark (< 100 us median gate in release; < 1 ms in unoptimized debug)
+        let mut samples = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let w = sb.run_tool("kv-stats", &["--noop"], &[]).unwrap();
+            assert!(w.ok);
+            samples.push(w.instantiate_us);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let med = samples[samples.len() / 2];
+        #[cfg(not(debug_assertions))]
+        assert!(med < 100.0, "warm instantiate median {med:.1} us >= 100 us");
+        #[cfg(debug_assertions)]
+        assert!(med < 1_000.0, "debug warm instantiate median {med:.1} us >= 1000 us");
+    }
+}

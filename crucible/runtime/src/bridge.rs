@@ -1,0 +1,430 @@
+//! Uniform Environment Bridge Registry (`list_bridges`) and pure-Rust Streamable HTTP MCP client
+//! (`VISION.md` §5: zero Python, zero mocked bridges).
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use crucible_trajectories::json::{parse_json, Json};
+
+use crate::consent::ConsentTier;
+
+#[derive(Debug, Clone)]
+pub struct BridgeDescriptor {
+    pub id: String,
+    pub kind: String,
+    pub endpoint: String,
+    pub transport: String,
+    pub description: String,
+    pub consent_tier: ConsentTier,
+    pub discovered_tools: Option<usize>,
+    pub server_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BridgeCallResult {
+    pub bridge_id: String,
+    pub tool_name: String,
+    pub session_id: Option<String>,
+    pub http_status: u16,
+    pub is_error: bool,
+    pub elapsed_ms: f64,
+    pub text: String,
+    pub raw_json: Json,
+}
+
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+}
+
+/// Pure-Rust HTTP/1.1 POST/GET client over `TcpStream` supporting `Content-Length`,
+/// `Transfer-Encoding: chunked`, and Streamable HTTP `text/event-stream` (`data: ...`) responses.
+pub fn http_request(
+    method: &str,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+    timeout_secs: u64,
+) -> Result<HttpResponse, String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("only http:// loopback/LAN endpoints supported, got '{url}'"))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let mut stream = TcpStream::connect(host_port)
+        .map_err(|e| format!("TCP connect to {host_port} failed: {e}"))?;
+    let dur = Some(Duration::from_secs(timeout_secs));
+    let _ = stream.set_read_timeout(dur);
+    let _ = stream.set_write_timeout(dur);
+
+    let payload = body.unwrap_or("");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| stream.write_all(payload.as_bytes()))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("HTTP write to {host_port} failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("HTTP read status failed: {e}"))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("malformed HTTP status line: '{}'", status_line.trim()))?;
+
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("HTTP header read failed: {e}"))?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    let body_bytes = if is_chunked {
+        read_chunked_body(&mut reader)?
+    } else if let Some(cl) = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        let mut buf = vec![0u8; cl];
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("HTTP body read ({cl} B) failed: {e}"))?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("HTTP body read_to_end failed: {e}"))?;
+        buf
+    };
+
+    let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+    Ok(HttpResponse {
+        status,
+        headers,
+        body: body_str,
+    })
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader
+            .read_line(&mut size_line)
+            .map_err(|e| format!("chunk size read failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let hex_part = size_line.trim().split(';').next().unwrap_or("0");
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|e| format!("invalid chunk size '{hex_part}': {e}"))?;
+        if chunk_len == 0 {
+            // Consume trailing CRLF
+            let mut tail = String::new();
+            let _ = reader.read_line(&mut tail);
+            break;
+        }
+        let mut chunk = vec![0u8; chunk_len];
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|e| format!("chunk payload read ({chunk_len} B) failed: {e}"))?;
+        out.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(out)
+}
+
+/// Extract JSON-RPC payload from either `application/json` or `text/event-stream` (`data: {...}`).
+fn extract_mcp_json_body(resp: &HttpResponse) -> Result<Json, String> {
+    let ct = resp
+        .headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("");
+    let trimmed = resp.body.trim();
+    if ct.contains("text/event-stream") || trimmed.starts_with("event:") || trimmed.starts_with("data:") {
+        let mut last_data = None;
+        for line in trimmed.lines() {
+            if let Some(d) = line.strip_prefix("data:") {
+                let d = d.trim();
+                if !d.is_empty() {
+                    last_data = Some(d);
+                }
+            }
+        }
+        let payload = last_data.ok_or_else(|| "empty SSE response from MCP server".to_string())?;
+        parse_json(payload)
+    } else {
+        parse_json(trimmed)
+    }
+}
+
+/// Minimal Streamable HTTP MCP client used both by `BridgeRegistry` (calling `fieldsmith-mcp`)
+/// and by integration/V8 tests calling `crucible-runtime`'s own Streamable HTTP MCP server.
+pub struct StreamableHttpMcpClient {
+    pub endpoint: String,
+    pub session_id: Option<String>,
+    next_id: u64,
+}
+
+impl StreamableHttpMcpClient {
+    pub fn new(endpoint: &str) -> Self {
+        Self {
+            endpoint: endpoint.to_string(),
+            session_id: None,
+            next_id: 1,
+        }
+    }
+
+    pub fn initialize(&mut self, client_name: &str) -> Result<(String, Option<String>, u16), String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"initialize","params":{{"protocolVersion":"2025-03-26","capabilities":{{}},"clientInfo":{{"name":"{client_name}","version":"0.1.0"}}}}}}"#
+        );
+        let resp = http_request(
+            "POST",
+            &self.endpoint,
+            &[
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+            ],
+            Some(&payload),
+            10,
+        )?;
+        if resp.status < 200 || resp.status >= 300 {
+            return Err(format!(
+                "MCP initialize HTTP {} from {}: {}",
+                resp.status, self.endpoint, resp.body
+            ));
+        }
+        if let Some(sid) = resp.headers.get("mcp-session-id") {
+            self.session_id = Some(sid.clone());
+        }
+        let parsed = extract_mcp_json_body(&resp)?;
+        let server_name = parsed
+            .as_obj()
+            .and_then(|o| o.get("result"))
+            .and_then(Json::as_obj)
+            .and_then(|r| r.get("serverInfo"))
+            .and_then(Json::as_obj)
+            .and_then(|si| si.get("name"))
+            .and_then(Json::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+
+        // Send notifications/initialized (Streamable HTTP servers reply 202 Accepted)
+        let notif_status = self.send_notification("notifications/initialized")?;
+        Ok((server_name, self.session_id.clone(), notif_status))
+    }
+
+    pub fn send_notification(&self, method: &str) -> Result<u16, String> {
+        let payload = format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":{{}}}}"#);
+        let mut hdrs = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+        ];
+        if let Some(ref sid) = self.session_id {
+            hdrs.push(("Mcp-Session-Id", sid.as_str()));
+        }
+        let resp = http_request("POST", &self.endpoint, &hdrs, Some(&payload), 10)?;
+        Ok(resp.status)
+    }
+
+    pub fn list_tools(&mut self) -> Result<Vec<String>, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list","params":{{}}}}"#);
+        let mut hdrs = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+        ];
+        if let Some(ref sid) = self.session_id {
+            hdrs.push(("Mcp-Session-Id", sid.as_str()));
+        }
+        let resp = http_request("POST", &self.endpoint, &hdrs, Some(&payload), 10)?;
+        if resp.status < 200 || resp.status >= 300 {
+            return Err(format!("tools/list HTTP {}: {}", resp.status, resp.body));
+        }
+        let parsed = extract_mcp_json_body(&resp)?;
+        let tools = parsed
+            .as_obj()
+            .and_then(|o| o.get("result"))
+            .and_then(Json::as_obj)
+            .and_then(|r| r.get("tools"))
+            .and_then(Json::as_arr)
+            .ok_or_else(|| "tools/list response missing result.tools".to_string())?;
+        let mut names = Vec::with_capacity(tools.len());
+        for t in tools {
+            if let Some(n) = t.as_obj().and_then(|o| o.get("name")).and_then(Json::as_str) {
+                names.push(n.to_string());
+            }
+        }
+        Ok(names)
+    }
+
+    pub fn call_tool(
+        &mut self,
+        tool_name: &str,
+        arguments: &Json,
+    ) -> Result<(u16, bool, String, Json), String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut params = BTreeMap::new();
+        params.insert("name".into(), Json::Str(tool_name.to_string()));
+        params.insert("arguments".into(), arguments.clone());
+
+        let mut req_obj = BTreeMap::new();
+        req_obj.insert("jsonrpc".into(), Json::Str("2.0".into()));
+        req_obj.insert("id".into(), Json::Number(id as f64));
+        req_obj.insert("method".into(), Json::Str("tools/call".into()));
+        req_obj.insert("params".into(), Json::Object(params));
+        let payload = Json::Object(req_obj).to_compact_string();
+
+        let mut hdrs = vec![
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json, text/event-stream"),
+        ];
+        if let Some(ref sid) = self.session_id {
+            hdrs.push(("Mcp-Session-Id", sid.as_str()));
+        }
+        let resp = http_request("POST", &self.endpoint, &hdrs, Some(&payload), 20)?;
+        if resp.status < 200 || resp.status >= 300 {
+            return Err(format!("tools/call({tool_name}) HTTP {}: {}", resp.status, resp.body));
+        }
+        let parsed = extract_mcp_json_body(&resp)?;
+        if let Some(err_obj) = parsed.as_obj().and_then(|o| o.get("error")) {
+            return Ok((resp.status, true, err_obj.to_compact_string(), parsed));
+        }
+        let res = parsed
+            .as_obj()
+            .and_then(|o| o.get("result"))
+            .and_then(Json::as_obj)
+            .ok_or_else(|| format!("tools/call({tool_name}) missing result: {}", resp.body))?;
+        let is_error = res.get("isError").and_then(Json::as_bool).unwrap_or(false);
+        let text = res
+            .get("content")
+            .and_then(Json::as_arr)
+            .and_then(|arr| arr.first())
+            .and_then(Json::as_obj)
+            .and_then(|item| item.get("text"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok((resp.status, is_error, text, parsed))
+    }
+}
+
+/// Uniform registry of attached external Environment Bridges (`list_bridges`).
+pub struct BridgeRegistry {
+    bridges: BTreeMap<String, BridgeDescriptor>,
+}
+
+impl BridgeRegistry {
+    pub fn new() -> Self {
+        Self {
+            bridges: BTreeMap::new(),
+        }
+    }
+
+    pub fn register(&mut self, desc: BridgeDescriptor) {
+        self.bridges.insert(desc.id.clone(), desc);
+    }
+
+    pub fn list(&self) -> Vec<BridgeDescriptor> {
+        self.bridges.values().cloned().collect()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&BridgeDescriptor> {
+        self.bridges.get(id)
+    }
+
+    /// Perform a live Streamable HTTP MCP `initialize` + `tools/list` probe on a registered bridge.
+    pub fn probe_bridge(&mut self, bridge_id: &str) -> Result<(String, usize), String> {
+        let endpoint = self
+            .bridges
+            .get(bridge_id)
+            .ok_or_else(|| format!("bridge '{bridge_id}' is not registered"))?
+            .endpoint
+            .clone();
+        let mut client = StreamableHttpMcpClient::new(&endpoint);
+        let (server_name, _sid, _notif) = client.initialize("crucible-runtime")?;
+        let tools = client.list_tools()?;
+        let count = tools.len();
+        if let Some(desc) = self.bridges.get_mut(bridge_id) {
+            desc.server_name = Some(server_name.clone());
+            desc.discovered_tools = Some(count);
+        }
+        Ok((server_name, count))
+    }
+
+    /// Execute a real Streamable HTTP MCP `tools/call` across a registered external bridge.
+    pub fn call_bridge_tool(
+        &mut self,
+        bridge_id: &str,
+        tool_name: &str,
+        arguments: &Json,
+    ) -> Result<BridgeCallResult, String> {
+        let endpoint = self
+            .bridges
+            .get(bridge_id)
+            .ok_or_else(|| format!("bridge '{bridge_id}' is not registered"))?
+            .endpoint
+            .clone();
+        let t0 = Instant::now();
+        let mut client = StreamableHttpMcpClient::new(&endpoint);
+        let (server_name, sid, _) = client.initialize("crucible-runtime")?;
+        if let Some(desc) = self.bridges.get_mut(bridge_id) {
+            desc.server_name = Some(server_name);
+        }
+        let (http_status, is_error, text, raw_json) = client.call_tool(tool_name, arguments)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(BridgeCallResult {
+            bridge_id: bridge_id.to_string(),
+            tool_name: tool_name.to_string(),
+            session_id: sid,
+            http_status,
+            is_error,
+            elapsed_ms,
+            text,
+            raw_json,
+        })
+    }
+}
+
+impl Default for BridgeRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}

@@ -1,0 +1,15 @@
+//! Crucible Horizon 3 Resident Runtime (`crucible-runtime`).
+//!
+//! Combines content-addressed CoW Hybrid KV+SSM State Trees ("KV-Cache Apps"),
+//! tiered `mmap(MADV_HUGEPAGE)` + async NVMe slabs, targeted AVX-512 grammar logit masking,
+//! in-loop `W^X` `WASIp2` sandboxing, a Four-Tier Consent Ladder, and a native Streamable HTTP
+//! `MCP` server + uniform `list_bridges` external organ registry.
+
+pub mod bridge;
+pub mod consent;
+pub mod mcp_server;
+pub mod sandbox;
+pub mod sha256;
+pub mod simd_tok;
+pub mod slab;
+pub mod state_tree;
