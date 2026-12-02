@@ -1,0 +1,9 @@
+[package]
+name = "crucible-v13-verify"
+version = "0.1.0"
+edition = "2021"
+description = "Horizon 4 Pre-Flight (V13) Plane C 125B Qwen3.8-Flash-Next hybrid sm_120 SASS + AVX-512 verifier (isolated from crucible-runtime)"
+
+[dependencies]
+crucible-gb202 = { path = "../../crucible/gb202" }
+crucible-runtime = { path = "../../crucible/runtime" }

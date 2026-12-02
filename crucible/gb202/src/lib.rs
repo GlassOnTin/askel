@@ -9,6 +9,7 @@ pub mod gmmu;
 pub mod kernels_qwen4;
 pub mod limb;
 pub mod msgq;
+pub mod qwen4_dispatch;
 pub mod rm;
 pub mod stage_b;
 pub mod stage_c;

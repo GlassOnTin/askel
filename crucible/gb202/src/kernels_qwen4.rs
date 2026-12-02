@@ -101,7 +101,7 @@ impl Sm120QuantFormat {
 }
 
 /// Complete list of `sm_120` entry functions compiled from `crucible/gb202/kernels/qwen4_sm120.cu`.
-pub const QWEN4_SM120_KERNEL_NAMES: [&str; 23] = [
+pub const QWEN4_SM120_KERNEL_NAMES: [&str; 37] = [
     "gemv_q8_0_sm120",
     "gemv_q4_k_sm120",
     "gemv_q5_0_sm120",
@@ -125,6 +125,20 @@ pub const QWEN4_SM120_KERNEL_NAMES: [&str; 23] = [
     "rope_neox_and_kv_append_sm120",
     "swiglu_mul_sm120",
     "vec_add_sm120",
+    "hc_broadcast_embd_sm120",
+    "ssm_conv1d_silu_sm120",
+    "gdn_l2norm_qk_sm120",
+    "qwen4_split_q_gate_norm_rope_sm120",
+    "head_rmsnorm_partial_rope_sm120",
+    "kv_append_sm120",
+    "qsa_pool4_norm_rope_sm120",
+    "attn_sigmoid_gate_sm120",
+    "shexp_sigmoid_add_sm120",
+    "ple_gate_sm120",
+    "ple_dilated_conv_add_sm120",
+    "mtp_concat_eh_sm120",
+    "argmax_f32_stage1_sm120",
+    "argmax_f32_stage2_sm120",
 ];
 
 /// Constant-bank parameter slot decoded from `EIATTR_KPARAM_INFO`.

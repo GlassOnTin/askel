@@ -904,3 +904,493 @@ extern "C" __global__ void vec_add_sm120(
         x[i] += y[i];
     }
 }
+
+// ===========================================================================
+// V13: Full 48-Layer `125B` `Qwen3.8-Flash-Next` Hybrid Engine Support Kernels
+// ===========================================================================
+
+// 24. Broadcast `token_embd[n_embd]` across `hc_mult` hyper-connection streams (`res_hc[hc*n_embd]`)
+extern "C" __global__ void hc_broadcast_embd_sm120(
+    const float* __restrict__ embd,
+    float* __restrict__ res_hc,
+    int n_embd,
+    int hc_mult
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = n_embd * hc_mult;
+    if (i < total) {
+        res_hc[i] = embd[i % n_embd];
+    }
+}
+
+// 25. SSM Causal Depthwise Conv1D + Shift + SiLU (`grid = ceil(qkv_dim/256)`, `block = 256`)
+//     Matches `qwen4_full.rs`: shifts `conv_buf` left by 1 slot, appends `qkv`, convolves with `w[ch * conv_k + k]`.
+extern "C" __global__ void ssm_conv1d_silu_sm120(
+    float* __restrict__ conv_buf,         // [conv_k * qkv_dim] (updated in place)
+    const float* __restrict__ qkv,        // [qkv_dim]
+    const float* __restrict__ conv_w,     // [qkv_dim * conv_k]
+    float* __restrict__ conv_out,         // [qkv_dim]
+    int qkv_dim,
+    int conv_k
+) {
+    int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= qkv_dim) return;
+    // Shift channel's `conv_k` history left by 1 and append `qkv[ch]`
+    for (int k = 0; k < conv_k - 1; ++k) {
+        conv_buf[(size_t)k * (size_t)qkv_dim + (size_t)ch] =
+            conv_buf[(size_t)(k + 1) * (size_t)qkv_dim + (size_t)ch];
+    }
+    conv_buf[(size_t)(conv_k - 1) * (size_t)qkv_dim + (size_t)ch] = qkv[ch];
+
+    float acc = 0.0f;
+    const float* wc = conv_w + (size_t)ch * (size_t)conv_k;
+    for (int k = 0; k < conv_k; ++k) {
+        acc += wc[k] * conv_buf[(size_t)k * (size_t)qkv_dim + (size_t)ch];
+    }
+    conv_out[ch] = dev_silu(acc);
+}
+
+// 26. GatedDeltaNet Per-Group L2-Norm on Q & K inside `conv_out` (`grid = 2*n_groups`, `block = 128`)
+//     Exact `build_gdn_l2_norm`: `x / sqrt(sum(x^2) + eps)` using double accumulation for parity.
+extern "C" __global__ void gdn_l2norm_qk_sm120(
+    float* __restrict__ conv_out, // first `2 * n_groups * d` floats are `[Q || K]`
+    int d,
+    float eps
+) {
+    const int grp = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ double s_ss[4];
+    float* v = conv_out + (size_t)grp * (size_t)d;
+
+    double val = (tid < d) ? (double)v[tid] : 0.0;
+    double sq = val * val;
+    // Warp sum in double
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    }
+    if ((tid & 31) == 0) s_ss[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_ss[w];
+        s_ss[0] = 1.0 / sqrt(tot + (double)eps);
+    }
+    __syncthreads();
+    if (tid < d) {
+        v[tid] = (float)(val * s_ss[0]);
+    }
+}
+
+// 27. Qwen4 Full-Attn Split Interleaved `[Q(head_dim) | Gate(head_dim)]` + Q RMSNorm + Partial NeoX RoPE
+//     Launch: `grid = n_head` (24), `block = head_dim` (256)
+extern "C" __global__ void qwen4_split_q_gate_norm_rope_sm120(
+    const float* __restrict__ q_and_gate, // [n_head * 2 * head_dim]
+    const float* __restrict__ q_norm,     // [head_dim]
+    float* __restrict__ q_out,            // [n_head * head_dim]
+    float* __restrict__ gate_out,         // [n_head * head_dim]
+    int head_dim,
+    int rope_dim,
+    int pos,
+    float eps,
+    float freq_base
+) {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float s_buf[256];
+    __shared__ double s_red[8];
+
+    const float* src_q = q_and_gate + (size_t)h * (size_t)(2 * head_dim);
+    const float* src_g = src_q + head_dim;
+    float* dst_q = q_out + (size_t)h * (size_t)head_dim;
+    float* dst_g = gate_out + (size_t)h * (size_t)head_dim;
+
+    float qv = (tid < head_dim) ? src_q[tid] : 0.0f;
+    if (tid < head_dim) dst_g[tid] = src_g[tid];
+
+    double sq = (double)qv * (double)qv;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    }
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        s_red[0] = 1.0 / sqrt(tot / (double)head_dim + (double)eps);
+    }
+    __syncthreads();
+
+    if (tid < head_dim) {
+        s_buf[tid] = qv * (float)s_red[0] * q_norm[tid];
+    }
+    __syncthreads();
+
+    const int half = rope_dim >> 1;
+    if (tid < half) {
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)tid) / (double)rope_dim);
+        double ang = (double)pos * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        float x0 = s_buf[tid];
+        float x1 = s_buf[tid + half];
+        dst_q[tid] = x0 * c - x1 * s;
+        dst_q[tid + half] = x0 * s + x1 * c;
+    } else if (tid >= rope_dim && tid < head_dim) {
+        dst_q[tid] = s_buf[tid];
+    }
+}
+
+// 28. Generic Per-Head RMSNorm + Partial NeoX RoPE (in-place)
+//     Launch: `grid = n_head`, `block = head_dim` (128 or 256)
+extern "C" __global__ void head_rmsnorm_partial_rope_sm120(
+    float* __restrict__ vec,         // [n_head * head_dim]
+    const float* __restrict__ norm_w,// [head_dim]
+    int head_dim,
+    int rope_dim,
+    int pos,
+    float eps,
+    float freq_base
+) {
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float s_buf[256];
+    __shared__ double s_red[8];
+
+    float* vh = vec + (size_t)h * (size_t)head_dim;
+    float v = (tid < head_dim) ? vh[tid] : 0.0f;
+    double sq = (double)v * (double)v;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    }
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        s_red[0] = 1.0 / sqrt(tot / (double)head_dim + (double)eps);
+    }
+    __syncthreads();
+
+    if (tid < head_dim) {
+        s_buf[tid] = v * (float)s_red[0] * norm_w[tid];
+    }
+    __syncthreads();
+
+    const int half = rope_dim >> 1;
+    if (tid < half) {
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)tid) / (double)rope_dim);
+        double ang = (double)pos * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        float x0 = s_buf[tid];
+        float x1 = s_buf[tid + half];
+        vh[tid] = x0 * c - x1 * s;
+        vh[tid + half] = x0 * s + x1 * c;
+    } else if (tid >= rope_dim && tid < head_dim) {
+        vh[tid] = s_buf[tid];
+    }
+}
+
+// 29. Append K & V vectors (`kv_dim`) to GPU KV cache slab at `slot_pos`
+extern "C" __global__ void kv_append_sm120(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    int kv_dim,
+    int slot_pos
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < kv_dim) {
+        size_t off = (size_t)slot_pos * (size_t)kv_dim + (size_t)i;
+        k_cache[off] = k[i];
+        v_cache[off] = v[i];
+    }
+}
+
+// 30. QSA Indexer Raw-K Append + Mean-Pool-4 + RMSNorm + Partial NeoX RoPE (`grid = 1`, `block = 128`)
+extern "C" __global__ void qsa_pool4_norm_rope_sm120(
+    const float* __restrict__ k_raw,     // [idx_dim = 128]
+    float* __restrict__ raw_k_hist,      // [max_seq * idx_dim]
+    float* __restrict__ pooled_k_cache,  // [max_blocks * idx_dim]
+    const float* __restrict__ k_norm,    // [idx_dim]
+    int idx_dim,
+    int kpool,
+    int pos,
+    int rope_dim,
+    float eps,
+    float freq_base
+) {
+    const int tid = threadIdx.x;
+    __shared__ float s_mean[128];
+    __shared__ double s_red[4];
+
+    if (tid < idx_dim) {
+        raw_k_hist[(size_t)pos * (size_t)idx_dim + (size_t)tid] = k_raw[tid];
+    }
+    __syncthreads();
+
+    const int total = pos + 1;
+    if ((total % kpool) != 0) return;
+
+    const int block_start = total - kpool;
+    const int block_idx = block_start / kpool;
+    float mean = 0.0f;
+    if (tid < idx_dim) {
+        for (int t = block_start; t < total; ++t) {
+            mean += raw_k_hist[(size_t)t * (size_t)idx_dim + (size_t)tid];
+        }
+        mean /= (float)kpool;
+    }
+    double sq = (double)mean * (double)mean;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    }
+    if ((tid & 31) == 0) s_red[tid >> 5] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_red[w];
+        s_red[0] = 1.0 / sqrt(tot / (double)idx_dim + (double)eps);
+    }
+    __syncthreads();
+
+    if (tid < idx_dim) {
+        s_mean[tid] = mean * (float)s_red[0] * k_norm[tid];
+    }
+    __syncthreads();
+
+    float* dst = pooled_k_cache + (size_t)block_idx * (size_t)idx_dim;
+    const int half = rope_dim >> 1;
+    if (tid < half) {
+        double freq = 1.0 / pow((double)freq_base, (2.0 * (double)tid) / (double)rope_dim);
+        double ang = (double)block_start * freq;
+        float s = (float)sin(ang);
+        float c = (float)cos(ang);
+        float x0 = s_mean[tid];
+        float x1 = s_mean[tid + half];
+        dst[tid] = x0 * c - x1 * s;
+        dst[tid + half] = x0 * s + x1 * c;
+    } else if (tid >= rope_dim && tid < idx_dim) {
+        dst[tid] = s_mean[tid];
+    }
+}
+
+// 31. Attention Output Sigmoid Gate (`attn_out[i] *= sigmoid(gate[i])`)
+extern "C" __global__ void attn_sigmoid_gate_sm120(
+    float* __restrict__ attn_out,
+    const float* __restrict__ gate,
+    int n
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        attn_out[i] *= dev_sigmoid(gate[i]);
+    }
+}
+
+// 32. Shared-Expert Sigmoid Gate & Accumulate (`out[i] = moe_cpu[i] + sigmoid(dot(gate_inp, cur)) * shexp_out[i]`)
+//     Launch: `grid = 1`, `block = 256`
+extern "C" __global__ void shexp_sigmoid_add_sm120(
+    const float* __restrict__ gate_inp,  // [n_embd]
+    const float* __restrict__ cur,       // [n_embd]
+    const float* __restrict__ shexp_out, // [n_embd]
+    const float* __restrict__ moe_cpu,   // [n_embd]
+    float* __restrict__ out,             // [n_embd]
+    int n_embd
+) {
+    __shared__ float s_dot[8];
+    const int tid = threadIdx.x;
+    float acc = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        acc += gate_inp[i] * cur[i];
+    }
+    float wsum = warp_reduce_sum(acc);
+    if ((tid & 31) == 0) s_dot[tid >> 5] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) tot += s_dot[w];
+        s_dot[0] = dev_sigmoid(tot);
+    }
+    __syncthreads();
+    const float sh_scale = s_dot[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        out[i] = moe_cpu[i] + sh_scale * shexp_out[i];
+    }
+}
+
+// 33. PLE Signed-Sqrt Sigmoid Gate (`grid = hc_mult` (4), `block = 256`)
+extern "C" __global__ void ple_gate_sm120(
+    const float* __restrict__ key,     // [hc * n_embd]
+    const float* __restrict__ query,   // [hc * n_embd]
+    const float* __restrict__ val_raw, // [n_embd]
+    float* __restrict__ gated,         // [hc * n_embd]
+    int n_embd
+) {
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float s_red[8];
+    const int off = c * n_embd;
+    float acc = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        acc += key[off + i] * query[off + i];
+    }
+    float wsum = warp_reduce_sum(acc);
+    if ((tid & 31) == 0) s_red[tid >> 5] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) s += s_red[w];
+        s *= rsqrtf((float)n_embd);
+        float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+        float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+        s_red[0] = dev_sigmoid(sgn * mag);
+    }
+    __syncthreads();
+    const float g = s_red[0];
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        gated[off + i] = val_raw[i] * g;
+    }
+}
+
+// 34. PLE Dilated Depthwise Causal Conv1D (`kern=4, dil=3, hist=9`) + Residual Add
+//     Launch: `grid = ceil(hc_dim / 256)`, `block = 256`
+extern "C" __global__ void ple_dilated_conv_add_sm120(
+    float* __restrict__ ple_conv_buf,    // [hist * hc_dim] (updated in place)
+    const float* __restrict__ gated,     // [hc_dim]
+    const float* __restrict__ normed,    // [hc_dim]
+    const float* __restrict__ ple_w,     // [hc_dim * kern]
+    float* __restrict__ res_hc,          // [hc_dim] (updated in place)
+    int hc_dim,
+    int kern,
+    int dil
+) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= hc_dim) return;
+    const int hist = (kern - 1) * dil; // 9
+    float acc = 0.0f;
+    const float* wc = ple_w + (size_t)ch * (size_t)kern;
+    for (int k = 0; k < kern; ++k) {
+        int pos_idx = hist - (kern - 1 - k) * dil; // 0, 3, 6, 9
+        float xv = (pos_idx == hist)
+            ? normed[ch]
+            : ple_conv_buf[(size_t)pos_idx * (size_t)hc_dim + (size_t)ch];
+        acc += wc[k] * xv;
+    }
+    // Shift history left by 1 slot and append `normed[ch]`
+    for (int s = 0; s < hist - 1; ++s) {
+        ple_conv_buf[(size_t)s * (size_t)hc_dim + (size_t)ch] =
+            ple_conv_buf[(size_t)(s + 1) * (size_t)hc_dim + (size_t)ch];
+    }
+    ple_conv_buf[(size_t)(hist - 1) * (size_t)hc_dim + (size_t)ch] = normed[ch];
+
+    res_hc[ch] += gated[ch] + dev_silu(acc);
+}
+
+// 35. MTP Concat `[e_norm(n_embd) || h_norm_stream(n_embd)]` into `eh_cat[2 * n_embd]`
+extern "C" __global__ void mtp_concat_eh_sm120(
+    const float* __restrict__ e_norm,
+    const float* __restrict__ h_norm,
+    float* __restrict__ eh_cat,
+    int n_embd,
+    int stream_idx
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_embd) {
+        eh_cat[i] = e_norm[i];
+        eh_cat[n_embd + i] = h_norm[(size_t)stream_idx * (size_t)n_embd + (size_t)i];
+    }
+}
+
+// 36. Parallel Argmax Stage 1 over `logits[n]` (`grid = 256`, `block = 256`) -> 256 partial winners
+extern "C" __global__ void argmax_f32_stage1_sm120(
+    const float* __restrict__ logits,
+    float* __restrict__ block_vals,
+    int32_t* __restrict__ block_idxs,
+    int n
+) {
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    const int tid = threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    float best_v = -1e38f;
+    int32_t best_i = 0;
+    for (int idx = blockIdx.x * blockDim.x + tid; idx < n; idx += stride) {
+        float v = logits[idx];
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if ((tid & 31) == 0) {
+        s_v[tid >> 5] = best_v;
+        s_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = -1e38f;
+        int32_t bi = 0;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) {
+            if (s_v[w] > bv || (s_v[w] == bv && s_i[w] < bi)) {
+                bv = s_v[w];
+                bi = s_i[w];
+            }
+        }
+        block_vals[blockIdx.x] = bv;
+        block_idxs[blockIdx.x] = bi;
+    }
+}
+
+// 37. Parallel Argmax Stage 2 (`grid = 1`, `block = 256`) -> single exact `(best_val, best_idx)`
+extern "C" __global__ void argmax_f32_stage2_sm120(
+    const float* __restrict__ block_vals,
+    const int32_t* __restrict__ block_idxs,
+    float* __restrict__ out_val,
+    int32_t* __restrict__ out_idx,
+    int n_blocks
+) {
+    __shared__ float s_v[8];
+    __shared__ int32_t s_i[8];
+    const int tid = threadIdx.x;
+    float best_v = (tid < n_blocks) ? block_vals[tid] : -1e38f;
+    int32_t best_i = (tid < n_blocks) ? block_idxs[tid] : 0x7FFFFFFF;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+        int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if ((tid & 31) == 0) {
+        s_v[tid >> 5] = best_v;
+        s_i[tid >> 5] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = -1e38f;
+        int32_t bi = 0x7FFFFFFF;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) {
+            if (s_v[w] > bv || (s_v[w] == bv && s_i[w] < bi)) {
+                bv = s_v[w];
+                bi = s_i[w];
+            }
+        }
+        out_val[0] = bv;
+        out_idx[0] = bi;
+    }
+}
