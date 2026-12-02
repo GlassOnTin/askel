@@ -16,6 +16,7 @@ use crucible_gb202::limb::{
 
 use crate::sha256::{digest_to_hex, fnv1a64, Sha256};
 use crate::slab::{SlabId, SlabKind, SlabStore};
+use crate::taint::{email_send_digest, has_untrusted_taint, EmailDraft, TaintTag};
 
 /// Hybrid model geometry profile. Default matches `Qwen3.8-Flash-Next` (`12` KV + `36` SSM layers).
 #[derive(Debug, Clone, Copy)]
@@ -166,6 +167,10 @@ pub struct BranchState {
     pub ssm_layers: Arc<Vec<SlabId>>,
     /// Branch-local scratch notes / tool observations before promotion.
     pub pending_notes: Vec<(String, String)>,
+    /// Untrusted data provenance carried by this branch (inherited across `fork()`).
+    pub taint_tags: Vec<TaintTag>,
+    /// Tier 2 reversible email drafts isolated strictly within this branch.
+    pub drafts: Vec<EmailDraft>,
 }
 
 impl BranchState {
@@ -390,6 +395,8 @@ impl HybridStateTree {
             kv_layers: Arc::new(kv_layers),
             ssm_layers: Arc::new(ssm_layers),
             pending_notes: Vec::new(),
+            taint_tags: Vec::new(),
+            drafts: Vec::new(),
         })
     }
 
@@ -432,9 +439,85 @@ impl HybridStateTree {
             kv_layers: Arc::clone(&parent.kv_layers),
             ssm_layers: Arc::clone(&parent.ssm_layers),
             pending_notes: Vec::new(),
+            taint_tags: parent.taint_tags.clone(),
+            drafts: parent.drafts.clone(),
         };
         self.branches.insert(new_id.clone(), child);
         Ok(new_id)
+    }
+
+    /// Ingest untrusted external content (e.g. inbound email from a read-only Maildir bridge) into
+    /// an active CoW branch, marking it `TaintLabel::UntrustedExternal`. Child forks inherit this
+    /// taint automatically; rolling back to an untainted parent restores clean state.
+    pub fn ingest_external(
+        &mut self,
+        branch_id: &str,
+        source: &str,
+        entry_id: &str,
+        content: &str,
+    ) -> Result<TaintTag, String> {
+        let branch = self
+            .branches
+            .get_mut(branch_id)
+            .ok_or_else(|| format!("ingest_external: branch '{branch_id}' not found"))?;
+        if branch.status != BranchStatus::Active {
+            return Err(format!(
+                "ingest_external: branch '{branch_id}' is {:?}, not Active",
+                branch.status
+            ));
+        }
+        let tag = TaintTag::untrusted(source, entry_id);
+        branch.taint_tags.push(tag.clone());
+        branch
+            .pending_notes
+            .push((format!("untrusted:{source}:{entry_id}"), content.to_string()));
+        Ok(tag)
+    }
+
+    /// Tier 2 reversible in-branch email draft (zero external side effect; discarded on rollback).
+    pub fn draft_email(
+        &mut self,
+        branch_id: &str,
+        recipient: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<EmailDraft, String> {
+        let branch = self
+            .branches
+            .get_mut(branch_id)
+            .ok_or_else(|| format!("draft_email: branch '{branch_id}' not found"))?;
+        if branch.status != BranchStatus::Active {
+            return Err(format!(
+                "draft_email: branch '{branch_id}' is {:?}, not Active",
+                branch.status
+            ));
+        }
+        let digest = email_send_digest(recipient, subject, body);
+        let draft = EmailDraft {
+            draft_id: format!("draft-{}-{}", branch.drafts.len() + 1, &digest[..12]),
+            recipient: recipient.to_string(),
+            subject: subject.to_string(),
+            body: body.to_string(),
+            digest_sha256: digest,
+        };
+        branch.drafts.push(draft.clone());
+        Ok(draft)
+    }
+
+    pub fn branch_taint_tags(&self, branch_id: &str) -> Result<Vec<TaintTag>, String> {
+        let branch = self
+            .branches
+            .get(branch_id)
+            .ok_or_else(|| format!("branch '{branch_id}' not found"))?;
+        Ok(branch.taint_tags.clone())
+    }
+
+    pub fn is_branch_tainted(&self, branch_id: &str) -> Result<bool, String> {
+        let branch = self
+            .branches
+            .get(branch_id)
+            .ok_or_else(|| format!("branch '{branch_id}' not found"))?;
+        Ok(has_untrusted_taint(&branch.taint_tags))
     }
 
     /// Advance a speculative branch by one KV page + SSM state transition (CoW on touched layers
@@ -611,6 +694,17 @@ impl HybridStateTree {
             return Err(format!(
                 "promote_head: branch '{branch_id}' is {:?}, not Active",
                 branch.status
+            ));
+        }
+        if has_untrusted_taint(&branch.taint_tags) {
+            let sources: Vec<String> = branch
+                .taint_tags
+                .iter()
+                .map(|t| format!("{}:{}", t.source, t.entry_id))
+                .collect();
+            return Err(format!(
+                "TaintEscalationDenied: cannot promote_head from tainted branch '{branch_id}' (UntrustedExternal: {})",
+                sources.join(", ")
             ));
         }
         let next_seq = {

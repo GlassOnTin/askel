@@ -10,6 +10,197 @@ use crucible_trajectories::json::{parse_json, Json};
 
 use crate::consent::ConsentTier;
 
+/// Compiled, non-overridable banking/payment/auth origin deny-list (`VISION.md` §5, V18 Deliverable 3).
+/// Authenticated banking sessions and hardware 2FA stay strictly on Plane A (normal Linux browser).
+/// Neither model output, Tier 3 standing policies, nor Tier 4 approval tokens can override this list.
+pub const HARD_BLOCKED_BANKING_ORIGINS: &[&str] = &[
+    "chase.com",
+    "bankofamerica.com",
+    "wellsfargo.com",
+    "barclays.co.uk",
+    "hsbc.com",
+    "commbank.com.au",
+    "anz.com",
+    "westpac.com.au",
+    "nab.com.au",
+    "paypal.com",
+    "wise.com",
+    "stripe.com",
+];
+
+/// Pure-Rust RFC 3492 Punycode decoder for `xn--` IDNA labels so punycode-encoded banking origins
+/// cannot bypass the deny-list.
+fn decode_punycode_label(input: &str) -> Result<String, String> {
+    const BASE: u32 = 36;
+    const TMIN: u32 = 1;
+    const TMAX: u32 = 26;
+    const SKEW: u32 = 38;
+    const DAMP: u32 = 700;
+    const INITIAL_BIAS: u32 = 72;
+    const INITIAL_N: u32 = 128;
+
+    let mut output: Vec<char> = Vec::new();
+    let (basic, rest) = match input.rfind('-') {
+        Some(pos) => (&input[..pos], &input[pos + 1..]),
+        None => ("", input),
+    };
+    for c in basic.chars() {
+        if !c.is_ascii() {
+            return Err("non-ASCII basic character in punycode".into());
+        }
+        output.push(c.to_ascii_lowercase());
+    }
+
+    let mut n: u32 = INITIAL_N;
+    let mut i: u32 = 0;
+    let mut bias: u32 = INITIAL_BIAS;
+    let bytes = rest.as_bytes();
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let old_i = i;
+        let mut w: u32 = 1;
+        let mut k: u32 = BASE;
+        loop {
+            if idx >= bytes.len() {
+                return Err("truncated punycode label".into());
+            }
+            let b = bytes[idx];
+            idx += 1;
+            let digit: u32 = match b {
+                b'a'..=b'z' => (b - b'a') as u32,
+                b'A'..=b'Z' => (b - b'A') as u32,
+                b'0'..=b'9' => (b - b'0') as u32 + 26,
+                _ => return Err("invalid punycode digit".into()),
+            };
+            i = i
+                .checked_add(digit.checked_mul(w).ok_or("punycode overflow")?)
+                .ok_or("punycode overflow")?;
+            let t = if k <= bias {
+                TMIN
+            } else if k >= bias + TMAX {
+                TMAX
+            } else {
+                k - bias
+            };
+            if digit < t {
+                break;
+            }
+            w = w.checked_mul(BASE - t).ok_or("punycode overflow")?;
+            k += BASE;
+        }
+        let out_len = (output.len() as u32) + 1;
+        let mut delta = if old_i == 0 {
+            (i - old_i) / DAMP
+        } else {
+            (i - old_i) >> 1
+        };
+        delta += delta / out_len;
+        let mut k_a = 0u32;
+        while delta > ((BASE - TMIN) * TMAX) / 2 {
+            delta /= BASE - TMIN;
+            k_a += BASE;
+        }
+        bias = k_a + ((BASE - TMIN + 1) * delta) / (delta + SKEW);
+        n = n.checked_add(i / out_len).ok_or("punycode overflow")?;
+        i %= out_len;
+        let ch = char::from_u32(n).ok_or("invalid unicode scalar in punycode")?;
+        output.insert(i as usize, ch);
+        i += 1;
+    }
+
+    Ok(output.into_iter().collect())
+}
+
+fn fold_confusable_char(c: char) -> char {
+    // Normalize Unicode fullwidth ASCII (U+FF01..U+FF5E) and IDNA label dots
+    match c {
+        '\u{3002}' | '\u{FF0E}' | '\u{FF61}' => '.',
+        '\u{FF01}'..='\u{FF5E}' => {
+            char::from_u32((c as u32) - 0xFEE0).unwrap_or(c).to_ascii_lowercase()
+        }
+        // Common Cyrillic homoglyphs used in IDN spoofing
+        '\u{0430}' => 'a',
+        '\u{0441}' => 'c',
+        '\u{0435}' => 'e',
+        '\u{0456}' => 'i',
+        '\u{043E}' => 'o',
+        '\u{0440}' => 'p',
+        '\u{0455}' => 's',
+        '\u{0445}' => 'x',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+/// Normalize a URL's origin host (case, port, userinfo, trailing FQDN dot, IDNA dots, and
+/// RFC 3492 `xn--` punycode labels).
+pub fn normalize_url_host(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("empty URL".into());
+    }
+    let after_scheme = match trimmed.find("://") {
+        Some(pos) => &trimmed[pos + 3..],
+        None => trimmed,
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => authority,
+    };
+    let raw_host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if raw_host.is_empty() {
+        return Err(format!("missing host in URL '{url}'"));
+    }
+
+    let folded: String = raw_host.chars().map(fold_confusable_char).collect();
+    let trimmed_dots = folded.trim_end_matches('.');
+    let mut normalized_labels = Vec::new();
+    for label in trimmed_dots.split('.') {
+        if label.is_empty() {
+            continue;
+        }
+        if let Some(encoded) = label.strip_prefix("xn--") {
+            let decoded = decode_punycode_label(encoded)
+                .map(|s| s.chars().map(fold_confusable_char).collect::<String>())
+                .unwrap_or_else(|_| label.to_string());
+            normalized_labels.push(decoded);
+        } else {
+            normalized_labels.push(label.to_string());
+        }
+    }
+    if normalized_labels.is_empty() {
+        return Err(format!("invalid host in URL '{url}'"));
+    }
+    Ok(normalized_labels.join("."))
+}
+
+/// Hard non-overridable banking-origin guard. Returns `Ok(normalized_host)` if allowed, or
+/// `Err("OriginHardBlocked: ...")` if the host matches any blocked banking/payment domain or
+/// subdomain (`*.domain`).
+pub fn check_origin_allowed(url: &str) -> Result<String, String> {
+    let host = normalize_url_host(url)?;
+    for &blocked in HARD_BLOCKED_BANKING_ORIGINS {
+        if host == blocked || host.ends_with(&format!(".{blocked}")) {
+            return Err(format!(
+                "OriginHardBlocked: target '{url}' (normalized host '{host}') matches hard-blocked banking/payment origin '{blocked}' (cannot be overridden by model, Tier 3 policy, or Tier 4 token)"
+            ));
+        }
+    }
+    Ok(host)
+}
+
 #[derive(Debug, Clone)]
 pub struct BridgeDescriptor {
     pub id: String,
@@ -54,6 +245,7 @@ pub fn http_request(
     body: Option<&str>,
     timeout_secs: u64,
 ) -> Result<HttpResponse, String> {
+    let _ = check_origin_allowed(url)?;
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| format!("only http:// loopback/LAN endpoints supported, got '{url}'"))?;
@@ -562,6 +754,56 @@ impl BridgeRegistry {
             text,
             raw_json,
         })
+    }
+
+    /// Gate any outbound URL/browser bridge call against the compiled banking-origin deny-list.
+    /// Deliberately ignores Tier 3 standing policies and Tier 4 approval tokens for blocked origins
+    /// so no privilege level inside Crucible can ever override the banking boundary.
+    pub fn authorize_url_bridge_call(
+        &self,
+        url: &str,
+        _tier3_policy_id: Option<&str>,
+        _tier4_approval_token: Option<&str>,
+    ) -> Result<String, String> {
+        check_origin_allowed(url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banking_origin_denylist_blocks_case_port_subdomains_and_punycode() {
+        let blocked = [
+            "https://online.commbank.com.au/login",
+            "https://CHASE.COM:443/transfer",
+            "https://api.wise.com/v1/transfers",
+            "https://sub.netbank.commbank.com.au./account",
+            "https://user@PAYPAL.COM:8443/checkout",
+            // Punycode `xn--chse-63d.com` -> `ch\u{0430}se.com` (Cyrillic 'а' homoglyph) -> folds to `chase.com`
+            "https://xn--chse-63d.com/login",
+        ];
+        let reg = BridgeRegistry::new();
+        for url in blocked {
+            let err = reg
+                .authorize_url_bridge_call(url, Some("pol-wildcard"), Some("t4-valid-override"))
+                .unwrap_err();
+            assert!(
+                err.contains("OriginHardBlocked"),
+                "expected OriginHardBlocked for {url}, got: {err}"
+            );
+        }
+        assert_eq!(
+            reg.authorize_url_bridge_call("http://127.0.0.1:18789/mcp", None, None)
+                .unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            reg.authorize_url_bridge_call("https://docs.rs/wasmtime", None, None)
+                .unwrap(),
+            "docs.rs"
+        );
     }
 }
 

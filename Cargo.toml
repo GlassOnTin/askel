@@ -12,9 +12,11 @@ members = [
     "forge/v15-verify",
     "forge/v16-verify",
     "forge/v17-verify",
+    "forge/crucible-serve",
 ]
 exclude = [
     "crucible/kernel",
+    "crucible/wasm-statement",
     "forge/wasip2-guest",
     "forge/wasip2-host",
 ]

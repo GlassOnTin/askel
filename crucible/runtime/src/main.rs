@@ -23,6 +23,7 @@ use crucible_runtime::state_tree::{
 };
 use crucible_runtime::v10_verify::cmd_verify_v10;
 use crucible_runtime::v11_verify::cmd_verify_v11;
+use crucible_runtime::v18_verify::cmd_verify_v18;
 use crucible_runtime::v9_verify::{
     cmd_cold_compile, cmd_cold_wake, cmd_verify_v9, DEFAULT_LLAMA_BIN_DIR, DEFAULT_MODEL_05B,
     DEFAULT_MODEL_106G, DEFAULT_MODEL_15B,
@@ -43,6 +44,7 @@ USAGE:
   crucible-runtime verify-v9 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--slab-dir .cache/v9-cold-slabs] [--trajectory-out forge/trajectories/horizon3-v9.jsonl]
   crucible-runtime verify-v10 [--model-05b <GGUF>] [--model-106g <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v10-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v10.jsonl]
   crucible-runtime verify-v11 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--slab-dir .cache/v11-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v11.jsonl]
+  crucible-runtime verify-v18 [--wasm artifacts/statement-parse.wasm]
   crucible-runtime cold-compile --model <GGUF> --slab-dir <DIR> [--app app/bench]
   crucible-runtime cold-wake --model <GGUF> --slab-dir <DIR> [--app app/bench]"
     );
@@ -1210,6 +1212,14 @@ fn main() {
                 &slab_dir,
                 &v11_traj,
             )
+        }
+        "verify-v18" => {
+            let stmt_wasm = if wasm_path == PathBuf::from("artifacts/kv-stats.wasm") {
+                PathBuf::from("artifacts/statement-parse.wasm")
+            } else {
+                wasm_path
+            };
+            cmd_verify_v18(&stmt_wasm)
         }
         "cold-compile" => cmd_cold_compile(&model_path, &slab_dir, &app_name),
         "cold-wake" => cmd_cold_wake(&model_path, &slab_dir, &app_name),

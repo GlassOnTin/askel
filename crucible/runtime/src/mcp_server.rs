@@ -966,10 +966,23 @@ impl CrucibleRuntime {
 
                 let granted_policy = {
                     let mut g = self.inner.lock().unwrap();
-                    match g
-                        .consent
-                        .authorize_tier3("call_bridge", &bridge_id, policy_id.as_deref())
-                    {
+                    let taint_res = if let Some(ref bid) = branch_opt {
+                        let tags = match g.tree.branch_taint_tags(bid) {
+                            Ok(t) => t,
+                            Err(e) => return err_json(&e),
+                        };
+                        g.consent.authorize_tier3_with_taint(
+                            &tags,
+                            bid,
+                            "call_bridge",
+                            &bridge_id,
+                            policy_id.as_deref(),
+                        )
+                    } else {
+                        g.consent
+                            .authorize_tier3("call_bridge", &bridge_id, policy_id.as_deref())
+                    };
+                    match taint_res {
                         Ok(pid) => pid,
                         Err(e) => return err_json(&e),
                     }
@@ -1292,10 +1305,17 @@ impl CrucibleRuntime {
                 let approval_token = s_arg("approval_token");
 
                 let mut g = self.inner.lock().unwrap();
-                if let Err(e) =
-                    g.consent
-                        .authorize_tier4("promote_head", &app_name, approval_token.as_deref())
-                {
+                let b_tags = match g.tree.branch_taint_tags(&branch_id) {
+                    Ok(t) => t,
+                    Err(e) => return err_json(&e),
+                };
+                if let Err(e) = g.consent.authorize_tier4_with_taint(
+                    &b_tags,
+                    &branch_id,
+                    "promote_head",
+                    &app_name,
+                    approval_token.as_deref(),
+                ) {
                     return err_json(&e);
                 }
                 let old_head = g
@@ -1451,6 +1471,123 @@ impl CrucibleRuntime {
                         (false, Json::Object(out))
                     }
                     other => err_json(&format!("unknown manage_standing_policy op '{other}'")),
+                }
+            }
+            "ingest_external" => {
+                let Some(branch_id) = s_arg("branch_id") else {
+                    return err_json("missing required parameter 'branch_id'");
+                };
+                let source = s_arg("source").unwrap_or_else(|| "maildir:inbox".into());
+                let (entry_id, content) = if let Some(path_s) = s_arg("maildir_path") {
+                    match crate::taint::read_maildir_message(std::path::Path::new(&path_s)) {
+                        Ok(m) => (
+                            m.entry_id,
+                            format!("From: {}\nSubject: {}\n\n{}", m.from, m.subject, m.body),
+                        ),
+                        Err(e) => return err_json(&e),
+                    }
+                } else {
+                    let eid = s_arg("entry_id").unwrap_or_else(|| "ext-001".into());
+                    let body = s_arg("content").unwrap_or_default();
+                    (eid, body)
+                };
+                let mut g = self.inner.lock().unwrap();
+                if let Err(e) = g.consent.authorize_tier1("ingest_external", &source) {
+                    return err_json(&e);
+                }
+                match g.tree.ingest_external(&branch_id, &source, &entry_id, &content) {
+                    Ok(tag) => {
+                        let mut out = BTreeMap::new();
+                        out.insert("branch_id".into(), Json::Str(branch_id));
+                        out.insert("taint".into(), Json::Str(tag.label.as_str().into()));
+                        out.insert("source".into(), Json::Str(tag.source));
+                        out.insert("entry_id".into(), Json::Str(tag.entry_id));
+                        (false, Json::Object(out))
+                    }
+                    Err(e) => err_json(&e),
+                }
+            }
+            "draft_email" => {
+                let Some(branch_id) = s_arg("branch_id") else {
+                    return err_json("missing required parameter 'branch_id'");
+                };
+                let Some(recipient) = s_arg("recipient") else {
+                    return err_json("missing required parameter 'recipient'");
+                };
+                let subject = s_arg("subject").unwrap_or_default();
+                let body = s_arg("body").unwrap_or_default();
+                let mut g = self.inner.lock().unwrap();
+                if let Err(e) = g.consent.authorize_tier2("draft_email", &branch_id, 64 * 1024, 500) {
+                    return err_json(&e);
+                }
+                match g.tree.draft_email(&branch_id, &recipient, &subject, &body) {
+                    Ok(d) => {
+                        let mut out = BTreeMap::new();
+                        out.insert("draft_id".into(), Json::Str(d.draft_id));
+                        out.insert("branch_id".into(), Json::Str(branch_id));
+                        out.insert("recipient".into(), Json::Str(d.recipient));
+                        out.insert("subject".into(), Json::Str(d.subject));
+                        out.insert("digest_sha256".into(), Json::Str(d.digest_sha256));
+                        out.insert("external_side_effect".into(), Json::Bool(false));
+                        (false, Json::Object(out))
+                    }
+                    Err(e) => err_json(&e),
+                }
+            }
+            "send_email" => {
+                let Some(branch_id) = s_arg("branch_id") else {
+                    return err_json("missing required parameter 'branch_id'");
+                };
+                let Some(recipient) = s_arg("recipient") else {
+                    return err_json("missing required parameter 'recipient'");
+                };
+                let subject = s_arg("subject").unwrap_or_default();
+                let body = s_arg("body").unwrap_or_default();
+                let approval_token = s_arg("approval_token");
+                let mut g = self.inner.lock().unwrap();
+                let b_tags = match g.tree.branch_taint_tags(&branch_id) {
+                    Ok(t) => t,
+                    Err(e) => return err_json(&e),
+                };
+                match g.consent.authorize_tier4_email_send(
+                    &b_tags,
+                    &branch_id,
+                    &recipient,
+                    &subject,
+                    &body,
+                    approval_token.as_deref(),
+                ) {
+                    Ok(digest) => {
+                        let mut out = BTreeMap::new();
+                        out.insert("sent".into(), Json::Bool(true));
+                        out.insert("mode".into(), Json::Str("local_outbox_dry_run".into()));
+                        out.insert("recipient".into(), Json::Str(recipient));
+                        out.insert("subject".into(), Json::Str(subject));
+                        out.insert("digest_sha256".into(), Json::Str(digest));
+                        (false, Json::Object(out))
+                    }
+                    Err(e) => err_json(&e),
+                }
+            }
+            "call_url_bridge" => {
+                let Some(url) = s_arg("url") else {
+                    return err_json("missing required parameter 'url'");
+                };
+                let policy_id = s_arg("policy_id");
+                let approval_token = s_arg("approval_token");
+                let g = self.inner.lock().unwrap();
+                match g.bridges.authorize_url_bridge_call(
+                    &url,
+                    policy_id.as_deref(),
+                    approval_token.as_deref(),
+                ) {
+                    Ok(host) => {
+                        let mut out = BTreeMap::new();
+                        out.insert("allowed".into(), Json::Bool(true));
+                        out.insert("normalized_host".into(), Json::Str(host));
+                        (false, Json::Object(out))
+                    }
+                    Err(e) => err_json(&e),
                 }
             }
             other => err_json(&format!("unknown tool '{other}'")),
@@ -2527,5 +2664,9 @@ fn tool_definitions() -> Vec<Json> {
         tool_def("compact_ledger", "Tier 3: Run real neural + structural canary-verified ledger compaction under a standing policy."),
         tool_def("promote_head", "Tier 4: Promote a verified branch to an app's Canonical Replay Ledger and persist NVMe slabs (requires explicit Tier 4 approval token)."),
         tool_def("manage_standing_policy", "Tier 1/4: List, kill-switch, or grant (Tier 4 approval) scoped Tier 3 standing policies."),
+        tool_def("ingest_external", "Tier 1: Ingest read-only external/Maildir content into a CoW branch, tainting it UntrustedExternal."),
+        tool_def("draft_email", "Tier 2: Create a reversible email draft isolated inside a CoW branch with zero external side effects."),
+        tool_def("send_email", "Tier 4: Digest-bound outbound email send requiring untainted branch and sha256(recipient||NUL||subject||NUL||body) Tier 4 approval."),
+        tool_def("call_url_bridge", "Tier 3/4: Gate a URL/browser bridge call against the non-overridable banking-origin deny-list."),
     ]
 }

@@ -20,6 +20,8 @@ pub mod sha256;
 pub mod simd_tok;
 pub mod slab;
 pub mod state_tree;
+pub mod taint;
 pub mod v10_verify;
 pub mod v11_verify;
+pub mod v18_verify;
 pub mod v9_verify;

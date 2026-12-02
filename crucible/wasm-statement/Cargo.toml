@@ -1,0 +1,11 @@
+[package]
+name = "statement-parse"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Read-only WASIp2 CSV/OFX bank statement parser with zero network or filesystem imports"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

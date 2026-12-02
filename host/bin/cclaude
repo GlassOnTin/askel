@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# cclaude: Repo-local Claude Code CLI launcher pointed at resident crucible-serve (125B Qwen3.8-Flash-Next)
+export ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://127.0.0.1:18790}"
+export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-crucible-local}"
+export ANTHROPIC_AUTH_TOKEN="${ANTHROPIC_AUTH_TOKEN:-crucible-local}"
+export ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-qwen3.8-flash-next}"
+export ANTHROPIC_SMALL_FAST_MODEL="${ANTHROPIC_SMALL_FAST_MODEL:-qwen3.8-flash-next}"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="${ANTHROPIC_DEFAULT_OPUS_MODEL:-qwen3.8-flash-next}"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="${ANTHROPIC_DEFAULT_SONNET_MODEL:-qwen3.8-flash-next}"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="${ANTHROPIC_DEFAULT_HAIKU_MODEL:-qwen3.8-flash-next}"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"
+export CLAUDE_CODE_DISABLE_ARTIFACT="1"
+
+SERVED_N_CTX=$(curl -s --max-time 2 "${ANTHROPIC_BASE_URL}/slots" 2>/dev/null | grep -m1 -o '"n_ctx": *[0-9]*' | grep -o '[0-9]*')
+[ -n "$SERVED_N_CTX" ] || SERVED_N_CTX=4096
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=$(( SERVED_N_CTX * 85 / 100 ))
+
+MCP_ARGS=()
+if [ -f "$HOME/.claude/mcp-lclaude.json" ]; then
+  MCP_ARGS=(--strict-mcp-config --mcp-config "$HOME/.claude/mcp-lclaude.json")
+fi
+
+exec claude "${MCP_ARGS[@]}" \
+  --disallowed-tools Artifact WebSearch WebFetch Todo \
+  --model "$ANTHROPIC_MODEL" "$@"

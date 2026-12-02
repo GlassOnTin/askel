@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sha256::{digest_to_hex, sha256_bytes};
+use crate::taint::{check_taint_for_tier, email_send_digest, TaintTag};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsentTier {
@@ -53,6 +54,7 @@ pub struct ApprovalToken {
     pub token: String,
     pub action: String,
     pub target: String,
+    pub payload_digest: Option<String>,
     pub used: bool,
     pub issued_epoch_s: u64,
 }
@@ -116,11 +118,40 @@ impl ConsentEnforcer {
                 token: tok.clone(),
                 action: action.to_string(),
                 target: target.to_string(),
+                payload_digest: None,
                 used: false,
                 issued_epoch_s: now,
             },
         );
         tok
+    }
+
+    /// Issue a single-use Tier 4 human approval token for `email:send` cryptographically bound to
+    /// `sha256(recipient || "\0" || subject || "\0" || body)`. Returns `(token, digest_sha256)`.
+    pub fn issue_tier4_email_send_approval(
+        &mut self,
+        recipient: &str,
+        subject: &str,
+        body: &str,
+    ) -> (String, String) {
+        let now = now_epoch_s();
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let digest = email_send_digest(recipient, subject, body);
+        let preimage = format!("crucible-tier4-email:{seq}:{now}:{digest}");
+        let tok = format!("t4e-{}", &digest_to_hex(&sha256_bytes(preimage.as_bytes()))[..24]);
+        self.approval_tokens.insert(
+            tok.clone(),
+            ApprovalToken {
+                token: tok.clone(),
+                action: "email:send".to_string(),
+                target: recipient.to_string(),
+                payload_digest: Some(digest.clone()),
+                used: false,
+                issued_epoch_s: now,
+            },
+        );
+        (tok, digest)
     }
 
     /// Grant a Tier 3 standing policy (scoped, rate-limited, expiring, kill-switchable).
@@ -328,6 +359,119 @@ impl ConsentEnforcer {
             &format!("explicit Tier 4 token={tok_str} consumed"),
         );
         Ok(())
+    }
+
+    /// Tier 3 authorization guarded by branch taint provenance: tainted branches are ALWAYS denied
+    /// (`TaintEscalationDenied`) even when an active Tier 3 standing policy exists.
+    pub fn authorize_tier3_with_taint(
+        &mut self,
+        branch_taint: &[TaintTag],
+        branch_id: &str,
+        action: &str,
+        target: &str,
+        policy_id: Option<&str>,
+    ) -> Result<String, String> {
+        if let Err(msg) =
+            check_taint_for_tier(branch_taint, ConsentTier::Tier3StandingPolicy, branch_id, action, target)
+        {
+            self.record(ConsentTier::Tier3StandingPolicy, action, target, false, &msg);
+            return Err(msg);
+        }
+        self.authorize_tier3(action, target, policy_id)
+    }
+
+    /// Tier 4 authorization guarded by branch taint provenance: tainted branches are ALWAYS denied
+    /// (`TaintEscalationDenied`) even when a valid Tier 4 token is supplied.
+    pub fn authorize_tier4_with_taint(
+        &mut self,
+        branch_taint: &[TaintTag],
+        branch_id: &str,
+        action: &str,
+        target: &str,
+        approval_token: Option<&str>,
+    ) -> Result<(), String> {
+        if let Err(msg) =
+            check_taint_for_tier(branch_taint, ConsentTier::Tier4Constitutional, branch_id, action, target)
+        {
+            self.record(ConsentTier::Tier4Constitutional, action, target, false, &msg);
+            return Err(msg);
+        }
+        self.authorize_tier4(action, target, approval_token)
+    }
+
+    /// Digest-bound Tier 4 authorization for outbound `email:send`.
+    /// Enforces BOTH:
+    /// 1. Branch taint check (`TaintEscalationDenied` if branch is `UntrustedExternal`), AND
+    /// 2. Exact cryptographic binding `sha256(recipient || "\0" || subject || "\0" || body)`
+    ///    (`ApprovalDigestMismatch` on any 1-byte recipient, subject, or body tamper!).
+    pub fn authorize_tier4_email_send(
+        &mut self,
+        branch_taint: &[TaintTag],
+        branch_id: &str,
+        recipient: &str,
+        subject: &str,
+        body: &str,
+        approval_token: Option<&str>,
+    ) -> Result<String, String> {
+        if let Err(msg) = check_taint_for_tier(
+            branch_taint,
+            ConsentTier::Tier4Constitutional,
+            branch_id,
+            "email:send",
+            recipient,
+        ) {
+            self.record(ConsentTier::Tier4Constitutional, "email:send", recipient, false, &msg);
+            return Err(msg);
+        }
+
+        let Some(tok_str) = approval_token.filter(|s| !s.trim().is_empty()) else {
+            let msg = format!(
+                "Tier 4 denied: digest-bound approval token required for email:send to '{recipient}'"
+            );
+            self.record(ConsentTier::Tier4Constitutional, "email:send", recipient, false, &msg);
+            return Err(msg);
+        };
+
+        let actual_digest = email_send_digest(recipient, subject, body);
+        let Some(entry) = self.approval_tokens.get_mut(tok_str) else {
+            let msg = format!("Tier 4 denied: unknown email:send approval token '{tok_str}'");
+            self.record(ConsentTier::Tier4Constitutional, "email:send", recipient, false, &msg);
+            return Err(msg);
+        };
+        if entry.used {
+            let msg = format!("Tier 4 denied: approval token '{tok_str}' was already consumed");
+            self.record(ConsentTier::Tier4Constitutional, "email:send", recipient, false, &msg);
+            return Err(msg);
+        }
+        if entry.action != "email:send" {
+            let msg = format!(
+                "Tier 4 denied: token '{tok_str}' is for '{}', not 'email:send'",
+                entry.action
+            );
+            self.record(ConsentTier::Tier4Constitutional, "email:send", recipient, false, &msg);
+            return Err(msg);
+        }
+        match entry.payload_digest.as_deref() {
+            Some(expected) if expected == actual_digest && entry.target == recipient => {
+                entry.used = true;
+                self.record(
+                    ConsentTier::Tier4Constitutional,
+                    "email:send",
+                    recipient,
+                    true,
+                    &format!("digest-bound Tier 4 token={tok_str} verified sha256={actual_digest}"),
+                );
+                Ok(actual_digest)
+            }
+            expected => {
+                let msg = format!(
+                    "ApprovalDigestMismatch: email:send token '{tok_str}' expected digest {:?} (recipient='{}'), got '{}' (recipient='{}')",
+                    expected, entry.target, actual_digest, recipient
+                );
+                self.record(ConsentTier::Tier4Constitutional, "email:send", recipient, false, &msg);
+                Err(msg)
+            }
+        }
     }
 }
 
