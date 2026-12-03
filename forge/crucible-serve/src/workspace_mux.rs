@@ -656,6 +656,32 @@ impl WorkspaceManager {
         pools: &mut ServerPools<'c0, 'c1>,
         tok: &QwenBpeTokenizer,
     ) -> Result<(usize, f64), String> {
+        self.open_workspace_with_system_prompt(
+            name,
+            workspace_root,
+            immutable_rel_paths,
+            taint,
+            initial_context,
+            WasmTurnOrchestrator::default_system_prompt(),
+            engine,
+            pools,
+            tok,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_workspace_with_system_prompt<'c0, 'c1>(
+        &mut self,
+        name: &str,
+        workspace_root: PathBuf,
+        immutable_rel_paths: Vec<String>,
+        taint: WorkspaceTaint,
+        initial_context: &str,
+        sys_prompt: &str,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        tok: &QwenBpeTokenizer,
+    ) -> Result<(usize, f64), String> {
         if self.workspaces.contains_key(name) {
             return Err(format!("workspace '{name}' is already open"));
         }
@@ -665,7 +691,6 @@ impl WorkspaceManager {
         fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir {}: {e}", ws_dir.display()))?;
         let ledger_path = ws_dir.join("ledger.jsonl");
 
-        let sys_prompt = WasmTurnOrchestrator::default_system_prompt();
         let sys_entry = LedgerEntry {
             seq: 0,
             role: "raw".into(),

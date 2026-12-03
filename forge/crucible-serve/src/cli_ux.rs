@@ -447,6 +447,12 @@ pub fn workspace_name_from_dir(ws_dir: &Path) -> String {
 
 /// Build a bounded compact repository summary (`Cargo.toml`, top-level entries, `src/` filenames,
 /// and small `src/lib.rs` snippet when `<= 1.5 KiB`) so initial prefill stays fast (`< 1 s`).
+/// Concise plain-text system prompt for interactive `crucible` workspaces (does not advertise
+/// `<tools>` XML; autonomous tool execution lives inside `/fix`).
+pub const INTERACTIVE_CHAT_SYSTEM_PROMPT: &str =
+    "<|im_start|>system\nYou are Crucible, a concise local engineering assistant. Answer directly in plain text using the workspace context provided. Do not emit <tool_call> XML.<|im_end|>\n";
+
+/// Build a bounded repository summary for zero-config workspace open.
 pub fn build_compact_repo_context(ws_dir: &Path) -> String {
     let name = workspace_name_from_dir(ws_dir);
     let mut out = format!("Workspace: {name}\n");
@@ -508,9 +514,20 @@ pub fn build_compact_repo_context(ws_dir: &Path) -> String {
         }
     }
 
-    // Hard cap at 2,560 bytes so prefill stays crisp on CPU.
-    if out.len() > 2560 {
-        let mut end = 2560;
+    for doc in ["README.md", "VISION.md"] {
+        let p = ws_dir.join(doc);
+        if let Ok(text) = fs::read_to_string(&p) {
+            out.push_str(&format!("\n--- {doc} ---\n"));
+            for line in text.lines().take(24) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+
+    // Hard cap at 3,072 bytes so prefill stays crisp on CPU.
+    if out.len() > 3072 {
+        let mut end = 3072;
         while !out.is_char_boundary(end) && end > 0 {
             end -= 1;
         }

@@ -27,6 +27,7 @@ use crucible_serve::cli_ux::{
     build_compact_repo_context, default_state_dir, detect_git_branch, discover_all_models,
     discover_artifact, discover_model, discover_repo_root, format_size, parse_interactive_line,
     select_best_model, workspace_name_from_dir, DiscoveredModel, SlashCommand,
+    INTERACTIVE_CHAT_SYSTEM_PROMPT,
 };
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
@@ -458,12 +459,13 @@ impl CpuSession {
             }
         }
         let ctx_text = build_compact_repo_context(&canon);
-        let (toks, ms) = self.mgr.open_workspace(
+        let (toks, ms) = self.mgr.open_workspace_with_system_prompt(
             &name,
             canon,
             default_immutable_rel_paths(),
             taint,
             &ctx_text,
+            INTERACTIVE_CHAT_SYSTEM_PROMPT,
             &self.model,
             &self.tok,
         )?;
@@ -719,12 +721,13 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
         (t, t0.elapsed().as_secs_f64() * 1000.0, true)
     } else {
         let ctx_text = build_compact_repo_context(&canon);
-        let (t, m) = mgr.open_workspace(
+        let (t, m) = mgr.open_workspace_with_system_prompt(
             &ws_name,
             canon.clone(),
             default_immutable_rel_paths(),
             WorkspaceTaint::Clean,
             &ctx_text,
+            INTERACTIVE_CHAT_SYSTEM_PROMPT,
             &mut engine,
             &mut pools,
             &tok,
@@ -788,12 +791,13 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     WorkspaceTaint::Clean
                 };
                 let ctx_text = build_compact_repo_context(&c);
-                let (t, m) = mgr.open_workspace(
+                let (t, m) = mgr.open_workspace_with_system_prompt(
                     &name,
                     c,
                     default_immutable_rel_paths(),
                     taint,
                     &ctx_text,
+                    INTERACTIVE_CHAT_SYSTEM_PROMPT,
                     &mut engine,
                     &mut pools,
                     &tok,

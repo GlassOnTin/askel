@@ -370,6 +370,30 @@ impl CpuWorkspaceManager {
         model: &QwenModel,
         tok: &QwenBpeTokenizer,
     ) -> Result<(usize, f64), String> {
+        self.open_workspace_with_system_prompt(
+            name,
+            workspace_root,
+            immutable_rel_paths,
+            taint,
+            initial_context,
+            WasmTurnOrchestrator::default_system_prompt(),
+            model,
+            tok,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_workspace_with_system_prompt(
+        &mut self,
+        name: &str,
+        workspace_root: PathBuf,
+        immutable_rel_paths: Vec<String>,
+        taint: WorkspaceTaint,
+        initial_context: &str,
+        sys_prompt: &str,
+        model: &QwenModel,
+        tok: &QwenBpeTokenizer,
+    ) -> Result<(usize, f64), String> {
         if self.workspaces.contains_key(name) {
             return Err(format!("workspace '{name}' is already open"));
         }
@@ -379,7 +403,6 @@ impl CpuWorkspaceManager {
         fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir {}: {e}", ws_dir.display()))?;
         let ledger_path = ws_dir.join("ledger.jsonl");
 
-        let sys_prompt = WasmTurnOrchestrator::default_system_prompt();
         let ledger_entries = vec![
             LedgerEntry {
                 seq: 0,
