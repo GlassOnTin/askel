@@ -9,7 +9,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::Arc;
@@ -29,6 +29,7 @@ use crucible_serve::cli_ux::{
     select_best_model, workspace_name_from_dir, DiscoveredModel, SlashCommand,
 };
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
+use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
 use crucible_serve::sandbox_exec::{default_immutable_rel_paths, run_contained_cargo_test};
 use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
 use crucible_serve::workspace_mux::{format_workspace_table, WorkspaceManager, WorkspaceTaint};
@@ -95,7 +96,8 @@ fn print_slash_help() {
          \x20 /list | /status             list workspaces or show active status\n\
          \x20 /drop [name]                release workspace and prune unpromoted worktree\n\
          \x20 /fix <task>                 run contained WASIp2 coding agent (--gpu)\n\
-         \x20 /quit                       auto-save sessions and exit"
+         \x20 /quit                       auto-save sessions and exit\n\
+         Keys: Up/Down history · Ctrl-R reverse search · Tab complete · Left/Right/Home/End/Ctrl-A/E/U/K/W/L"
     );
 }
 
@@ -498,25 +500,27 @@ impl CpuSession {
     }
 
     fn run_interactive_loop(&mut self) -> Result<(), String> {
-        let stdin = io::stdin();
-        let is_tty = stdin.is_terminal();
-        let mut line = String::new();
-        let mut reader = stdin.lock();
+        let hist_path = self
+            .save_dir
+            .as_deref()
+            .and_then(|d| default_history_path(d.parent()));
+        let mut editor = LineEditor::new(hist_path);
         loop {
-            if is_tty {
-                let active = self.mgr.active_name().unwrap_or("crucible");
-                print!("{active}> ");
-                let _ = io::stdout().flush();
-            }
-            line.clear();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| format!("read stdin: {e}"))?;
-            if n == 0 {
-                if is_tty {
-                    println!();
-                }
-                break;
+            let active = self.mgr.active_name().unwrap_or("crucible");
+            let prompt = format!("{active}> ");
+            let ws_names: Vec<String> = self
+                .mgr
+                .list_workspaces()
+                .into_iter()
+                .map(|r| r.name)
+                .collect();
+            let line = match editor.read_line(&prompt, &ws_names)? {
+                ReadOutcome::Line(l) => l,
+                ReadOutcome::Interrupted => continue,
+                ReadOutcome::Eof => break,
+            };
+            if !line.trim().is_empty() {
+                editor.push_history(&line);
             }
             let Some(cmd) = parse_interactive_line(&line) else {
                 continue;
@@ -740,25 +744,27 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
         ms / 1000.0
     );
 
-    let stdin = io::stdin();
-    let is_tty = stdin.is_terminal();
-    let mut line = String::new();
-    let mut reader = stdin.lock();
+    let hist_path = if cfg.no_save {
+        None
+    } else {
+        default_history_path(state_dir.parent())
+    };
+    let mut editor = LineEditor::new(hist_path);
     loop {
-        if is_tty {
-            let active = mgr.active_name().unwrap_or("crucible");
-            print!("{active}> ");
-            let _ = io::stdout().flush();
-        }
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read stdin: {e}"))?;
-        if n == 0 {
-            if is_tty {
-                println!();
-            }
-            break;
+        let active = mgr.active_name().unwrap_or("crucible");
+        let prompt = format!("{active}> ");
+        let ws_names: Vec<String> = mgr
+            .list_workspaces()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        let line = match editor.read_line(&prompt, &ws_names)? {
+            ReadOutcome::Line(l) => l,
+            ReadOutcome::Interrupted => continue,
+            ReadOutcome::Eof => break,
+        };
+        if !line.trim().is_empty() {
+            editor.push_history(&line);
         }
         let Some(cmd) = parse_interactive_line(&line) else {
             continue;

@@ -6,6 +6,7 @@ pub mod agent_loop;
 pub mod cli_ux;
 pub mod cpu_mux;
 pub mod git_worktree;
+pub mod line_editor;
 #[allow(dead_code)]
 pub mod protocol;
 pub mod sandbox_exec;
