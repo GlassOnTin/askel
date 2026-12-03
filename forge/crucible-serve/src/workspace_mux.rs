@@ -1518,12 +1518,14 @@ impl WorkspaceManager {
         let (st, _) = engine.prefill_tokens_batched(&ids, true, false, pools, br)?;
         let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
 
+        let im_end_id = tok.encode("<|im_end|>", true).first().copied();
+        let eot_id = tok.encode("<|endoftext|>", true).first().copied();
         let t_dec = Instant::now();
         let mut out = Vec::with_capacity(max_tokens);
         let mut cur = st.next_token;
         let mut emitted_bytes = 0usize;
         for step in 0..max_tokens {
-            if cur == 151645 || cur == 151643 {
+            if cur == tok.eos_token_id || im_end_id == Some(cur) || eot_id == Some(cur) {
                 break;
             }
             out.push(cur);

@@ -835,12 +835,14 @@ impl CpuWorkspaceManager {
         let mut logits = model.prefill(&ids, br)?;
         let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
 
+        let im_end_id = tok.encode("<|im_end|>", true).first().copied();
+        let eot_id = tok.encode("<|endoftext|>", true).first().copied();
         let t_dec = Instant::now();
         let mut out = Vec::with_capacity(max_tokens);
         let mut emitted_bytes = 0usize;
         for step in 0..max_tokens {
             let next = argmax_f32(&logits);
-            if next == 151645 || next == 151643 {
+            if next == tok.eos_token_id || im_end_id == Some(next) || eot_id == Some(next) {
                 break;
             }
             out.push(next);

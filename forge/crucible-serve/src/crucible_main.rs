@@ -907,7 +907,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     &mut engine,
                     &mut pools,
                     &tok,
-                    128,
+                    512,
                     |piece| {
                         let _ = stdout.write_all(piece.as_bytes());
                         let _ = stdout.flush();
