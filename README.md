@@ -77,14 +77,14 @@ export CRUCIBLE_CUBIN=target/qwen4_sm120.cubin
 ./target/release/crucible-serve --bind 127.0.0.1:18790
 ```
 
-## Measured Numbers (`V23`-`V28`)
+## Measured Numbers (`V23`-`V29`)
 
 Single-run canonical measurements on Ryzen 9 9950X (`16` threads, `MemoryMax=16G`) and dual RTX 5090 (`01:00.0` PCIe Gen 5 x16 + `19:00.0` USB4/TB5 eGPU; third GPU `49:00.0` at `0 MiB`).
 
 | Capability | Measured Result | Notes |
 | :--- | :--- | :--- |
-| CPU-only `1.5B` `Q4_K_M` (`16` threads, `0 MiB` VRAM) | `443.8 tok/s` prefill, `41.2 tok/s` decode (`N=3` median) | vs `llama-completion -ngl 0 -t 16`: `1,099.5` / `50.3 tok/s`; `B=64` vs seq diff `0.000e0` |
-| CPU-only 3-project switch (`1.5B` `Q4_K_M`, `0 MiB` VRAM) | `82.6 ms` vs `1.34 s` prefill (`16.2x`); `0.000e0` logit diff | Streaming `ask` + `rollback` `0.000e0`; NVMe cold wake `154.0 ms` (`0.000e0`) |
+| CPU-only `1.5B` `Q4_K_M` (`16` threads, `0 MiB` VRAM, `V29`) | `1,192.1 tok/s` prefill, `43.8 tok/s` decode (`N=3` median) | `16`-row `AVX-512 VNNI` panel repacking (`2.45x` vs raw, `107.4%` of `llama.cpp` `1,109.9` / `52.5 tok/s`); `B=128` vs seq diff `0.000e0` |
+| CPU-only 3-project switch (`1.5B` `Q4_K_M`, `0 MiB` VRAM) | `79.7 ms` vs `454.9 ms` prefill (`5.7x`); `0.000e0` logit diff | Streaming `ask` + `rollback` `0.000e0`; NVMe cold wake `157.2 ms` (`0.000e0`) |
 | Dual-GPU 4-project switch (`125B`, `12,673` tok) | `513.6 ms` vs `88.7 s` prefill (`172.6x`); `0.000e0` logit diff | `1` active GPU workspace; `0` GPU slabs when parked |
 | Cross-process NVMe wake (`125B`, `421.3 MiB`) | `1.56 s` (`56.8x` vs prefill); `0.000e0` across `248,320` logits | 1-byte tamper and stale ledger rejected (`SnapshotStaleOrCorrupt`) |
 | `W^X` `WASIp2` turn-state machine (`agent-orchestrator.wasm`) | `111 KiB`, `0` net/FS imports, `rwxp = 0`, `16.0 us` warm med | `7/7` probes pass (`init_session`, `<=8 KiB` format, taint, rollback); `agent_loop.rs` `1,003` LOC |
@@ -122,5 +122,5 @@ cargo run --release -p crucible-serve --bin crucible-serve -- --help
 ## Documentation
 
 - [VISION.md](VISION.md): axioms, two-layer microkernel boundary, and capability horizons.
-- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V28`).
+- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V29`).
 - [LICENSE](LICENSE): GNU Affero General Public License v3.0 or later.

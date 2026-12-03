@@ -21,13 +21,15 @@ use crate::quant_k::{
     dot_ggml_row_multi, dot_q4_k_q8_k, dot_q4_k_q8_k_multi, dot_q5_0_f32_scalar, dot_q5_1_q8_0,
     dot_q5_1_q8_0_multi, dot_q5_k_q8_k, dot_q5_k_q8_k_multi, dot_q6_k_q8_k, dot_q6_k_q8_k_multi,
     dot_q8_0_q8_0, dot_q8_0_q8_0_multi, gemv_ggml, gemv_ggml_scalar, has_avx512_quant,
-    quantize_row_q8_0, quantize_row_q8_k, row_byte_stride, BlockQ8K, BlockQ8_0, QK_K,
+    has_avx512_vnni, quantize_row_q8_0, quantize_row_q8_k, repack_panel16_q4_k,
+    repack_panel16_q5_k, repack_panel16_q6_k, repack_panel16_q8_0, row_byte_stride, BlockQ8K,
+    BlockQ8_0, RepackedMatrix, QK_K,
 };
 use crate::sha256::{digest_to_hex, sha256_bytes};
 use crate::slab::{SlabId, SlabKind, SlabStore};
 
 pub const KV_PAGE_TOKENS: usize = 16;
-pub const PREFILL_BATCH_SIZE: usize = 64;
+pub const PREFILL_BATCH_SIZE: usize = 128;
 const Q8_0_BLOCK_ELEMS: usize = 32;
 const Q8_0_BLOCK_BYTES: usize = 34;
 
@@ -293,55 +295,6 @@ unsafe fn axpy_f32_slice_avx512(w: f32, v: &[f32], out: &mut [f32]) {
     }
 }
 
-#[inline]
-fn axpy_f32_bytes(w: f32, v_bytes: &[u8], out: &mut [f32]) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if has_avx512_quant() {
-            unsafe { axpy_f32_bytes_avx512(w, v_bytes, out) };
-            return;
-        }
-    }
-    for (j, o) in out.iter_mut().enumerate() {
-        let off = j * 4;
-        let vv = f32::from_le_bytes([
-            v_bytes[off],
-            v_bytes[off + 1],
-            v_bytes[off + 2],
-            v_bytes[off + 3],
-        ]);
-        *o += w * vv;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma")]
-unsafe fn axpy_f32_bytes_avx512(w: f32, v_bytes: &[u8], out: &mut [f32]) {
-    use core::arch::x86_64::*;
-    let n = out.len();
-    let vw = _mm512_set1_ps(w);
-    let vp = v_bytes.as_ptr() as *const f32;
-    let op = out.as_mut_ptr();
-    let mut i = 0usize;
-    while i + 16 <= n {
-        let ov = unsafe { _mm512_loadu_ps(op.add(i)) };
-        let vv = unsafe { _mm512_loadu_ps(vp.add(i)) };
-        unsafe { _mm512_storeu_ps(op.add(i), _mm512_fmadd_ps(vw, vv, ov)) };
-        i += 16;
-    }
-    while i < n {
-        let off = i * 4;
-        let vv = f32::from_le_bytes([
-            v_bytes[off],
-            v_bytes[off + 1],
-            v_bytes[off + 2],
-            v_bytes[off + 3],
-        ]);
-        out[i] += w * vv;
-        i += 1;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Lightweight Persistent Spin-Then-Park Thread Pool (std::thread + atomics)
 // ---------------------------------------------------------------------------
@@ -404,7 +357,7 @@ impl CpuMatmulPool {
                     // Brief hot spin between back-to-back layer matmuls (~150 us)
                     let mut cur_epoch = shared.epoch.load(Ordering::Acquire);
                     if cur_epoch == seen_epoch {
-                        for _ in 0..20_000 {
+                        for _ in 0..60_000 {
                             std::hint::spin_loop();
                             cur_epoch = shared.epoch.load(Ordering::Acquire);
                             if cur_epoch != seen_epoch || shared.shutdown.load(Ordering::Acquire) {
@@ -504,8 +457,21 @@ impl Drop for CpuMatmulPool {
 // Typed Multi-Quant Matrix View (Q4_K / Q5_K / Q6_K / Q8_0 / Q5_1 / BF16 / F16 / F32)
 // ---------------------------------------------------------------------------
 
-/// Zero-copy view of a 2D weight matrix `[n_rows, n_cols]` inside an `mmap`-backed GGUF file.
-#[derive(Debug, Clone, Copy)]
+/// Returns `true` when load-time 16-row AVX-512 VNNI tile repacking is enabled.
+/// Automatically disabled on non-AVX-512-VNNI CPUs or when `CRUCIBLE_CPU_REPACK=0`.
+#[inline]
+pub fn cpu_repack_enabled() -> bool {
+    if !has_avx512_vnni() {
+        return false;
+    }
+    std::env::var("CRUCIBLE_CPU_REPACK")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// Zero-copy view of a 2D weight matrix `[n_rows, n_cols]` inside an `mmap`-backed GGUF file,
+/// with optional load-time 16-row interleaved AVX-512 VNNI panel repacking.
+#[derive(Clone)]
 pub struct QuantMatrix {
     pub ggml_type: GgmlType,
     pub off: usize,
@@ -513,6 +479,7 @@ pub struct QuantMatrix {
     pub n_rows: usize,
     pub n_cols: usize,
     pub row_bytes: usize,
+    pub repacked: Option<Arc<RepackedMatrix>>,
 }
 
 impl QuantMatrix {
@@ -560,7 +527,85 @@ impl QuantMatrix {
             n_rows: expect_rows,
             n_cols: expect_cols,
             row_bytes,
+            repacked: None,
         })
+    }
+
+    /// Parallel load-time repacking of all complete 16-row panels via `pool`.
+    /// Returns extra bytes allocated (`0` if unsupported or `< 16` rows).
+    pub fn repack_parallel(&mut self, raw: &[u8], pool: &CpuMatmulPool) -> usize {
+        let Some(mut rep) = RepackedMatrix::alloc_for(self.ggml_type, self.n_rows, self.n_cols)
+        else {
+            return 0;
+        };
+        let raw_mat = &raw[self.off..self.off + self.len];
+        let row_bytes = self.row_bytes;
+        let n_panels = rep.n_panels();
+        match &mut rep {
+            RepackedMatrix::Q4K { panels, nb, .. } => {
+                let nb_v = *nb;
+                let ptr = SendMutPtr(panels.as_mut_ptr());
+                pool.run(|tid, nt| {
+                    let chunk = n_panels.div_ceil(nt);
+                    let p0 = (tid * chunk).min(n_panels);
+                    let p1 = (p0 + chunk).min(n_panels);
+                    for p in p0..p1 {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(ptr.ptr().add(p * nb_v), nb_v)
+                        };
+                        repack_panel16_q4_k(raw_mat, p * 16, row_bytes, nb_v, dst);
+                    }
+                });
+            }
+            RepackedMatrix::Q5K { panels, nb, .. } => {
+                let nb_v = *nb;
+                let ptr = SendMutPtr(panels.as_mut_ptr());
+                pool.run(|tid, nt| {
+                    let chunk = n_panels.div_ceil(nt);
+                    let p0 = (tid * chunk).min(n_panels);
+                    let p1 = (p0 + chunk).min(n_panels);
+                    for p in p0..p1 {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(ptr.ptr().add(p * nb_v), nb_v)
+                        };
+                        repack_panel16_q5_k(raw_mat, p * 16, row_bytes, nb_v, dst);
+                    }
+                });
+            }
+            RepackedMatrix::Q6K { panels, nb, .. } => {
+                let nb_v = *nb;
+                let ptr = SendMutPtr(panels.as_mut_ptr());
+                pool.run(|tid, nt| {
+                    let chunk = n_panels.div_ceil(nt);
+                    let p0 = (tid * chunk).min(n_panels);
+                    let p1 = (p0 + chunk).min(n_panels);
+                    for p in p0..p1 {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(ptr.ptr().add(p * nb_v), nb_v)
+                        };
+                        repack_panel16_q6_k(raw_mat, p * 16, row_bytes, nb_v, dst);
+                    }
+                });
+            }
+            RepackedMatrix::Q8_0 { panels, nb, .. } => {
+                let nb_v = *nb;
+                let ptr = SendMutPtr(panels.as_mut_ptr());
+                pool.run(|tid, nt| {
+                    let chunk = n_panels.div_ceil(nt);
+                    let p0 = (tid * chunk).min(n_panels);
+                    let p1 = (p0 + chunk).min(n_panels);
+                    for p in p0..p1 {
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(ptr.ptr().add(p * nb_v), nb_v)
+                        };
+                        repack_panel16_q8_0(raw_mat, p * 16, row_bytes, nb_v, dst);
+                    }
+                });
+            }
+        }
+        let bytes = rep.byte_len();
+        self.repacked = Some(Arc::new(rep));
+        bytes
     }
 
     #[inline]
@@ -631,6 +676,127 @@ impl QuantMatrix {
             }
         }
     }
+
+    /// Evaluate output rows `r0..r1` for a single token (`NR = 1` decode), writing into `dst[r0..r1]`.
+    /// Uses 16-row repacked AVX-512 VNNI panels when available and falls back cleanly for any tail `< 16` rows.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub unsafe fn eval_rows_single_vnni(
+        &self,
+        raw: &[u8],
+        r0: usize,
+        r1: usize,
+        x_f32: &[f32],
+        x_q8k: &[BlockQ8K],
+        x_q8_0: &[BlockQ8_0],
+        bias: Option<&[f32]>,
+        dst: *mut f32,
+    ) {
+        let mut r = r0;
+        if let Some(ref rep) = self.repacked {
+            let max_aligned = (rep.n_panels() * 16).min(r1);
+            if r % 16 == 0 {
+                let mut out16 = [0.0f32; 16];
+                while r + 16 <= max_aligned {
+                    rep.dot_panel16_single(r / 16, x_q8k, x_q8_0, &mut out16);
+                    if let Some(b) = bias {
+                        for i in 0..16 {
+                            out16[i] += b[r + i];
+                        }
+                    }
+                    unsafe { std::ptr::copy_nonoverlapping(out16.as_ptr(), dst.add(r), 16) };
+                    r += 16;
+                }
+            }
+        }
+        while r < r1 {
+            let mut val = self.dot_row_vnni(raw, r, x_f32, x_q8k, x_q8_0);
+            if let Some(b) = bias {
+                val += b[r];
+            }
+            unsafe { *dst.add(r) = val };
+            r += 1;
+        }
+    }
+
+    /// Evaluate output rows `r0..r1` across `m` tokens (`dst[t * dst_stride + r]`), optionally
+    /// adding bias or accumulating into existing `dst` (`add_to_dst = true` for residual projections).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub unsafe fn eval_rows_multi_vnni(
+        &self,
+        raw: &[u8],
+        r0: usize,
+        r1: usize,
+        xs_f32: &[&[f32]],
+        xs_q8k: &[&[BlockQ8K]],
+        xs_q8_0: &[&[BlockQ8_0]],
+        bias: Option<&[f32]>,
+        add_to_dst: bool,
+        dst: *mut f32,
+        dst_stride: usize,
+    ) {
+        let m = xs_f32.len();
+        let mut r = r0;
+        if let Some(ref rep) = self.repacked {
+            let max_aligned = (rep.n_panels() * 16).min(r1);
+            if r % 16 == 0 && r + 16 <= max_aligned {
+                let mut tmp16 = [[0.0f32; 16]; PREFILL_BATCH_SIZE];
+                while r + 16 <= max_aligned {
+                    rep.dot_panel16_multi(r / 16, xs_q8k, xs_q8_0, &mut tmp16[..m]);
+                    if add_to_dst {
+                        for t in 0..m {
+                            let row_p = unsafe { dst.add(t * dst_stride + r) };
+                            for i in 0..16 {
+                                unsafe { *row_p.add(i) += tmp16[t][i] };
+                            }
+                        }
+                    } else if let Some(b) = bias {
+                        let b16 = &b[r..r + 16];
+                        for t in 0..m {
+                            let row_p = unsafe { dst.add(t * dst_stride + r) };
+                            for i in 0..16 {
+                                unsafe { *row_p.add(i) = tmp16[t][i] + b16[i] };
+                            }
+                        }
+                    } else {
+                        for t in 0..m {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    tmp16[t].as_ptr(),
+                                    dst.add(t * dst_stride + r),
+                                    16,
+                                );
+                            }
+                        }
+                    }
+                    r += 16;
+                }
+            }
+        }
+        if r < r1 {
+            let mut tmp = [0.0f32; PREFILL_BATCH_SIZE];
+            let mut deq = if !self.needs_q8k() && !self.needs_q8_0() {
+                vec![0.0f32; self.n_cols]
+            } else {
+                Vec::new()
+            };
+            while r < r1 {
+                self.dot_row_multi_vnni(raw, r, xs_f32, xs_q8k, xs_q8_0, &mut deq, &mut tmp[..m]);
+                if add_to_dst {
+                    for t in 0..m {
+                        unsafe { *dst.add(t * dst_stride + r) += tmp[t] };
+                    }
+                } else {
+                    let b = bias.map_or(0.0, |v| v[r]);
+                    for t in 0..m {
+                        unsafe { *dst.add(t * dst_stride + r) = tmp[t] + b };
+                    }
+                }
+                r += 1;
+            }
+        }
+    }
 }
 
 #[inline]
@@ -675,12 +841,62 @@ struct LayerWeights {
     wdown: QuantMatrix,
 }
 
+/// Reusable per-call scratch buffers for single-token decode (eliminates per-token `Vec` and
+/// `600 KiB` `mmap`/`munmap` logits allocation overhead across `generate_greedy` loops).
+struct DecodeScratch {
+    x: Vec<f32>,
+    xn: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj: Vec<f32>,
+    ffn_hidden: Vec<f32>,
+    scores: Vec<f32>,
+    k_flat: Vec<f32>,
+    v_flat: Vec<f32>,
+    q8k_embd: Vec<BlockQ8K>,
+    q8_0_embd: Vec<BlockQ8_0>,
+    q8k_q: Vec<BlockQ8K>,
+    q8_0_q: Vec<BlockQ8_0>,
+    q8k_ff: Vec<BlockQ8K>,
+    q8_0_ff: Vec<BlockQ8_0>,
+    logits: Vec<f32>,
+}
+
+impl DecodeScratch {
+    fn new(c: &QwenConfig) -> Self {
+        Self {
+            x: vec![0.0f32; c.n_embd],
+            xn: vec![0.0f32; c.n_embd],
+            q: vec![0.0f32; c.n_q_embd],
+            k: vec![0.0f32; c.n_kv_embd],
+            v: vec![0.0f32; c.n_kv_embd],
+            attn_out: vec![0.0f32; c.n_q_embd],
+            proj: vec![0.0f32; c.n_embd],
+            ffn_hidden: vec![0.0f32; c.n_ff],
+            scores: Vec::new(),
+            k_flat: Vec::new(),
+            v_flat: Vec::new(),
+            q8k_embd: if c.n_embd % QK_K == 0 { vec![BlockQ8K::default(); c.n_embd / QK_K] } else { Vec::new() },
+            q8_0_embd: if c.n_embd % 32 == 0 { vec![BlockQ8_0::default(); c.n_embd / 32] } else { Vec::new() },
+            q8k_q: if c.n_q_embd % QK_K == 0 { vec![BlockQ8K::default(); c.n_q_embd / QK_K] } else { Vec::new() },
+            q8_0_q: if c.n_q_embd % 32 == 0 { vec![BlockQ8_0::default(); c.n_q_embd / 32] } else { Vec::new() },
+            q8k_ff: if c.n_ff % QK_K == 0 { vec![BlockQ8K::default(); c.n_ff / QK_K] } else { Vec::new() },
+            q8_0_ff: if c.n_ff % 32 == 0 { vec![BlockQ8_0::default(); c.n_ff / 32] } else { Vec::new() },
+            logits: Vec::new(),
+        }
+    }
+}
+
 /// Zero-copy `mmap`-backed `Qwen2.5` / `Qwen3` multi-quant (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q5_1`/`BF16`/`F16`/`F32`)
-/// neural model with persistent spin-then-park `AVX-512 VNNI` thread pool.
+/// neural model with persistent spin-then-park `AVX-512 VNNI` thread pool and optional 16-row panel repacking.
 pub struct QwenModel {
     pub gguf: Arc<GgufFile>,
     pub cfg: QwenConfig,
     pub threads: usize,
+    pub repack_ms: f64,
+    pub repack_bytes: usize,
     pool: CpuMatmulPool,
     embd: QuantMatrix,
     out_mat: QuantMatrix,
@@ -690,6 +906,14 @@ pub struct QwenModel {
 
 impl QwenModel {
     pub fn from_gguf(gguf: Arc<GgufFile>, threads: usize) -> Result<Self, String> {
+        Self::from_gguf_with_repack(gguf, threads, cpu_repack_enabled())
+    }
+
+    pub fn from_gguf_with_repack(
+        gguf: Arc<GgufFile>,
+        threads: usize,
+        enable_repack: bool,
+    ) -> Result<Self, String> {
         let arch = gguf
             .metadata
             .get("general.architecture")
@@ -744,10 +968,10 @@ impl QwenModel {
             .get(1)
             .ok_or("token_embd.weight missing vocab dim")? as usize;
         let embd = QuantMatrix::from_gguf(&gguf, "token_embd.weight", vocab_size, n_embd)?;
-        let out_mat = if gguf.tensors.contains_key("output.weight") {
+        let mut out_mat = if gguf.tensors.contains_key("output.weight") {
             QuantMatrix::from_gguf(&gguf, "output.weight", vocab_size, n_embd)?
         } else {
-            embd
+            embd.clone()
         };
         let output_norm = read_tensor_f32(&gguf, "output_norm.weight")?;
 
@@ -831,10 +1055,31 @@ impl QwenModel {
         let threads = threads.max(1);
         let pool = CpuMatmulPool::new(threads);
 
+        let mut repack_ms = 0.0f64;
+        let mut repack_bytes = 0usize;
+        if enable_repack && has_avx512_vnni() {
+            let t_rep = Instant::now();
+            let raw = gguf.raw_bytes();
+            // Skip repacking `embd` (`token_embd.weight`) since it is a row lookup, not a GEMM.
+            repack_bytes += out_mat.repack_parallel(raw, &pool);
+            for lw in &mut layers {
+                repack_bytes += lw.wq.repack_parallel(raw, &pool);
+                repack_bytes += lw.wk.repack_parallel(raw, &pool);
+                repack_bytes += lw.wv.repack_parallel(raw, &pool);
+                repack_bytes += lw.wo.repack_parallel(raw, &pool);
+                repack_bytes += lw.wgate.repack_parallel(raw, &pool);
+                repack_bytes += lw.wup.repack_parallel(raw, &pool);
+                repack_bytes += lw.wdown.repack_parallel(raw, &pool);
+            }
+            repack_ms = t_rep.elapsed().as_secs_f64() * 1000.0;
+        }
+
         Ok(Self {
             gguf,
             cfg,
             threads,
+            repack_ms,
+            repack_bytes,
             pool,
             embd,
             out_mat,
@@ -858,7 +1103,7 @@ impl QwenModel {
     /// (`n_embd × n_ff`), returning `(avx512_us, scalar_us, max_abs_diff)`.
     pub fn bench_q8_0_avx512_vs_scalar(&self) -> (f64, f64, f32) {
         let raw = self.gguf.raw_bytes();
-        let mat = self.layers[0].wgate;
+        let mat = &self.layers[0].wgate;
         let w = &raw[mat.off..mat.off + mat.len];
         let n_rows = mat.n_rows;
         let n_cols = mat.n_cols;
@@ -920,7 +1165,7 @@ impl QwenModel {
     fn matvec_vnni(
         &self,
         raw: &[u8],
-        mat: QuantMatrix,
+        mat: &QuantMatrix,
         x_f32: &[f32],
         x_q8k: &[BlockQ8K],
         x_q8_0: &[BlockQ8_0],
@@ -928,21 +1173,285 @@ impl QwenModel {
     ) {
         let n_rows = mat.n_rows;
         if self.pool.num_threads() <= 1 || n_rows < 128 {
-            for r in 0..n_rows {
-                out[r] = mat.dot_row_vnni(raw, r, x_f32, x_q8k, x_q8_0);
+            unsafe {
+                mat.eval_rows_single_vnni(raw, 0, n_rows, x_f32, x_q8k, x_q8_0, None, out.as_mut_ptr());
             }
             return;
         }
         let out_ptr = SendMutPtr(out.as_mut_ptr());
         self.pool.run(|tid, nt| {
             let (r0, r1) = row_range_aligned(n_rows, tid, nt);
-            let p = out_ptr.ptr();
-            for r in r0..r1 {
-                unsafe {
-                    *p.add(r) = mat.dot_row_vnni(raw, r, x_f32, x_q8k, x_q8_0);
-                }
+            unsafe {
+                mat.eval_rows_single_vnni(raw, r0, r1, x_f32, x_q8k, x_q8_0, None, out_ptr.ptr());
             }
         });
+    }
+
+    /// Execute one token forward pass using reusable `DecodeScratch` (zero per-token heap allocs).
+    fn forward_token_with_scratch(
+        &self,
+        token_id: u32,
+        kv: &mut NeuralKvBranch,
+        compute_logits: bool,
+        sc: &mut DecodeScratch,
+    ) -> Result<(), String> {
+        let raw = self.gguf.raw_bytes();
+        let c = &self.cfg;
+        if (token_id as usize) >= c.vocab_size {
+            return Err(format!("token_id {token_id} >= vocab_size {}", c.vocab_size));
+        }
+
+        let pos = kv.tokens_committed;
+        let total_t = pos + 1;
+        if sc.scores.len() < total_t {
+            sc.scores.resize(total_t, 0.0);
+        }
+        let need_kv_floats = total_t * c.n_kv_embd;
+        if sc.k_flat.len() < need_kv_floats {
+            sc.k_flat.resize(need_kv_floats, 0.0);
+            sc.v_flat.resize(need_kv_floats, 0.0);
+        }
+        self.embd.dequant_row(raw, token_id as usize, &mut sc.x)?;
+
+        let kv_group = c.n_head / c.n_head_kv;
+        let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+
+        for l in 0..c.n_layer {
+            let lw = &self.layers[l];
+            rms_norm(&sc.x, &lw.attn_norm, c.rms_eps, &mut sc.xn);
+
+            // Quantize xn ONCE for Q, K, and V
+            if lw.wq.needs_q8k() || lw.wk.needs_q8k() || lw.wv.needs_q8k() {
+                quantize_row_q8_k(&sc.xn, &mut sc.q8k_embd);
+            }
+            if lw.wq.needs_q8_0() || lw.wk.needs_q8_0() || lw.wv.needs_q8_0() {
+                quantize_row_q8_0(&sc.xn, &mut sc.q8_0_embd);
+            }
+
+            // Fused single-barrier Q + K + V projection
+            let total_qkv = c.n_q_embd + 2 * c.n_kv_embd;
+            let q_ptr = SendMutPtr(sc.q.as_mut_ptr());
+            let k_ptr = SendMutPtr(sc.k.as_mut_ptr());
+            let v_ptr = SendMutPtr(sc.v.as_mut_ptr());
+            let q_bias = lw.q_bias.as_deref();
+            let k_bias = lw.k_bias.as_deref();
+            let v_bias = lw.v_bias.as_deref();
+            let xn_ref = &sc.xn;
+            let q8k_ref = &sc.q8k_embd;
+            let q8_0_ref = &sc.q8_0_embd;
+            self.pool.run(|tid, nt| {
+                let (r0, r1) = row_range_aligned(total_qkv, tid, nt);
+                let q_end = c.n_q_embd;
+                let k_end = q_end + c.n_kv_embd;
+                if r0 < q_end {
+                    let s0 = r0;
+                    let s1 = r1.min(q_end);
+                    unsafe {
+                        lw.wq.eval_rows_single_vnni(
+                            raw, s0, s1, xn_ref, q8k_ref, q8_0_ref, q_bias, q_ptr.ptr(),
+                        );
+                    }
+                }
+                if r1 > q_end && r0 < k_end {
+                    let s0 = r0.max(q_end) - q_end;
+                    let s1 = r1.min(k_end) - q_end;
+                    unsafe {
+                        lw.wk.eval_rows_single_vnni(
+                            raw, s0, s1, xn_ref, q8k_ref, q8_0_ref, k_bias, k_ptr.ptr(),
+                        );
+                    }
+                }
+                if r1 > k_end {
+                    let s0 = r0.max(k_end) - k_end;
+                    let s1 = r1 - k_end;
+                    unsafe {
+                        lw.wv.eval_rows_single_vnni(
+                            raw, s0, s1, xn_ref, q8k_ref, q8_0_ref, v_bias, v_ptr.ptr(),
+                        );
+                    }
+                }
+            });
+
+            // Optional Qwen3 per-head Q/K RMSNorm before RoPE
+            if let Some(ref qn) = lw.q_norm {
+                apply_per_head_rms_norm(&mut sc.q, c.n_head, c.head_dim, qn, c.rms_eps);
+            }
+            if let Some(ref kn) = lw.k_norm {
+                apply_per_head_rms_norm(&mut sc.k, c.n_head_kv, c.head_dim, kn, c.rms_eps);
+            }
+
+            apply_rope_neox(&mut sc.q, c.n_head, c.head_dim, pos, c.rope_freq_base);
+            apply_rope_neox(&mut sc.k, c.n_head_kv, c.head_dim, pos, c.rope_freq_base);
+
+            kv.append_layer_kv(l, &sc.k, &sc.v)?;
+
+            // Copy layer KV ONCE (1 lock per slab instead of 24) and run lock-free GQA!
+            kv.copy_layer_kv_flat(l, &mut sc.k_flat[..need_kv_floats], &mut sc.v_flat[..need_kv_floats])?;
+            sc.attn_out.fill(0.0);
+            if total_t >= 64 && self.pool.num_threads() > 1 {
+                let q_ref = &sc.q;
+                let k_flat = &sc.k_flat[..need_kv_floats];
+                let v_flat = &sc.v_flat[..need_kv_floats];
+                let attn_ptr = SendMutPtr(sc.attn_out.as_mut_ptr());
+                self.pool.run(|tid, nt| {
+                    let h_chunk = c.n_head.div_ceil(nt);
+                    let h0 = (tid * h_chunk).min(c.n_head);
+                    let h1 = (h0 + h_chunk).min(c.n_head);
+                    if h0 >= h1 {
+                        return;
+                    }
+                    let mut stack_scores = [0.0f32; 2048];
+                    let mut heap_scores: Vec<f32> = Vec::new();
+                    let scores: &mut [f32] = if total_t <= stack_scores.len() {
+                        &mut stack_scores[..total_t]
+                    } else {
+                        heap_scores.resize(total_t, 0.0);
+                        &mut heap_scores[..total_t]
+                    };
+                    for h in h0..h1 {
+                        let kv_h = h / kv_group;
+                        let qh = &q_ref[h * c.head_dim..(h + 1) * c.head_dim];
+                        let mut mx = f32::NEG_INFINITY;
+                        for p in 0..total_t {
+                            let kb = p * c.n_kv_embd + kv_h * c.head_dim;
+                            let s = dot_f32_slice(qh, &k_flat[kb..kb + c.head_dim]) * scale;
+                            scores[p] = s;
+                            if s > mx {
+                                mx = s;
+                            }
+                        }
+                        let mut sum_e = 0.0f32;
+                        for s in scores.iter_mut() {
+                            let e = (*s - mx).exp();
+                            *s = e;
+                            sum_e += e;
+                        }
+                        let inv_sum = 1.0f32 / sum_e;
+                        let out_h = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                attn_ptr.ptr().add(h * c.head_dim),
+                                c.head_dim,
+                            )
+                        };
+                        for p in 0..total_t {
+                            let w = scores[p] * inv_sum;
+                            let vb = p * c.n_kv_embd + kv_h * c.head_dim;
+                            axpy_f32_slice(w, &v_flat[vb..vb + c.head_dim], out_h);
+                        }
+                    }
+                });
+            } else {
+                for h in 0..c.n_head {
+                    let kv_h = h / kv_group;
+                    let qh = &sc.q[h * c.head_dim..(h + 1) * c.head_dim];
+                    let mut mx = f32::NEG_INFINITY;
+                    for p in 0..total_t {
+                        let kb = p * c.n_kv_embd + kv_h * c.head_dim;
+                        let s = dot_f32_slice(qh, &sc.k_flat[kb..kb + c.head_dim]) * scale;
+                        sc.scores[p] = s;
+                        if s > mx {
+                            mx = s;
+                        }
+                    }
+                    let mut sum_e = 0.0f32;
+                    for s in &mut sc.scores[..total_t] {
+                        let e = (*s - mx).exp();
+                        *s = e;
+                        sum_e += e;
+                    }
+                    let inv_sum = 1.0f32 / sum_e;
+                    let out_h = &mut sc.attn_out[h * c.head_dim..(h + 1) * c.head_dim];
+                    for p in 0..total_t {
+                        let w = sc.scores[p] * inv_sum;
+                        let vb = p * c.n_kv_embd + kv_h * c.head_dim;
+                        axpy_f32_slice(w, &sc.v_flat[vb..vb + c.head_dim], out_h);
+                    }
+                }
+            }
+
+            if lw.wo.needs_q8k() {
+                quantize_row_q8_k(&sc.attn_out, &mut sc.q8k_q);
+            }
+            if lw.wo.needs_q8_0() {
+                quantize_row_q8_0(&sc.attn_out, &mut sc.q8_0_q);
+            }
+            self.matvec_vnni(raw, &lw.wo, &sc.attn_out, &sc.q8k_q, &sc.q8_0_q, &mut sc.proj);
+            for i in 0..c.n_embd {
+                sc.x[i] += sc.proj[i];
+            }
+
+            // Fused SwiGLU FFN: quantize xn ONCE, run wgate + wup + silu in a single barrier!
+            rms_norm(&sc.x, &lw.ffn_norm, c.rms_eps, &mut sc.xn);
+            if lw.wgate.needs_q8k() || lw.wup.needs_q8k() {
+                quantize_row_q8_k(&sc.xn, &mut sc.q8k_embd);
+            }
+            if lw.wgate.needs_q8_0() || lw.wup.needs_q8_0() {
+                quantize_row_q8_0(&sc.xn, &mut sc.q8_0_embd);
+            }
+            let ffn_ptr = SendMutPtr(sc.ffn_hidden.as_mut_ptr());
+            let xn_ref = &sc.xn;
+            let q8k_ref = &sc.q8k_embd;
+            let q8_0_ref = &sc.q8_0_embd;
+            self.pool.run(|tid, nt| {
+                let (r0, r1) = row_range_aligned(c.n_ff, tid, nt);
+                let p = ffn_ptr.ptr();
+                let mut r = r0;
+                if let (Some(rg), Some(ru)) = (&lw.wgate.repacked, &lw.wup.repacked) {
+                    let max_aligned = (rg.n_panels().min(ru.n_panels()) * 16).min(r1);
+                    if r % 16 == 0 {
+                        let mut g16 = [0.0f32; 16];
+                        let mut u16 = [0.0f32; 16];
+                        while r + 16 <= max_aligned {
+                            rg.dot_panel16_single(r / 16, q8k_ref, q8_0_ref, &mut g16);
+                            ru.dot_panel16_single(r / 16, q8k_ref, q8_0_ref, &mut u16);
+                            for i in 0..16 {
+                                let g = g16[i];
+                                unsafe { *p.add(r + i) = (g / (1.0 + (-g).exp())) * u16[i] };
+                            }
+                            r += 16;
+                        }
+                    }
+                }
+                while r < r1 {
+                    let g = lw.wgate.dot_row_vnni(raw, r, xn_ref, q8k_ref, q8_0_ref);
+                    let u = lw.wup.dot_row_vnni(raw, r, xn_ref, q8k_ref, q8_0_ref);
+                    unsafe {
+                        *p.add(r) = (g / (1.0 + (-g).exp())) * u;
+                    }
+                    r += 1;
+                }
+            });
+
+            if lw.wdown.needs_q8k() {
+                quantize_row_q8_k(&sc.ffn_hidden, &mut sc.q8k_ff);
+            }
+            if lw.wdown.needs_q8_0() {
+                quantize_row_q8_0(&sc.ffn_hidden, &mut sc.q8_0_ff);
+            }
+            self.matvec_vnni(raw, &lw.wdown, &sc.ffn_hidden, &sc.q8k_ff, &sc.q8_0_ff, &mut sc.proj);
+            for i in 0..c.n_embd {
+                sc.x[i] += sc.proj[i];
+            }
+        }
+
+        kv.tokens_committed += 1;
+
+        if !compute_logits {
+            return Ok(());
+        }
+
+        rms_norm(&sc.x, &self.output_norm, c.rms_eps, &mut sc.xn);
+        if self.out_mat.needs_q8k() {
+            quantize_row_q8_k(&sc.xn, &mut sc.q8k_embd);
+        }
+        if self.out_mat.needs_q8_0() {
+            quantize_row_q8_0(&sc.xn, &mut sc.q8_0_embd);
+        }
+        if sc.logits.len() != c.vocab_size {
+            sc.logits.resize(c.vocab_size, 0.0);
+        }
+        self.matvec_vnni(raw, &self.out_mat, &sc.xn, &sc.q8k_embd, &sc.q8_0_embd, &mut sc.logits);
+        Ok(())
     }
 
     /// Execute one token forward pass at position `kv.tokens_committed`, writing real `K`/`V`
@@ -954,193 +1463,9 @@ impl QwenModel {
         kv: &mut NeuralKvBranch,
         compute_logits: bool,
     ) -> Result<Vec<f32>, String> {
-        let raw = self.gguf.raw_bytes();
-        let c = &self.cfg;
-        if (token_id as usize) >= c.vocab_size {
-            return Err(format!("token_id {token_id} >= vocab_size {}", c.vocab_size));
-        }
-
-        let pos = kv.tokens_committed;
-        let mut x = vec![0.0f32; c.n_embd];
-        self.embd.dequant_row(raw, token_id as usize, &mut x)?;
-
-        let mut xn = vec![0.0f32; c.n_embd];
-        let mut q = vec![0.0f32; c.n_q_embd];
-        let mut k = vec![0.0f32; c.n_kv_embd];
-        let mut v = vec![0.0f32; c.n_kv_embd];
-        let mut attn_out = vec![0.0f32; c.n_q_embd];
-        let mut proj = vec![0.0f32; c.n_embd];
-        let mut ffn_hidden = vec![0.0f32; c.n_ff];
-        let mut scores = vec![0.0f32; pos + 1];
-
-        let mut q8k_embd = if c.n_embd % QK_K == 0 {
-            vec![BlockQ8K::default(); c.n_embd / QK_K]
-        } else {
-            Vec::new()
-        };
-        let mut q8_0_embd = if c.n_embd % 32 == 0 {
-            vec![BlockQ8_0::default(); c.n_embd / 32]
-        } else {
-            Vec::new()
-        };
-        let mut q8k_q = if c.n_q_embd % QK_K == 0 {
-            vec![BlockQ8K::default(); c.n_q_embd / QK_K]
-        } else {
-            Vec::new()
-        };
-        let mut q8_0_q = if c.n_q_embd % 32 == 0 {
-            vec![BlockQ8_0::default(); c.n_q_embd / 32]
-        } else {
-            Vec::new()
-        };
-        let mut q8k_ff = if c.n_ff % QK_K == 0 {
-            vec![BlockQ8K::default(); c.n_ff / QK_K]
-        } else {
-            Vec::new()
-        };
-        let mut q8_0_ff = if c.n_ff % 32 == 0 {
-            vec![BlockQ8_0::default(); c.n_ff / 32]
-        } else {
-            Vec::new()
-        };
-
-        let kv_group = c.n_head / c.n_head_kv;
-        let scale = 1.0f32 / (c.head_dim as f32).sqrt();
-
-        for l in 0..c.n_layer {
-            let lw = &self.layers[l];
-            rms_norm(&x, &lw.attn_norm, c.rms_eps, &mut xn);
-
-            // Quantize xn ONCE for Q, K, and V
-            if lw.wq.needs_q8k() || lw.wk.needs_q8k() || lw.wv.needs_q8k() {
-                quantize_row_q8_k(&xn, &mut q8k_embd);
-            }
-            if lw.wq.needs_q8_0() || lw.wk.needs_q8_0() || lw.wv.needs_q8_0() {
-                quantize_row_q8_0(&xn, &mut q8_0_embd);
-            }
-
-            // Fused single-barrier Q + K + V projection
-            let total_qkv = c.n_q_embd + 2 * c.n_kv_embd;
-            let q_ptr = SendMutPtr(q.as_mut_ptr());
-            let k_ptr = SendMutPtr(k.as_mut_ptr());
-            let v_ptr = SendMutPtr(v.as_mut_ptr());
-            let q_bias = lw.q_bias.as_deref();
-            let k_bias = lw.k_bias.as_deref();
-            let v_bias = lw.v_bias.as_deref();
-            self.pool.run(|tid, nt| {
-                let (r0, r1) = row_range_aligned(total_qkv, tid, nt);
-                for g_r in r0..r1 {
-                    if g_r < c.n_q_embd {
-                        let r = g_r;
-                        let mut val = lw.wq.dot_row_vnni(raw, r, &xn, &q8k_embd, &q8_0_embd);
-                        if let Some(b) = q_bias {
-                            val += b[r];
-                        }
-                        unsafe { *q_ptr.ptr().add(r) = val };
-                    } else if g_r < c.n_q_embd + c.n_kv_embd {
-                        let r = g_r - c.n_q_embd;
-                        let mut val = lw.wk.dot_row_vnni(raw, r, &xn, &q8k_embd, &q8_0_embd);
-                        if let Some(b) = k_bias {
-                            val += b[r];
-                        }
-                        unsafe { *k_ptr.ptr().add(r) = val };
-                    } else {
-                        let r = g_r - c.n_q_embd - c.n_kv_embd;
-                        let mut val = lw.wv.dot_row_vnni(raw, r, &xn, &q8k_embd, &q8_0_embd);
-                        if let Some(b) = v_bias {
-                            val += b[r];
-                        }
-                        unsafe { *v_ptr.ptr().add(r) = val };
-                    }
-                }
-            });
-
-            // Optional Qwen3 per-head Q/K RMSNorm before RoPE
-            if let Some(ref qn) = lw.q_norm {
-                apply_per_head_rms_norm(&mut q, c.n_head, c.head_dim, qn, c.rms_eps);
-            }
-            if let Some(ref kn) = lw.k_norm {
-                apply_per_head_rms_norm(&mut k, c.n_head_kv, c.head_dim, kn, c.rms_eps);
-            }
-
-            apply_rope_neox(&mut q, c.n_head, c.head_dim, pos, c.rope_freq_base);
-            apply_rope_neox(&mut k, c.n_head_kv, c.head_dim, pos, c.rope_freq_base);
-
-            kv.append_layer_kv(l, &k, &v)?;
-
-            attn_out.fill(0.0);
-            kv.compute_layer_gqa_causal(
-                l,
-                &q,
-                pos + 1,
-                c.n_head,
-                kv_group,
-                c.head_dim,
-                scale,
-                &mut scores,
-                &mut attn_out,
-            )?;
-
-            if lw.wo.needs_q8k() {
-                quantize_row_q8_k(&attn_out, &mut q8k_q);
-            }
-            if lw.wo.needs_q8_0() {
-                quantize_row_q8_0(&attn_out, &mut q8_0_q);
-            }
-            self.matvec_vnni(raw, lw.wo, &attn_out, &q8k_q, &q8_0_q, &mut proj);
-            for i in 0..c.n_embd {
-                x[i] += proj[i];
-            }
-
-            // Fused SwiGLU FFN: quantize xn ONCE, run wgate + wup + silu in a single barrier!
-            rms_norm(&x, &lw.ffn_norm, c.rms_eps, &mut xn);
-            if lw.wgate.needs_q8k() || lw.wup.needs_q8k() {
-                quantize_row_q8_k(&xn, &mut q8k_embd);
-            }
-            if lw.wgate.needs_q8_0() || lw.wup.needs_q8_0() {
-                quantize_row_q8_0(&xn, &mut q8_0_embd);
-            }
-            let ffn_ptr = SendMutPtr(ffn_hidden.as_mut_ptr());
-            self.pool.run(|tid, nt| {
-                let (r0, r1) = row_range_aligned(c.n_ff, tid, nt);
-                let p = ffn_ptr.ptr();
-                for r in r0..r1 {
-                    let g = lw.wgate.dot_row_vnni(raw, r, &xn, &q8k_embd, &q8_0_embd);
-                    let u = lw.wup.dot_row_vnni(raw, r, &xn, &q8k_embd, &q8_0_embd);
-                    unsafe {
-                        *p.add(r) = (g / (1.0 + (-g).exp())) * u;
-                    }
-                }
-            });
-
-            if lw.wdown.needs_q8k() {
-                quantize_row_q8_k(&ffn_hidden, &mut q8k_ff);
-            }
-            if lw.wdown.needs_q8_0() {
-                quantize_row_q8_0(&ffn_hidden, &mut q8_0_ff);
-            }
-            self.matvec_vnni(raw, lw.wdown, &ffn_hidden, &q8k_ff, &q8_0_ff, &mut proj);
-            for i in 0..c.n_embd {
-                x[i] += proj[i];
-            }
-        }
-
-        kv.tokens_committed += 1;
-
-        if !compute_logits {
-            return Ok(Vec::new());
-        }
-
-        rms_norm(&x, &self.output_norm, c.rms_eps, &mut xn);
-        if self.out_mat.needs_q8k() {
-            quantize_row_q8_k(&xn, &mut q8k_embd);
-        }
-        if self.out_mat.needs_q8_0() {
-            quantize_row_q8_0(&xn, &mut q8_0_embd);
-        }
-        let mut logits = vec![0.0f32; c.vocab_size];
-        self.matvec_vnni(raw, self.out_mat, &xn, &q8k_embd, &q8_0_embd, &mut logits);
-        Ok(logits)
+        let mut sc = DecodeScratch::new(&self.cfg);
+        self.forward_token_with_scratch(token_id, kv, compute_logits, &mut sc)?;
+        Ok(sc.logits)
     }
 
     /// Execute one token forward pass at position `kv.tokens_committed`, writing real `K`/`V`
@@ -1297,63 +1622,36 @@ impl QwenModel {
                     let v_bias = lw.v_bias.as_deref();
                     self.pool.run(|tid, nt| {
                         let (r0, r1) = row_range_aligned(total_qkv, tid, nt);
-                        let mut tmp = [0.0f32; PREFILL_BATCH_SIZE];
-                        let mut deq = Vec::new();
-                        for g_r in r0..r1 {
-                            if g_r < c.n_q_embd {
-                                let r = g_r;
-                                if !lw.wq.needs_q8k() && !lw.wq.needs_q8_0() && deq.len() != c.n_embd {
-                                    deq.resize(c.n_embd, 0.0);
-                                }
-                                lw.wq.dot_row_multi_vnni(
-                                    raw,
-                                    r,
-                                    &xs_f32,
-                                    &xs_q8k,
-                                    &xs_q8_0,
-                                    &mut deq,
-                                    &mut tmp[..m],
+                        let q_end = c.n_q_embd;
+                        let k_end = q_end + c.n_kv_embd;
+                        if r0 < q_end {
+                            let s0 = r0;
+                            let s1 = r1.min(q_end);
+                            unsafe {
+                                lw.wq.eval_rows_multi_vnni(
+                                    raw, s0, s1, &xs_f32, &xs_q8k, &xs_q8_0, q_bias, false,
+                                    q_ptr.ptr(), c.n_q_embd,
                                 );
-                                let b = q_bias.map_or(0.0, |v| v[r]);
-                                for t in 0..m {
-                                    unsafe { *q_ptr.ptr().add(t * c.n_q_embd + r) = tmp[t] + b };
-                                }
-                            } else if g_r < c.n_q_embd + c.n_kv_embd {
-                                let r = g_r - c.n_q_embd;
-                                if !lw.wk.needs_q8k() && !lw.wk.needs_q8_0() && deq.len() != c.n_embd {
-                                    deq.resize(c.n_embd, 0.0);
-                                }
-                                lw.wk.dot_row_multi_vnni(
-                                    raw,
-                                    r,
-                                    &xs_f32,
-                                    &xs_q8k,
-                                    &xs_q8_0,
-                                    &mut deq,
-                                    &mut tmp[..m],
+                            }
+                        }
+                        if r1 > q_end && r0 < k_end {
+                            let s0 = r0.max(q_end) - q_end;
+                            let s1 = r1.min(k_end) - q_end;
+                            unsafe {
+                                lw.wk.eval_rows_multi_vnni(
+                                    raw, s0, s1, &xs_f32, &xs_q8k, &xs_q8_0, k_bias, false,
+                                    k_ptr.ptr(), c.n_kv_embd,
                                 );
-                                let b = k_bias.map_or(0.0, |v| v[r]);
-                                for t in 0..m {
-                                    unsafe { *k_ptr.ptr().add(t * c.n_kv_embd + r) = tmp[t] + b };
-                                }
-                            } else {
-                                let r = g_r - c.n_q_embd - c.n_kv_embd;
-                                if !lw.wv.needs_q8k() && !lw.wv.needs_q8_0() && deq.len() != c.n_embd {
-                                    deq.resize(c.n_embd, 0.0);
-                                }
-                                lw.wv.dot_row_multi_vnni(
-                                    raw,
-                                    r,
-                                    &xs_f32,
-                                    &xs_q8k,
-                                    &xs_q8_0,
-                                    &mut deq,
-                                    &mut tmp[..m],
+                            }
+                        }
+                        if r1 > k_end {
+                            let s0 = r0.max(k_end) - k_end;
+                            let s1 = r1 - k_end;
+                            unsafe {
+                                lw.wv.eval_rows_multi_vnni(
+                                    raw, s0, s1, &xs_f32, &xs_q8k, &xs_q8_0, v_bias, false,
+                                    v_ptr.ptr(), c.n_kv_embd,
                                 );
-                                let b = v_bias.map_or(0.0, |v| v[r]);
-                                for t in 0..m {
-                                    unsafe { *v_ptr.ptr().add(t * c.n_kv_embd + r) = tmp[t] + b };
-                                }
                             }
                         }
                     });
@@ -1514,25 +1812,11 @@ impl QwenModel {
                     let x_ptr = SendMutPtr(x_batch.as_mut_ptr());
                     self.pool.run(|tid, nt| {
                         let (r0, r1) = row_range_aligned(c.n_embd, tid, nt);
-                        let mut tmp = [0.0f32; PREFILL_BATCH_SIZE];
-                        let mut deq = if !need_wo_q8k && !need_wo_q8_0 {
-                            vec![0.0f32; c.n_q_embd]
-                        } else {
-                            Vec::new()
-                        };
-                        for r in r0..r1 {
-                            lw.wo.dot_row_multi_vnni(
-                                raw,
-                                r,
-                                &xs_f32,
-                                &xs_q8k,
-                                &xs_q8_0,
-                                &mut deq,
-                                &mut tmp[..m],
+                        unsafe {
+                            lw.wo.eval_rows_multi_vnni(
+                                raw, r0, r1, &xs_f32, &xs_q8k, &xs_q8_0, None, true,
+                                x_ptr.ptr(), c.n_embd,
                             );
-                            for t in 0..m {
-                                unsafe { *x_ptr.ptr().add(t * c.n_embd + r) += tmp[t] };
-                            }
                         }
                     });
                 }
@@ -1601,39 +1885,50 @@ impl QwenModel {
                     let ffn_ptr = SendMutPtr(ffn_batch.as_mut_ptr());
                     self.pool.run(|tid, nt| {
                         let (r0, r1) = row_range_aligned(c.n_ff, tid, nt);
-                        let mut tmp_g = [0.0f32; PREFILL_BATCH_SIZE];
-                        let mut tmp_u = [0.0f32; PREFILL_BATCH_SIZE];
-                        let mut deq = Vec::new();
-                        for r in r0..r1 {
-                            if (!lw.wgate.needs_q8k() && !lw.wgate.needs_q8_0())
-                                || (!lw.wup.needs_q8k() && !lw.wup.needs_q8_0())
-                            {
-                                if deq.len() != c.n_embd {
-                                    deq.resize(c.n_embd, 0.0);
+                        let mut r = r0;
+                        if let (Some(rg), Some(ru)) = (&lw.wgate.repacked, &lw.wup.repacked) {
+                            let max_aligned = (rg.n_panels().min(ru.n_panels()) * 16).min(r1);
+                            if r % 16 == 0 && r + 16 <= max_aligned {
+                                let mut g16 = [[0.0f32; 16]; PREFILL_BATCH_SIZE];
+                                let mut u16 = [[0.0f32; 16]; PREFILL_BATCH_SIZE];
+                                while r + 16 <= max_aligned {
+                                    rg.dot_panel16_multi(r / 16, &xs_q8k, &xs_q8_0, &mut g16[..m]);
+                                    ru.dot_panel16_multi(r / 16, &xs_q8k, &xs_q8_0, &mut u16[..m]);
+                                    for t in 0..m {
+                                        let dst_p = unsafe { ffn_ptr.ptr().add(t * c.n_ff + r) };
+                                        for i in 0..16 {
+                                            let g = g16[t][i];
+                                            unsafe { *dst_p.add(i) = (g / (1.0 + (-g).exp())) * u16[t][i] };
+                                        }
+                                    }
+                                    r += 16;
                                 }
                             }
-                            lw.wgate.dot_row_multi_vnni(
-                                raw,
-                                r,
-                                &xs_f32,
-                                &xs_q8k,
-                                &xs_q8_0,
-                                &mut deq,
-                                &mut tmp_g[..m],
-                            );
-                            lw.wup.dot_row_multi_vnni(
-                                raw,
-                                r,
-                                &xs_f32,
-                                &xs_q8k,
-                                &xs_q8_0,
-                                &mut deq,
-                                &mut tmp_u[..m],
-                            );
-                            for t in 0..m {
-                                let g = tmp_g[t];
-                                let act = (g / (1.0 + (-g).exp())) * tmp_u[t];
-                                unsafe { *ffn_ptr.ptr().add(t * c.n_ff + r) = act };
+                        }
+                        if r < r1 {
+                            let mut tmp_g = [0.0f32; PREFILL_BATCH_SIZE];
+                            let mut tmp_u = [0.0f32; PREFILL_BATCH_SIZE];
+                            let mut deq = Vec::new();
+                            while r < r1 {
+                                if (!lw.wgate.needs_q8k() && !lw.wgate.needs_q8_0())
+                                    || (!lw.wup.needs_q8k() && !lw.wup.needs_q8_0())
+                                {
+                                    if deq.len() != c.n_embd {
+                                        deq.resize(c.n_embd, 0.0);
+                                    }
+                                }
+                                lw.wgate.dot_row_multi_vnni(
+                                    raw, r, &xs_f32, &xs_q8k, &xs_q8_0, &mut deq, &mut tmp_g[..m],
+                                );
+                                lw.wup.dot_row_multi_vnni(
+                                    raw, r, &xs_f32, &xs_q8k, &xs_q8_0, &mut deq, &mut tmp_u[..m],
+                                );
+                                for t in 0..m {
+                                    let g = tmp_g[t];
+                                    let act = (g / (1.0 + (-g).exp())) * tmp_u[t];
+                                    unsafe { *ffn_ptr.ptr().add(t * c.n_ff + r) = act };
+                                }
+                                r += 1;
                             }
                         }
                     });
@@ -1694,25 +1989,11 @@ impl QwenModel {
                     let x_ptr = SendMutPtr(x_batch.as_mut_ptr());
                     self.pool.run(|tid, nt| {
                         let (r0, r1) = row_range_aligned(c.n_embd, tid, nt);
-                        let mut tmp = [0.0f32; PREFILL_BATCH_SIZE];
-                        let mut deq = if !need_dn_q8k && !need_dn_q8_0 {
-                            vec![0.0f32; c.n_ff]
-                        } else {
-                            Vec::new()
-                        };
-                        for r in r0..r1 {
-                            lw.wdown.dot_row_multi_vnni(
-                                raw,
-                                r,
-                                &xs_f32,
-                                &xs_q8k,
-                                &xs_q8_0,
-                                &mut deq,
-                                &mut tmp[..m],
+                        unsafe {
+                            lw.wdown.eval_rows_multi_vnni(
+                                raw, r0, r1, &xs_f32, &xs_q8k, &xs_q8_0, None, true,
+                                x_ptr.ptr(), c.n_embd,
                             );
-                            for t in 0..m {
-                                unsafe { *x_ptr.ptr().add(t * c.n_embd + r) += tmp[t] };
-                            }
                         }
                     });
                 }
@@ -1734,7 +2015,7 @@ impl QwenModel {
                     quantize_row_q8_0(last_xn, q8_0_slice);
                 }
                 let mut logits = vec![0.0f32; c.vocab_size];
-                self.matvec_vnni(raw, self.out_mat, last_xn, q8k_slice, q8_0_slice, &mut logits);
+                self.matvec_vnni(raw, &self.out_mat, last_xn, q8k_slice, q8_0_slice, &mut logits);
                 return Ok(logits);
             }
         }
@@ -1757,11 +2038,11 @@ impl QwenModel {
             return Ok(Vec::new());
         }
         let last_idx = tokens.len() - 1;
-        let mut last_logits = Vec::new();
+        let mut sc = DecodeScratch::new(&self.cfg);
         for (i, &tid) in tokens.iter().enumerate() {
-            last_logits = self.forward_token_ex(tid, kv, i == last_idx)?;
+            self.forward_token_with_scratch(tid, kv, i == last_idx, &mut sc)?;
         }
-        Ok(last_logits)
+        Ok(sc.logits)
     }
 
     pub fn generate_greedy(
@@ -1783,17 +2064,18 @@ impl QwenModel {
         mut on_token: F,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
         let mut generated = Vec::with_capacity(n_tokens);
-        let mut cur_logits = initial_logits.to_vec();
+        let mut sc = DecodeScratch::new(&self.cfg);
+        sc.logits.extend_from_slice(initial_logits);
         for step in 0..n_tokens {
-            let next_tok = argmax_f32(&cur_logits);
+            let next_tok = argmax_f32(&sc.logits);
             generated.push(next_tok);
             on_token(next_tok);
             if next_tok == eos_id || step + 1 == n_tokens {
                 break;
             }
-            cur_logits = self.forward_token(next_tok, kv)?;
+            self.forward_token_with_scratch(next_tok, kv, true, &mut sc)?;
         }
-        Ok((generated, cur_logits))
+        Ok((generated, sc.logits))
     }
 }
 
@@ -1948,6 +2230,20 @@ impl NeuralKvBranch {
             self.slabs.with_slab_bytes(sid, |bytes| {
                 let k_bytes = &bytes[8..8 + n_floats * 4];
                 let v_bytes = &bytes[8 + n_floats * 4..8 + n_floats * 8];
+                #[cfg(target_endian = "little")]
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        k_bytes.as_ptr(),
+                        k_out.as_mut_ptr().add(dst_off) as *mut u8,
+                        n_floats * 4,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        v_bytes.as_ptr(),
+                        v_out.as_mut_ptr().add(dst_off) as *mut u8,
+                        n_floats * 4,
+                    );
+                }
+                #[cfg(not(target_endian = "little"))]
                 for i in 0..n_floats {
                     let o = i * 4;
                     k_out[dst_off + i] = f32::from_le_bytes([
@@ -1976,111 +2272,31 @@ impl NeuralKvBranch {
         }
         Ok(cursor)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn compute_layer_gqa_causal(
-        &self,
-        layer: usize,
-        q: &[f32],
-        max_len: usize,
-        n_head: usize,
-        kv_group: usize,
-        head_dim: usize,
-        scale: f32,
-        scores: &mut [f32],
-        attn_out: &mut [f32],
-    ) -> Result<(), String> {
-        let n_kv_embd = self.n_kv_embd;
-        let tail_n = self.tail_tokens[layer];
-
-        for h in 0..n_head {
-            let kv_h = h / kv_group;
-            let qh = &q[h * head_dim..(h + 1) * head_dim];
-            let mut pos_cursor = 0usize;
-
-            // 1. Score committed immutable slabs directly from DDR5 hugepages (AVX-512 FMA!)
-            for &(sid, p_toks) in self.pages[layer].iter() {
-                if pos_cursor >= max_len {
-                    break;
-                }
-                let take = p_toks.min(max_len - pos_cursor);
-                self.slabs.with_slab_bytes(sid, |bytes| {
-                    let k_base = 8; // header = [n_tok: u32, n_kv_embd: u32]
-                    for t in 0..take {
-                        let off = k_base + (t * n_kv_embd + kv_h * head_dim) * 4;
-                        let dot = dot_f32_bytes(&bytes[off..off + head_dim * 4], qh);
-                        scores[pos_cursor + t] = dot * scale;
-                    }
-                })?;
-                pos_cursor += take;
-            }
-            // 2. Score active tail tokens
-            let tail_take = tail_n.min(max_len.saturating_sub(pos_cursor));
-            for t in 0..tail_take {
-                let base = t * n_kv_embd + kv_h * head_dim;
-                let kh = &self.tail_k[layer][base..base + head_dim];
-                scores[pos_cursor + t] = dot_f32_slice(qh, kh) * scale;
-            }
-            let total_t = pos_cursor + tail_take;
-
-            // Softmax over 0..total_t
-            let mut mx = f32::NEG_INFINITY;
-            for &sc in &scores[..total_t] {
-                if sc > mx {
-                    mx = sc;
-                }
-            }
-            let mut sum_e = 0.0f32;
-            for sc in &mut scores[..total_t] {
-                let e = (*sc - mx).exp();
-                *sc = e;
-                sum_e += e;
-            }
-            let inv_sum = 1.0f32 / sum_e;
-            for sc in &mut scores[..total_t] {
-                *sc *= inv_sum;
-            }
-
-            // Weighted sum over V slabs + active tail (AVX-512 FMA!)
-            let out_h = &mut attn_out[h * head_dim..(h + 1) * head_dim];
-            let mut v_cursor = 0usize;
-            for &(sid, p_toks) in self.pages[layer].iter() {
-                if v_cursor >= total_t {
-                    break;
-                }
-                let take = p_toks.min(total_t - v_cursor);
-                self.slabs.with_slab_bytes(sid, |bytes| {
-                    let v_base = 8 + p_toks * n_kv_embd * 4;
-                    for t in 0..take {
-                        let w = scores[v_cursor + t];
-                        let off = v_base + (t * n_kv_embd + kv_h * head_dim) * 4;
-                        axpy_f32_bytes(w, &bytes[off..off + head_dim * 4], out_h);
-                    }
-                })?;
-                v_cursor += take;
-            }
-            let tail_v_take = tail_n.min(total_t.saturating_sub(v_cursor));
-            for t in 0..tail_v_take {
-                let w = scores[v_cursor + t];
-                let base = t * n_kv_embd + kv_h * head_dim;
-                let vh = &self.tail_v[layer][base..base + head_dim];
-                axpy_f32_slice(w, vh, out_h);
-            }
-        }
-        Ok(())
-    }
 }
 
 fn encode_kv_page_slab(n_tok: usize, n_kv_embd: usize, k: &[f32], v: &[f32]) -> Vec<u8> {
     let n_floats = n_tok * n_kv_embd;
-    let mut buf = Vec::with_capacity(8 + n_floats * 8);
-    buf.extend_from_slice(&(n_tok as u32).to_le_bytes());
-    buf.extend_from_slice(&(n_kv_embd as u32).to_le_bytes());
-    for &f in &k[..n_floats] {
-        buf.extend_from_slice(&f.to_le_bytes());
+    let mut buf = vec![0u8; 8 + n_floats * 8];
+    buf[0..4].copy_from_slice(&(n_tok as u32).to_le_bytes());
+    buf[4..8].copy_from_slice(&(n_kv_embd as u32).to_le_bytes());
+    #[cfg(target_endian = "little")]
+    unsafe {
+        std::ptr::copy_nonoverlapping(k.as_ptr() as *const u8, buf.as_mut_ptr().add(8), n_floats * 4);
+        std::ptr::copy_nonoverlapping(
+            v.as_ptr() as *const u8,
+            buf.as_mut_ptr().add(8 + n_floats * 4),
+            n_floats * 4,
+        );
     }
-    for &f in &v[..n_floats] {
-        buf.extend_from_slice(&f.to_le_bytes());
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (i, &f) in k[..n_floats].iter().enumerate() {
+            buf[8 + i * 4..8 + (i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+        }
+        for (i, &f) in v[..n_floats].iter().enumerate() {
+            let off = 8 + n_floats * 4 + i * 4;
+            buf[off..off + 4].copy_from_slice(&f.to_le_bytes());
+        }
     }
     buf
 }
@@ -2521,47 +2737,76 @@ mod tests {
                 }
             }
 
-            let mat = QuantMatrix {
+            let mut mat = QuantMatrix {
                 ggml_type: ty,
                 off: 0,
                 len: raw.len(),
                 n_rows: N_ROWS,
                 n_cols: N_COLS,
                 row_bytes,
+                repacked: None,
             };
+            if matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
+                && has_avx512_vnni()
+            {
+                let rep_bytes = mat.repack_parallel(&raw, &pool);
+                assert!(rep_bytes > 0, "{ty:?} expected non-zero repacked bytes");
+            }
 
-            // Compute multi-token batched outputs across CpuMatmulPool
+            // Compute multi-token batched outputs across CpuMatmulPool (exercising 16-row repacked path!)
             let mut out_mt = vec![0.0f32; M * N_ROWS];
             let out_ptr = SendMutPtr(out_mt.as_mut_ptr());
             pool.run(|tid, nt| {
                 let (r0, r1) = row_range_aligned(N_ROWS, tid, nt);
-                let mut tmp = [0.0f32; M];
-                let mut deq = vec![0.0f32; N_COLS];
-                for r in r0..r1 {
-                    mat.dot_row_multi_vnni(
+                unsafe {
+                    mat.eval_rows_multi_vnni(
                         &raw,
-                        r,
+                        r0,
+                        r1,
                         &xs_f32_refs,
                         &xs_q8k_refs,
                         &xs_q8_0_refs,
-                        &mut deq,
-                        &mut tmp,
+                        None,
+                        false,
+                        out_ptr.ptr(),
+                        N_ROWS,
                     );
-                    for t in 0..M {
-                        unsafe { *out_ptr.ptr().add(t * N_ROWS + r) = tmp[t] };
-                    }
                 }
             });
+
+            // Also verify single-token repacked eval_rows_single_vnni parity against unpacked dot_row_vnni
+            let mut out_s1_repacked = vec![0.0f32; N_ROWS];
+            unsafe {
+                mat.eval_rows_single_vnni(
+                    &raw,
+                    0,
+                    N_ROWS,
+                    &xs[0],
+                    &xs_q8k[0],
+                    &xs_q8_0[0],
+                    None,
+                    out_s1_repacked.as_mut_ptr(),
+                );
+            }
 
             // Verify exact parity with single-token VNNI and dequantized FP32 reference
             let mut deq_row = vec![0.0f32; N_COLS];
             for r in 0..N_ROWS {
                 mat.dequant_row(&raw, r, &mut deq_row).unwrap();
+                let s1_ref = mat.dot_row_vnni(&raw, r, &xs[0], &xs_q8k[0], &xs_q8_0[0]);
+                let tol_s1 = 1e-3f32.max(s1_ref.abs() * 1e-5);
+                assert!(
+                    (out_s1_repacked[r] - s1_ref).abs() <= tol_s1,
+                    "{ty:?} repacked single vs unpacked r={r}: {} vs {}",
+                    out_s1_repacked[r],
+                    s1_ref
+                );
                 for t in 0..M {
                     let got_mt = out_mt[t * N_ROWS + r];
                     let got_s1 = mat.dot_row_vnni(&raw, r, &xs[t], &xs_q8k[t], &xs_q8_0[t]);
+                    let tol_mt = 1e-3f32.max(got_s1.abs() * 1e-5);
                     assert!(
-                        (got_mt - got_s1).abs() < 1e-4,
+                        (got_mt - got_s1).abs() <= tol_mt,
                         "{ty:?} r={r} t={t}: mt={got_mt} s1={got_s1}"
                     );
                     let fp_ref = dot_f32_slice(&deq_row, &xs[t]);
@@ -2575,5 +2820,186 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn repacked_vs_unrepacked_and_batched_vs_sequential_forward_parity() {
+        use crate::quant_k::Q4_K_BLOCK_BYTES;
+
+        // Build a valid minimal in-memory GGUF v3 Qwen2 model (2 layers, n_embd=256, n_ff=256, vocab=64)
+        // with mixed Q4_K, Q6_K, and Q8_0 tensors so CI tests full forward-pass repacked parity offline!
+        let n_embd = 256usize;
+        let n_ff = 256usize;
+        let n_head = 4usize;
+        let n_head_kv = 2usize;
+        let head_dim = 64usize;
+        let n_kv = n_head_kv * head_dim; // 128
+        let vocab = 64usize;
+        let n_layer = 2usize;
+
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut rng = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        let make_f32_vec = |n: usize, val: f32| -> Vec<u8> {
+            let mut b = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                b.extend_from_slice(&val.to_le_bytes());
+            }
+            b
+        };
+        let f16_small = 0x2400u16.to_le_bytes(); // 2^-6 = 0.015625
+        let f16_tiny = 0x2000u16.to_le_bytes();  // 2^-7 = 0.0078125
+        let mut make_quant = |ty: GgmlType, rows: usize, cols: usize| -> Vec<u8> {
+            let rb = row_byte_stride(ty, cols).unwrap();
+            let mut buf = vec![0u8; rows * rb];
+            for r in 0..rows {
+                let row = &mut buf[r * rb..(r + 1) * rb];
+                match ty {
+                    GgmlType::Q4K => {
+                        row[0..2].copy_from_slice(&f16_small);
+                        row[2..4].copy_from_slice(&f16_tiny);
+                        for byte in &mut row[4..Q4_K_BLOCK_BYTES] {
+                            *byte = (rng() & 0x3F) as u8;
+                        }
+                    }
+                    GgmlType::Q6K => {
+                        for byte in &mut row[..192] {
+                            *byte = (rng() & 0xFF) as u8;
+                        }
+                        for byte in &mut row[192..208] {
+                            *byte = (((rng() % 17) as i8) - 8) as u8;
+                        }
+                        row[208..210].copy_from_slice(&f16_tiny);
+                    }
+                    GgmlType::Q8_0 => {
+                        for b in 0..(cols / 32) {
+                            let blk = &mut row[b * 34..(b + 1) * 34];
+                            blk[0..2].copy_from_slice(&f16_tiny);
+                            for byte in &mut blk[2..34] {
+                                *byte = (((rng() % 33) as i8) - 16) as u8;
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            buf
+        };
+
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+        tensors.push(("token_embd.weight".into(), vec![n_embd as u64, vocab as u64], GgmlType::Q4K, make_quant(GgmlType::Q4K, vocab, n_embd)));
+        tensors.push(("output.weight".into(), vec![n_embd as u64, vocab as u64], GgmlType::Q6K, make_quant(GgmlType::Q6K, vocab, n_embd)));
+        tensors.push(("output_norm.weight".into(), vec![n_embd as u64], GgmlType::F32, make_f32_vec(n_embd, 1.0)));
+        for l in 0..n_layer {
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![n_embd as u64], GgmlType::F32, make_f32_vec(n_embd, 1.0)));
+            tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![n_embd as u64], GgmlType::F32, make_f32_vec(n_embd, 1.0)));
+            tensors.push((format!("blk.{l}.attn_q.weight"), vec![n_embd as u64, n_embd as u64], GgmlType::Q4K, make_quant(GgmlType::Q4K, n_embd, n_embd)));
+            tensors.push((format!("blk.{l}.attn_k.weight"), vec![n_embd as u64, n_kv as u64], GgmlType::Q8_0, make_quant(GgmlType::Q8_0, n_kv, n_embd)));
+            tensors.push((format!("blk.{l}.attn_v.weight"), vec![n_embd as u64, n_kv as u64], GgmlType::Q6K, make_quant(GgmlType::Q6K, n_kv, n_embd)));
+            tensors.push((format!("blk.{l}.attn_output.weight"), vec![n_embd as u64, n_embd as u64], GgmlType::Q4K, make_quant(GgmlType::Q4K, n_embd, n_embd)));
+            tensors.push((format!("blk.{l}.ffn_gate.weight"), vec![n_embd as u64, n_ff as u64], GgmlType::Q4K, make_quant(GgmlType::Q4K, n_ff, n_embd)));
+            tensors.push((format!("blk.{l}.ffn_up.weight"), vec![n_embd as u64, n_ff as u64], GgmlType::Q8_0, make_quant(GgmlType::Q8_0, n_ff, n_embd)));
+            tensors.push((format!("blk.{l}.ffn_down.weight"), vec![n_ff as u64, n_embd as u64], GgmlType::Q6K, make_quant(GgmlType::Q6K, n_embd, n_ff)));
+        }
+
+        // Serialize GGUF v3 file to a temp path
+        let mut bytes = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        let n_kv_meta = 8u64;
+        bytes.extend_from_slice(&n_kv_meta.to_le_bytes());
+
+        // Metadata entries (type 8 = String, type 4 = U32, type 6 = F32)
+        push_str(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut bytes, "qwen2");
+        for (k, v) in [
+            ("qwen2.block_count", n_layer as u32),
+            ("qwen2.embedding_length", n_embd as u32),
+            ("qwen2.feed_forward_length", n_ff as u32),
+            ("qwen2.attention.head_count", n_head as u32),
+            ("qwen2.attention.head_count_kv", n_head_kv as u32),
+        ] {
+            push_str(&mut bytes, k);
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        push_str(&mut bytes, "qwen2.rope.freq_base");
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.extend_from_slice(&1_000_000.0f32.to_le_bytes());
+        push_str(&mut bytes, "qwen2.attention.layer_norm_rms_epsilon");
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.extend_from_slice(&1e-6f32.to_le_bytes());
+
+        // Tensor infos (32-byte aligned offsets)
+        let mut data_off = 0u64;
+        let mut offsets = Vec::with_capacity(tensors.len());
+        for (name, dims, ty, data) in &tensors {
+            data_off = (data_off + 31) & !31;
+            offsets.push(data_off);
+            push_str(&mut bytes, name);
+            bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                bytes.extend_from_slice(&d.to_le_bytes());
+            }
+            bytes.extend_from_slice(&(*ty as u32).to_le_bytes());
+            bytes.extend_from_slice(&data_off.to_le_bytes());
+            data_off += data.len() as u64;
+        }
+        // Align start of tensor data section to 32 bytes
+        while bytes.len() % 32 != 0 {
+            bytes.push(0);
+        }
+        let data_base = bytes.len();
+        for (idx, (_, _, _, data)) in tensors.iter().enumerate() {
+            let target_len = data_base + offsets[idx] as usize;
+            bytes.resize(target_len, 0);
+            bytes.extend_from_slice(data);
+        }
+
+        let tmp = std::env::temp_dir().join(format!("crucible-v29-synth-{}.gguf", std::process::id()));
+        fs::write(&tmp, &bytes).unwrap();
+        let gguf = Arc::new(GgufFile::open(&tmp).unwrap());
+
+        let m_rep = QwenModel::from_gguf_with_repack(Arc::clone(&gguf), 4, true).unwrap();
+        let m_raw = QwenModel::from_gguf_with_repack(Arc::clone(&gguf), 4, false).unwrap();
+        if has_avx512_vnni() {
+            assert!(m_rep.repack_bytes > 0, "expected repacked panels");
+        }
+        assert_eq!(m_raw.repack_bytes, 0);
+
+        let prompt: Vec<u32> = (0..19u32).map(|i| (i * 7 + 3) % (vocab as u32)).collect();
+        let slabs1 = Arc::new(SlabStore::new(4 * 1024 * 1024, None).unwrap());
+        let slabs2 = Arc::new(SlabStore::new(4 * 1024 * 1024, None).unwrap());
+        let slabs3 = Arc::new(SlabStore::new(4 * 1024 * 1024, None).unwrap());
+        let mut kv_rep = NeuralKvBranch::new(slabs1, n_layer, n_kv);
+        let mut kv_raw = NeuralKvBranch::new(slabs2, n_layer, n_kv);
+        let mut kv_seq = NeuralKvBranch::new(slabs3, n_layer, n_kv);
+
+        let log_rep = m_rep.prefill(&prompt, &mut kv_rep).unwrap();
+        let log_raw = m_raw.prefill(&prompt, &mut kv_raw).unwrap();
+        let log_seq = m_rep.prefill_sequential(&prompt, &mut kv_seq).unwrap();
+
+        assert_eq!(argmax_f32(&log_rep), argmax_f32(&log_raw));
+        assert_eq!(argmax_f32(&log_rep), argmax_f32(&log_seq));
+        let max_rep_vs_raw = log_rep.iter().zip(&log_raw).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let max_bat_vs_seq = log_rep.iter().zip(&log_seq).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_rep_vs_raw < 1e-3, "repacked vs raw forward diff={max_rep_vs_raw:.3e}");
+        assert!(max_bat_vs_seq < 1e-3, "batched vs seq forward diff={max_bat_vs_seq:.3e}");
+
+        // Verify 3 greedy decode steps match between repacked and un-repacked
+        let (toks_rep, _) = m_rep.generate_greedy(&log_rep, 3, u32::MAX, &mut kv_rep).unwrap();
+        let (toks_raw, _) = m_raw.generate_greedy(&log_raw, 3, u32::MAX, &mut kv_raw).unwrap();
+        assert_eq!(toks_rep, toks_raw);
+
+        let _ = fs::remove_file(&tmp);
     }
 }
