@@ -90,6 +90,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         if let Some(ref inj) = hc.inject {
             self.launch_gemm_batch(inj, self.sc.batch.hc_xn.ptr, self.sc.batch.inject.ptr, mult, hc_dim, batch)?;
         }
+        if self.use_mmq && batch >= 8 {
+            self.launch_quantize_q8_1(self.sc.batch.cur.ptr, self.sc.batch.cur_q8.ptr, batch, n_embd)?;
+        }
         Ok(())
     }
 
@@ -281,6 +284,148 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let n_embd = self.cfg.n_embd;
         let n_ff = self.cfg.n_ff_exp;
         let top_k = self.cfg.expert_used_count;
+
+        if self.use_mmq && batch >= 8 {
+            let n_exp = self.cfg.expert_count;
+            let gu_fn = match gu_type {
+                GgmlType::Q4K => self.k.moe_grouped_gu_q4k,
+                GgmlType::Q5K => self.k.moe_grouped_gu_q5k,
+                other => return Err(format!("unsupported grouped MoE gate/up type {other:?}")),
+            };
+            let dn_fn = match dn_type {
+                GgmlType::Q5_1 => self.k.moe_grouped_dn_q51,
+                GgmlType::Q8_0 => self.k.moe_grouped_dn_q80,
+                other => return Err(format!("unsupported grouped MoE down type {other:?}")),
+            };
+            // 1. Single-CTA 512-bucket counting sort of cached expert pairs
+            {
+                let mut pti = self.sc.batch.top_ids.ptr;
+                let mut ptw = self.sc.batch.top_wts.ptr;
+                let mut ptbl = self.hot_cache.layer_table_ptr(cache_layer);
+                let mut poff = self.sc.batch.moe_offsets.ptr;
+                let mut pst = self.sc.batch.moe_sorted_toks.ptr;
+                let mut psk = self.sc.batch.moe_sorted_k.ptr;
+                let mut psw = self.sc.batch.moe_sorted_wts.ptr;
+                let mut bs = batch as i32;
+                let mut tk = top_k as i32;
+                let mut a: [*mut c_void; 9] = [
+                    &mut pti as *mut _ as *mut c_void,
+                    &mut ptw as *mut _ as *mut c_void,
+                    &mut ptbl as *mut _ as *mut c_void,
+                    &mut poff as *mut _ as *mut c_void,
+                    &mut pst as *mut _ as *mut c_void,
+                    &mut psk as *mut _ as *mut c_void,
+                    &mut psw as *mut _ as *mut c_void,
+                    &mut bs as *mut _ as *mut c_void,
+                    &mut tk as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.moe_group_tokens, [1, 1, 1], [512, 1, 1], 0, &mut a)?;
+            }
+            // 2. Expert-grouped INT8 Tensor Core Gate+Up+SwiGLU (reads each active expert ONCE per 32-tok tile!)
+            {
+                let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+                let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
+                let mut uo = up_off;
+                let mut ptbl = self.hot_cache.layer_table_ptr(cache_layer);
+                let mut poff = self.sc.batch.moe_offsets.ptr;
+                let mut pst = self.sc.batch.moe_sorted_toks.ptr;
+                let mut px = self.sc.batch.cur_q8.ptr;
+                let mut pi = self.sc.batch.ind_inter.ptr;
+                let mut nf = n_ff as i32;
+                let mut nc = n_embd as i32;
+                let mut a: [*mut c_void; 10] = [
+                    &mut pa as *mut _ as *mut c_void,
+                    &mut ss as *mut _ as *mut c_void,
+                    &mut uo as *mut _ as *mut c_void,
+                    &mut ptbl as *mut _ as *mut c_void,
+                    &mut poff as *mut _ as *mut c_void,
+                    &mut pst as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pi as *mut _ as *mut c_void,
+                    &mut nf as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(
+                    st,
+                    gu_fn,
+                    [n_ff.div_ceil(64) as u32, n_exp as u32, 1],
+                    [128, 1, 1],
+                    0,
+                    &mut a,
+                )?;
+            }
+            // 3. Quantize grouped SwiGLU intermediates to Q8_1
+            self.launch_quantize_q8_1(
+                self.sc.batch.ind_inter.ptr,
+                self.sc.batch.grouped_inter_q8.ptr,
+                batch * top_k,
+                n_ff,
+            )?;
+            // 4. Expert-grouped INT8 Tensor Core Down projection -> deterministic per-(tok, k) slots
+            {
+                let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+                let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
+                let mut dno = down_off;
+                let mut ptbl = self.hot_cache.layer_table_ptr(cache_layer);
+                let mut poff = self.sc.batch.moe_offsets.ptr;
+                let mut pst = self.sc.batch.moe_sorted_toks.ptr;
+                let mut psk = self.sc.batch.moe_sorted_k.ptr;
+                let mut psw = self.sc.batch.moe_sorted_wts.ptr;
+                let mut pi = self.sc.batch.grouped_inter_q8.ptr;
+                let mut pdt = self.sc.batch.moe_dn_tmp.ptr;
+                let mut tk = top_k as i32;
+                let mut nr = n_embd as i32;
+                let mut nc = n_ff as i32;
+                let mut a: [*mut c_void; 13] = [
+                    &mut pa as *mut _ as *mut c_void,
+                    &mut ss as *mut _ as *mut c_void,
+                    &mut dno as *mut _ as *mut c_void,
+                    &mut ptbl as *mut _ as *mut c_void,
+                    &mut poff as *mut _ as *mut c_void,
+                    &mut pst as *mut _ as *mut c_void,
+                    &mut psk as *mut _ as *mut c_void,
+                    &mut psw as *mut _ as *mut c_void,
+                    &mut pi as *mut _ as *mut c_void,
+                    &mut pdt as *mut _ as *mut c_void,
+                    &mut tk as *mut _ as *mut c_void,
+                    &mut nr as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(
+                    st,
+                    dn_fn,
+                    [n_embd.div_ceil(64) as u32, n_exp as u32, 1],
+                    [128, 1, 1],
+                    0,
+                    &mut a,
+                )?;
+            }
+            // 5. Deterministic k=0..top_k scatter-reduce into moe_gpu_acc
+            {
+                let mut pdt = self.sc.batch.moe_dn_tmp.ptr;
+                let mut psl = self.sc.batch.hit_slots.ptr;
+                let mut po = self.sc.batch.moe_gpu_acc.ptr;
+                let mut tk = top_k as i32;
+                let mut ne = n_embd as i32;
+                let mut bs = batch as i32;
+                let mut a: [*mut c_void; 6] = [
+                    &mut pdt as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut tk as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut bs as *mut _ as *mut c_void,
+                ];
+                return self.ctx.launch_on(
+                    st,
+                    self.k.moe_grouped_reduce,
+                    [n_embd.div_ceil(256) as u32, batch as u32, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut a,
+                );
+            }
+        }
 
         let gu_fn = match gu_type {
             GgmlType::Q4K => self.k.moe_ind_gu_b_q4k,

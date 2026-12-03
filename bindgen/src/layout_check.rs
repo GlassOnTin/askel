@@ -64,6 +64,7 @@ const C_PROBE_SRC: &str = r#"
 #include "ctrl/ctrl2080/ctrl2080fifo.h"
 #include "ctrl/ctrl2080/ctrl2080gr.h"
 #include "ctrl/ctrl2080/ctrl2080internal.h"
+#include "ctrl/ctrl2080/ctrl2080perf.h"
 #include "gsp/gsp_fw_wpr_meta.h"
 #include "gsp/gspifpub.h"
 #include "gpu/fsp/kern_fsp_cot_payload.h"
@@ -360,6 +361,9 @@ int main(void) {
     O(NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS, classEngineID);
     P(NV2080_CTRL_DMA_INVALIDATE_TLB_PARAMS);
     O(NV2080_CTRL_DMA_INVALIDATE_TLB_PARAMS, hVASpace);
+    P(NV2080_CTRL_PERF_BOOST_PARAMS);
+    O(NV2080_CTRL_PERF_BOOST_PARAMS, flags);
+    O(NV2080_CTRL_PERF_BOOST_PARAMS, duration);
     P(Nvca6fControl);
     O(Nvca6fControl, GPPut);
     return 0;
@@ -682,6 +686,9 @@ pub fn verify_c_vs_rust_layout(open_gpu_src: &Path) -> Result<LayoutCheckReport,
         ("OFF:NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS.classEngineID", offset_of!(b::Nv906fCtrlGetClassEngineidParams, classEngineID)),
         ("SIZE:NV2080_CTRL_DMA_INVALIDATE_TLB_PARAMS", size_of::<b::Nv2080CtrlDmaInvalidateTlbParams>()),
         ("OFF:NV2080_CTRL_DMA_INVALIDATE_TLB_PARAMS.hVASpace", offset_of!(b::Nv2080CtrlDmaInvalidateTlbParams, hVASpace)),
+        ("SIZE:NV2080_CTRL_PERF_BOOST_PARAMS", size_of::<b::Nv2080CtrlPerfBoostParams>()),
+        ("OFF:NV2080_CTRL_PERF_BOOST_PARAMS.flags", offset_of!(b::Nv2080CtrlPerfBoostParams, flags)),
+        ("OFF:NV2080_CTRL_PERF_BOOST_PARAMS.duration", offset_of!(b::Nv2080CtrlPerfBoostParams, duration)),
         ("SIZE:Nvca6fControl", size_of::<b::Nvca6fControl>()),
         ("OFF:Nvca6fControl.GPPut", offset_of!(b::Nvca6fControl, GPPut)),
     ];

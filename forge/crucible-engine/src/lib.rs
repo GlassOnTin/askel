@@ -28,6 +28,7 @@ pub mod graph_exec;
 pub mod hot_cache;
 #[allow(dead_code)]
 pub mod moe_pool;
+pub mod nvml;
 pub mod paged_kv;
 #[allow(dead_code)]
 pub mod prefill;

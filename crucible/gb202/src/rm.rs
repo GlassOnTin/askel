@@ -528,4 +528,113 @@ impl<'a> RmClient<'a> {
         }
         Ok(())
     }
+
+    /// Encode a GSP-RM `NV2080_CTRL_CMD_PERF_BOOST` (`0x2080200a`) control payload into `out`,
+    /// returning the exact byte count written (`sizeof(RpcGspRmControlV03_00) + sizeof(Nv2080CtrlPerfBoostParams)`).
+    pub fn encode_perf_boost_ctrl(
+        h_client: u32,
+        h_subdevice: u32,
+        params: Nv2080CtrlPerfBoostParams,
+        out: &mut [u8],
+    ) -> Result<usize, LimbError> {
+        let hdr_sz = core::mem::size_of::<RpcGspRmControlV03_00>();
+        let param_sz = core::mem::size_of::<Nv2080CtrlPerfBoostParams>();
+        if out.len() < hdr_sz + param_sz {
+            return Err(LimbError::MsgqSendFailed("perf_boost buffer too small"));
+        }
+        let ctrl_hdr = RpcGspRmControlV03_00 {
+            hClient: h_client,
+            hObject: h_subdevice,
+            cmd: NV2080_CTRL_CMD_PERF_BOOST,
+            status: 0,
+            paramsSize: param_sz as u32,
+            rmapiRpcFlags: 0,
+            rmctrlFlags: 0,
+            rmctrlAccessRight: 0,
+            reserved0: 0,
+        };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&ctrl_hdr as *const RpcGspRmControlV03_00) as *const u8,
+                out.as_mut_ptr(),
+                hdr_sz,
+            );
+            core::ptr::copy_nonoverlapping(
+                (&params as *const Nv2080CtrlPerfBoostParams) as *const u8,
+                out.as_mut_ptr().add(hdr_sz),
+                param_sz,
+            );
+        }
+        Ok(hdr_sz + param_sz)
+    }
+
+    /// Boost bare-metal GSP-RM out of `P8` idle clocks via `NV2080_CTRL_CMD_PERF_BOOST` (`0x2080200a`).
+    /// Pass `duration_secs = NV2080_CTRL_PERF_BOOST_DURATION_INFINITE` (`0xffffffff`) or `1..=3600`
+    /// and `boost_to_max = true` for `P0` CUDA compute clocks.
+    pub fn request_perf_boost<M: MmioBus>(
+        &mut self,
+        bus: &M,
+        h_client: u32,
+        h_subdevice: u32,
+        boost_to_max: bool,
+        cuda_priority_high: bool,
+        duration_secs: u32,
+    ) -> Result<Nv2080CtrlPerfBoostParams, LimbError> {
+        let cmd_bits = if boost_to_max {
+            NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX
+        } else {
+            NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_1LEVEL
+        };
+        let mut flags = cmd_bits | NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_YES;
+        if cuda_priority_high {
+            flags |= NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_PRIORITY_HIGH;
+        }
+        let duration = if duration_secs == NV2080_CTRL_PERF_BOOST_DURATION_INFINITE {
+            NV2080_CTRL_PERF_BOOST_DURATION_INFINITE
+        } else {
+            duration_secs.clamp(1, NV2080_CTRL_PERF_BOOST_DURATION_MAX)
+        };
+        let mut params = Nv2080CtrlPerfBoostParams { flags, duration };
+        self.rm_control(
+            bus,
+            h_client,
+            h_subdevice,
+            NV2080_CTRL_CMD_PERF_BOOST,
+            &mut params,
+        )?;
+        Ok(params)
+    }
+}
+
+#[cfg(test)]
+mod perf_boost_tests {
+    use super::*;
+
+    #[test]
+    fn perf_boost_ctrl_encodes_exact_595_99_02_rpc_payload() {
+        let flags = NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX
+            | NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_YES
+            | NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_PRIORITY_HIGH;
+        let params = Nv2080CtrlPerfBoostParams {
+            flags,
+            duration: NV2080_CTRL_PERF_BOOST_DURATION_INFINITE,
+        };
+        let mut buf = [0u8; 128];
+        let n = RmClient::encode_perf_boost_ctrl(0xc1d0_0001, 0xc1d0_0003, params, &mut buf)
+            .expect("encode perf_boost");
+        let hdr_sz = core::mem::size_of::<RpcGspRmControlV03_00>();
+        let param_sz = core::mem::size_of::<Nv2080CtrlPerfBoostParams>();
+        assert_eq!(param_sz, 8);
+        assert_eq!(n, hdr_sz + 8);
+        let hdr = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const RpcGspRmControlV03_00) };
+        let dec = unsafe {
+            core::ptr::read_unaligned(buf.as_ptr().add(hdr_sz) as *const Nv2080CtrlPerfBoostParams)
+        };
+        assert_eq!(hdr.hClient, 0xc1d0_0001);
+        assert_eq!(hdr.hObject, 0xc1d0_0003);
+        assert_eq!(hdr.cmd, 0x2080_200a);
+        assert_eq!(hdr.paramsSize, 8);
+        assert_eq!(dec.flags, 0x52); // BOOST_TO_MAX(0x2) | CUDA_YES(0x10) | CUDA_PRIORITY_HIGH(0x40)
+        assert_eq!(dec.duration, 0xffff_ffff);
+    }
 }

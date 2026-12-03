@@ -16,7 +16,7 @@ use crate::engine::{
     StepTelemetry, IDX_POOL_PTR_BASE, IDX_RAW_PTR_BASE, IQ4_NL_BLOCK_BYTES, IQ4_NL_BLOCK_ELEMS,
     KV_K_PTR_BASE, KV_V_PTR_BASE, PLE_PTR_IDX, SSM_CONV_PTR_BASE, SSM_STATE_PTR_BASE,
 };
-use crate::paged_kv::{KV_PAGE_TOKENS, QSA_BLOCKS_PER_PAGE, QSA_POOL_RATIO};
+use crate::paged_kv::{KV_PAGE_TOKENS, QSA_BLOCKS_PER_PAGE, QSA_POOL_RATIO, QSA_TOP_K_BLOCKS};
 use crate::state_tree::{GpuSlabPool, HybridCowBranch};
 
 impl<'ctx> HybridQwen4V17Engine<'ctx> {
@@ -211,8 +211,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         let conv_idx = SSM_CONV_PTR_BASE + ssm_slot;
         let state_idx = SSM_STATE_PTR_BASE + ssm_slot;
+        let _ = state_floats;
         self.launch_copy_slab_ind(dst_ptrs, src_ptrs, conv_idx, conv_floats)?;
-        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, state_idx, state_floats)?;
 
         {
             let mut p_ptrs = dst_ptrs;
@@ -235,7 +235,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         }
         {
             let qk_bytes = (c.ssm_group_count * c.ssm_state_size * 4) as u64;
-            let mut p_ptrs = dst_ptrs;
+            let mut p_src = src_ptrs;
+            let mut p_dst = dst_ptrs;
             let mut si = state_idx as i32;
             let mut pq = self.sc.conv_out.ptr;
             let mut pk = self.sc.conv_out.ptr + qk_bytes;
@@ -249,8 +250,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             let mut py = self.sc.y_inner.ptr(slot);
             let mut ng = c.ssm_group_count as i32;
             let mut eps = c.rms_eps;
-            let mut a: [*mut c_void; 14] = [
-                &mut p_ptrs as *mut _ as *mut c_void,
+            let mut a: [*mut c_void; 15] = [
+                &mut p_src as *mut _ as *mut c_void,
+                &mut p_dst as *mut _ as *mut c_void,
                 &mut si as *mut _ as *mut c_void,
                 &mut pq as *mut _ as *mut c_void,
                 &mut pk as *mut _ as *mut c_void,
@@ -267,9 +269,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ];
             self.ctx.launch_on(
                 st,
-                self.k.gdn_rec_ind,
+                self.k.gdn_rec_ind_cow,
                 [c.ssm_time_step_rank as u32, 1, 1],
-                [c.ssm_state_size as u32, 1, 1],
+                [256, 1, 1],
                 0,
                 &mut a,
             )
@@ -311,37 +313,109 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         if w.compress_ratio > 0 {
             let idx_dim = self.indexer_head_size;
+            let n_idx_h = self.indexer_n_head;
             let kpool = w.compress_ratio;
+            let top_blocks = (self.indexer_top_k / kpool).min(QSA_TOP_K_BLOCKS);
             self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_RAW_PTR_BASE + kv_slot, idx_raw_floats)?;
             self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_POOL_PTR_BASE + kv_slot, idx_pool_page_floats)?;
-            let mut pk = self.sc.idx_k.ptr(slot);
-            let mut p_raw_tbl = dst_ptrs + (IDX_RAW_PTR_BASE * 8) as u64;
-            let mut si = kv_slot as i32;
-            let mut pkn = w.indexer_k_norm.ptr;
-            let mut id = idx_dim as i32;
-            let mut kp = kpool as i32;
-            let mut pmeta = self.sc.step_meta.ptr;
-            let mut midx = meta_idx as i32;
-            let mut rd = c.rope_dim as i32;
-            let mut eps = c.rms_eps;
-            let mut fb = c.rope_freq_base as f32;
-            let mut ys = self.yarn_scale;
-            let mut a: [*mut c_void; 13] = [
-                &mut pk as *mut _ as *mut c_void,
-                &mut p_raw_tbl as *mut _ as *mut c_void,
-                &mut si as *mut _ as *mut c_void,
-                &mut p_idx_tbl as *mut _ as *mut c_void,
-                &mut pkn as *mut _ as *mut c_void,
-                &mut id as *mut _ as *mut c_void,
-                &mut kp as *mut _ as *mut c_void,
-                &mut pmeta as *mut _ as *mut c_void,
-                &mut midx as *mut _ as *mut c_void,
-                &mut rd as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-                &mut fb as *mut _ as *mut c_void,
-                &mut ys as *mut _ as *mut c_void,
-            ];
-            self.ctx.launch_on(st, self.k.qsa_pool4_pf16_ind, [1, 1, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
+            {
+                let mut pk = self.sc.idx_k.ptr(slot);
+                let mut p_raw_tbl = dst_ptrs + (IDX_RAW_PTR_BASE * 8) as u64;
+                let mut si = kv_slot as i32;
+                let mut pkn = w.indexer_k_norm.ptr;
+                let mut id = idx_dim as i32;
+                let mut kp = kpool as i32;
+                let mut pmeta = self.sc.step_meta.ptr;
+                let mut midx = meta_idx as i32;
+                let mut rd = c.rope_dim as i32;
+                let mut eps = c.rms_eps;
+                let mut fb = c.rope_freq_base as f32;
+                let mut ys = self.yarn_scale;
+                let mut a: [*mut c_void; 13] = [
+                    &mut pk as *mut _ as *mut c_void,
+                    &mut p_raw_tbl as *mut _ as *mut c_void,
+                    &mut si as *mut _ as *mut c_void,
+                    &mut p_idx_tbl as *mut _ as *mut c_void,
+                    &mut pkn as *mut _ as *mut c_void,
+                    &mut id as *mut _ as *mut c_void,
+                    &mut kp as *mut _ as *mut c_void,
+                    &mut pmeta as *mut _ as *mut c_void,
+                    &mut midx as *mut _ as *mut c_void,
+                    &mut rd as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fb as *mut _ as *mut c_void,
+                    &mut ys as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.qsa_pool4_pf16_ind, [1, 1, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
+            }
+            // V35 In-Graph GPU QSA Top-K selection (`0` CPU-GPU syncs across `pos > 2,048`!)
+            self.launch_gemv(&w.indexer_q_proj, self.sc.cur.ptr(slot), self.sc.idx_q.ptr, n_idx_h * idx_dim, c.n_embd)?;
+            {
+                let mut pq = self.sc.idx_q.ptr;
+                let mut pqn = w.indexer_q_norm.ptr;
+                let mut id = idx_dim as i32;
+                let mut rd = c.rope_dim as i32;
+                let mut pmeta = self.sc.step_meta.ptr;
+                let mut midx = meta_idx as i32;
+                let mut eps = c.rms_eps;
+                let mut fb = c.rope_freq_base as f32;
+                let mut a: [*mut c_void; 8] = [
+                    &mut pq as *mut _ as *mut c_void,
+                    &mut pqn as *mut _ as *mut c_void,
+                    &mut id as *mut _ as *mut c_void,
+                    &mut rd as *mut _ as *mut c_void,
+                    &mut pmeta as *mut _ as *mut c_void,
+                    &mut midx as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut fb as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.head_rope_dyn, [n_idx_h as u32, 1, 1], [idx_dim as u32, 1, 1], 0, &mut a)?;
+            }
+            {
+                let mut pq = self.sc.idx_q.ptr;
+                let mut pbs = self.sc.idx_scores.ptr;
+                let mut pmeta = self.sc.step_meta.ptr;
+                let mut midx = meta_idx as i32;
+                let mut kp = kpool as i32;
+                let mut itk = self.indexer_top_k as i32;
+                let mut tb = top_blocks as i32;
+                let mut nih = n_idx_h as i32;
+                let mut id = idx_dim as i32;
+                let mut a: [*mut c_void; 10] = [
+                    &mut pq as *mut _ as *mut c_void,
+                    &mut p_idx_tbl as *mut _ as *mut c_void,
+                    &mut pbs as *mut _ as *mut c_void,
+                    &mut pmeta as *mut _ as *mut c_void,
+                    &mut midx as *mut _ as *mut c_void,
+                    &mut kp as *mut _ as *mut c_void,
+                    &mut itk as *mut _ as *mut c_void,
+                    &mut tb as *mut _ as *mut c_void,
+                    &mut nih as *mut _ as *mut c_void,
+                    &mut id as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.qsa_score_pf16_dyn, [64, 1, 1], [128, 1, 1], 0, &mut a)?;
+            }
+            {
+                let mut pbs = self.sc.idx_scores.ptr;
+                let mut pkb = self.sc.kept_blocks.ptr;
+                let mut pnk = self.sc.qsa_n_kept.ptr;
+                let mut pmeta = self.sc.step_meta.ptr;
+                let mut midx = meta_idx as i32;
+                let mut kp = kpool as i32;
+                let mut itk = self.indexer_top_k as i32;
+                let mut tb = top_blocks as i32;
+                let mut a: [*mut c_void; 8] = [
+                    &mut pbs as *mut _ as *mut c_void,
+                    &mut pkb as *mut _ as *mut c_void,
+                    &mut pnk as *mut _ as *mut c_void,
+                    &mut pmeta as *mut _ as *mut c_void,
+                    &mut midx as *mut _ as *mut c_void,
+                    &mut kp as *mut _ as *mut c_void,
+                    &mut itk as *mut _ as *mut c_void,
+                    &mut tb as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.qsa_select_top_k, [1, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
         }
 
         {
@@ -410,7 +484,33 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ];
             self.ctx.launch_on(st, self.k.kv_append_pf16_ind, [kv_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
         }
-        {
+        if w.compress_ratio > 0 {
+            let mut pq = self.sc.q.ptr;
+            let mut pkb = self.sc.kept_blocks.ptr;
+            let mut pnk = self.sc.qsa_n_kept.ptr;
+            let mut kp = w.compress_ratio as i32;
+            let mut po = self.sc.attn_out.ptr(slot);
+            let mut nh = c.n_head as i32;
+            let mut nkv = c.n_head_kv as i32;
+            let mut hd = c.head_dim as i32;
+            let mut pmeta = self.sc.step_meta.ptr;
+            let mut midx = meta_idx as i32;
+            let mut a: [*mut c_void; 12] = [
+                &mut pq as *mut _ as *mut c_void,
+                &mut p_k_tbl as *mut _ as *mut c_void,
+                &mut p_v_tbl as *mut _ as *mut c_void,
+                &mut pkb as *mut _ as *mut c_void,
+                &mut pnk as *mut _ as *mut c_void,
+                &mut kp as *mut _ as *mut c_void,
+                &mut po as *mut _ as *mut c_void,
+                &mut nh as *mut _ as *mut c_void,
+                &mut nkv as *mut _ as *mut c_void,
+                &mut hd as *mut _ as *mut c_void,
+                &mut pmeta as *mut _ as *mut c_void,
+                &mut midx as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.qsa_gqa_pf16_dyn_ind, [c.n_head as u32, 1, 1], [512, 1, 1], 0, &mut a)?;
+        } else {
             let mut pq = self.sc.q.ptr;
             let mut po = self.sc.attn_out.ptr(slot);
             let mut nh = c.n_head as i32;
@@ -769,7 +869,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         branch: &mut HybridCowBranch,
     ) -> Result<StepTelemetry, String> {
         let pos = branch.tokens_committed;
-        if pos + 1 > self.indexer_top_k {
+        if self.kv_vram_page_budget < usize::MAX || branch.spilled_kv_page_pairs() > 0 {
             return self.forward_stage_k1_fast(
                 token_id,
                 incoming_res_hc,
@@ -851,6 +951,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.hot_cache.hits += (self.layers.len() * self.cfg.expert_used_count) as u64;
             self.fast_path_commits += 1;
             self.graph_replays += 1;
+            if pos + 1 > self.indexer_top_k {
+                let n_pool = (pos + 1) / QSA_POOL_RATIO;
+                let top_blocks = (self.indexer_top_k / QSA_POOL_RATIO).min(QSA_TOP_K_BLOCKS);
+                if n_pool > top_blocks {
+                    self.qsa_sparse_steps += self.n_kv_layers as u64;
+                    self.qsa_evicted_blocks_total +=
+                        (self.n_kv_layers * (n_pool - top_blocks)) as u64;
+                }
+            }
             let next_token = if compute_lm_head {
                 self.pin.arg_i[0].as_slice()[0] as u32
             } else {
@@ -919,7 +1028,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         branch: &mut HybridCowBranch,
     ) -> Result<(K2StepTelemetry, HybridCowBranch), String> {
         let pos0 = branch.tokens_committed;
-        if pos0 + 2 > self.indexer_top_k {
+        if self.kv_vram_page_budget < usize::MAX || branch.spilled_kv_page_pairs() > 0 {
             return self.forward_stage_k2_slow_with_mid(
                 tok0,
                 tok1,
@@ -1008,6 +1117,17 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.hot_cache.hits += (2 * self.layers.len() * self.cfg.expert_used_count) as u64;
             self.fast_path_commits += 1;
             self.graph_replays += 1;
+            let top_blocks = (self.indexer_top_k / QSA_POOL_RATIO).min(QSA_TOP_K_BLOCKS);
+            for p in [pos0 + 1, pos0 + 2] {
+                if p > self.indexer_top_k {
+                    let n_pool = p / QSA_POOL_RATIO;
+                    if n_pool > top_blocks {
+                        self.qsa_sparse_steps += self.n_kv_layers as u64;
+                        self.qsa_evicted_blocks_total +=
+                            (self.n_kv_layers * (n_pool - top_blocks)) as u64;
+                    }
+                }
+            }
             let (target_1, bonus_2) = if compute_lm_head {
                 (
                     self.pin.arg_i[0].as_slice()[0] as u32,

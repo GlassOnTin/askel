@@ -819,6 +819,66 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let top_k = self.cfg.expert_used_count;
         let st = self.stream.stream;
 
+        if self.use_mmvq {
+            let f_gu = match g_type {
+                GgmlType::Q4K => self.k.moe_ind_gu_q4k_dp4a,
+                GgmlType::Q5K => self.k.moe_ind_gu_q5k_dp4a,
+                other => return Err(format!("unsupported indirect gate/up type {other:?}")),
+            };
+            let f_dn = match d_type {
+                GgmlType::Q5_1 => self.k.moe_ind_dn_q51_dp4a,
+                GgmlType::Q8_0 => self.k.moe_ind_dn_q80_dp4a,
+                other => return Err(format!("unsupported indirect down type {other:?}")),
+            };
+            {
+                let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+                let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
+                let mut uo = up_off_in_slot;
+                let mut psl = self.sc.hit_slots.ptr(slot);
+                let mut px = self.sc.cur_q8.ptr(slot);
+                let mut pi = self.sc.ind_inter.ptr(slot);
+                let mut nf = n_ff as i32;
+                let mut nc = n_embd as i32;
+                let mut a: [*mut c_void; 8] = [
+                    &mut pa as *mut _ as *mut c_void,
+                    &mut ss as *mut _ as *mut c_void,
+                    &mut uo as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pi as *mut _ as *mut c_void,
+                    &mut nf as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, f_gu, [n_ff.div_ceil(4) as u32, top_k as u32, 1], [128, 1, 1], 0, &mut a)?;
+            }
+            self.launch_quantize_q8_1(self.sc.ind_inter.ptr(slot), self.sc.ind_inter_q8.ptr(slot), top_k, n_ff)?;
+            {
+                let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+                let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
+                let mut doff = down_off_in_slot;
+                let mut psl = self.sc.hit_slots.ptr(slot);
+                let mut pwt = self.sc.top_wts.ptr(slot);
+                let mut pi = self.sc.ind_inter_q8.ptr(slot);
+                let mut po = self.sc.moe_gpu_acc.ptr(slot);
+                let mut tk = top_k as i32;
+                let mut nr = n_embd as i32;
+                let mut nc = n_ff as i32;
+                let mut a: [*mut c_void; 10] = [
+                    &mut pa as *mut _ as *mut c_void,
+                    &mut ss as *mut _ as *mut c_void,
+                    &mut doff as *mut _ as *mut c_void,
+                    &mut psl as *mut _ as *mut c_void,
+                    &mut pwt as *mut _ as *mut c_void,
+                    &mut pi as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut tk as *mut _ as *mut c_void,
+                    &mut nr as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                ];
+                return self.ctx.launch_on(st, f_dn, [n_embd.div_ceil(4) as u32, 1, 1], [128, 1, 1], 0, &mut a);
+            }
+        }
+
         let f_gu = match g_type {
             GgmlType::Q4K => self.k.moe_ind_gu_q4k,
             GgmlType::Q5K => self.k.moe_ind_gu_q5k,
@@ -1560,6 +1620,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let x: Vec<f32> = (0..n_embd).map(|i| (((i * 29) % 97) as f32 - 48.0) * 0.015).collect();
         self.pin.cur_ffn[0].as_mut_slice().copy_from_slice(&x);
         self.ctx.copy_htod_async(self.sc.cur.ptr(0), self.pin.cur_ffn[0].as_slice(), st)?;
+        if self.use_mmvq {
+            self.launch_quantize_q8_1(self.sc.cur.ptr(0), self.sc.cur_q8.ptr(0), 1, n_embd)?;
+        }
 
         let raw = self.gguf.raw_bytes();
         let g_eb = n_ff * g_view.row_bytes;

@@ -31,6 +31,7 @@ pub use crate::state_tree::{
 
 pub(crate) const Q8_0_BLOCK_ELEMS: usize = 32;
 pub(crate) const Q8_0_BLOCK_BYTES: usize = 34;
+pub(crate) const Q8_1_BLOCK_BYTES: usize = 40;
 pub(crate) const IQ4_NL_BLOCK_ELEMS: usize = 32;
 pub(crate) const IQ4_NL_BLOCK_BYTES: usize = 18;
 pub const MAX_SEQ_LEN: usize = NATIVE_MAX_CTX;
@@ -284,6 +285,37 @@ pub(crate) struct Kernels {
     pub(crate) qsa_pool4_pf16_b: CUfunction,
     pub(crate) qsa_score_pf16_b: CUfunction,
     pub(crate) qsa_gqa_pf16_b: CUfunction,
+    // V35 Q8_1 + __dp4a MMVQ + INT8 Tensor Core MMQ + GPU expert-grouped MoE + in-graph GPU QSA
+    pub(crate) quantize_q8_1_b: CUfunction,
+    pub(crate) mmvq_q8_0: CUfunction,
+    pub(crate) mmvq_q4_k: CUfunction,
+    pub(crate) mmvq_q5_k: CUfunction,
+    pub(crate) mmvq_q6_k: CUfunction,
+    pub(crate) mmvq_q5_1: CUfunction,
+    pub(crate) mmvq2_q8_0: CUfunction,
+    pub(crate) mmvq2_q4_k: CUfunction,
+    pub(crate) mmvq2_q5_k: CUfunction,
+    pub(crate) mmvq2_q6_k: CUfunction,
+    pub(crate) mmvq2_q5_1: CUfunction,
+    pub(crate) moe_ind_gu_q4k_dp4a: CUfunction,
+    pub(crate) moe_ind_gu_q5k_dp4a: CUfunction,
+    pub(crate) moe_ind_dn_q51_dp4a: CUfunction,
+    pub(crate) moe_ind_dn_q80_dp4a: CUfunction,
+    pub(crate) mmq_b_q4_k: CUfunction,
+    pub(crate) mmq_b_q5_k: CUfunction,
+    pub(crate) mmq_b_q8_0: CUfunction,
+    pub(crate) mmq_b_q5_1: CUfunction,
+    pub(crate) mmq_b_q6_k: CUfunction,
+    pub(crate) moe_group_tokens: CUfunction,
+    pub(crate) moe_grouped_gu_q4k: CUfunction,
+    pub(crate) moe_grouped_gu_q5k: CUfunction,
+    pub(crate) moe_grouped_dn_q51: CUfunction,
+    pub(crate) moe_grouped_dn_q80: CUfunction,
+    pub(crate) moe_grouped_reduce: CUfunction,
+    pub(crate) qsa_score_pf16_dyn: CUfunction,
+    pub(crate) qsa_select_top_k: CUfunction,
+    pub(crate) qsa_gqa_pf16_dyn_ind: CUfunction,
+    pub(crate) gdn_rec_ind_cow: CUfunction,
 }
 
 pub(crate) struct BatchScratch<'ctx> {
@@ -320,6 +352,14 @@ pub(crate) struct BatchScratch<'ctx> {
     pub(crate) moe_gpu_acc: DevBuf<'ctx>,
     pub(crate) moe_cpu: DevBuf<'ctx>,
     pub(crate) ple_emb: DevBuf<'ctx>,
+    pub(crate) cur_q8: DevBuf<'ctx>,
+    pub(crate) x_q8: DevBuf<'ctx>,
+    pub(crate) moe_offsets: DevBuf<'ctx>,
+    pub(crate) moe_sorted_toks: DevBuf<'ctx>,
+    pub(crate) moe_sorted_k: DevBuf<'ctx>,
+    pub(crate) moe_sorted_wts: DevBuf<'ctx>,
+    pub(crate) grouped_inter_q8: DevBuf<'ctx>,
+    pub(crate) moe_dn_tmp: DevBuf<'ctx>,
 }
 
 pub(crate) struct DualBuf<'ctx> {
@@ -362,6 +402,10 @@ pub(crate) struct Scratch<'ctx> {
     pub(crate) idx_q: DevBuf<'ctx>,
     pub(crate) idx_scores: DevBuf<'ctx>,
     pub(crate) kept_blocks: DevBuf<'ctx>,
+    pub(crate) qsa_n_kept: DevBuf<'ctx>,
+    pub(crate) cur_q8: DualBuf<'ctx>,
+    pub(crate) x_q8: DualBuf<'ctx>,
+    pub(crate) ind_inter_q8: DualBuf<'ctx>,
     pub(crate) kv_k_ptrs0: Vec<DevBuf<'ctx>>,
     pub(crate) kv_v_ptrs0: Vec<DevBuf<'ctx>>,
     pub(crate) idx_ptrs0: Vec<DevBuf<'ctx>>,
@@ -565,6 +609,10 @@ pub struct HybridQwen4V17Engine<'ctx> {
     /// Total K+V page slabs hydrated back from host DDR5 into GDDR7 on demand.
     pub kv_pages_hydrated_from_ddr5: u64,
     pub(crate) kv_access_clock: u64,
+    /// V35: enable `Q8_1` + `__dp4a` `MMVQ` decode kernels (`true` by default; `CRUCIBLE_DISABLE_MMVQ=1` disables).
+    pub use_mmvq: bool,
+    /// V35: enable `Q8_1` + Blackwell INT8 Tensor Core `MMQ` & expert-grouped MoE prefill (`true` by default).
+    pub use_mmq: bool,
 }
 
 fn align256(n: usize) -> usize {
@@ -889,6 +937,36 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             qsa_pool4_pf16_b: module.get_fn("qsa_pool4_paged_f16_batch_sm120")?,
             qsa_score_pf16_b: module.get_fn("qsa_score_blocks_paged_f16_batch_sm120")?,
             qsa_gqa_pf16_b: module.get_fn("qsa_sparse_gqa_paged_f16_batch_sm120")?,
+            quantize_q8_1_b: module.get_fn("quantize_q8_1_batch_sm120")?,
+            mmvq_q8_0: module.get_fn("mmvq_q8_0_sm120")?,
+            mmvq_q4_k: module.get_fn("mmvq_q4_k_sm120")?,
+            mmvq_q5_k: module.get_fn("mmvq_q5_k_sm120")?,
+            mmvq_q6_k: module.get_fn("mmvq_q6_k_sm120")?,
+            mmvq_q5_1: module.get_fn("mmvq_q5_1_sm120")?,
+            mmvq2_q8_0: module.get_fn("mmvq2_q8_0_sm120")?,
+            mmvq2_q4_k: module.get_fn("mmvq2_q4_k_sm120")?,
+            mmvq2_q5_k: module.get_fn("mmvq2_q5_k_sm120")?,
+            mmvq2_q6_k: module.get_fn("mmvq2_q6_k_sm120")?,
+            mmvq2_q5_1: module.get_fn("mmvq2_q5_1_sm120")?,
+            moe_ind_gu_q4k_dp4a: module.get_fn("moe_ind_gu_q4k_dp4a_sm120")?,
+            moe_ind_gu_q5k_dp4a: module.get_fn("moe_ind_gu_q5k_dp4a_sm120")?,
+            moe_ind_dn_q51_dp4a: module.get_fn("moe_ind_dn_q51_dp4a_sm120")?,
+            moe_ind_dn_q80_dp4a: module.get_fn("moe_ind_dn_q80_dp4a_sm120")?,
+            mmq_b_q4_k: module.get_fn("mmq_batch_q4_k_sm120")?,
+            mmq_b_q5_k: module.get_fn("mmq_batch_q5_k_sm120")?,
+            mmq_b_q8_0: module.get_fn("mmq_batch_q8_0_sm120")?,
+            mmq_b_q5_1: module.get_fn("mmq_batch_q5_1_sm120")?,
+            mmq_b_q6_k: module.get_fn("mmq_batch_q6_k_sm120")?,
+            moe_group_tokens: module.get_fn("moe_group_tokens_sm120")?,
+            moe_grouped_gu_q4k: module.get_fn("moe_grouped_gu_q4k_sm120")?,
+            moe_grouped_gu_q5k: module.get_fn("moe_grouped_gu_q5k_sm120")?,
+            moe_grouped_dn_q51: module.get_fn("moe_grouped_dn_q51_sm120")?,
+            moe_grouped_dn_q80: module.get_fn("moe_grouped_dn_q80_sm120")?,
+            moe_grouped_reduce: module.get_fn("moe_grouped_reduce_sm120")?,
+            qsa_score_pf16_dyn: module.get_fn("qsa_score_blocks_paged_f16_dyn_sm120")?,
+            qsa_select_top_k: module.get_fn("qsa_select_top_k_sm120")?,
+            qsa_gqa_pf16_dyn_ind: module.get_fn("qsa_sparse_gqa_paged_f16_dyn_ind_sm120")?,
+            gdn_rec_ind_cow: module.get_fn("gdn_recurrence_ind_cow_sm120")?,
         };
 
         let (output_hc, output_weight) = if has_lm_and_mtp {
@@ -1118,8 +1196,21 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             moe_gpu_acc: ctx.alloc_zeroed(bmax * n_embd * 4)?,
             moe_cpu: ctx.alloc_zeroed(bmax * n_embd * 4)?,
             ple_emb: ctx.alloc_zeroed(bmax * n_embd * 4)?,
+            cur_q8: ctx.alloc_zeroed(bmax * (n_embd / 32) * Q8_1_BLOCK_BYTES)?,
+            x_q8: ctx.alloc_zeroed(
+                bmax * (hc_dim.max(q_dim).max(ssm_inner_size).max(n_embd) / 32) * Q8_1_BLOCK_BYTES,
+            )?,
+            moe_offsets: ctx.alloc_zeroed((expert_count + 1) * 4)?,
+            moe_sorted_toks: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
+            moe_sorted_k: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
+            moe_sorted_wts: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
+            grouped_inter_q8: ctx.alloc_zeroed(
+                bmax * expert_used_count * (n_ff_exp / 32) * Q8_1_BLOCK_BYTES,
+            )?,
+            moe_dn_tmp: ctx.alloc_zeroed(bmax * expert_used_count * n_embd * 4)?,
         };
 
+        let max_in_dim = hc_dim.max(q_dim).max(ssm_inner_size).max(n_embd);
         let sc = Scratch {
             embd: DualBuf::alloc(ctx, n_embd * 4)?,
             res_hc: DualBuf::alloc(ctx, hc_dim * 4)?,
@@ -1144,6 +1235,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             idx_q: ctx.alloc_zeroed(indexer_n_head * indexer_head_size * 4)?,
             idx_scores: ctx.alloc_zeroed(MAX_QSA_BLOCKS * 4)?,
             kept_blocks: ctx.alloc_zeroed(QSA_TOP_K_BLOCKS * 4)?,
+            qsa_n_kept: ctx.alloc_zeroed(4)?,
+            cur_q8: DualBuf::alloc(ctx, (n_embd / 32) * Q8_1_BLOCK_BYTES)?,
+            x_q8: DualBuf::alloc(ctx, (max_in_dim / 32) * Q8_1_BLOCK_BYTES)?,
+            ind_inter_q8: DualBuf::alloc(ctx, expert_used_count * (n_ff_exp / 32) * Q8_1_BLOCK_BYTES)?,
             kv_k_ptrs0,
             kv_v_ptrs0,
             idx_ptrs0,
@@ -1352,6 +1447,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             kv_pages_spilled_to_ddr5: 0,
             kv_pages_hydrated_from_ddr5: 0,
             kv_access_clock: 1,
+            use_mmvq: std::env::var_os("CRUCIBLE_DISABLE_MMVQ").is_none(),
+            use_mmq: std::env::var_os("CRUCIBLE_DISABLE_MMQ").is_none(),
         })
     }
 
@@ -1374,6 +1471,20 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
     pub fn use_vnni(&self) -> bool {
         self.moe_pool.vnni_enabled()
+    }
+
+    pub fn set_use_mmvq(&mut self, enabled: bool) {
+        if self.use_mmvq != enabled {
+            self.use_mmvq = enabled;
+            self.graph_k1_nolm = None;
+            self.graph_k1_lm = None;
+            self.graph_k2_nolm = None;
+            self.graph_k2_lm = None;
+        }
+    }
+
+    pub fn set_use_mmq(&mut self, enabled: bool) {
+        self.use_mmq = enabled;
     }
 
     pub fn reset_fast_path_stats(&mut self) {
@@ -1771,6 +1882,43 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn mmq_type_supported(ggml_type: GgmlType, n_cols: usize) -> bool {
+        match ggml_type {
+            GgmlType::Q8_0 | GgmlType::Q5_1 => n_cols % 32 == 0,
+            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => n_cols % 256 == 0,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn launch_quantize_q8_1(
+        &self,
+        x_ptr: CUdeviceptr,
+        q8_ptr: CUdeviceptr,
+        batch: usize,
+        n_cols: usize,
+    ) -> Result<(), String> {
+        let mut px = x_ptr;
+        let mut py = q8_ptr;
+        let mut bs = batch as i32;
+        let mut nc = n_cols as i32;
+        let nb = n_cols / 32;
+        let mut args: [*mut c_void; 4] = [
+            &mut px as *mut _ as *mut c_void,
+            &mut py as *mut _ as *mut c_void,
+            &mut bs as *mut _ as *mut c_void,
+            &mut nc as *mut _ as *mut c_void,
+        ];
+        self.ctx.launch_on(
+            self.stream.stream,
+            self.k.quantize_q8_1_b,
+            [nb.div_ceil(4) as u32, batch as u32, 1],
+            [128, 1, 1],
+            0,
+            &mut args,
+        )
+    }
+
     pub(crate) fn launch_gemv_raw(
         &self,
         w_ptr: CUdeviceptr,
@@ -1780,14 +1928,56 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         n_rows: usize,
         n_cols: usize,
     ) -> Result<(), String> {
+        let s = self.stream.stream;
+        let grid = [n_rows.div_ceil(4) as u32, 1, 1];
+        let block = [128, 1, 1];
+        if self.use_mmvq && Self::mmq_type_supported(ggml_type, n_cols) {
+            let mut pw = w_ptr;
+            let mut px = if x_ptr == self.sc.cur.ptr(0) && n_cols == self.cfg.n_embd {
+                self.sc.cur_q8.ptr(0)
+            } else if x_ptr == self.sc.cur.ptr(1) && n_cols == self.cfg.n_embd {
+                self.sc.cur_q8.ptr(1)
+            } else {
+                self.launch_quantize_q8_1(x_ptr, self.sc.x_q8.ptr(0), 1, n_cols)?;
+                self.sc.x_q8.ptr(0)
+            };
+            let mut py = y_ptr;
+            let mut nr = n_rows as i32;
+            let mut nc = n_cols as i32;
+            if ggml_type == GgmlType::Q8_0 {
+                let mut pb = 0u64;
+                let mut args: [*mut c_void; 6] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                    &mut py as *mut _ as *mut c_void,
+                    &mut nr as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                ];
+                return self.ctx.launch_on(s, self.k.mmvq_q8_0, grid, block, 0, &mut args);
+            }
+            let func = match ggml_type {
+                GgmlType::Q4K => self.k.mmvq_q4_k,
+                GgmlType::Q5K => self.k.mmvq_q5_k,
+                GgmlType::Q6K => self.k.mmvq_q6_k,
+                GgmlType::Q5_1 => self.k.mmvq_q5_1,
+                _ => unreachable!(),
+            };
+            let mut args: [*mut c_void; 5] = [
+                &mut pw as *mut _ as *mut c_void,
+                &mut px as *mut _ as *mut c_void,
+                &mut py as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+            ];
+            return self.ctx.launch_on(s, func, grid, block, 0, &mut args);
+        }
+
         let mut pw = w_ptr;
         let mut px = x_ptr;
         let mut py = y_ptr;
         let mut nr = n_rows as i32;
         let mut nc = n_cols as i32;
-        let grid = [n_rows.div_ceil(4) as u32, 1, 1];
-        let block = [128, 1, 1];
-        let s = self.stream.stream;
 
         if ggml_type == GgmlType::Q8_0 {
             let mut pb = 0u64;
@@ -1843,6 +2033,55 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         n_rows: usize,
         n_cols: usize,
     ) -> Result<(), String> {
+        let grid = [n_rows.div_ceil(4) as u32, 1, 1];
+        let block = [128, 1, 1];
+        if self.use_mmvq && Self::mmq_type_supported(ggml_type, n_cols) {
+            let mut pw = w_ptr;
+            let (mut px0, mut px1) = if x.ptr(0) == self.sc.cur.ptr(0) && n_cols == self.cfg.n_embd
+            {
+                (self.sc.cur_q8.ptr(0), self.sc.cur_q8.ptr(1))
+            } else {
+                self.launch_quantize_q8_1(x.ptr(0), self.sc.x_q8.ptr(0), 1, n_cols)?;
+                self.launch_quantize_q8_1(x.ptr(1), self.sc.x_q8.ptr(1), 1, n_cols)?;
+                (self.sc.x_q8.ptr(0), self.sc.x_q8.ptr(1))
+            };
+            let mut py0 = y.ptr(0);
+            let mut py1 = y.ptr(1);
+            let mut nr = n_rows as i32;
+            let mut nc = n_cols as i32;
+            if ggml_type == GgmlType::Q8_0 {
+                let mut pb = 0u64;
+                let mut args: [*mut c_void; 8] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px0 as *mut _ as *mut c_void,
+                    &mut px1 as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                    &mut py0 as *mut _ as *mut c_void,
+                    &mut py1 as *mut _ as *mut c_void,
+                    &mut nr as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                ];
+                return self.ctx.launch_on(self.stream.stream, self.k.mmvq2_q8_0, grid, block, 0, &mut args);
+            }
+            let func = match ggml_type {
+                GgmlType::Q4K => self.k.mmvq2_q4_k,
+                GgmlType::Q5K => self.k.mmvq2_q5_k,
+                GgmlType::Q6K => self.k.mmvq2_q6_k,
+                GgmlType::Q5_1 => self.k.mmvq2_q5_1,
+                _ => unreachable!(),
+            };
+            let mut args: [*mut c_void; 7] = [
+                &mut pw as *mut _ as *mut c_void,
+                &mut px0 as *mut _ as *mut c_void,
+                &mut px1 as *mut _ as *mut c_void,
+                &mut py0 as *mut _ as *mut c_void,
+                &mut py1 as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+            ];
+            return self.ctx.launch_on(self.stream.stream, func, grid, block, 0, &mut args);
+        }
+
         let mut pw = w_ptr;
         let mut px0 = x.ptr(0);
         let mut px1 = x.ptr(1);
@@ -1850,8 +2089,6 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let mut py1 = y.ptr(1);
         let mut nr = n_rows as i32;
         let mut nc = n_cols as i32;
-        let grid = [n_rows.div_ceil(4) as u32, 1, 1];
-        let block = [128, 1, 1];
         let func = match ggml_type {
             GgmlType::Q8_0 => self.k.gemv2_q8_0,
             GgmlType::Q4K => self.k.gemv2_q4_k,
@@ -1896,6 +2133,52 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         n_cols: usize,
         batch: usize,
     ) -> Result<(), String> {
+        let s = self.stream.stream;
+        let block = [128, 1, 1];
+        if self.use_mmq && batch >= 8 && Self::mmq_type_supported(ggml_type, n_cols) {
+            let mut pw = w_ptr;
+            let mut px = if x_ptr == self.sc.batch.cur.ptr && n_cols == self.cfg.n_embd {
+                self.sc.batch.cur_q8.ptr
+            } else {
+                self.launch_quantize_q8_1(x_ptr, self.sc.batch.x_q8.ptr, batch, n_cols)?;
+                self.sc.batch.x_q8.ptr
+            };
+            let mut py = y_ptr;
+            let mut nr = n_rows as i32;
+            let mut nc = n_cols as i32;
+            let mut bs = batch as i32;
+            let grid = [n_rows.div_ceil(64) as u32, batch.div_ceil(32) as u32, 1];
+            if ggml_type == GgmlType::Q8_0 {
+                let mut pb = 0u64;
+                let mut args: [*mut c_void; 7] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                    &mut py as *mut _ as *mut c_void,
+                    &mut nr as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                    &mut bs as *mut _ as *mut c_void,
+                ];
+                return self.ctx.launch_on(s, self.k.mmq_b_q8_0, grid, block, 0, &mut args);
+            }
+            let func = match ggml_type {
+                GgmlType::Q4K => self.k.mmq_b_q4_k,
+                GgmlType::Q5K => self.k.mmq_b_q5_k,
+                GgmlType::Q6K => self.k.mmq_b_q6_k,
+                GgmlType::Q5_1 => self.k.mmq_b_q5_1,
+                _ => unreachable!(),
+            };
+            let mut args: [*mut c_void; 6] = [
+                &mut pw as *mut _ as *mut c_void,
+                &mut px as *mut _ as *mut c_void,
+                &mut py as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+                &mut bs as *mut _ as *mut c_void,
+            ];
+            return self.ctx.launch_on(s, func, grid, block, 0, &mut args);
+        }
+
         let mut pw = w_ptr;
         let mut px = x_ptr;
         let mut py = y_ptr;
@@ -1903,8 +2186,6 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let mut nc = n_cols as i32;
         let mut bs = batch as i32;
         let grid = [n_rows.div_ceil(4) as u32, batch.div_ceil(8) as u32, 1];
-        let block = [128, 1, 1];
-        let s = self.stream.stream;
 
         if ggml_type == GgmlType::Q8_0 {
             let mut pb = 0u64;
@@ -2004,6 +2285,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         if let Some(ref inj) = hc.inject {
             self.launch_gemv(inj, self.sc.hc_xn.ptr(slot), self.sc.inject.ptr(slot), mult, hc_dim)?;
         }
+        if self.use_mmvq {
+            self.launch_quantize_q8_1(self.sc.cur.ptr(slot), self.sc.cur_q8.ptr(slot), 1, n_embd)?;
+        }
         Ok(())
     }
 
@@ -2058,6 +2342,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         }
         if let Some(ref inj) = hc.inject {
             self.launch_gemv2(inj, &self.sc.hc_xn, &self.sc.inject, mult, hc_dim)?;
+        }
+        if self.use_mmvq {
+            self.launch_quantize_q8_1(self.sc.cur.ptr(0), self.sc.cur_q8.ptr(0), 1, n_embd)?;
+            self.launch_quantize_q8_1(self.sc.cur.ptr(1), self.sc.cur_q8.ptr(1), 1, n_embd)?;
         }
         Ok(())
     }

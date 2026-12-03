@@ -19,6 +19,7 @@ use crucible_engine::cuda_driver::CudaContext;
 use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools};
 use crucible_engine::engine::{GpuSlabPool, HybridQwen4V17Engine};
 use crucible_engine::moe_pool::default_moe_threads;
+use crucible_engine::nvml::NvmlProbe;
 use crucible_engine::prefix_cache::{CowPrefixCache, ServerEngine, ServerPools};
 use crucible_engine::tri_engine::{TriQwen4Engine, TriSlabPools};
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
@@ -195,33 +196,50 @@ fn probe_systemd_scope_available() -> bool {
 fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
     println!("crucible {VERSION} · doctor (0 MiB VRAM)");
 
-    // 1. bwrap
-    let bwrap_ver = Command::new("/usr/bin/bwrap")
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-    match bwrap_ver {
-        Some(v) => println!("  bwrap:        ok ({v})"),
-        None => println!("  bwrap:        missing (/usr/bin/bwrap not found)"),
-    }
-
-    // 2. rustc vs rust-toolchain.toml
     let repo_root = discover_repo_root();
     let pin = repo_root
         .as_deref()
         .and_then(pinned_toolchain_channel);
-    let rustc_ver = probe_rustc_version(pin.as_deref());
+    let pin_ref = pin.as_deref();
+
+    // Run independent host probes concurrently so `crucible doctor` completes in < 25 ms.
+    let (bwrap_ver, rustc_ver, has_systemd, models, nv_rows) = std::thread::scope(|s| {
+        let h_bwrap = s.spawn(|| {
+            Command::new("/usr/bin/bwrap")
+                .arg("--version")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        });
+        let h_rustc = s.spawn(|| probe_rustc_version(pin_ref));
+        let h_sysd = s.spawn(probe_systemd_scope_available);
+        let h_models = s.spawn(discover_all_models);
+        let h_nvml = s.spawn(|| {
+            NvmlProbe::doctor_snapshot()
+                .iter()
+                .map(|g| g.format_compact())
+                .collect::<Vec<String>>()
+        });
+        (
+            h_bwrap.join().unwrap_or(None),
+            h_rustc.join().unwrap_or(None),
+            h_sysd.join().unwrap_or(false),
+            h_models.join().unwrap_or_default(),
+            h_nvml.join().unwrap_or_default(),
+        )
+    });
+
+    match bwrap_ver {
+        Some(v) => println!("  bwrap:        ok ({v})"),
+        None => println!("  bwrap:        missing (/usr/bin/bwrap not found)"),
+    }
     match (rustc_ver, pin) {
         (Some(v), Some(p)) => println!("  rustc:        ok ({v}; pin {p})"),
         (Some(v), None) => println!("  rustc:        ok ({v})"),
         (None, Some(p)) => println!("  rustc:        missing (required pin {p})"),
         (None, None) => println!("  rustc:        missing"),
     }
-
-    // 3. containment mode (systemd-run user cgroup vs prlimit fallback)
-    let has_systemd = probe_systemd_scope_available();
     let has_prlimit = Path::new("/usr/bin/prlimit").is_file();
     if has_systemd {
         println!("  containment:  systemd-run --user --scope (MemoryMax=16G) + bwrap");
@@ -252,7 +270,6 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
     }
 
     // 5. Discovered GGUF models (single scan, then resolve default-cpu / default-gpu)
-    let models = discover_all_models();
     let pick_by_tier = |prefer_gpu: bool| -> Option<DiscoveredModel> {
         if let Some(ref p) = cfg.explicit_model {
             return discover_model(prefer_gpu, Some(p)).ok();
@@ -305,24 +322,7 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
         }
     }
 
-    // 6. GPU status (read-only sysfs + nvidia-smi, zero libcuda.so)
-    let mut nv_rows = Vec::new();
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=pci.bus_id,name,memory.used",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    nv_rows.push(trimmed.to_string());
-                }
-            }
-        }
-    }
+    // 6. GPU status (sub-15ms NO_ATTACH dlopen NVML + /proc/driver/nvidia + sysfs, zero libcuda.so)
     let mut vfio_nv = Vec::new();
     if let Ok(rd) = fs::read_dir("/sys/bus/pci/devices") {
         let mut bdfs: Vec<String> = rd
@@ -356,7 +356,7 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
             vfio_nv.len()
         );
         for row in nv_rows {
-            println!("    - {row} MiB");
+            println!("    - {row}");
         }
         for bdf in vfio_nv {
             println!("    - {bdf} (vfio-pci isolated)");
@@ -919,8 +919,13 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                 println!(
                     "gpu · {} · active={active} · live_slabs={:?}",
                     discovered.display_name,
-                    pools.live_slabs()
+                    pools.live_slabs_all()
                 );
+                if let Ok(gpus) = NvmlProbe::snapshot() {
+                    for g in gpus {
+                        println!("  {}", g.format_compact());
+                    }
+                }
                 Ok(true)
             }
             SlashCommand::Drop(name_opt) => {

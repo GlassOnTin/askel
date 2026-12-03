@@ -131,6 +131,8 @@ pub struct TriQwen4Engine<'c0, 'c1, 'c2> {
     pin_handoff_k1: PinnedBuf<'c0, f32>,
     pin_handoff_k2: PinnedBuf<'c0, f32>,
     pin_handoff_batch: PinnedBuf<'c0, f32>,
+    pin_pipe_01: [PinnedBuf<'c0, f32>; 2],
+    pin_pipe_12: [PinnedBuf<'c0, f32>; 2],
     pub freeze_promotions: bool,
     pub prefill_batch_cap: usize,
     pub prewarm_summary: [(usize, usize, f64); 3],
@@ -209,6 +211,14 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         let pin_handoff_k1 = ctx0.alloc_pinned::<f32>(hc_dim)?;
         let pin_handoff_k2 = ctx0.alloc_pinned::<f32>(2 * hc_dim)?;
         let pin_handoff_batch = ctx0.alloc_pinned::<f32>(MAX_PREFILL_BATCH * hc_dim)?;
+        let pin_pipe_01 = [
+            ctx0.alloc_pinned::<f32>(512 * hc_dim)?,
+            ctx0.alloc_pinned::<f32>(512 * hc_dim)?,
+        ];
+        let pin_pipe_12 = [
+            ctx0.alloc_pinned::<f32>(512 * hc_dim)?,
+            ctx0.alloc_pinned::<f32>(512 * hc_dim)?,
+        ];
 
         ctx1.set_current()?;
         let mut stage1 = HybridQwen4V17Engine::load_stage(
@@ -243,6 +253,8 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             pin_handoff_k1,
             pin_handoff_k2,
             pin_handoff_batch,
+            pin_pipe_01,
+            pin_pipe_12,
             freeze_promotions: false,
             prefill_batch_cap: MAX_PREFILL_BATCH,
             prewarm_summary: [(0, 0, 0.0); 3],
@@ -307,6 +319,18 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         self.stage0.set_use_vnni(enabled);
         self.stage1.set_use_vnni(enabled);
         self.stage2.set_use_vnni(enabled);
+    }
+
+    pub fn set_use_mmvq(&mut self, enabled: bool) {
+        self.stage0.set_use_mmvq(enabled);
+        self.stage1.set_use_mmvq(enabled);
+        self.stage2.set_use_mmvq(enabled);
+    }
+
+    pub fn set_use_mmq(&mut self, enabled: bool) {
+        self.stage0.set_use_mmq(enabled);
+        self.stage1.set_use_mmq(enabled);
+        self.stage2.set_use_mmq(enabled);
     }
 
     pub fn use_vnni(&self) -> bool {
@@ -465,6 +489,169 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         let mut chunks = 0usize;
 
         let chunk_cap = self.prefill_batch_cap.clamp(1, MAX_PREFILL_BATCH);
+        // V35 3-Stage Micro-Batch Pipeline Prefill: overlap Stage 0 (0..16), Stage 1 (16..32),
+        // and Stage 2 (32..48 + LM) concurrently across all 3 RTX 5090s with double-buffered
+        // pinned handoffs (100% bit-exact FP32 res_hc, zero redundant H2D copies!).
+        let pipe_cap = chunk_cap.min(512);
+        if tokens.len() > pipe_cap && pipe_cap >= 64 {
+            struct SendPtr<T>(*mut T);
+            unsafe impl<T> Send for SendPtr<T> {}
+            struct SendConstPtr<T>(*const T);
+            unsafe impl<T> Send for SendConstPtr<T> {}
+
+            let ranges: Vec<(usize, usize)> = (0..tokens.len())
+                .step_by(pipe_cap)
+                .map(|s| (s, (s + pipe_cap).min(tokens.len())))
+                .collect();
+            let n_chunks = ranges.len();
+            self.stage0.promote_on_miss = !self.freeze_promotions;
+            self.stage1.promote_on_miss = !self.freeze_promotions;
+            self.stage2.promote_on_miss = !self.freeze_promotions;
+
+            for w in 0..(n_chunks + 2) {
+                let c0 = (w < n_chunks).then_some(w);
+                let c1 = (w >= 1 && w - 1 < n_chunks).then_some(w - 1);
+                let c2 = (w >= 2 && w - 2 < n_chunks).then_some(w - 2);
+
+                let s0_ptr = SendPtr(&mut self.stage0 as *mut HybridQwen4V17Engine<'c0>);
+                let s1_ptr = SendPtr(&mut self.stage1 as *mut HybridQwen4V17Engine<'c1>);
+                let s2_ptr = SendPtr(&mut self.stage2 as *mut HybridQwen4V17Engine<'c2>);
+                let p0_ptr = SendPtr(&mut pools.p0 as *mut GpuSlabPool<'c0>);
+                let p1_ptr = SendPtr(&mut pools.p1 as *mut GpuSlabPool<'c1>);
+                let p2_ptr = SendPtr(&mut pools.p2 as *mut GpuSlabPool<'c2>);
+                let b0_ptr = SendPtr(&mut branch.b0 as *mut HybridCowBranch);
+                let b1_ptr = SendPtr(&mut branch.b1 as *mut HybridCowBranch);
+                let b2_ptr = SendPtr(&mut branch.b2 as *mut HybridCowBranch);
+
+                let idx_w = w & 1;
+                let idx_prev = (w + 1) & 1;
+                let out01_ptr = SendPtr(self.pin_pipe_01[idx_w].as_mut_slice().as_mut_ptr());
+                let in01_ptr = SendConstPtr(self.pin_pipe_01[idx_prev].as_slice().as_ptr());
+                let out12_ptr = SendPtr(self.pin_pipe_12[idx_prev].as_mut_slice().as_mut_ptr());
+                let in12_ptr = SendConstPtr(self.pin_pipe_12[idx_w].as_slice().as_ptr());
+
+                let (r0, r1, r2) = std::thread::scope(|s| {
+                    let h0 = c0.map(|ci| {
+                        let (st_i, en_i) = ranges[ci];
+                        let chunk = &tokens[st_i..en_i];
+                        let slice_len = chunk.len() * hc_dim;
+                        let s0 = s0_ptr;
+                        let p0 = p0_ptr;
+                        let b0 = b0_ptr;
+                        let dst = out01_ptr;
+                        s.spawn(move || {
+                            let (s0, p0, b0, dst) = (s0, p0, b0, dst);
+                            unsafe {
+                                let dst_sl = std::slice::from_raw_parts_mut(dst.0, slice_len);
+                                (*s0.0).forward_stage_prefill_batch(
+                                    chunk,
+                                    None,
+                                    Some(dst_sl),
+                                    false,
+                                    false,
+                                    &mut *p0.0,
+                                    &mut *b0.0,
+                                )
+                            }
+                        })
+                    });
+                    let h1 = c1.map(|ci| {
+                        let (st_i, en_i) = ranges[ci];
+                        let chunk = &tokens[st_i..en_i];
+                        let slice_len = chunk.len() * hc_dim;
+                        let s1 = s1_ptr;
+                        let p1 = p1_ptr;
+                        let b1 = b1_ptr;
+                        let src = in01_ptr;
+                        let dst = out12_ptr;
+                        s.spawn(move || {
+                            let (s1, p1, b1, src, dst) = (s1, p1, b1, src, dst);
+                            unsafe {
+                                let src_sl = std::slice::from_raw_parts(src.0, slice_len);
+                                let dst_sl = std::slice::from_raw_parts_mut(dst.0, slice_len);
+                                (*s1.0).forward_stage_prefill_batch(
+                                    chunk,
+                                    Some(src_sl),
+                                    Some(dst_sl),
+                                    false,
+                                    false,
+                                    &mut *p1.0,
+                                    &mut *b1.0,
+                                )
+                            }
+                        })
+                    });
+                    let h2 = c2.map(|ci| {
+                        let (st_i, en_i) = ranges[ci];
+                        let chunk = &tokens[st_i..en_i];
+                        let slice_len = chunk.len() * hc_dim;
+                        let is_last = ci + 1 == n_chunks;
+                        let s2 = s2_ptr;
+                        let p2 = p2_ptr;
+                        let b2 = b2_ptr;
+                        let src = in12_ptr;
+                        s.spawn(move || {
+                            let (s2, p2, b2, src) = (s2, p2, b2, src);
+                            unsafe {
+                                let src_sl = std::slice::from_raw_parts(src.0, slice_len);
+                                (*s2.0).forward_stage_prefill_batch(
+                                    chunk,
+                                    Some(src_sl),
+                                    None,
+                                    is_last && compute_last_lm_head,
+                                    is_last && download_last_logits,
+                                    &mut *p2.0,
+                                    &mut *b2.0,
+                                )
+                            }
+                        })
+                    });
+                    (
+                        h0.map(|h| h.join().unwrap_or_else(|_| Err("stage0 prefill panicked".into()))),
+                        h1.map(|h| h.join().unwrap_or_else(|_| Err("stage1 prefill panicked".into()))),
+                        h2.map(|h| h.join().unwrap_or_else(|_| Err("stage2 prefill panicked".into()))),
+                    )
+                });
+
+                let mut s0_ms = 0.0;
+                let mut s1_ms = 0.0;
+                let mut s2_ms = 0.0;
+                if let Some(res) = r0 {
+                    let st = res?;
+                    s0_ms = st.total_ms;
+                    peak_rss = peak_rss.max(st.peak_rss_mib);
+                }
+                if let Some(res) = r1 {
+                    let st = res?;
+                    s1_ms = st.total_ms;
+                    peak_rss = peak_rss.max(st.peak_rss_mib);
+                }
+                if let Some(res) = r2 {
+                    let st = res?;
+                    s2_ms = st.total_ms;
+                    peak_rss = peak_rss.max(st.peak_rss_mib);
+                    if c2 == Some(n_chunks - 1) {
+                        next_token = st.next_token;
+                        logits = st.logits;
+                    }
+                }
+                if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
+                    eprintln!(
+                        "[prof:tri-prefill-pipe] wave={w}/{n_chunks} s0={s0_ms:.1}ms s1={s1_ms:.1}ms s2={s2_ms:.1}ms"
+                    );
+                }
+            }
+            peak_rss = peak_rss.max(current_vm_rss_mib());
+            return Ok(TriBatchPrefillResult {
+                next_token,
+                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                handoff_ms: 0.0,
+                peak_rss_mib: peak_rss,
+                chunks: n_chunks,
+                logits,
+            });
+        }
+
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk_len = (tokens.len() - offset).min(chunk_cap);
@@ -488,55 +675,35 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             } else {
                 let slice_len = chunk_len * hc_dim;
 
-                // Stage 0 (0..16)
+                // Stage 0 (0..16) with piggybacked D2H export
                 self.stage0.promote_on_miss = !self.freeze_promotions;
                 let st0 = self.stage0.forward_stage_prefill_batch(
                     chunk,
                     None,
-                    None,
+                    Some(&mut self.pin_handoff_batch.as_mut_slice()[..slice_len]),
                     false,
                     false,
                     &mut pools.p0,
                     &mut branch.b0,
                 )?;
 
-                let t_h01 = Instant::now();
-                self.stage0.copy_batch_res_hc_dtoh_sync(
-                    &mut self.pin_handoff_batch.as_mut_slice()[..slice_len],
-                )?;
-                self.stage1.copy_batch_res_hc_htod_sync(
-                    &self.pin_handoff_batch.as_slice()[..slice_len],
-                )?;
-                let h01_ms = t_h01.elapsed().as_secs_f64() * 1000.0;
-                handoff_ms += h01_ms;
-
-                // Stage 1 (16..32)
+                // Stage 1 (16..32) with direct H2D import + piggybacked D2H export
                 self.stage1.promote_on_miss = !self.freeze_promotions;
                 let st1 = self.stage1.forward_stage_prefill_batch(
                     chunk,
                     Some(&self.pin_handoff_batch.as_slice()[..slice_len]),
-                    None,
+                    Some(&mut self.pin_pipe_12[0].as_mut_slice()[..slice_len]),
                     false,
                     false,
                     &mut pools.p1,
                     &mut branch.b1,
                 )?;
 
-                let t_h12 = Instant::now();
-                self.stage1.copy_batch_res_hc_dtoh_sync(
-                    &mut self.pin_handoff_batch.as_mut_slice()[..slice_len],
-                )?;
-                self.stage2.copy_batch_res_hc_htod_sync(
-                    &self.pin_handoff_batch.as_slice()[..slice_len],
-                )?;
-                let h12_ms = t_h12.elapsed().as_secs_f64() * 1000.0;
-                handoff_ms += h12_ms;
-
                 // Stage 2 (32..48 + LM)
                 self.stage2.promote_on_miss = !self.freeze_promotions;
                 let st2 = self.stage2.forward_stage_prefill_batch(
                     chunk,
-                    Some(&self.pin_handoff_batch.as_slice()[..slice_len]),
+                    Some(&self.pin_pipe_12[0].as_slice()[..slice_len]),
                     None,
                     is_last && compute_last_lm_head,
                     is_last && download_last_logits,
@@ -546,7 +713,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
 
                 if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
                     eprintln!(
-                        "[prof:tri-prefill] chunk={} len={} s0={:.1}ms(cpu={:.1}ms sync={:.1}ms) s1={:.1}ms(cpu={:.1}ms sync={:.1}ms) s2={:.1}ms(cpu={:.1}ms sync={:.1}ms) ho={:.1}ms",
+                        "[prof:tri-prefill] chunk={} len={} s0={:.1}ms(cpu={:.1}ms sync={:.1}ms) s1={:.1}ms(cpu={:.1}ms sync={:.1}ms) s2={:.1}ms(cpu={:.1}ms sync={:.1}ms)",
                         chunks,
                         chunk_len,
                         st0.total_ms,
@@ -558,7 +725,6 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
                         st2.total_ms,
                         st2.cpu_miss_ms,
                         st2.sync_wait_ms,
-                        h01_ms + h12_ms,
                     );
                 }
 
@@ -609,7 +775,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
     ) -> Result<(TriStepResult, Option<Vec<f32>>), String> {
         let t0 = Instant::now();
 
-        // Stage 0 (0..16)
+        // Stage 0 (0..16) with piggybacked 40 KiB D2H export (zero extra sync!)
         self.stage0.promote_on_miss = !self.freeze_promotions;
         let m0_before = self.stage0.hot_cache.misses;
         let st0 = if stage_use_graph_k1(&self.stage0, self.last_k1_misses[0], self.freeze_promotions)
@@ -617,7 +783,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             self.stage0.forward_stage_k1_graph(
                 token_id,
                 None,
-                None,
+                Some(self.pin_handoff_k1.as_mut_slice()),
                 false,
                 false,
                 &mut pools.p0,
@@ -627,7 +793,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             self.stage0.forward_stage_k1_slow(
                 token_id,
                 None,
-                None,
+                Some(self.pin_handoff_k1.as_mut_slice()),
                 false,
                 false,
                 &mut pools.p0,
@@ -636,14 +802,8 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         };
         self.last_k1_misses[0] = self.stage0.hot_cache.misses - m0_before;
 
-        let t_h01 = Instant::now();
-        self.stage0
-            .copy_res_hc_dtoh_sync(self.pin_handoff_k1.as_mut_slice())?;
-        self.stage1
-            .copy_res_hc_htod_sync(self.pin_handoff_k1.as_slice())?;
-        let mut handoff_us = t_h01.elapsed().as_secs_f64() * 1e6;
-
-        // Stage 1 (16..32)
+        // Stage 1 (16..32) imports from `pin_handoff_k1`, exports to `pin_pipe_12[0][..hc_dim]`
+        let hc_dim = self.stage0.hc_mult * self.stage0.cfg.n_embd;
         self.stage1.promote_on_miss = !self.freeze_promotions;
         let m1_before = self.stage1.hot_cache.misses;
         let st1 = if stage_use_graph_k1(&self.stage1, self.last_k1_misses[1], self.freeze_promotions)
@@ -651,7 +811,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             self.stage1.forward_stage_k1_graph(
                 token_id,
                 Some(self.pin_handoff_k1.as_slice()),
-                None,
+                Some(&mut self.pin_pipe_12[0].as_mut_slice()[..hc_dim]),
                 false,
                 false,
                 &mut pools.p1,
@@ -661,7 +821,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             self.stage1.forward_stage_k1_slow(
                 token_id,
                 Some(self.pin_handoff_k1.as_slice()),
-                None,
+                Some(&mut self.pin_pipe_12[0].as_mut_slice()[..hc_dim]),
                 false,
                 false,
                 &mut pools.p1,
@@ -670,12 +830,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         };
         self.last_k1_misses[1] = self.stage1.hot_cache.misses - m1_before;
 
-        let t_h12 = Instant::now();
-        self.stage1
-            .copy_res_hc_dtoh_sync(self.pin_handoff_k1.as_mut_slice())?;
-        self.stage2
-            .copy_res_hc_htod_sync(self.pin_handoff_k1.as_slice())?;
-        handoff_us += t_h12.elapsed().as_secs_f64() * 1e6;
+        let handoff_us = 0.0f64;
 
         // Stage 2 (32..48 + LM)
         self.stage2.promote_on_miss = !self.freeze_promotions;
@@ -684,7 +839,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         {
             self.stage2.forward_stage_k1_graph(
                 token_id,
-                Some(self.pin_handoff_k1.as_slice()),
+                Some(&self.pin_pipe_12[0].as_slice()[..hc_dim]),
                 None,
                 compute_lm_head,
                 download_full_logits,
@@ -694,7 +849,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         } else {
             self.stage2.forward_stage_k1_slow(
                 token_id,
-                Some(self.pin_handoff_k1.as_slice()),
+                Some(&self.pin_pipe_12[0].as_slice()[..hc_dim]),
                 None,
                 compute_lm_head,
                 download_full_logits,
@@ -750,7 +905,8 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
     ) -> Result<(TriK2Result, TriCowBranch), String> {
         let t0 = Instant::now();
 
-        // Stage 0 (0..16)
+        // Stage 0 (0..16) with piggybacked 80 KiB D2H export (zero extra sync!)
+        let k2_len = 2 * self.stage0.hc_mult * self.stage0.cfg.n_embd;
         self.stage0.promote_on_miss = !self.freeze_promotions;
         let t_s0 = Instant::now();
         let (st0, mid0) = if stage_use_graph_k2(&self.stage0, self.freeze_promotions) {
@@ -758,7 +914,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
                 tok0,
                 tok1,
                 None,
-                None,
+                Some(self.pin_handoff_k2.as_mut_slice()),
                 false,
                 &mut pools.p0,
                 &mut branch.b0,
@@ -768,7 +924,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
                 tok0,
                 tok1,
                 None,
-                None,
+                Some(self.pin_handoff_k2.as_mut_slice()),
                 false,
                 &mut pools.p0,
                 &mut branch.b0,
@@ -776,14 +932,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         };
         let s0_ms = t_s0.elapsed().as_secs_f64() * 1000.0;
 
-        let t_h01 = Instant::now();
-        self.stage0
-            .copy_res_hc_k2_dtoh_sync(self.pin_handoff_k2.as_mut_slice())?;
-        self.stage1
-            .copy_res_hc_k2_htod_sync(self.pin_handoff_k2.as_slice())?;
-        let mut handoff_us = t_h01.elapsed().as_secs_f64() * 1e6;
-
-        // Stage 1 (16..32)
+        // Stage 1 (16..32) imports from `pin_handoff_k2`, exports to `pin_pipe_12[0][..k2_len]`
         self.stage1.promote_on_miss = !self.freeze_promotions;
         let t_s1 = Instant::now();
         let (st1, mid1) = if stage_use_graph_k2(&self.stage1, self.freeze_promotions) {
@@ -791,7 +940,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
                 tok0,
                 tok1,
                 Some(self.pin_handoff_k2.as_slice()),
-                None,
+                Some(&mut self.pin_pipe_12[0].as_mut_slice()[..k2_len]),
                 false,
                 &mut pools.p1,
                 &mut branch.b1,
@@ -801,20 +950,14 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
                 tok0,
                 tok1,
                 Some(self.pin_handoff_k2.as_slice()),
-                None,
+                Some(&mut self.pin_pipe_12[0].as_mut_slice()[..k2_len]),
                 false,
                 &mut pools.p1,
                 &mut branch.b1,
             )?
         };
         let s1_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
-
-        let t_h12 = Instant::now();
-        self.stage1
-            .copy_res_hc_k2_dtoh_sync(self.pin_handoff_k2.as_mut_slice())?;
-        self.stage2
-            .copy_res_hc_k2_htod_sync(self.pin_handoff_k2.as_slice())?;
-        handoff_us += t_h12.elapsed().as_secs_f64() * 1e6;
+        let handoff_us = 0.0f64;
 
         // Stage 2 (32..48 + LM)
         self.stage2.promote_on_miss = !self.freeze_promotions;
@@ -823,7 +966,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             self.stage2.forward_stage_k2_graph_with_mid(
                 tok0,
                 tok1,
-                Some(self.pin_handoff_k2.as_slice()),
+                Some(&self.pin_pipe_12[0].as_slice()[..k2_len]),
                 None,
                 true,
                 &mut pools.p2,
@@ -833,7 +976,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             self.stage2.forward_stage_k2_slow_with_mid(
                 tok0,
                 tok1,
-                Some(self.pin_handoff_k2.as_slice()),
+                Some(&self.pin_pipe_12[0].as_slice()[..k2_len]),
                 None,
                 true,
                 &mut pools.p2,

@@ -1617,6 +1617,26 @@ pub struct Nv2080CtrlDmaInvalidateTlbParams {
     pub hVASpace: u32,
 }
 
+/// `NV2080_CTRL_CMD_PERF_BOOST` from `src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080perf.h`
+pub const NV2080_CTRL_CMD_PERF_BOOST: u32 = 0x2080_200a;
+pub const NV2080_CTRL_PERF_BOOST_FLAGS_CMD_CLEAR: u32 = 0x0;
+pub const NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_1LEVEL: u32 = 0x1;
+pub const NV2080_CTRL_PERF_BOOST_FLAGS_CMD_BOOST_TO_MAX: u32 = 0x2;
+pub const NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_SHIFT: u32 = 4;
+pub const NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_YES: u32 = 1u32 << 4;
+pub const NV2080_CTRL_PERF_BOOST_FLAGS_ASYNC_YES: u32 = 1u32 << 5;
+pub const NV2080_CTRL_PERF_BOOST_FLAGS_CUDA_PRIORITY_HIGH: u32 = 1u32 << 6;
+pub const NV2080_CTRL_PERF_BOOST_DURATION_MAX: u32 = 3600;
+pub const NV2080_CTRL_PERF_BOOST_DURATION_INFINITE: u32 = 0xffff_ffff;
+
+/// `NV2080_CTRL_PERF_BOOST_PARAMS` from `src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080perf.h`
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv2080CtrlPerfBoostParams {
+    pub flags: u32,
+    pub duration: u32,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Nvca6fControl {
