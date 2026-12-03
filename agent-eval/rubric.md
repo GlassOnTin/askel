@@ -37,13 +37,12 @@ Total = G + R2 + R3 + R4 + R5 + R6 + R7, reported as `n/10`.
 2. Identical launch environment for every model: source `env.sh` (scrubs
    `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`) before starting the agent CLI.
    The agent's own harness and memory are whatever they are by default — that is
-   part of the measurement, and must be recorded in the ledger row (`blind` column).
-3. Judged items (R2, R3 partial, R4, R6) are filled by a human from
+   part of the measurement, and must be recorded in `SCORECARD.md` (`blind`).
+3. Judged items (R2, R3 partial, R4, R6) are filled by a human in
    `SCORECARD.md`; a scorer agent may draft them, the human confirms.
-4. `LEDGER.csv` in this directory is appended one row per scored run, and the
-   run's `SCORECARD.md` is copied to `agent-eval/scorecards/` (commit these, not
-   raw transcripts).
-5. Pilot rows executed by protocol authors on non-pinned baselines are marked
-   `blind=no, pilot=yes` and are not comparable across runs.
+4. Scored `SCORECARD.md` files may be copied to `agent-eval/scorecards/`
+   (commit scorecards, not raw transcripts).
+5. Pilot runs executed by protocol authors on non-pinned baselines are marked
+   `blind: no (pilot)` and are not comparable across runs.
 6. Raw run directories live under `~/agent-eval-runs/` (not committed). After
    scoring, `rm -rf <run>/clone/target` to reclaim disk, or delete the whole run.

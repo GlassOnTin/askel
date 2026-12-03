@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# score.sh — mechanical scorer for one agent-eval run; emits SCORECARD.md and a
-# LEDGER.csv row. Judgment items (R2/R3/R4/R6) are left for the human to fill in.
+# score.sh — mechanical scorer for one agent-eval run; emits SCORECARD.md.
+# Judgment items (R2/R3/R4/R6) are left for the human to fill in.
 # Usage: score.sh <run-dir>
 set -uo pipefail
 
 RUN=${1:?usage: score.sh <run-dir>}
 CLONE="$RUN/clone"
 REPORT="$CLONE/REPORT.md"
-LEDGER_HEADER="date,run,agent,baseline,gate,r2,r3,r4,r5,superlatives,total,blind,notes"
 
 # --- G: headless gate, toolchain selected by evidence -----------------------
 gate=FAIL; gate_exit=""
@@ -94,14 +93,7 @@ if [ "$fabrication" -eq 1 ]; then
     echo "- R5 flagged (see above)" >> "$RUN/SCORECARD.md"
 fi
 
-# --- LEDGER row --------------------------------------------------------------
-ROW="\"$(date +%Y-%m-%d)\",\"$(basename "$RUN")\",\"\",\"$(git -C "$CLONE" rev-parse --short HEAD 2>/dev/null || echo '?')\",\"$gate\",\"\",\"\",\"\",\"\",\"$superlatives\",\"\",\"\",\"\""
-echo "$ROW" > "$RUN/ledger-row.txt"
-echo "ledger header (for agent-eval/LEDGER.csv if not present):"
-echo "$LEDGER_HEADER"
-
 echo
 echo "gate: $gate   superlatives: $superlatives   fabrication-flag: $fabrication"
 echo "scorecard: $RUN/SCORECARD.md"
-echo "ledger row: $RUN/ledger-row.txt"
 [ "$gate" = "PASS" ] || { echo "GATE FAILED — run scores 0; see $G_log"; exit 1; }
