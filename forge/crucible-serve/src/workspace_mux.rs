@@ -84,9 +84,20 @@ pub struct WorkspaceEntry {
     pub ledger_entries: Vec<LedgerEntry>,
     pub baseline_snapshot: WorkspaceSnapshot,
     pub checkpoint_parked: Option<ParkedHybridState>,
+    pub checkpoint_ledger_len: Option<usize>,
     pub slot: BranchSlot,
     pub committed_tokens: usize,
     pub initial_prefill_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AskMetrics {
+    pub workspace: String,
+    pub answer: String,
+    pub out_tokens: usize,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub decode_tok_s: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -680,6 +691,7 @@ impl WorkspaceManager {
                 ledger_entries,
                 baseline_snapshot,
                 checkpoint_parked: None,
+                checkpoint_ledger_len: None,
                 slot: BranchSlot::ActiveGpu(br),
                 committed_tokens: committed,
                 initial_prefill_ms: prefill_ms,
@@ -820,7 +832,8 @@ impl WorkspaceManager {
             (parent.workspace_root.clone(), None)
         };
 
-        let entry = WorkspaceEntry {
+            let ckpt_ledger_len = Some(ledger_entries.len());
+            let entry = WorkspaceEntry {
             name: child_name.clone(),
             workspace_root: child_root,
             parent_root: parent_root_opt,
@@ -830,6 +843,7 @@ impl WorkspaceManager {
             ledger_entries,
             baseline_snapshot: parent_snap,
             checkpoint_parked,
+            checkpoint_ledger_len: ckpt_ledger_len,
             slot: child_slot,
             committed_tokens: parent.committed_tokens,
             initial_prefill_ms: 0.0,
@@ -935,6 +949,12 @@ impl WorkspaceManager {
                     entry.slot = BranchSlot::ParkedDdr5(ckpt.clone());
                     gpu_reverted = true;
                 }
+            }
+        }
+        if let Some(n_len) = entry.checkpoint_ledger_len {
+            if entry.ledger_entries.len() > n_len {
+                entry.ledger_entries.truncate(n_len);
+                let _ = fs::write(&entry.ledger_path, serialize_ledger_jsonl(&entry.ledger_entries));
             }
         }
         Ok(format!(
@@ -1152,6 +1172,7 @@ impl WorkspaceManager {
         let _ = fs::write(&local_ledger, &ledger_raw);
         let baseline_snapshot = capture_snapshot_or_empty(&workspace_root);
 
+                let ckpt_ledger_len = Some(ledger_entries.len());
         self.workspaces.insert(
             name.to_string(),
             WorkspaceEntry {
@@ -1164,6 +1185,7 @@ impl WorkspaceManager {
                 ledger_entries,
                 baseline_snapshot,
                 checkpoint_parked: Some(parked),
+                checkpoint_ledger_len: ckpt_ledger_len,
                 slot: BranchSlot::ActiveGpu(br),
                 committed_tokens: committed,
                 initial_prefill_ms: wake_ms,
@@ -1222,6 +1244,7 @@ impl WorkspaceManager {
                 ledger_entries,
                 baseline_snapshot,
                 checkpoint_parked: None,
+                checkpoint_ledger_len: None,
                 slot: BranchSlot::ActiveGpu(br),
                 committed_tokens: committed,
                 initial_prefill_ms: rebuild_ms,
@@ -1319,6 +1342,106 @@ impl WorkspaceManager {
         fs::write(&entry.ledger_path, serialize_ledger_jsonl(&entry.ledger_entries))
             .map_err(|e| format!("write {}: {e}", entry.ledger_path.display()))?;
         Ok(ids.len())
+    }
+
+    /// Run a greedy streaming `ask` turn on the active GPU workspace: checkpoints the pre-ask
+    /// CoW branch + ledger so `rollback` restores pre-turn state cleanly, streams each decoded
+    /// UTF-8 piece via `on_piece`, and records the exchange into `ledger.jsonl`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_streaming<'c0, 'c1, F: FnMut(&str)>(
+        &mut self,
+        prompt: &str,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        tok: &QwenBpeTokenizer,
+        max_tokens: usize,
+        mut on_piece: F,
+    ) -> Result<AskMetrics, String> {
+        let active = self
+            .active_name
+            .clone()
+            .ok_or_else(|| "no active GPU workspace; run `open` first".to_string())?;
+        let chunk = format!(
+            "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        let ids = tok.encode(&chunk, true);
+        let entry = self
+            .workspaces
+            .get_mut(&active)
+            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+        let pre_ledger_len = entry.ledger_entries.len();
+        let br = match &mut entry.slot {
+            BranchSlot::ActiveGpu(b) => b,
+            BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+        };
+        // Snapshot pre-ask state so `rollback` restores exact pre-turn KV+SSM state
+        let pre_fork = engine.cow_fork(br, pools);
+        let pre_parked = engine.park_branch_to_ddr5(pre_fork, pools)?;
+
+        let t_pf = Instant::now();
+        let (st, _) = engine.prefill_tokens_batched(&ids, true, false, pools, br)?;
+        let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+
+        let t_dec = Instant::now();
+        let mut out = Vec::with_capacity(max_tokens);
+        let mut cur = st.next_token;
+        let mut emitted_bytes = 0usize;
+        for step in 0..max_tokens {
+            if cur == 151645 || cur == 151643 {
+                break;
+            }
+            out.push(cur);
+            let decoded = tok.decode(&out);
+            if decoded.len() > emitted_bytes && !decoded[emitted_bytes..].contains('\u{FFFD}') {
+                on_piece(&decoded[emitted_bytes..]);
+                emitted_bytes = decoded.len();
+            }
+            if step + 1 == max_tokens {
+                break;
+            }
+            let s = engine.forward_token(cur, true, pools, br)?;
+            cur = s.next_token;
+        }
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let full = tok.decode(&out);
+        if full.len() > emitted_bytes {
+            on_piece(&full[emitted_bytes..]);
+        }
+        let end_ids = tok.encode("<|im_end|>\n", true);
+        let _ = engine.prefill_tokens_batched(&end_ids, false, false, pools, br)?;
+
+        entry.checkpoint_parked = Some(pre_parked);
+        entry.checkpoint_ledger_len = Some(pre_ledger_len);
+        entry.committed_tokens += ids.len() + out.len() + end_ids.len();
+        let seq = entry.ledger_entries.len();
+        entry.ledger_entries.push(LedgerEntry {
+            seq,
+            role: "user".into(),
+            content: prompt.to_string(),
+            token_count: ids.len(),
+        });
+        entry.ledger_entries.push(LedgerEntry {
+            seq: seq + 1,
+            role: "assistant".into(),
+            content: full.clone(),
+            token_count: out.len(),
+        });
+        fs::write(&entry.ledger_path, serialize_ledger_jsonl(&entry.ledger_entries))
+            .map_err(|e| format!("write {}: {e}", entry.ledger_path.display()))?;
+
+        let decode_tok_s = if out.is_empty() {
+            0.0
+        } else {
+            (out.len() as f64) / (decode_ms / 1000.0).max(1e-9)
+        };
+        Ok(AskMetrics {
+            workspace: active,
+            answer: full,
+            out_tokens: out.len(),
+            prefill_ms,
+            decode_ms,
+            decode_tok_s,
+        })
     }
 
     pub fn list_workspaces(&self) -> Vec<WorkspaceStatusRow> {

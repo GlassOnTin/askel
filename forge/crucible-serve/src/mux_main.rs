@@ -1,14 +1,15 @@
-//! `crucible-mux` — Resident Multi-Project Context Switcher CLI (`V24` / `V25`).
+//! `crucible-mux` - Resident Multi-Project Context Switcher CLI (`V26`).
 //!
-//! Runs on ANY Linux laptop in zero-GPU pure-Rust CPU mode (`--backend cpu`, `0 MiB` VRAM, zero
-//! `libcuda.so` calls) or scales to multi-GPU Blackwell workstations (`--backend gpu`, `0000:01:00.0`
-//! + `0000:19:00.0`, leaving `0000:49:00.0` untouched at `0 MiB`).
+//! Automatically routes `qwen2` / `qwen3` GGUFs (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`) to zero-GPU
+//! pure-Rust `AVX-512 VNNI` CPU mode (`0 MiB` VRAM, zero `libcuda.so` calls) and routes
+//! `qwen4exp` GGUFs to multi-GPU Blackwell mode (`0000:01:00.0` + `0000:19:00.0`, leaving
+//! `0000:49:00.0` untouched at `0 MiB`).
 //!
-//! Supports `open`, `switch`, `fork`, `drop`, `list`, `diff`, `promote`, `rollback`, `save`,
-//! `wake`, `ask`, `run-task`, `--script`, and `--auto-save`.
+//! Supports `help`, `status`, `open`, `switch`, `fork`, `drop`, `list`, `diff`, `promote`,
+//! `rollback`, `save`, `wake`, `ask` (streaming), `run-task`, `--script`, and `--auto-save`.
 
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use crucible_engine::cuda_driver::CudaContext;
 use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools, DUAL_SLOTS_PER_GPU};
 use crucible_engine::moe_pool::default_moe_threads;
 use crucible_engine::prefix_cache::{CowPrefixCache, ServerEngine, ServerPools};
-use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
+use crucible_runtime::gguf::{GgufFile, GgufValue, QwenBpeTokenizer};
 use crucible_runtime::qwen_engine::QwenModel;
 use crucible_runtime::sha256::sha256_bytes;
 use crucible_serve::agent_loop::run_native_agent_task;
@@ -36,16 +37,17 @@ enum BackendMode {
 
 fn print_help() {
     println!(
-        "crucible-mux (V25) — Resident Multi-Project Context Switcher\n\
+        "crucible-mux (V26) - Resident Multi-Project Context Switcher\n\
          \n\
          Usage:\n\
            crucible-mux --model <GGUF> [OPTIONS] [COMMAND ...]\n\
          \n\
          Options:\n\
-           --backend <auto|cpu|gpu>  Execution backend (default: auto; cpu uses 0 MiB GPU VRAM)\n\
+           --backend <auto|cpu|gpu>  Execution backend (default: auto; peeks GGUF architecture:\n\
+                                     qwen2/qwen3 -> cpu at 0 MiB VRAM; qwen4exp -> gpu when available)\n\
            --model <PATH>            GGUF model path (or set CRUCIBLE_MODEL env var)\n\
            --cubin <PATH>            Compiled sm_120 cubin for GPU mode (or CRUCIBLE_CUBIN; default: {DEFAULT_CUBIN_PATH})\n\
-           --threads <N>             CPU threads for --backend cpu (default: physical cores / 2, max 16)\n\
+           --threads <N>             CPU threads for CPU mode (default: physical cores / 2, max 16)\n\
            --state-dir <DIR>         Directory for Canonical Replay Ledgers (default: /tmp/crucible-mux-state)\n\
            --auto-save <DIR>         Auto-load saved workspaces on startup and auto-save all on quit\n\
            --wasm <PATH>             WASIp2 turn orchestrator (default: artifacts/agent-orchestrator.wasm)\n\
@@ -53,6 +55,8 @@ fn print_help() {
            -h, --help                Print this help text and exit\n\
          \n\
          Interactive / Scripted Subcommands:\n\
+           help                              Print this help text\n\
+           status                            Show backend, model, active workspace, tokens, taint, and live slabs\n\
            open <name> <workspace_dir> [--taint clean|untrusted|financial] [--context <text>]\n\
            switch <name>                     Park outgoing workspace to DDR5 & wake <name>\n\
            fork <parent> <branch_label>      O(1) CoW sub-branch <parent>@<branch_label>\n\
@@ -63,7 +67,7 @@ fn print_help() {
            rollback [name]                   Restore BOTH baseline files and CoW branch state (0 leaked slabs)\n\
            save <name> <snap_dir>            Persist workspace + Canonical Replay Ledger to NVMe\n\
            wake <name> <ws_dir> <snap_dir>   Cold-wake workspace from NVMe (verifies SHA-256 + ledger)\n\
-           ask <prompt...>                   Run a greedy turn on the active workspace\n\
+           ask <prompt...>                   Stream a greedy turn on the active workspace (records ledger)\n\
            run-task <prompt...>              Run contained bwrap + WASIp2 coding agent on active workspace\n\
            quit                              Auto-save (if --auto-save set), close all workspaces cleanly, and exit"
     );
@@ -99,21 +103,83 @@ fn build_workspace_context_summary(ws_dir: &Path, extra: &str) -> String {
     out
 }
 
-fn resolve_backend(mode: BackendMode, cubin_path: &Path) -> BackendMode {
-    match mode {
-        BackendMode::Cpu => BackendMode::Cpu,
-        BackendMode::Gpu => BackendMode::Gpu,
-        BackendMode::Auto => {
-            let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
-                .map(|v| v.trim().is_empty() || v.trim() == "-1")
-                .unwrap_or(false);
-            if !cuda_disabled && cubin_path.exists() && Path::new("/dev/nvidia0").exists() {
-                BackendMode::Gpu
+fn resolve_backend_for_arch(
+    mode: BackendMode,
+    arch: &str,
+    cubin_path: &Path,
+) -> Result<BackendMode, String> {
+    let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
+        .map(|v| v.trim().is_empty() || v.trim() == "-1")
+        .unwrap_or(false);
+    let gpu_ready = !cuda_disabled && cubin_path.exists() && Path::new("/dev/nvidia0").exists();
+    match (mode, arch) {
+        (BackendMode::Auto, "qwen2" | "qwen3") | (BackendMode::Cpu, "qwen2" | "qwen3") => {
+            Ok(BackendMode::Cpu)
+        }
+        (BackendMode::Gpu, "qwen2" | "qwen3") => Err(format!(
+            "GGUF architecture '{arch}' runs on the pure-Rust CPU backend; pass --backend cpu or --backend auto"
+        )),
+        (BackendMode::Auto, "qwen4exp" | "qwen35" | "qwen3_5") => {
+            if gpu_ready {
+                Ok(BackendMode::Gpu)
             } else {
-                BackendMode::Cpu
+                Err(format!(
+                    "GGUF architecture '{arch}' requires Blackwell GPU + compiled cubin ({}); CUDA unavailable or cubin missing (use a qwen2/qwen3 GGUF for zero-GPU CPU mode)",
+                    cubin_path.display()
+                ))
             }
         }
+        (BackendMode::Gpu, _) => {
+            if gpu_ready {
+                Ok(BackendMode::Gpu)
+            } else {
+                Err(format!(
+                    "--backend gpu requested for '{arch}', but CUDA is disabled/unavailable or cubin {} is missing",
+                    cubin_path.display()
+                ))
+            }
+        }
+        (BackendMode::Cpu, other) => Err(format!(
+            "--backend cpu supports GGUF architectures 'qwen2' and 'qwen3', got '{other}'"
+        )),
+        (BackendMode::Auto, other) => Err(format!(
+            "unsupported GGUF architecture '{other}' (expected qwen2, qwen3, or qwen4exp)"
+        )),
     }
+}
+
+fn format_taint_badge(taint: WorkspaceTaint) -> &'static str {
+    match taint {
+        WorkspaceTaint::Clean => "CLEAN",
+        WorkspaceTaint::UntrustedExternal => "UNTRUSTED",
+        WorkspaceTaint::PrivateFinancial => "FINANCIAL",
+    }
+}
+
+fn format_tty_prompt_cpu(mgr: &CpuWorkspaceManager) -> String {
+    if let Some(name) = mgr.active_name() {
+        if let Some(w) = mgr.get(name) {
+            return format!(
+                "[{name} · {} tok · CPU · {}]> ",
+                w.committed_tokens,
+                format_taint_badge(w.taint)
+            );
+        }
+    }
+    "[no-ws · 0 tok · CPU · CLEAN]> ".to_string()
+}
+
+fn format_tty_prompt_gpu(mgr: &WorkspaceManager) -> String {
+    if let Some(name) = mgr.active_name() {
+        if let Some(w) = mgr.get(name) {
+            return format!(
+                "[{name} · {} tok · GPU · {}]> ",
+                w.committed_tokens,
+                format_taint_badge(w.taint)
+            );
+        }
+    }
+    "[no-ws · 0 tok · GPU · CLEAN]> ".to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -133,6 +199,20 @@ fn dispatch_gpu_line<'c0, 'c1>(
     match parts[0] {
         "quit" | "exit" => return Ok(false),
         "help" => print_help(),
+        "status" => {
+            let rows = mgr.list_workspaces();
+            let active = mgr.active_name().unwrap_or("<none>");
+            let (toks, taint) = mgr
+                .active_name()
+                .and_then(|n| mgr.get(n))
+                .map(|w| (w.committed_tokens, format_taint_badge(w.taint)))
+                .unwrap_or((0, "CLEAN"));
+            println!(
+                "STATUS [gpu]: active={active} tokens={toks} taint={taint} open_workspaces={} live_slabs={:?}",
+                rows.len(),
+                pools.live_slabs()
+            );
+        }
         "list" => print!("{}", format_workspace_table(&mgr.list_workspaces())),
         "open" => {
             if parts.len() < 3 {
@@ -287,24 +367,15 @@ fn dispatch_gpu_line<'c0, 'c1>(
                 return Err("usage: ask <prompt...>".into());
             }
             let q = parts[1..].join(" ");
-            let _ = mgr.append_turn_text("user", &q, engine, pools, tok)?;
-            let hdr = tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
-            let br = mgr.active_branch_mut()?;
-            let (st, _) = engine.prefill_tokens_batched(&hdr, true, false, pools, br)?;
-            let mut out = vec![st.next_token];
-            let mut cur = st.next_token;
-            for _ in 1..128 {
-                if cur == 151645 || cur == 151643 {
-                    break;
-                }
-                let s = engine.forward_token(cur, true, pools, br)?;
-                cur = s.next_token;
-                if cur == 151645 || cur == 151643 {
-                    break;
-                }
-                out.push(cur);
-            }
-            println!("{}", tok.decode(&out));
+            let mut stdout = io::stdout();
+            let m = mgr.ask_streaming(&q, engine, pools, tok, 128, |piece| {
+                let _ = stdout.write_all(piece.as_bytes());
+                let _ = stdout.flush();
+            })?;
+            println!(
+                "\n[out={} tok | prefill={:.1} ms | decode={:.2} tok/s | ws={}]",
+                m.out_tokens, m.prefill_ms, m.decode_tok_s, m.workspace
+            );
         }
         "run-task" => {
             if parts.len() < 2 {
@@ -359,6 +430,23 @@ fn dispatch_cpu_line(
     match parts[0] {
         "quit" | "exit" => return Ok(false),
         "help" => print_help(),
+        "status" => {
+            let rows = mgr.list_workspaces();
+            let active = mgr.active_name().unwrap_or("<none>");
+            let (toks, taint) = mgr
+                .active_name()
+                .and_then(|n| mgr.get(n))
+                .map(|w| (w.committed_tokens, format_taint_badge(w.taint)))
+                .unwrap_or((0, "CLEAN"));
+            println!(
+                "STATUS [cpu]: arch={} quant={:?} threads={} active={active} tokens={toks} taint={taint} open_workspaces={} live_slabs={}",
+                model.cfg.arch,
+                model.primary_weight_type(),
+                model.threads,
+                rows.len(),
+                mgr.live_slab_count()
+            );
+        }
         "list" => print!("{}", format_workspace_table(&mgr.list_workspaces())),
         "open" => {
             if parts.len() < 3 {
@@ -489,8 +577,16 @@ fn dispatch_cpu_line(
             if parts.len() < 2 {
                 return Err("usage: ask <prompt...>".into());
             }
-            let ans = mgr.ask_greedy(&parts[1..].join(" "), model, tok, 64)?;
-            println!("{ans}");
+            let q = parts[1..].join(" ");
+            let mut stdout = io::stdout();
+            let m = mgr.ask_streaming(&q, model, tok, 128, |piece| {
+                let _ = stdout.write_all(piece.as_bytes());
+                let _ = stdout.flush();
+            })?;
+            println!(
+                "\n[out={} tok | prefill={:.1} ms | decode={:.2} tok/s | ws={}]",
+                m.out_tokens, m.prefill_ms, m.decode_tok_s, m.workspace
+            );
         }
         "run-task" => {
             let msg = mgr.run_bwrap_task_check(None, orch)?;
@@ -578,11 +674,16 @@ fn main() -> Result<(), String> {
         );
     }
 
-    let resolved = resolve_backend(backend_mode, &cubin_path);
     let orch = WasmTurnOrchestrator::load(&wasm_path)?;
     let model_pb = PathBuf::from(&model_path);
     let model_sha = sha256_file_head4m(&model_pb)?;
     let gguf = Arc::new(GgufFile::open(&model_pb)?);
+    let arch = gguf
+        .metadata
+        .get("general.architecture")
+        .and_then(GgufValue::as_str)
+        .unwrap_or("unknown");
+    let resolved = resolve_backend_for_arch(backend_mode, arch, &cubin_path)?;
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
 
     if resolved == BackendMode::Cpu {
@@ -613,9 +714,14 @@ fn main() -> Result<(), String> {
             )?;
         } else {
             let stdin = io::stdin();
+            let is_tty = stdin.is_terminal();
             let mut stdout = io::stdout();
             loop {
-                print!("crucible-mux[cpu]> ");
+                if is_tty {
+                    print!("{}", format_tty_prompt_cpu(&mgr));
+                } else {
+                    print!("crucible-mux[cpu]> ");
+                }
                 let _ = stdout.flush();
                 let mut line = String::new();
                 if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
@@ -692,9 +798,14 @@ fn main() -> Result<(), String> {
         )?;
     } else {
         let stdin = io::stdin();
+        let is_tty = stdin.is_terminal();
         let mut stdout = io::stdout();
         loop {
-            print!("crucible-mux[gpu]> ");
+            if is_tty {
+                print!("{}", format_tty_prompt_gpu(&mgr));
+            } else {
+                print!("crucible-mux[gpu]> ");
+            }
             let _ = stdout.flush();
             let mut line = String::new();
             if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
@@ -722,4 +833,29 @@ fn main() -> Result<(), String> {
     }
     mgr.close_all(&engine, &mut pools);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_backend_auto_routes_qwen2_and_qwen3_to_cpu_without_cuda() {
+        let missing_cubin = Path::new("/tmp/nonexistent-crucible-cubin.cubin");
+        assert_eq!(
+            resolve_backend_for_arch(BackendMode::Auto, "qwen2", missing_cubin).unwrap(),
+            BackendMode::Cpu
+        );
+        assert_eq!(
+            resolve_backend_for_arch(BackendMode::Auto, "qwen3", missing_cubin).unwrap(),
+            BackendMode::Cpu
+        );
+        assert_eq!(
+            resolve_backend_for_arch(BackendMode::Cpu, "qwen3", missing_cubin).unwrap(),
+            BackendMode::Cpu
+        );
+        assert!(resolve_backend_for_arch(BackendMode::Gpu, "qwen2", missing_cubin).is_err());
+        assert!(resolve_backend_for_arch(BackendMode::Auto, "qwen4exp", missing_cubin).is_err());
+        assert!(resolve_backend_for_arch(BackendMode::Cpu, "qwen4exp", missing_cubin).is_err());
+    }
 }

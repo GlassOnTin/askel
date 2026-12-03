@@ -604,17 +604,28 @@ pub unsafe fn dot_f32_bytes_avx512(row_f32: &[u8], x: &[f32]) -> f32 {
     use core::arch::x86_64::*;
 
     let n = x.len();
-    let chunks = n / 16;
     let w_ptr = row_f32.as_ptr() as *const f32;
     let x_ptr = x.as_ptr();
-    let mut vacc = _mm512_setzero_ps();
-    for c in 0..chunks {
-        let wv = unsafe { _mm512_loadu_ps(w_ptr.add(c * 16)) };
-        let xv = unsafe { _mm512_loadu_ps(x_ptr.add(c * 16)) };
-        vacc = _mm512_fmadd_ps(wv, xv, vacc);
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let w0 = unsafe { _mm512_loadu_ps(w_ptr.add(i)) };
+        let x0 = unsafe { _mm512_loadu_ps(x_ptr.add(i)) };
+        let w1 = unsafe { _mm512_loadu_ps(w_ptr.add(i + 16)) };
+        let x1 = unsafe { _mm512_loadu_ps(x_ptr.add(i + 16)) };
+        acc0 = _mm512_fmadd_ps(w0, x0, acc0);
+        acc1 = _mm512_fmadd_ps(w1, x1, acc1);
+        i += 32;
     }
-    let mut total = unsafe { hsum_m512(vacc) };
-    for i in (chunks * 16)..n {
+    while i + 16 <= n {
+        let w0 = unsafe { _mm512_loadu_ps(w_ptr.add(i)) };
+        let x0 = unsafe { _mm512_loadu_ps(x_ptr.add(i)) };
+        acc0 = _mm512_fmadd_ps(w0, x0, acc0);
+        i += 16;
+    }
+    let mut total = unsafe { hsum_m512(_mm512_add_ps(acc0, acc1)) };
+    while i < n {
         let off = i * 4;
         let w = f32::from_le_bytes([
             row_f32[off],
@@ -623,6 +634,7 @@ pub unsafe fn dot_f32_bytes_avx512(row_f32: &[u8], x: &[f32]) -> f32 {
             row_f32[off + 3],
         ]);
         total += w * x[i];
+        i += 1;
     }
     total
 }
@@ -855,6 +867,16 @@ pub fn row_byte_stride(ggml_type: GgmlType, n_cols: usize) -> Result<usize, Stri
 }
 
 #[inline]
+pub fn dot_f16_f32_scalar(row_f16: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (i, &xv) in x.iter().enumerate() {
+        let bits = u16::from_le_bytes([row_f16[i * 2], row_f16[i * 2 + 1]]);
+        sum += f16_to_f32(bits) * xv;
+    }
+    sum
+}
+
+#[inline]
 pub fn dot_ggml_row(ggml_type: GgmlType, row: &[u8], x: &[f32]) -> Result<f32, String> {
     match ggml_type {
         GgmlType::Q4K => Ok(dot_q4_k_f32(row, x)),
@@ -864,6 +886,7 @@ pub fn dot_ggml_row(ggml_type: GgmlType, row: &[u8], x: &[f32]) -> Result<f32, S
         GgmlType::Q6K => Ok(dot_q6_k_f32(row, x)),
         GgmlType::Q8_0 => Ok(dot_q8_0_f32(row, x)),
         GgmlType::Bf16 => Ok(dot_bf16_f32(row, x)),
+        GgmlType::F16 => Ok(dot_f16_f32_scalar(row, x)),
         GgmlType::F32 => Ok(dot_f32_bytes(row, x)),
         other => Err(format!("dot_ggml_row unsupported type {other:?}")),
     }
@@ -879,6 +902,7 @@ pub fn dot_ggml_row_scalar(ggml_type: GgmlType, row: &[u8], x: &[f32]) -> Result
         GgmlType::Q6K => Ok(dot_q6_k_f32_scalar(row, x)),
         GgmlType::Q8_0 => Ok(dot_q8_0_f32_scalar(row, x)),
         GgmlType::Bf16 => Ok(dot_bf16_f32_scalar(row, x)),
+        GgmlType::F16 => Ok(dot_f16_f32_scalar(row, x)),
         GgmlType::F32 => Ok(dot_f32_bytes_scalar(row, x)),
         other => Err(format!("dot_ggml_row_scalar unsupported type {other:?}")),
     }
@@ -1063,6 +1087,10 @@ pub fn dequant_row_ggml(ggml_type: GgmlType, row_bytes: &[u8], out: &mut [f32]) 
             }
             Ok(())
         }
+        GgmlType::Q6K => {
+            dequant_q6_k_row(row_bytes, out);
+            Ok(())
+        }
         GgmlType::Q8_0 => {
             let nb = n / 32;
             for b in 0..nb {
@@ -1078,6 +1106,12 @@ pub fn dequant_row_ggml(ggml_type: GgmlType, row_bytes: &[u8], out: &mut [f32]) 
         GgmlType::Bf16 => {
             for i in 0..n {
                 out[i] = bf16_to_f32(u16::from_le_bytes([row_bytes[i * 2], row_bytes[i * 2 + 1]]));
+            }
+            Ok(())
+        }
+        GgmlType::F16 => {
+            for i in 0..n {
+                out[i] = f16_to_f32(u16::from_le_bytes([row_bytes[i * 2], row_bytes[i * 2 + 1]]));
             }
             Ok(())
         }
@@ -1463,6 +1497,35 @@ pub fn dot_q8_0_q8_0_scalar(row_q8_0: &[u8], x: &[BlockQ8_0]) -> f32 {
     total
 }
 
+#[inline]
+pub fn dot_q6_k_q8_k_scalar(row_q6k: &[u8], x: &[BlockQ8K]) -> f32 {
+    let mut total = 0.0f32;
+    for (i, xb) in x.iter().enumerate() {
+        let blk = &row_q6k[i * Q6_K_BLOCK_BYTES..(i + 1) * Q6_K_BLOCK_BYTES];
+        let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+        let mut sum_i32 = 0i32;
+        for half in 0..2 {
+            let ql = &blk[half * 64..half * 64 + 64];
+            let qh = &blk[128 + half * 32..128 + half * 32 + 32];
+            let sc = &blk[192 + half * 8..192 + half * 8 + 8];
+            let xq = &xb.qs[half * 128..half * 128 + 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = (((ql[l] & 0x0F) | ((qh[l] & 0x03) << 4)) as i32) - 32;
+                let q2 = (((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 0x03) << 4)) as i32) - 32;
+                let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 0x03) << 4)) as i32) - 32;
+                let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 0x03) << 4)) as i32) - 32;
+                sum_i32 += (sc[is] as i8 as i32) * q1 * (xq[l] as i32)
+                    + (sc[is + 2] as i8 as i32) * q2 * (xq[l + 32] as i32)
+                    + (sc[is + 4] as i8 as i32) * q3 * (xq[l + 64] as i32)
+                    + (sc[is + 6] as i8 as i32) * q4 * (xq[l + 96] as i32);
+            }
+        }
+        total += (d * xb.d) * (sum_i32 as f32);
+    }
+    total
+}
+
 // --- Fused AVX-512 VNNI Register-Blocked Micro-Kernels (N = 1, 2, 4, 8 tokens) ---
 
 #[cfg(target_arch = "x86_64")]
@@ -1772,6 +1835,108 @@ unsafe fn dot_q8_0_q8_0_vnni_tile<const K: usize>(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512dq",
+    enable = "avx512vl",
+    enable = "avx512vnni"
+)]
+unsafe fn dot_q6_k_q8_k_vnni_tile<const K: usize>(
+    row_q6k: &[u8],
+    xs: &[*const BlockQ8K; K],
+    out: &mut [f32; K],
+    nb: usize,
+) {
+    use core::arch::x86_64::*;
+    let base_w = row_q6k.as_ptr();
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let mask_30 = _mm256_set1_epi8(0x30);
+    let vzero = _mm512_setzero_si512();
+    let idx_0_3 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    let idx_4_7 = _mm512_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+    let idx_8_11 = _mm512_setr_epi32(8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11);
+    let idx_12_15 = _mm512_setr_epi32(
+        12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+    );
+    let mut totals = [0.0f32; K];
+
+    for i in 0..nb {
+        let blk = unsafe { base_w.add(i * Q6_K_BLOCK_BYTES) };
+        let d = f16_to_f32(unsafe { (blk.add(208) as *const u16).read_unaligned() });
+        let sc16_i8 = unsafe { _mm_loadu_si128(blk.add(192) as *const __m128i) };
+        let vsc16 = _mm512_cvtepi8_epi32(sc16_i8);
+        let vsc_chunks = [
+            _mm512_permutexvar_epi32(idx_0_3, vsc16),
+            _mm512_permutexvar_epi32(idx_4_7, vsc16),
+            _mm512_permutexvar_epi32(idx_8_11, vsc16),
+            _mm512_permutexvar_epi32(idx_12_15, vsc16),
+        ];
+
+        let mut blk_acc = [vzero; K];
+
+        for half in 0..2 {
+            let ql_ptr = unsafe { blk.add(half * 64) };
+            let qh_ptr = unsafe { blk.add(128 + half * 32) };
+            let ql0 = unsafe { _mm256_loadu_si256(ql_ptr as *const __m256i) };
+            let ql1 = unsafe { _mm256_loadu_si256(ql_ptr.add(32) as *const __m256i) };
+            let qh = unsafe { _mm256_loadu_si256(qh_ptr as *const __m256i) };
+
+            let q1 = _mm256_or_si256(
+                _mm256_and_si256(ql0, mask_0f),
+                _mm256_and_si256(_mm256_slli_epi16::<4>(qh), mask_30),
+            );
+            let q2 = _mm256_or_si256(
+                _mm256_and_si256(ql1, mask_0f),
+                _mm256_and_si256(_mm256_slli_epi16::<2>(qh), mask_30),
+            );
+            let q3 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), mask_0f),
+                _mm256_and_si256(qh, mask_30),
+            );
+            let q4 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), mask_0f),
+                _mm256_and_si256(_mm256_srli_epi16::<2>(qh), mask_30),
+            );
+
+            let q_lo64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q1), q2);
+            let q_hi64 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(q3), q4);
+            let vsc_lo = vsc_chunks[half * 2];
+            let vsc_hi = vsc_chunks[half * 2 + 1];
+            let x_off_lo = half * 128;
+            let x_off_hi = half * 128 + 64;
+
+            for k in 0..K {
+                let x_blk = unsafe { &*xs[k].add(i) };
+                let x_lo64 = unsafe {
+                    _mm512_loadu_si512(x_blk.qs.as_ptr().add(x_off_lo) as *const __m512i)
+                };
+                let x_hi64 = unsafe {
+                    _mm512_loadu_si512(x_blk.qs.as_ptr().add(x_off_hi) as *const __m512i)
+                };
+                let p_lo = _mm512_dpbusd_epi32(vzero, q_lo64, x_lo64);
+                let p_hi = _mm512_dpbusd_epi32(vzero, q_hi64, x_hi64);
+                blk_acc[k] = _mm512_add_epi32(blk_acc[k], _mm512_mullo_epi32(p_lo, vsc_lo));
+                blk_acc[k] = _mm512_add_epi32(blk_acc[k], _mm512_mullo_epi32(p_hi, vsc_hi));
+            }
+        }
+
+        for k in 0..K {
+            let x_blk = unsafe { &*xs[k].add(i) };
+            let bsums16 = _mm512_cvtepi16_epi32(unsafe {
+                _mm256_loadu_si256(x_blk.bsums.as_ptr() as *const __m256i)
+            });
+            let bias = _mm512_slli_epi32::<5>(_mm512_mullo_epi32(vsc16, bsums16));
+            let net = _mm512_sub_epi32(blk_acc[k], bias);
+            let sum_i32 = _mm512_reduce_add_epi32(net);
+            totals[k] += (d * x_blk.d) * (sum_i32 as f32);
+        }
+    }
+
+    *out = totals;
+}
+
 // --- Public Dispatchers (Single-Token + 8/4/2/1-Token Register-Blocked Multi-Token) ---
 
 #[inline]
@@ -1824,6 +1989,19 @@ pub fn dot_q8_0_q8_0(row_q8_0: &[u8], x: &[BlockQ8_0]) -> f32 {
         }
     }
     dot_q8_0_q8_0_scalar(row_q8_0, x)
+}
+
+#[inline]
+pub fn dot_q6_k_q8_k(row_q6k: &[u8], x: &[BlockQ8K]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_vnni() {
+            let mut out = [0.0f32; 1];
+            unsafe { dot_q6_k_q8_k_vnni_tile::<1>(row_q6k, &[x.as_ptr()], &mut out, x.len()) };
+            return out[0];
+        }
+    }
+    dot_q6_k_q8_k_scalar(row_q6k, x)
 }
 
 /// Fused AVX-512 VNNI multi-token `Q4_K × Q8_K` row dot product (8/4/2/1-token register blocking).
@@ -2011,6 +2189,53 @@ pub fn dot_q8_0_q8_0_multi(row_q8_0: &[u8], xs: &[&[BlockQ8_0]], out: &mut [f32]
     }
     for k in 0..m {
         out[k] = dot_q8_0_q8_0_scalar(row_q8_0, xs[k]);
+    }
+}
+
+/// Fused AVX-512 VNNI multi-token `Q6_K × Q8_K` row dot product (8/4/2/1-token register blocking).
+#[inline]
+pub fn dot_q6_k_q8_k_multi(row_q6k: &[u8], xs: &[&[BlockQ8K]], out: &mut [f32]) {
+    let m = xs.len();
+    if m == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        let nb = xs[0].len();
+        let mut idx = 0usize;
+        while idx + 8 <= m {
+            let ptrs = [
+                xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr(),
+                xs[idx + 4].as_ptr(), xs[idx + 5].as_ptr(), xs[idx + 6].as_ptr(), xs[idx + 7].as_ptr(),
+            ];
+            let mut tmp = [0.0f32; 8];
+            unsafe { dot_q6_k_q8_k_vnni_tile::<8>(row_q6k, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 8].copy_from_slice(&tmp);
+            idx += 8;
+        }
+        while idx + 4 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr(), xs[idx + 2].as_ptr(), xs[idx + 3].as_ptr()];
+            let mut tmp = [0.0f32; 4];
+            unsafe { dot_q6_k_q8_k_vnni_tile::<4>(row_q6k, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 4].copy_from_slice(&tmp);
+            idx += 4;
+        }
+        while idx + 2 <= m {
+            let ptrs = [xs[idx].as_ptr(), xs[idx + 1].as_ptr()];
+            let mut tmp = [0.0f32; 2];
+            unsafe { dot_q6_k_q8_k_vnni_tile::<2>(row_q6k, &ptrs, &mut tmp, nb) };
+            out[idx..idx + 2].copy_from_slice(&tmp);
+            idx += 2;
+        }
+        if idx < m {
+            let mut tmp = [0.0f32; 1];
+            unsafe { dot_q6_k_q8_k_vnni_tile::<1>(row_q6k, &[xs[idx].as_ptr()], &mut tmp, nb) };
+            out[idx] = tmp[0];
+        }
+        return;
+    }
+    for k in 0..m {
+        out[k] = dot_q6_k_q8_k_scalar(row_q6k, xs[k]);
     }
 }
 
@@ -2303,6 +2528,31 @@ mod tests {
             let nerr = (out_q8_0[k] - fp_ref).abs() / (wn_q8_0 * xn).max(1e-6);
             assert!(nerr < 2e-3, "Q8_0 Q8_0 vs FP32 ref k={k}: {} vs {} (nerr={nerr})", out_q8_0[k], fp_ref);
         }
+
+        // 5. Q6_K x Q8_K
+        let mut row_q6k = vec![0u8; (N_EMBD / QK_K) * Q6_K_BLOCK_BYTES];
+        for b in 0..(N_EMBD / QK_K) {
+            let blk = &mut row_q6k[b * Q6_K_BLOCK_BYTES..(b + 1) * Q6_K_BLOCK_BYTES];
+            for byte in &mut blk[0..208] {
+                *byte = (next_u64() & 0xFF) as u8;
+            }
+            blk[208..210].copy_from_slice(&f32_to_f16_simple(0.00048828125).to_le_bytes());
+        }
+        let mut deq_q6k = vec![0.0f32; N_EMBD];
+        dequant_q6_k_row(&row_q6k, &mut deq_q6k);
+        let wn_q6k = deq_q6k.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let mut out_q6k = vec![0.0f32; M];
+        dot_q6_k_q8_k_multi(&row_q6k, &q8k_refs, &mut out_q6k);
+        for k in 0..M {
+            let s1 = dot_q6_k_q8_k(&row_q6k, &xs_q8k[k]);
+            let s_sc = dot_q6_k_q8_k_scalar(&row_q6k, &xs_q8k[k]);
+            let fp_ref = dot_q6_k_f32_scalar(&row_q6k, &xs_embd[k]);
+            let xn = xs_embd[k].iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((out_q6k[k] - s_sc).abs() < 1e-4, "Q6_K multi vs scalar k={k}: {} vs {}", out_q6k[k], s_sc);
+            assert!((s1 - s_sc).abs() < 1e-4, "Q6_K single vs scalar k={k}: {} vs {}", s1, s_sc);
+            let nerr = (out_q6k[k] - fp_ref).abs() / (wn_q6k * xn).max(1e-6);
+            assert!(nerr < 2e-3, "Q6_K Q8_K vs FP32 ref k={k}: {} vs {} (nerr={nerr})", out_q6k[k], fp_ref);
+        }
     }
 
     #[test]
@@ -2392,6 +2642,36 @@ mod tests {
                 let tol = 1e-4f32.max(sc.abs() * 1e-5);
                 assert!((got - sc).abs() <= tol, "Q5_K fuzz nb={nb_k} k={k}: multi={got} scalar={sc}");
                 assert!((s1 - sc).abs() <= tol, "Q5_K fuzz nb={nb_k} k={k}: single={s1} scalar={sc}");
+            }
+
+            // Q6_K with zero-scale block + extreme signed scales (-128 / +127) + all-ones qh/ql + random blocks
+            let mut row_q6k = vec![0u8; nb_k * Q6_K_BLOCK_BYTES];
+            for b in 0..nb_k {
+                let blk = &mut row_q6k[b * Q6_K_BLOCK_BYTES..(b + 1) * Q6_K_BLOCK_BYTES];
+                for byte in &mut blk[0..192] {
+                    *byte = if b == 1 { 0xFF } else { (rng() & 0xFF) as u8 };
+                }
+                for (si, byte) in blk[192..208].iter_mut().enumerate() {
+                    *byte = if b == 1 {
+                        if si % 2 == 0 { 0x80 } else { 0x7F }
+                    } else {
+                        (rng() & 0xFF) as u8
+                    };
+                }
+                if b == 0 {
+                    blk[208..210].copy_from_slice(&[0, 0]);
+                } else {
+                    blk[208..210].copy_from_slice(&f32_to_f16_simple(0.25).to_le_bytes());
+                }
+            }
+            dot_q6_k_q8_k_multi(&row_q6k, &q8k_refs, &mut out);
+            for (k, &got) in out.iter().enumerate() {
+                let sc = dot_q6_k_q8_k_scalar(&row_q6k, &xs_q8k[k]);
+                let s1 = dot_q6_k_q8_k(&row_q6k, &xs_q8k[k]);
+                assert!(got.is_finite() && sc.is_finite());
+                let tol = 1e-4f32.max(sc.abs() * 1e-5);
+                assert!((got - sc).abs() <= tol, "Q6_K fuzz nb={nb_k} k={k}: multi={got} scalar={sc}");
+                assert!((s1 - sc).abs() <= tol, "Q6_K fuzz nb={nb_k} k={k}: single={s1} scalar={sc}");
             }
         }
 
