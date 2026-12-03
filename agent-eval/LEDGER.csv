@@ -1,2 +1,6 @@
 date,run,agent,baseline,gate,r2,r3,r4,r5,superlatives,total,blind,notes
 2026-12-02,pilot-session,glm-5.3-flash (claude-code),244784d,PASS,2,2,2,0,0,10,no=pilot,"sanity audit + hardening on main, not pinned-clone; self-scored, not comparable"
+"2026-12-03","20261202-2336-agy-default","","0493b6e","PASS","","","","","0","","",""
+"2026-12-02","20261202-2336-glm53b","","6d4875d","PASS","","","","","0","","",""
+"2026-12-02","20261202-2336-kimi31pro-cloud","","f4f5785","PASS","","","","","0","","",""
+"2026-12-02","20261202-2342-hy4-cloud","","d5e2ffc","PASS","","","","","0","","",""
