@@ -15,10 +15,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install bubblewrap
+      - name: Install bubblewrap and Pillow (for verify-v20 JPEG check)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo apt-get install -y --no-install-recommends bubblewrap python3-pil
 
       - name: Install pinned Rust toolchain
         run: |
