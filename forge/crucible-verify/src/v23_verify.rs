@@ -31,9 +31,10 @@ use crucible_engine::state_tree::CowStateApi;
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::qwen4_block::{current_vm_rss_mib, max_abs_diff_f32};
 use crucible_serve::agent_loop::{
-    emit_and_validate_v23_trajectories, run_cow_branch_race, CowBranchRaceOutcome, EOS_ENDOFTEXT,
-    EOS_IM_END,
+    run_cow_branch_race, CowBranchRaceOutcome, EOS_ENDOFTEXT, EOS_IM_END,
 };
+use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
+use crucible_verify::legacy_helpers::emit_and_validate_v23_trajectories;
 use crucible_serve::sandbox_exec::{run_all_containment_probes, run_contained_cargo_test};
 
 use crate::v23_fixtures::prepare_all_six_v23_tasks;
@@ -950,10 +951,12 @@ fn main() -> Result<(), String> {
                     t.id, pre.exit_code, pre.passed, pre.failed
                 ));
             }
+            let orch = WasmTurnOrchestrator::load_default()?;
             let oc = run_cow_branch_race(
                 &mut engine,
                 &mut pools,
                 &tok,
+                &orch,
                 t.id,
                 &t.workspace,
                 t.task_prompt,

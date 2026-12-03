@@ -27,7 +27,6 @@ use crucible_runtime::gguf::QwenBpeTokenizer;
 use crucible_runtime::sha256::{digest_to_hex, sha256_bytes, Sha256Digest};
 use serde_json::{json, Value};
 
-use crate::agent_loop::NATIVE_AGENT_SYSTEM_PROMPT;
 use crate::sandbox_exec::{is_immutable_rel_path, WorkspaceSnapshot};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 
@@ -652,11 +651,12 @@ impl WorkspaceManager {
         fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir {}: {e}", ws_dir.display()))?;
         let ledger_path = ws_dir.join("ledger.jsonl");
 
+        let sys_prompt = WasmTurnOrchestrator::default_system_prompt();
         let sys_entry = LedgerEntry {
             seq: 0,
             role: "raw".into(),
-            content: NATIVE_AGENT_SYSTEM_PROMPT.to_string(),
-            token_count: tok.encode(NATIVE_AGENT_SYSTEM_PROMPT, true).len(),
+            content: sys_prompt.to_string(),
+            token_count: tok.encode(sys_prompt, true).len(),
         };
         let usr_entry = LedgerEntry {
             seq: 1,

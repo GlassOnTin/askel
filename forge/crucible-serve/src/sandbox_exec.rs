@@ -449,6 +449,7 @@ pub fn run_contained_cargo_test(
         "--setenv".into(), "RUSTUP_HOME".into(), "/rustup".into(),
         "--setenv".into(), "CARGO_HOME".into(), "/cargo".into(),
         "--setenv".into(), "CARGO_TARGET_DIR".into(), "/work/target".into(),
+        "--setenv".into(), "CARGO_BUILD_JOBS".into(), "4".into(),
         "--setenv".into(), "HOME".into(), "/tmp".into(),
         "--setenv".into(), "PATH".into(), "/cargo/bin:/usr/bin:/bin".into(),
         "--".into(),

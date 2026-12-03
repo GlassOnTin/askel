@@ -29,8 +29,10 @@ use crucible_runtime::qwen4_block::{current_vm_rss_mib, max_abs_diff_f32};
 use crucible_runtime::sandbox::Wasip2Sandbox;
 
 use crucible_serve::agent_loop::{
-    create_hertz_bugfix_crate, emit_and_validate_v21_trajectory, run_cow_rollback_proof,
     run_native_agent_task, run_workspace_cargo_test, EOS_ENDOFTEXT, EOS_IM_END,
+};
+use crucible_verify::legacy_helpers::{
+    create_hertz_bugfix_crate, emit_and_validate_v21_trajectory, run_cow_rollback_proof,
 };
 
 const DEFAULT_MODEL_125B: &str =

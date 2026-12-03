@@ -18,7 +18,6 @@ use crucible_runtime::qwen_engine::{argmax_f32, NeuralKvBranch, QwenModel};
 use crucible_runtime::sha256::{sha256_bytes, Sha256Digest};
 use crucible_runtime::slab::{SlabKind, SlabStore};
 
-use crate::agent_loop::NATIVE_AGENT_SYSTEM_PROMPT;
 use crate::sandbox_exec::{run_contained_cargo_test, WorkspaceSnapshot};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use crate::workspace_mux::{
@@ -371,12 +370,13 @@ impl CpuWorkspaceManager {
         fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir {}: {e}", ws_dir.display()))?;
         let ledger_path = ws_dir.join("ledger.jsonl");
 
+        let sys_prompt = WasmTurnOrchestrator::default_system_prompt();
         let ledger_entries = vec![
             LedgerEntry {
                 seq: 0,
                 role: "raw".into(),
-                content: NATIVE_AGENT_SYSTEM_PROMPT.to_string(),
-                token_count: tok.encode(NATIVE_AGENT_SYSTEM_PROMPT, true).len(),
+                content: sys_prompt.to_string(),
+                token_count: tok.encode(sys_prompt, true).len(),
             },
             LedgerEntry {
                 seq: 1,

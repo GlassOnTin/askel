@@ -37,8 +37,9 @@ use crucible_runtime::qwen4_block::current_vm_rss_mib;
 use crucible_runtime::qwen_engine::QwenModel;
 use crucible_runtime::sha256::{digest_to_hex, sha256_bytes, Sha256Digest};
 use crucible_serve::agent_loop::{
-    emit_and_validate_v24_trajectories, run_cow_branch_race_v24, run_workspace_cargo_test_with_opts,
+    run_cow_branch_race, run_workspace_cargo_test_with_opts,
 };
+use crucible_verify::legacy_helpers::emit_and_validate_v24_trajectories;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::sandbox_exec::{default_immutable_rel_paths, WorkspaceSnapshot};
 use crucible_serve::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
@@ -694,7 +695,7 @@ fn main() -> Result<(), String> {
             if pre.exit_code == 0 || pre.failed == 0 {
                 return Err(format!("Task {} expected failing pre-fix tests", t.id));
             }
-            let oc = run_cow_branch_race_v24(
+            let oc = run_cow_branch_race(
                 &mut engine,
                 &mut pools,
                 &tok,

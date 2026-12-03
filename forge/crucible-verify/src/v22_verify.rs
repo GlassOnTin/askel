@@ -39,9 +39,11 @@ use crucible_runtime::sandbox::Wasip2Sandbox;
 use serde_json::{json, Value};
 
 use crucible_serve::agent_loop::{
+    run_native_agent_task, run_workspace_cargo_test, EOS_ENDOFTEXT, EOS_IM_END,
+};
+use crucible_verify::legacy_helpers::{
     create_multifile_rf_bugfix_crate, emit_and_validate_v22_trajectory,
-    run_cow_rollback_proof_for_file, run_native_agent_task, run_workspace_cargo_test,
-    EOS_ENDOFTEXT, EOS_IM_END,
+    run_cow_rollback_proof_for_file,
 };
 
 const DEFAULT_MODEL_125B: &str =

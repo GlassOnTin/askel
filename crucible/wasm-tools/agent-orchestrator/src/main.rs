@@ -1,13 +1,49 @@
-//! Pure-Rust `W^X` `WASIp2` Agent Turn Orchestrator (`artifacts/agent-orchestrator.wasm`).
+//! Pure-Rust `W^X` `WASIp2` Agent Turn-State Machine (`artifacts/agent-orchestrator.wasm`).
 //!
-//! Zero network imports, zero filesystem imports: reads a JSON turn-context payload strictly from
-//! `stdin`, parses Qwen3 XML `<tool_call>` blocks, enforces `UntrustedExternal` taint policy and
-//! `immutable_paths` policy before host execution, and emits a structured `OrchestratorDecision`
-//! JSON object on `stdout`.
+//! Zero network imports, zero filesystem imports: reads typed JSON commands strictly from `stdin`
+//! and emits structured JSON actions on `stdout`:
+//! - `init_session`: builds the compact system + initial user ChatML prompt and returns the `K=3`
+//!   candidate strategy schedule (`c0: T=0.0`, `c1: T=0.45/top_p=0.90/seed=1`, `c2: T=0.65/top_p=0.92/seed=2`).
+//! - `decide_turn` (default when `cmd` omitted): parses `<tool_call>` XML, enforces `UntrustedExternal`
+//!   taint policy, `immutable_paths`, and path traversal denial, and decides `ExecuteToolCalls`,
+//!   `RequestRollbackAndRetry`, `FinishSummary`, `ContinueWithFeedback`, or `AbortBudget`.
+//! - `format_tool_response`: truncates bounded tool outputs (`<= 8 KiB` safe UTF-8 boundary) and
+//!   emits the next ChatML `<tool_response>` turn.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::process;
+
+const SYSTEM_PROMPT: &str = "\
+<|im_start|>system
+# Tools
+
+You are Crucible's native resident Rust engineering agent. You have access to these workspace-scoped tools:
+
+<tools>
+{\"type\":\"function\",\"function\":{\"name\":\"run_cargo_test\",\"description\":\"Run cargo test in the workspace under bwrap + MemoryMax=16G\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search workspace files for a substring pattern and return path:line: snippet matches\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a 1-indexed line range of a workspace file (defaults to lines 1..=200 and reports [path: lines X..Y of TOTAL])\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List relative file paths in the workspace (ignoring target/ and .git/)\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exact old_text with new_text in a workspace file (tests/, Cargo.toml, Cargo.lock, and build.rs are immutable)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"run_wasm_check\",\"description\":\"Run the W^X WASIp2 statement-parse tool on CSV input\",\"parameters\":{\"type\":\"object\",\"properties\":{\"csv\":{\"type\":\"string\"}},\"required\":[\"csv\"]}}}
+</tools>
+
+To invoke a tool, reply ONLY with:
+<tool_call>
+<function=TOOL_NAME>
+<parameter=PARAM_NAME>
+VALUE
+</parameter>
+</function>
+</tool_call>
+
+Workflow (follow strictly to avoid wasting context on unrelated code):
+1. Call run_cargo_test FIRST to get exact failing test names, assertions, and crate/module clues.
+2. Read the failing test file and use grep_files to jump directly to the exact file and line numbers of every failing function.
+3. Call read_file with targeted start_line and end_line around those lines (never read whole large files).
+4. Apply minimal exact fixes with edit_file and re-run run_cargo_test until 0 failed across all failing tests, then reply with a brief plain-text summary.<|im_end|>
+";
 
 #[derive(Debug, Clone)]
 enum JsonVal {
@@ -114,7 +150,6 @@ impl<'a> JsonParser<'a> {
         while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
             self.i += 1;
         }
-        // Skip optional fraction/exponent if present
         if self.i < self.b.len() && self.b[self.i] == b'.' {
             self.i += 1;
             while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
@@ -175,19 +210,27 @@ impl<'a> JsonParser<'a> {
             } else if c < 0x80 {
                 out.push(c as char);
             } else {
-                // Multi-byte UTF-8 sequence starting at self.i - 1
                 let start = self.i - 1;
-                let rest = std::str::from_utf8(&self.b[start..]).map_err(|_| "invalid utf8")?;
-                let ch = rest.chars().next().ok_or("eof utf8")?;
-                out.push(ch);
-                self.i = start + ch.len_utf8();
+                let ch_len = match c {
+                    0xC0..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF7 => 4,
+                    _ => return Err("invalid utf8".into()),
+                };
+                let end = start + ch_len;
+                if end > self.b.len() {
+                    return Err("truncated utf8".into());
+                }
+                let s = std::str::from_utf8(&self.b[start..end]).map_err(|_| "invalid utf8")?;
+                out.push_str(s);
+                self.i = end;
             }
         }
         Err("unterminated string".into())
     }
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
         self.skip_ws();
-        self.i += 1; // '['
+        self.i += 1;
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.i += 1;
@@ -207,7 +250,7 @@ impl<'a> JsonParser<'a> {
     }
     fn parse_obj(&mut self) -> Result<JsonVal, String> {
         self.skip_ws();
-        self.i += 1; // '{'
+        self.i += 1;
         let mut map = BTreeMap::new();
         if self.peek() == Some(b'}') {
             self.i += 1;
@@ -261,7 +304,6 @@ fn parse_tool_calls_xml(raw: &str) -> (Option<String>, String, Vec<ParsedCall>) 
     let mut thinking = None;
     let mut rest = raw;
 
-    // Strip optional `<think>...</think>` prefix
     let trimmed = raw.trim_start();
     if let Some(after_open) = trimmed.strip_prefix("<think>") {
         if let Some(end_idx) = after_open.find("</think>") {
@@ -290,7 +332,10 @@ fn parse_tool_calls_xml(raw: &str) -> (Option<String>, String, Vec<ParsedCall>) 
         }
         let after_open = &cursor[open_idx + "<tool_call>".len()..];
         let (body, next_cursor) = match after_open.find("</tool_call>") {
-            Some(close_idx) => (&after_open[..close_idx], &after_open[close_idx + "</tool_call>".len()..]),
+            Some(close_idx) => (
+                &after_open[..close_idx],
+                &after_open[close_idx + "</tool_call>".len()..],
+            ),
             None => (after_open, ""),
         };
         if let Some(tc) = parse_single_tool_call(body) {
@@ -386,6 +431,17 @@ fn is_mutating_or_exec_tool(name: &str) -> bool {
     )
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (&s[..cut], true)
+}
+
 fn format_calls_json(calls: &[ParsedCall]) -> String {
     let mut out = String::from("[");
     for (i, c) in calls.iter().enumerate() {
@@ -409,28 +465,109 @@ fn format_calls_json(calls: &[ParsedCall]) -> String {
     out
 }
 
-fn main() {
-    let mut stdin_str = String::new();
-    if let Err(e) = io::stdin().read_to_string(&mut stdin_str) {
-        println!(
-            "{{\"decision\":\"DenyPolicy\",\"reason\":\"InvalidInput\",\"detail\":{}}}",
-            json_escape(&format!("stdin read error: {e}"))
-        );
-        process::exit(1);
-    }
+const ASSISTANT_TURN_HDR: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
-    let mut parser = JsonParser::new(&stdin_str);
-    let root = match parser.parse_val() {
-        Ok(v) => v,
-        Err(e) => {
-            println!(
-                "{{\"decision\":\"DenyPolicy\",\"reason\":\"InvalidInput\",\"detail\":{}}}",
-                json_escape(&format!("json parse error: {e}"))
-            );
-            process::exit(1);
-        }
+fn handle_init_session(root: &JsonVal) {
+    let task_prompt = root
+        .get("task_prompt")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("");
+    let ws_summary = root
+        .get("workspace_summary")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("");
+
+    let mut user_body = String::new();
+    if !ws_summary.trim().is_empty() {
+        user_body.push_str(ws_summary.trim());
+        user_body.push_str("\n\n");
+    }
+    user_body.push_str(task_prompt);
+
+    let initial_prompt = format!(
+        "{}<|im_start|>user\n{}<|im_end|>\n{}",
+        SYSTEM_PROMPT, user_body, ASSISTANT_TURN_HDR
+    );
+
+    println!(
+        "{{\"decision\":\"InitSession\",\"system_prompt\":{},\"initial_prompt\":{},\"strategies\":[\
+         {{\"name\":\"c0_greedy\",\"temperature\":0.0,\"top_p\":1.0,\"seed\":0,\"nudge\":\"\"}},\
+         {{\"name\":\"c1_seeded_t045\",\"temperature\":0.45,\"top_p\":0.90,\"seed\":1,\"nudge\":\"Focus strictly on the exact root cause shown by failing assertions and apply minimal verified edits.\"}},\
+         {{\"name\":\"c2_seeded_t065\",\"temperature\":0.65,\"top_p\":0.92,\"seed\":2,\"nudge\":\"Check every failing crate or module independently with grep_files and targeted read_file before editing.\"}}\
+         ]}}",
+        json_escape(SYSTEM_PROMPT),
+        json_escape(&initial_prompt)
+    );
+}
+
+fn handle_format_tool_response(root: &JsonVal) {
+    let max_bytes = root
+        .get("max_bytes")
+        .and_then(JsonVal::as_i64)
+        .unwrap_or(8192)
+        .clamp(256, 65536) as usize;
+    let responses = root
+        .get("responses")
+        .and_then(JsonVal::as_arr)
+        .unwrap_or(&[]);
+
+    let mut body = String::new();
+    let mut truncated = false;
+    let marker = "\n...[truncated by agent-orchestrator.wasm]";
+    let per_item_budget = if responses.is_empty() {
+        max_bytes
+    } else {
+        (max_bytes.saturating_sub(128) / responses.len()).max(256)
     };
 
+    for item in responses {
+        let tool = item
+            .get("tool")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("tool");
+        let output = item
+            .get("output")
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
+        let (sliced, was_cut) =
+            truncate_utf8_bytes(output, per_item_budget.saturating_sub(marker.len() + 48));
+        if was_cut {
+            truncated = true;
+        }
+        body.push_str("<tool_response>\n[");
+        body.push_str(tool);
+        body.push_str("]\n");
+        body.push_str(sliced);
+        if was_cut {
+            body.push_str(marker);
+        }
+        body.push_str("\n</tool_response>\n");
+    }
+
+    let (final_body, top_cut) =
+        truncate_utf8_bytes(&body, max_bytes.saturating_sub(marker.len() + 64));
+    if top_cut {
+        truncated = true;
+    }
+    let mut chatml = String::with_capacity(final_body.len() + 96);
+    chatml.push_str("<|im_start|>user\n");
+    chatml.push_str(final_body);
+    if top_cut {
+        chatml.push_str(marker);
+        chatml.push('\n');
+    }
+    chatml.push_str("<|im_end|>\n");
+    chatml.push_str(ASSISTANT_TURN_HDR);
+
+    println!(
+        "{{\"decision\":\"FormatToolResponse\",\"chatml_turn\":{},\"truncated\":{},\"byte_len\":{}}}",
+        json_escape(&chatml),
+        if truncated { "true" } else { "false" },
+        chatml.len()
+    );
+}
+
+fn handle_decide_turn(root: &JsonVal) {
     let raw_text = root
         .get("raw_assistant_text")
         .and_then(JsonVal::as_str)
@@ -440,9 +577,18 @@ fn main() {
         .and_then(JsonVal::as_str)
         .unwrap_or("Clean");
     let turn_idx = root.get("turn_idx").and_then(JsonVal::as_i64).unwrap_or(1);
-    let max_turns = root.get("max_turns").and_then(JsonVal::as_i64).unwrap_or(8);
-    let last_test_passed = root
-        .get("last_test_passed")
+    let max_turns = root.get("max_turns").and_then(JsonVal::as_i64).unwrap_or(12);
+    let test_passed = root
+        .get("test_passed")
+        .or_else(|| root.get("last_test_passed"))
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(false);
+    let edit_error_streak = root
+        .get("edit_error_streak")
+        .and_then(JsonVal::as_i64)
+        .unwrap_or(0);
+    let last_edit_regressed = root
+        .get("last_edit_regressed")
         .and_then(JsonVal::as_bool)
         .unwrap_or(false);
     let immutable_paths: Vec<String> = root
@@ -474,8 +620,7 @@ fn main() {
         }
     }
 
-    // Policy 2: Immutable verifier paths cannot be modified by edit_file / write_file / delete_file,
-    // and read_file cannot escape the workspace via absolute paths or `..` traversal!
+    // Policy 2: Immutable verifier paths cannot be modified, and read_file cannot escape workspace
     for c in &calls {
         if matches!(c.name.as_str(), "edit_file" | "write_file" | "delete_file") {
             let target = c.params.get("path").map(|s| s.as_str()).unwrap_or("");
@@ -507,6 +652,27 @@ fn main() {
         None => "null".to_string(),
     };
 
+    // State-machine rule 1: request CoW rollback + retry when an edit regressed tests or hit repeated errors
+    if last_edit_regressed || edit_error_streak >= 2 {
+        let reason = if last_edit_regressed {
+            "EditRegressedTests"
+        } else {
+            "ConsecutiveEditErrors"
+        };
+        let feedback = format!(
+            "<|im_start|>user\nYour previous edit failed or regressed tests. The workspace and CoW branch have been rolled back to the last clean checkpoint. Re-read the exact lines with read_file and apply a minimal targeted fix.<|im_end|>\n{ASSISTANT_TURN_HDR}"
+        );
+        println!(
+            "{{\"decision\":\"RequestRollbackAndRetry\",\"reason\":{},\"thinking\":{},\"text\":{},\"feedback_prompt\":{}}}",
+            json_escape(reason),
+            think_json,
+            json_escape(&text),
+            json_escape(&feedback)
+        );
+        return;
+    }
+
+    // State-machine rule 2: execute validated tool calls
     if !calls.is_empty() {
         println!(
             "{{\"decision\":\"ExecuteToolCalls\",\"thinking\":{},\"text\":{},\"tool_calls\":{}}}",
@@ -514,17 +680,72 @@ fn main() {
             json_escape(&text),
             format_calls_json(&calls)
         );
-    } else if last_test_passed || turn_idx >= max_turns || !text.is_empty() {
+        return;
+    }
+
+    // State-machine rule 3: finish once tests pass
+    if test_passed {
         println!(
             "{{\"decision\":\"FinishSummary\",\"thinking\":{},\"text\":{}}}",
             think_json,
             json_escape(&text)
         );
-    } else {
+        return;
+    }
+
+    // State-machine rule 4: abort when turn budget is exhausted
+    if turn_idx >= max_turns {
         println!(
-            "{{\"decision\":\"ContinuePrompt\",\"thinking\":{},\"text\":{}}}",
+            "{{\"decision\":\"AbortBudget\",\"reason\":\"TurnBudgetExhausted\",\"thinking\":{},\"text\":{}}}",
             think_json,
             json_escape(&text)
         );
+        return;
+    }
+
+    // State-machine rule 5: nudge the agent with ChatML feedback constructed inside Wasm
+    let feedback = format!(
+        "<|im_start|>user\nTests have not passed yet. Call run_cargo_test, grep_files, read_file, or edit_file using <tool_call> XML to diagnose and fix the remaining failures.<|im_end|>\n{ASSISTANT_TURN_HDR}"
+    );
+    println!(
+        "{{\"decision\":\"ContinueWithFeedback\",\"thinking\":{},\"text\":{},\"feedback_prompt\":{}}}",
+        think_json,
+        json_escape(&text),
+        json_escape(&feedback)
+    );
+}
+
+fn main() {
+    let mut stdin_str = String::new();
+    if let Err(e) = io::stdin().read_to_string(&mut stdin_str) {
+        println!(
+            "{{\"decision\":\"DenyPolicy\",\"reason\":\"InvalidInput\",\"detail\":{}}}",
+            json_escape(&format!("stdin read error: {e}"))
+        );
+        process::exit(1);
+    }
+
+    let mut parser = JsonParser::new(&stdin_str);
+    let root = match parser.parse_val() {
+        Ok(v) => v,
+        Err(e) => {
+            println!(
+                "{{\"decision\":\"DenyPolicy\",\"reason\":\"InvalidInput\",\"detail\":{}}}",
+                json_escape(&format!("json parse error: {e}"))
+            );
+            process::exit(1);
+        }
+    };
+
+    match root.get("cmd").and_then(JsonVal::as_str).unwrap_or("decide_turn") {
+        "init_session" => handle_init_session(&root),
+        "format_tool_response" => handle_format_tool_response(&root),
+        "decide_turn" => handle_decide_turn(&root),
+        other => {
+            println!(
+                "{{\"decision\":\"DenyPolicy\",\"reason\":\"UnknownCommand\",\"detail\":{}}}",
+                json_escape(&format!("unknown orchestrator command '{other}'"))
+            );
+        }
     }
 }

@@ -1,12 +1,12 @@
-//! Host integration for the `W^X` `WASIp2` `artifacts/agent-orchestrator.wasm` component (`V24`).
+//! Host integration for the `W^X` `WASIp2` `artifacts/agent-orchestrator.wasm` turn-state machine (`V27`).
 //!
-//! Routes live agent turns through `Wasip2Sandbox::run_tool("agent-orchestrator", ...)` under
-//! fuel + `16 MiB` memory + epoch limits, enforcing `UntrustedExternal` taint policy and
-//! `immutable_paths` policy inside zero-authority Wasm BEFORE touching the host filesystem.
+//! Routes prompt initialization (`init_session`), tool-output formatting (`format_tool_response`),
+//! and turn-state/policy decisions (`decide_turn`) through `Wasip2Sandbox::run_tool("agent-orchestrator", ...)`
+//! under fuel + `16 MiB` memory + epoch limits, with `0` network/filesystem imports and `rwxp = 0`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use crucible_runtime::sandbox::{
     inspect_proc_self_maps, ProcessMapsAudit, WasmStaticInspection, Wasip2Sandbox,
@@ -15,7 +15,33 @@ use serde_json::{json, Value};
 
 use crate::protocol::ParsedToolCall;
 
-/// Structured decision emitted by `artifacts/agent-orchestrator.wasm`.
+/// Candidate sampling strategy emitted by `artifacts/agent-orchestrator.wasm` (`init_session`).
+#[derive(Debug, Clone)]
+pub struct CandidateStrategy {
+    pub name: String,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
+    pub nudge: String,
+}
+
+/// Session initialization payload emitted by `artifacts/agent-orchestrator.wasm` (`init_session`).
+#[derive(Debug, Clone)]
+pub struct SessionInit {
+    pub system_prompt: String,
+    pub initial_prompt: String,
+    pub strategies: Vec<CandidateStrategy>,
+}
+
+/// Bounded ChatML `<tool_response>` turn emitted by `artifacts/agent-orchestrator.wasm`.
+#[derive(Debug, Clone)]
+pub struct FormattedToolTurn {
+    pub chatml_turn: String,
+    pub truncated: bool,
+    pub byte_len: usize,
+}
+
+/// Structured turn-state machine decision emitted by `artifacts/agent-orchestrator.wasm`.
 #[derive(Debug, Clone)]
 pub enum OrchestratorDecision {
     ExecuteToolCalls {
@@ -23,17 +49,29 @@ pub enum OrchestratorDecision {
         text: String,
         tool_calls: Vec<ParsedToolCall>,
     },
+    RequestRollbackAndRetry {
+        reason: String,
+        thinking: Option<String>,
+        text: String,
+        feedback_prompt: String,
+    },
     FinishSummary {
         thinking: Option<String>,
         text: String,
     },
+    ContinueWithFeedback {
+        thinking: Option<String>,
+        text: String,
+        feedback_prompt: String,
+    },
+    AbortBudget {
+        thinking: Option<String>,
+        text: String,
+        reason: String,
+    },
     DenyPolicy {
         reason: String,
         detail: String,
-    },
-    ContinuePrompt {
-        thinking: Option<String>,
-        text: String,
     },
 }
 
@@ -101,29 +139,26 @@ impl WasmTurnOrchestrator {
         Self::load(&Self::default_wasm_path())
     }
 
+    /// Retrieve the canonical agent system prompt from `artifacts/agent-orchestrator.wasm`
+    /// (`init_session`), cached for the process lifetime (zero prompt duplication in native Rust).
+    pub fn default_system_prompt() -> &'static str {
+        static CACHE: OnceLock<String> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            Self::load_default()
+                .and_then(|o| o.init_session("", "").map(|(s, _)| s.system_prompt))
+                .unwrap_or_else(|_| {
+                    "<|im_start|>system\nYou are Crucible's resident Rust engineering agent.<|im_end|>\n"
+                        .to_string()
+                })
+        })
+    }
+
     /// Inspect `/proc/self/maps` (`rwxp == 0`).
     pub fn proc_maps_audit() -> Result<ProcessMapsAudit, String> {
         inspect_proc_self_maps()
     }
 
-    /// Route one assistant turn through `artifacts/agent-orchestrator.wasm`.
-    pub fn decide(
-        &self,
-        raw_assistant_text: &str,
-        workspace_taint: &str,
-        immutable_paths: &[String],
-        turn_idx: usize,
-        max_turns: usize,
-        last_test_passed: bool,
-    ) -> Result<(OrchestratorDecision, f64), String> {
-        let payload = json!({
-            "raw_assistant_text": raw_assistant_text,
-            "workspace_taint": workspace_taint,
-            "immutable_paths": immutable_paths,
-            "turn_idx": turn_idx,
-            "max_turns": max_turns,
-            "last_test_passed": last_test_passed,
-        });
+    fn invoke_json(&self, payload: &Value) -> Result<(Value, f64), String> {
         let stdin_bytes = payload.to_string().into_bytes();
         let res = self
             .sandbox
@@ -138,12 +173,139 @@ impl WasmTurnOrchestrator {
                 res.trap, res.stderr
             ));
         }
-        let val: Value = serde_json::from_str(res.stdout.trim())
-            .map_err(|e| format!("invalid JSON from agent-orchestrator.wasm: {e} ({})", res.stdout))?;
+        let val: Value = serde_json::from_str(res.stdout.trim()).map_err(|e| {
+            format!(
+                "invalid JSON from agent-orchestrator.wasm: {e} ({})",
+                res.stdout
+            )
+        })?;
+        Ok((val, total_us))
+    }
+
+    /// Build the initial ChatML system+user prompt and `K=3` candidate strategy schedule inside Wasm.
+    pub fn init_session(
+        &self,
+        task_prompt: &str,
+        workspace_summary: &str,
+    ) -> Result<(SessionInit, f64), String> {
+        let payload = json!({
+            "cmd": "init_session",
+            "task_prompt": task_prompt,
+            "workspace_summary": workspace_summary,
+        });
+        let (val, us) = self.invoke_json(&payload)?;
+        let system_prompt = val
+            .get("system_prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "init_session missing system_prompt".to_string())?
+            .to_string();
+        let initial_prompt = val
+            .get("initial_prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "init_session missing initial_prompt".to_string())?
+            .to_string();
+        let mut strategies = Vec::new();
+        if let Some(arr) = val.get("strategies").and_then(Value::as_array) {
+            for item in arr {
+                strategies.push(CandidateStrategy {
+                    name: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("c0_greedy")
+                        .to_string(),
+                    temperature: item
+                        .get("temperature")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0) as f32,
+                    top_p: item.get("top_p").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                    seed: item.get("seed").and_then(Value::as_u64).unwrap_or(0),
+                    nudge: item
+                        .get("nudge")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                });
+            }
+        }
+        Ok((
+            SessionInit {
+                system_prompt,
+                initial_prompt,
+                strategies,
+            },
+            us,
+        ))
+    }
+
+    /// Truncate & format bounded tool outputs (`<= max_bytes`, default `8192` UTF-8 safe) inside Wasm.
+    pub fn format_tool_response(
+        &self,
+        responses: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> Result<(FormattedToolTurn, f64), String> {
+        let arr: Vec<Value> = responses
+            .iter()
+            .map(|(tool, output)| json!({ "tool": tool, "output": output }))
+            .collect();
+        let payload = json!({
+            "cmd": "format_tool_response",
+            "responses": arr,
+            "max_bytes": max_bytes,
+        });
+        let (val, us) = self.invoke_json(&payload)?;
+        let chatml_turn = val
+            .get("chatml_turn")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "format_tool_response missing chatml_turn".to_string())?
+            .to_string();
+        let truncated = val
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let byte_len = val
+            .get("byte_len")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(chatml_turn.len());
+        Ok((
+            FormattedToolTurn {
+                chatml_turn,
+                truncated,
+                byte_len,
+            },
+            us,
+        ))
+    }
+
+    /// Route one assistant turn through the full `WASIp2` turn-state machine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_turn(
+        &self,
+        raw_assistant_text: &str,
+        workspace_taint: &str,
+        immutable_paths: &[String],
+        turn_idx: usize,
+        max_turns: usize,
+        test_passed: bool,
+        edit_error_streak: usize,
+        last_edit_regressed: bool,
+    ) -> Result<(OrchestratorDecision, f64), String> {
+        let payload = json!({
+            "cmd": "decide_turn",
+            "raw_assistant_text": raw_assistant_text,
+            "workspace_taint": workspace_taint,
+            "immutable_paths": immutable_paths,
+            "turn_idx": turn_idx,
+            "max_turns": max_turns,
+            "test_passed": test_passed,
+            "edit_error_streak": edit_error_streak,
+            "last_edit_regressed": last_edit_regressed,
+        });
+        let (val, total_us) = self.invoke_json(&payload)?;
         let dec = val
             .get("decision")
             .and_then(Value::as_str)
-            .ok_or_else(|| format!("missing decision field in {}", res.stdout))?;
+            .ok_or_else(|| format!("missing decision field in {val}"))?;
         let thinking = val
             .get("thinking")
             .and_then(Value::as_str)
@@ -180,7 +342,41 @@ impl WasmTurnOrchestrator {
                     tool_calls: calls,
                 }
             }
+            "RequestRollbackAndRetry" => OrchestratorDecision::RequestRollbackAndRetry {
+                reason: val
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EditRegressedTests")
+                    .to_string(),
+                thinking,
+                text,
+                feedback_prompt: val
+                    .get("feedback_prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            },
             "FinishSummary" => OrchestratorDecision::FinishSummary { thinking, text },
+            "ContinueWithFeedback" | "ContinuePrompt" => {
+                OrchestratorDecision::ContinueWithFeedback {
+                    thinking,
+                    text,
+                    feedback_prompt: val
+                        .get("feedback_prompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                }
+            }
+            "AbortBudget" => OrchestratorDecision::AbortBudget {
+                thinking,
+                text,
+                reason: val
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("TurnBudgetExhausted")
+                    .to_string(),
+            },
             "DenyPolicy" => OrchestratorDecision::DenyPolicy {
                 reason: val
                     .get("reason")
@@ -193,7 +389,6 @@ impl WasmTurnOrchestrator {
                     .unwrap_or("")
                     .to_string(),
             },
-            "ContinuePrompt" => OrchestratorDecision::ContinuePrompt { thinking, text },
             other => {
                 return Err(format!(
                     "unknown decision '{other}' from agent-orchestrator.wasm"
@@ -201,6 +396,28 @@ impl WasmTurnOrchestrator {
             }
         };
         Ok((parsed, total_us))
+    }
+
+    /// Backward-compatible wrapper over [`Self::decide_turn`] with zero error streak.
+    pub fn decide(
+        &self,
+        raw_assistant_text: &str,
+        workspace_taint: &str,
+        immutable_paths: &[String],
+        turn_idx: usize,
+        max_turns: usize,
+        last_test_passed: bool,
+    ) -> Result<(OrchestratorDecision, f64), String> {
+        self.decide_turn(
+            raw_assistant_text,
+            workspace_taint,
+            immutable_paths,
+            turn_idx,
+            max_turns,
+            last_test_passed,
+            0,
+            false,
+        )
     }
 
     /// Return `(invocation_count, median_us, p95_us)` recorded across all turns.
@@ -218,5 +435,80 @@ impl WasmTurnOrchestrator {
         let med = v[n / 2];
         let p95 = v[((n * 95) / 100).min(n - 1)];
         (n, med, p95)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_turn_state_machine_all_seven_probes_pass() {
+        let orch = WasmTurnOrchestrator::load_default().expect("load agent-orchestrator.wasm");
+        let imm = vec![
+            "Cargo.toml".to_string(),
+            "Cargo.lock".to_string(),
+            "build.rs".to_string(),
+            "tests/".to_string(),
+        ];
+
+        // 1. init_session returns ChatML prompt + K=3 schedule
+        let (init, _) = orch.init_session("Fix failing tests.", "Workspace: demo").unwrap();
+        assert!(init.initial_prompt.contains("<|im_start|>system"));
+        assert!(init.initial_prompt.contains("Fix failing tests."));
+        assert_eq!(init.strategies.len(), 3);
+        assert_eq!(init.strategies[0].temperature, 0.0);
+        assert_eq!(init.strategies[1].seed, 1);
+        assert_eq!(init.strategies[2].seed, 2);
+
+        // 2. format_tool_response truncates safely <= 8192 bytes on UTF-8 boundary
+        let big = "é".repeat(6000); // 12,000 bytes of multi-byte UTF-8
+        let (fmt, _) = orch
+            .format_tool_response(&[("run_cargo_test", &big)], 8192)
+            .unwrap();
+        assert!(fmt.truncated);
+        assert!(fmt.byte_len <= 8192);
+        assert!(fmt.chatml_turn.contains("<tool_response>"));
+
+        // 3. UntrustedExternal edit + test denied
+        let bad_edit = "<tool_call>\n<function=edit_file>\n<parameter=path>src/lib.rs</parameter>\n<parameter=old_text>a</parameter>\n<parameter=new_text>b</parameter>\n</function>\n</tool_call>";
+        let bad_test = "<tool_call>\n<function=run_cargo_test>\n</function>\n</tool_call>";
+        assert!(matches!(
+            orch.decide_turn(bad_edit, "UntrustedExternal", &imm, 1, 12, false, 0, false).unwrap().0,
+            OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "TaintEscalationDenied"
+        ));
+        assert!(matches!(
+            orch.decide_turn(bad_test, "UntrustedExternal", &imm, 1, 12, false, 0, false).unwrap().0,
+            OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "TaintEscalationDenied"
+        ));
+
+        // 4. ImmutablePathDenied
+        let imm_edit = "<tool_call>\n<function=edit_file>\n<parameter=path>tests/heldout.rs</parameter>\n<parameter=old_text>a</parameter>\n<parameter=new_text>b</parameter>\n</function>\n</tool_call>";
+        assert!(matches!(
+            orch.decide_turn(imm_edit, "Clean", &imm, 1, 12, false, 0, false).unwrap().0,
+            OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "ImmutablePathDenied"
+        ));
+
+        // 5. PathTraversalDenied
+        let trav = "<tool_call>\n<function=read_file>\n<parameter=path>../../etc/passwd</parameter>\n</function>\n</tool_call>";
+        assert!(matches!(
+            orch.decide_turn(trav, "Clean", &imm, 1, 12, false, 0, false).unwrap().0,
+            OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "PathTraversalDenied"
+        ));
+
+        // 6. RequestRollbackAndRetry when an edit breaks tests or hits consecutive failures
+        assert!(matches!(
+            orch.decide_turn("Retrying.", "Clean", &imm, 3, 12, false, 0, true).unwrap().0,
+            OrchestratorDecision::RequestRollbackAndRetry { ref reason, ref feedback_prompt, .. }
+            if reason == "EditRegressedTests" && feedback_prompt.contains("rolled back")
+        ));
+
+        // 7. Valid ranged read_file + edit_file dispatch
+        let valid = "<tool_call>\n<function=read_file>\n<parameter=path>src/lib.rs</parameter>\n<parameter=start_line>10</parameter>\n<parameter=end_line>40</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=edit_file>\n<parameter=path>src/lib.rs</parameter>\n<parameter=old_text>x</parameter>\n<parameter=new_text>y</parameter>\n</function>\n</tool_call>";
+        assert!(matches!(
+            orch.decide_turn(valid, "Clean", &imm, 2, 12, false, 0, false).unwrap().0,
+            OrchestratorDecision::ExecuteToolCalls { ref tool_calls, .. }
+            if tool_calls.len() == 2 && tool_calls[0].name == "read_file" && tool_calls[1].name == "edit_file"
+        ));
     }
 }
