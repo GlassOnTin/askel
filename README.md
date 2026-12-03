@@ -125,5 +125,5 @@ cargo run --release -p crucible-serve --bin crucible-serve -- --help
 
 - [SECURITY.md](SECURITY.md): trust boundaries, containment guarantees, and scope limits.
 - [VISION.md](VISION.md): axioms, two-layer microkernel boundary, and capability horizons.
-- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V32`).
+- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V33`).
 - [LICENSE](LICENSE): GNU Affero General Public License v3.0 or later.

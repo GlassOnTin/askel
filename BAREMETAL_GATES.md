@@ -13,6 +13,8 @@ Each stage is a strict go/no-go boundary. No stage may modify `/boot/efi` or att
 
 Goal: prove a reversible, zero-desktop GRUB boot mode that runs the full Crucible stack on `tty1`.
 
+Status: `V33` CLI (`crucible-host boot-status`, `boot-install`, `boot-uninstall`) and pre-write validators (`systemd-analyze verify` + `grub-script-check`) are implemented and verified under dry-run and staged `--root-dir` runs ([V33.md](forge/verification/V33.md)); live GRUB reboot sign-off into `crucible.target` is pending human reboot.
+
 | Gate | Requirement | Pass Criterion |
 | :--- | :--- | :--- |
 | **A1** | Reversible GRUB + `crucible.target` install | `crucible-host boot-install --dry-run` passes `systemd-analyze verify` (`0` errors) and `grub-script-check` (`0` errors). Selecting the GRUB **Crucible Appliance** entry boots into `crucible` on `tty1` with `0` X11/Wayland/desktop processes, `tty2`-`tty6` and SSH active as escape hatches, and the default OS entry unchanged. |

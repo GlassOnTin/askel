@@ -1,3 +1,4 @@
+mod boot;
 mod json;
 mod kvm;
 mod nvidia;
@@ -9,6 +10,10 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
+use boot::{
+    run_boot_install, run_boot_status, run_boot_uninstall, BootInstallOptions, BootInstallReport,
+    BootStatusReport, BootUninstallOptions, BootUninstallReport,
+};
 use json::JsonValue;
 use kvm::{run_kvm_crucible, KvmRunOptions, KvmRunReport, DEFAULT_KERNEL_ELF};
 use nvidia::{
@@ -36,6 +41,9 @@ USAGE:
   crucible-host crucible-release [--bdf <0000:49:00.0>] [--dry-run] [--json]
   crucible-host flr-gate [--bdf <0000:49:00.0>] [--cycles <20>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
   crucible-host kvm-run [--kernel <ELF>] [--initrd <BUNDLE>] [--mem-mb <MB>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--require-gsp] [--require-v6] [--require-v7] [--require-v31] [--json]
+  crucible-host boot-status [--root-dir <DIR>] [--json]
+  crucible-host boot-install --user <USER> --bin <PATH> [--workdir <DIR>] [--model <PATH>] [--gpu] [--extra-kargs <STR>] [--root-dir <DIR>] [--dry-run] [--json]
+  crucible-host boot-uninstall [--root-dir <DIR>] [--dry-run] [--json]
 
 SAFETY:
   crucible-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
@@ -553,6 +561,93 @@ fn print_kvm_report(report: &KvmRunReport, as_json: bool) {
     }
 }
 
+fn print_boot_status(r: &BootStatusReport, as_json: bool) {
+    if as_json {
+        println!("{}", r.to_json().to_pretty_string());
+        return;
+    }
+    println!(
+        "=== Crucible Route A Boot Status (root={}) ===",
+        r.root_dir
+    );
+    println!(
+        "  installed:    {} (target={}, service={}, grub={}, wants_link={})",
+        r.fully_installed,
+        r.target_installed,
+        r.service_installed,
+        r.grub_installed,
+        r.wants_symlink_present
+    );
+    println!(
+        "  validators:   systemd-analyze={}, grub-script-check={}, update-grub={}",
+        r.systemd_analyze_available, r.grub_script_check_available, r.update_grub_available
+    );
+    if let Some(ref hb) = r.host_boot {
+        println!(
+            "  host kernel:  {} (separate_boot={}, fs_mod={}, boot_uuid={})",
+            hb.kernel_release, hb.separate_boot, hb.boot_fs_module, hb.boot_uuid
+        );
+        println!(
+            "  grub paths:   linux={} | initrd={}",
+            hb.grub_linux_path, hb.grub_initrd_path
+        );
+    } else if let Some(ref err) = r.host_boot_error {
+        println!("  host kernel:  unavailable ({err})");
+    }
+}
+
+fn print_boot_install(r: &BootInstallReport, as_json: bool) {
+    if as_json {
+        println!("{}", r.to_json().to_pretty_string());
+        return;
+    }
+    let mode = if r.dry_run { "DRY-RUN" } else { "INSTALLED" };
+    println!(
+        "=== Crucible Route A Boot Install [{mode}] (root={}, user={}) ===",
+        r.root_dir, r.user
+    );
+    println!(
+        "  validation:   systemd-analyze={} ({}) | grub-script-check={} ({})",
+        r.validation.systemd_analyze_ok,
+        r.validation.systemd_analyze_detail,
+        r.validation.grub_script_check_ok,
+        r.validation.grub_script_check_detail
+    );
+    println!("  target:       {}", r.artifacts.target_path.display());
+    println!("  service:      {}", r.artifacts.service_path.display());
+    println!("  grub:         {}", r.artifacts.grub_path.display());
+    println!(
+        "  actions:      wrote_files={}, daemon_reload={}, update_grub={}",
+        r.wrote_files, r.ran_daemon_reload, r.ran_update_grub
+    );
+    if r.dry_run {
+        println!("\n--- {} ---\n{}", r.artifacts.target_path.display(), r.artifacts.target_content);
+        println!("--- {} ---\n{}", r.artifacts.service_path.display(), r.artifacts.service_content);
+        println!("--- {} ---\n{}", r.artifacts.grub_path.display(), r.artifacts.grub_script_content);
+    }
+}
+
+fn print_boot_uninstall(r: &BootUninstallReport, as_json: bool) {
+    if as_json {
+        println!("{}", r.to_json().to_pretty_string());
+        return;
+    }
+    let mode = if r.dry_run { "DRY-RUN" } else { "UNINSTALLED" };
+    println!(
+        "=== Crucible Route A Boot Uninstall [{mode}] (root={}) ===",
+        r.root_dir
+    );
+    println!(
+        "  removed ({}):  {:?}",
+        r.removed_files.len(),
+        r.removed_files
+    );
+    println!(
+        "  actions:      daemon_reload={}, update_grub={}, zero_residue={}",
+        r.ran_daemon_reload, r.ran_update_grub, r.zero_residue
+    );
+}
+
 fn parse_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
     *idx += 1;
     args.get(*idx)
@@ -587,6 +682,13 @@ fn run() -> Result<i32, String> {
     let mut require_v6 = false;
     let mut require_v7 = false;
     let mut require_v31 = false;
+    let mut boot_user: Option<String> = None;
+    let mut boot_bin: Option<PathBuf> = None;
+    let mut boot_workdir: Option<PathBuf> = None;
+    let mut boot_model: Option<PathBuf> = None;
+    let mut boot_gpu = false;
+    let mut boot_extra_kargs: Option<String> = None;
+    let mut root_dir = PathBuf::from("/");
 
     let mut i = 0;
     while i < rest.len() {
@@ -594,6 +696,7 @@ fn run() -> Result<i32, String> {
             "--json" => as_json = true,
             "--dry-run" => dry_run = true,
             "--simulate-idle" => simulate_idle = true,
+            "--gpu" => boot_gpu = true,
             "--require-gpu" => require_gpu = true,
             "--require-gsp" => require_gsp = true,
             "--require-v6" => {
@@ -638,6 +741,20 @@ fn run() -> Result<i32, String> {
                 cycles = v
                     .parse()
                     .map_err(|_| format!("invalid --cycles '{v}'"))?;
+            }
+            "--user" => boot_user = Some(parse_flag_value(rest, &mut i, "--user")?),
+            "--bin" => boot_bin = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--bin")?)),
+            "--workdir" => {
+                boot_workdir = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--workdir")?))
+            }
+            "--model" => {
+                boot_model = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--model")?))
+            }
+            "--extra-kargs" => {
+                boot_extra_kargs = Some(parse_flag_value(rest, &mut i, "--extra-kargs")?)
+            }
+            "--root-dir" => {
+                root_dir = PathBuf::from(parse_flag_value(rest, &mut i, "--root-dir")?)
             }
             "-h" | "--help" => {
                 usage();
@@ -696,6 +813,36 @@ fn run() -> Result<i32, String> {
             })?;
             print_kvm_report(&report, as_json);
             Ok(if report.gate_passed { EXIT_OK } else { EXIT_ERROR })
+        }
+        "boot-status" => {
+            let report = run_boot_status(&root_dir);
+            print_boot_status(&report, as_json);
+            Ok(EXIT_OK)
+        }
+        "boot-install" => {
+            let user = boot_user.ok_or_else(|| {
+                "missing required --user <USER> (must be a non-root username)".to_string()
+            })?;
+            let bin = boot_bin.ok_or_else(|| {
+                "missing required --bin <PATH> (path to compiled crucible binary)".to_string()
+            })?;
+            let report = run_boot_install(&BootInstallOptions {
+                user,
+                bin,
+                workdir: boot_workdir,
+                model: boot_model,
+                gpu: boot_gpu,
+                extra_kargs: boot_extra_kargs,
+                root_dir,
+                dry_run,
+            })?;
+            print_boot_install(&report, as_json);
+            Ok(EXIT_OK)
+        }
+        "boot-uninstall" => {
+            let report = run_boot_uninstall(&BootUninstallOptions { root_dir, dry_run })?;
+            print_boot_uninstall(&report, as_json);
+            Ok(if report.zero_residue { EXIT_OK } else { EXIT_ERROR })
         }
         "-h" | "--help" | "help" => {
             usage();
