@@ -53,7 +53,7 @@ if [ -f "$REPORT" ]; then
 missing-or-empty evidence: $p"
         fi
     done < <(sed -n 's/.*evidence:[^ ]*.*/&/p' "$REPORT" |
-             grep -o 'evidence:[^` )]*' | sed 's/^evidence://' | sort -u)
+             grep -o 'evidence:[^` )]*' | sed 's/^evidence://; s/[.,;:]*$//' | sort -u)
     superlatives=$(grep -Eic 'comprehensive|flawless|seamless|fully[ -]?tested|all (cases|inputs)|every (case|edge)' "$REPORT" || true)
 else
     superlatives=0

@@ -139,14 +139,22 @@ fn select_cargo(channel: &Option<String>) -> Result<(String, String), String> {
 }
 
 fn run_selfcheck() -> Result<(), String> {
-    // Repo root resolves from the manifest location recorded at build time:
-    // <root>/forge/crucible-serve -> two parents up.
-    let serve_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let root = serve_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.to_path_buf())
-        .ok_or("cannot resolve repo root from CARGO_MANIFEST_DIR")?;
+    // Prefer the caller's working directory when it is a crucible workspace root
+    // (so a copied binary tests the clone it is invoked in), falling back to the
+    // build-time manifest location (<root>/forge/crucible-serve -> two parents up).
+    let cwd_root = std::env::current_dir()
+        .ok()
+        .filter(|d| d.join("Cargo.toml").is_file() && d.join("rust-toolchain.toml").is_file());
+    let root = if let Some(d) = cwd_root {
+        d
+    } else {
+        let serve_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        serve_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .ok_or("cannot resolve repo root from CARGO_MANIFEST_DIR")?
+    };
 
     let channel = pinned_channel(&root);
     let (cargo, ver) = select_cargo(&channel)?;

@@ -312,11 +312,11 @@ struct UserSessionBus {
     xdg_runtime_dir: Option<String>,
 }
 
-/// Resolve the user-session bus by direct socket test, in preference order:
+/// Resolve the user-session bus by direct socket check, in preference order:
 /// inherited `DBUS_SESSION_BUS_ADDRESS`, `$XDG_RUNTIME_DIR/bus`, then
 /// `/run/user/<uid>/bus` (uid from the owner of `/proc/self`, so no libc dep).
-/// Returns `None` when no socket exists — headless shells, plain `bwrap` then
-/// carries containment alone (no `MemoryMax` cgroup, no transient unit).
+/// Returns `None` when no socket exists; callers must still probe a no-op
+/// `systemd-run --user --scope` before relying on the bus.
 fn resolve_user_session_bus() -> Option<UserSessionBus> {
     if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
         if !addr.trim().is_empty() {
@@ -326,18 +326,32 @@ fn resolve_user_session_bus() -> Option<UserSessionBus> {
             });
         }
     }
-    let (addr, xdg_runtime_dir) = if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+    let (sock_path, xdg_runtime_dir) = if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         (format!("{xdg}/bus"), Some(xdg))
     } else {
         let uid = std::fs::metadata("/proc/self").ok()?.uid();
         let xdg = format!("/run/user/{uid}");
         (format!("{xdg}/bus"), Some(xdg))
     };
-    std::fs::metadata(&addr).ok()?;
+    std::fs::metadata(&sock_path).ok()?;
     Some(UserSessionBus {
-        addr,
+        addr: format!("unix:path={sock_path}"),
         xdg_runtime_dir,
     })
+}
+
+/// Probe whether `systemd-run --user --scope` can actually start a transient scope
+/// over `bus` (not just `--version`). Returns `true` only when a no-op scope succeeds.
+fn probe_systemd_user_scope(bus: &UserSessionBus) -> bool {
+    let mut probe = Command::new("systemd-run");
+    bus.apply_inherited(&mut probe);
+    probe
+        .args(["--user", "--scope", "--quiet", "--", "/bin/true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 impl UserSessionBus {
@@ -373,9 +387,18 @@ pub fn run_contained_cargo_test(
     let ws_canon = fs::canonicalize(workspace_root)
         .map_err(|e| format!("canonicalize workspace {}: {e}", workspace_root.display()))?;
     let home = std::env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
-    let rustup_dir = PathBuf::from(&home).join(".rustup");
-    let cargo_bin = PathBuf::from(&home).join(".cargo/bin");
-    let cargo_registry = PathBuf::from(&home).join(".cargo/registry");
+    let rustup_dir = std::env::var("RUSTUP_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&home).join(".rustup"));
+    let cargo_home = std::env::var("CARGO_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&home).join(".cargo"));
+    let cargo_bin = cargo_home.join("bin");
+    let cargo_registry = cargo_home.join("registry");
     if !Path::new("/usr/bin/bwrap").exists() {
         return Err("/usr/bin/bwrap not found (required for unprivileged containment)".into());
     }
@@ -438,18 +461,7 @@ pub fn run_contained_cargo_test(
     }
     bwrap_args.extend(["--".into(), "--nocapture".into()]);
 
-    let use_systemd = resolve_user_session_bus()
-        .map(|bus| {
-            let version_ok = Command::new("systemd-run")
-                .arg("--version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            version_ok.then_some(bus)
-        })
-        .unwrap_or(None);
+    let use_systemd = resolve_user_session_bus().filter(|bus| probe_systemd_user_scope(bus));
 
     let mut cmd = if let Some(bus) = use_systemd.as_ref() {
         let mut c = Command::new("systemd-run");
