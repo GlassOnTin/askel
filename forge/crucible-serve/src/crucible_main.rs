@@ -471,7 +471,7 @@ impl CpuSession {
         let tool_store = WasmToolStore::open_default().ok();
         let mut mgr = CpuWorkspaceManager::new(state_dir.clone())?;
         let save_dir = if auto_save && !cfg.no_save {
-            let _ = mgr.auto_load_dir(&state_dir, model_sha);
+            let _ = mgr.auto_load_dir_with_heal(&state_dir, model_sha, &model, &tok);
             Some(state_dir)
         } else {
             None
@@ -737,7 +737,7 @@ impl CpuSession {
                         orch,
                         self.tool_store.as_ref(),
                         256,
-                        8,
+                        12,
                         |piece| {
                             let _ = stdout.write_all(piece.as_bytes());
                             let _ = stdout.flush();
@@ -1111,7 +1111,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     &orch,
                     Some(&tool_store),
                     512,
-                    8,
+                    12,
                     |piece| {
                         let _ = stdout.write_all(piece.as_bytes());
                         let _ = stdout.flush();
@@ -1404,7 +1404,7 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
             orch,
             session.tool_store.as_ref(),
             256,
-            8,
+            12,
             |piece| {
                 let _ = stdout.write_all(piece.as_bytes());
                 let _ = stdout.flush();

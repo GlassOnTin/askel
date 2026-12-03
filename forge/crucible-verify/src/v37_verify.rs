@@ -564,7 +564,7 @@ Do not omit the <tool_call> and </tool_call> tags.";
         &orch,
         Some(&store),
         128,
-        4,
+        1,
         |piece| streamed.push_str(piece),
         |trace| traces.push(trace.to_string()),
     )?;
@@ -582,6 +582,16 @@ Do not omit the <tool_call> and </tool_call> tags.";
             "CPU grounded answer missing HELIOS-9941: answer={:?} traces={traces:?}",
             m.answer
         ));
+    }
+    if let Some(entry) = cpu_mgr.get("cpu-repo") {
+        if let Some(last) = entry.ledger_entries.last() {
+            if last.role == "assistant" && last.content.contains("<tool_call>") {
+                return Err(format!(
+                    "CPU ledger ended with dangling <tool_call>: {:?}",
+                    last.content
+                ));
+            }
+        }
     }
 
     let _ = cpu_mgr.rollback_workspace(None)?;

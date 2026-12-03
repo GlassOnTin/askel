@@ -7,7 +7,7 @@
 //! `bwrap` test execution, `CowStateApi` fork/rollback, and token decoding.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use crucible_engine::decode::SeededSampler;
@@ -22,9 +22,8 @@ use crate::git_worktree::{
 };
 use crate::protocol::ParsedToolCall;
 use crate::sandbox_exec::{
-    is_immutable_rel_path, read_workspace_file_nofollow, resolve_workspace_path_no_symlinks,
-    run_contained_cargo_test, write_workspace_file_nofollow, WorkspaceSnapshot,
-    DEFAULT_IMMUTABLE_PATHS,
+    is_immutable_rel_path, read_workspace_file_nofollow, run_contained_cargo_test,
+    write_workspace_file_nofollow, WorkspaceSnapshot, DEFAULT_IMMUTABLE_PATHS,
 };
 use crate::wasm_orchestrator::{CandidateStrategy, OrchestratorDecision, WasmTurnOrchestrator};
 
@@ -57,93 +56,9 @@ pub fn fail_closed_workspace_rollback(
 pub const EOS_IM_END: u32 = 248046;
 pub const EOS_ENDOFTEXT: u32 = 248044;
 
-/// Recursively list relative file paths under `workspace_root`, skipping `target/` and `.git/`.
-pub fn list_workspace_files(workspace_root: &Path) -> Result<Vec<String>, String> {
-    let root_canon = fs::canonicalize(workspace_root)
-        .map_err(|e| format!("canonicalize workspace {}: {e}", workspace_root.display()))?;
-    let mut out = Vec::new();
-    let mut stack = vec![root_canon.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?.flatten() {
-            let path = entry.path();
-            let name_s = entry.file_name().to_string_lossy().into_owned();
-            if name_s == "target" || name_s == ".git" || name_s.starts_with('.') {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                if let Ok(rel) = path.strip_prefix(&root_canon) {
-                    out.push(rel.to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
-/// Search workspace text files for substring `pattern`, returning up to `40` bounded hits.
-pub fn grep_workspace_files(workspace_root: &Path, pattern: &str) -> Result<String, String> {
-    let pat = pattern.trim();
-    if pat.is_empty() {
-        return Err("empty grep pattern".into());
-    }
-    let mut hits = Vec::new();
-    for rel in list_workspace_files(workspace_root)? {
-        let fp = resolve_workspace_path(workspace_root, &rel)?;
-        if fs::metadata(&fp).map(|m| m.len() > 256 * 1024).unwrap_or(true) {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(&fp) else { continue };
-        for (idx, line) in content.lines().enumerate() {
-            if line.contains(pat) {
-                let snippet: String = line.trim().chars().take(160).collect();
-                hits.push(format!("{rel}:{}: {snippet}", idx + 1));
-                if hits.len() >= 40 {
-                    hits.push("... (truncated at 40 matches)".into());
-                    return Ok(hits.join("\n"));
-                }
-            }
-        }
-    }
-    Ok(if hits.is_empty() { format!("No matches for '{pat}'.") } else { hits.join("\n") })
-}
-
-/// Resolve `rel` strictly inside `workspace_root`, rejecting absolute paths, `..`, and symlinks.
-pub fn resolve_workspace_path(workspace_root: &Path, rel: &str) -> Result<PathBuf, String> {
-    resolve_workspace_path_no_symlinks(workspace_root, rel)
-}
-
-/// Read a 1-indexed line range `[start_line..=end_line]` (`O_NOFOLLOW`, capped at `200` lines).
-pub fn read_workspace_file_ranged(
-    workspace_root: &Path,
-    rel: &str,
-    start_line: Option<usize>,
-    end_line: Option<usize>,
-) -> Result<String, String> {
-    const MAX_LINES: usize = 200;
-    let s = read_workspace_file_nofollow(workspace_root, rel)?;
-    let lines: Vec<&str> = s.lines().collect();
-    let total = lines.len();
-    if total == 0 {
-        return Ok(format!("[{rel}: lines 0..0 of 0 (empty file)]"));
-    }
-    let start = start_line.unwrap_or(1).max(1);
-    if start > total {
-        return Ok(format!("[{rel}: requested start_line={start} exceeds total {total} lines]"));
-    }
-    let end = end_line.unwrap_or(start + MAX_LINES - 1).max(start).min(start + MAX_LINES - 1).min(total);
-    let body = lines[(start - 1)..end].join("\n");
-    if end < total {
-        Ok(format!(
-            "[{rel}: lines {start}..{end} of {total}]\n{body}\n[truncated; pass start_line={} end_line={} to read more]",
-            end + 1, (end + MAX_LINES).min(total)
-        ))
-    } else {
-        Ok(format!("[{rel}: lines {start}..{end} of {total}]\n{body}"))
-    }
-}
+pub use crate::resident_tools::{
+    grep_workspace_files, list_workspace_files, read_workspace_file_ranged, resolve_workspace_path,
+};
 
 #[derive(Debug, Clone)]
 pub struct CargoTestResult {

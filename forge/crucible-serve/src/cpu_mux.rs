@@ -24,16 +24,18 @@ use crate::git_worktree::{
     is_git_repo, promote_to_git_branch_verified, remove_worktree, GitWorktreeMeta,
 };
 use crate::resident_tools::{
-    execute_resident_tool_call, format_tool_trace, ToolAskMetrics, ToolCallStreamFilter,
+    execute_resident_tool_call, format_tool_trace, inject_step_limit_note, ToolAskMetrics,
+    ToolCallStreamFilter,
 };
 use crate::sandbox_exec::{run_contained_cargo_test, WorkspaceSnapshot};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use crate::wasm_tool_store::WasmToolStore;
 use crate::workspace_mux::{
-    apply_promoted_changes, capture_snapshot_or_empty, compute_workspace_diff, parse_ledger_jsonl,
-    read_auto_save_manifest, render_ledger_prompt, sanitize_name, serialize_ledger_jsonl,
-    write_auto_save_manifest, AskMetrics, AutoSaveWorkspaceMeta, LedgerEntry, PromoteResult,
-    WorkspaceDiff, WorkspaceStatusRow, WorkspaceTaint,
+    apply_promoted_changes, capture_snapshot_or_empty, compute_workspace_diff,
+    heal_dangling_tool_call_ledger, parse_ledger_jsonl, read_auto_save_manifest,
+    render_ledger_prompt, sanitize_name, serialize_ledger_jsonl, write_auto_save_manifest,
+    AskMetrics, AutoSaveWorkspaceMeta, LedgerEntry, PromoteResult, WorkspaceDiff,
+    WorkspaceStatusRow, WorkspaceTaint,
 };
 
 pub const CPU_SNAPSHOT_MAGIC: [u8; 8] = *b"CRUCCPU\0";
@@ -1054,6 +1056,7 @@ impl CpuWorkspaceManager {
                 filter.push(&step_raw[emitted_bytes..], &mut emit_visible);
             }
             filter.finish(&mut emit_visible);
+            drop(emit_visible);
 
             total_out_tokens += step_out.len();
             new_ledger.push(LedgerEntry {
@@ -1076,9 +1079,101 @@ impl CpuWorkspaceManager {
 
             match decision {
                 OrchestratorDecision::FinishSummary { .. }
-                | OrchestratorDecision::AbortBudget { .. }
                 | OrchestratorDecision::ContinueWithFeedback { .. }
                 | OrchestratorDecision::RequestRollbackAndRetry { .. } => {
+                    break;
+                }
+                OrchestratorDecision::AbortBudget { .. } => {
+                    let synth_prefix = "Based on the workspace files, ";
+                    let synth_user = "<tool_response>\n[tool limit reached; answer in plain text now]\n</tool_response>";
+                    let synth_chunk = format!(
+                        "<|im_end|>\n<|im_start|>user\n{synth_user}\n<|im_end|>\n<|im_start|>assistant\n{synth_prefix}"
+                    );
+                    let synth_ids = tok.encode(&synth_chunk, true);
+                    new_ledger.push(LedgerEntry {
+                        seq: next_seq,
+                        role: "user".into(),
+                        content: synth_user.to_string(),
+                        token_count: synth_ids.len(),
+                    });
+                    next_seq += 1;
+
+                    let t_spf = Instant::now();
+                    let mut synth_logits = {
+                        let entry = self
+                            .workspaces
+                            .get_mut(&active)
+                            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                        let br = match &mut entry.slot {
+                            CpuBranchSlot::Active(b) => b,
+                            CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
+                        };
+                        model.prefill(&synth_ids, br)?
+                    };
+                    total_prefill_ms += t_spf.elapsed().as_secs_f64() * 1000.0;
+
+                    let need_prefix = visible_answer.trim().is_empty();
+                    let mut emit_synth = |piece: &str| {
+                        visible_answer.push_str(piece);
+                        on_piece(piece);
+                    };
+                    if need_prefix {
+                        emit_synth(synth_prefix);
+                    }
+                    let mut sfilter = ToolCallStreamFilter::new();
+                    let t_sdec = Instant::now();
+                    let mut synth_out = Vec::with_capacity(max_tokens_per_step);
+                    let mut s_emitted = 0usize;
+                    {
+                        let entry = self
+                            .workspaces
+                            .get_mut(&active)
+                            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                        let br = match &mut entry.slot {
+                            CpuBranchSlot::Active(b) => b,
+                            CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
+                        };
+                        for sstep in 0..max_tokens_per_step {
+                            let next = argmax_f32(&synth_logits);
+                            if next == tok.eos_token_id
+                                || im_end_id == Some(next)
+                                || eot_id == Some(next)
+                            {
+                                break;
+                            }
+                            synth_out.push(next);
+                            let decoded = tok.decode(&synth_out);
+                            if decoded.contains("<tool_call>") {
+                                break;
+                            }
+                            if decoded.len() > s_emitted
+                                && !decoded[s_emitted..].contains('\u{FFFD}')
+                            {
+                                sfilter.push(&decoded[s_emitted..], &mut emit_synth);
+                                s_emitted = decoded.len();
+                            }
+                            if sstep + 1 == max_tokens_per_step {
+                                break;
+                            }
+                            synth_logits = model.forward_token(next, br)?;
+                        }
+                    }
+                    total_decode_ms += t_sdec.elapsed().as_secs_f64() * 1000.0;
+                    let s_raw = tok.decode(&synth_out);
+                    if s_raw.len() > s_emitted {
+                        sfilter.push(&s_raw[s_emitted..], &mut emit_synth);
+                    }
+                    sfilter.finish(&mut emit_synth);
+                    total_out_tokens += synth_out.len();
+                    new_ledger.push(LedgerEntry {
+                        seq: next_seq,
+                        role: "assistant".into(),
+                        content: format!(
+                            "{synth_prefix}{}",
+                            s_raw.split("<tool_call>").next().unwrap_or("")
+                        ),
+                        token_count: synth_out.len(),
+                    });
                     break;
                 }
                 OrchestratorDecision::DenyPolicy { reason, detail } => {
@@ -1117,14 +1212,18 @@ impl CpuWorkspaceManager {
                         .iter()
                         .map(|(n, o)| (n.as_str(), o.as_str()))
                         .collect();
-                    let (fmt, fmt_us) = orchestrator.format_tool_response(&refs, 8192)?;
+                    let (fmt, fmt_us) = orchestrator.format_tool_response(&refs, 24_576)?;
                     orchestrator_latencies_us.push(fmt_us);
 
+                    let formatted_turn = if step_idx == max_tool_steps {
+                        inject_step_limit_note(&fmt.chatml_turn)
+                    } else {
+                        fmt.chatml_turn
+                    };
                     // CPU Qwen2.5 does not use `<think>\n\n</think>\n\n` prefill header
-                    let turn_clean = fmt
-                        .chatml_turn
+                    let turn_clean = formatted_turn
                         .strip_suffix("<think>\n\n</think>\n\n")
-                        .unwrap_or(&fmt.chatml_turn);
+                        .unwrap_or(&formatted_turn);
                     let delta_chunk = format!("<|im_end|>\n{turn_clean}");
                     next_prefill_ids = tok.encode(&delta_chunk, true);
                     new_ledger.push(LedgerEntry {
@@ -1367,10 +1466,102 @@ impl CpuWorkspaceManager {
         Ok(items.len())
     }
 
+    /// Rebuild a CPU workspace KV branch cleanly from a healed `ledger.jsonl`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_from_ledger(
+        &mut self,
+        name: &str,
+        workspace_root: PathBuf,
+        snap_dir: &Path,
+        immutable_rel_paths: Vec<String>,
+        taint: WorkspaceTaint,
+        model: &QwenModel,
+        tok: &QwenBpeTokenizer,
+    ) -> Result<(usize, f64), String> {
+        let ledger_path = snap_dir.join("ledger.jsonl");
+        let ledger_raw = fs::read_to_string(&ledger_path)
+            .map_err(|e| format!("read {}: {e}", ledger_path.display()))?;
+        let parsed = parse_ledger_jsonl(&ledger_raw)?;
+        let (ledger_entries, removed) = heal_dangling_tool_call_ledger(&parsed);
+        let ledger_out = if removed > 0 {
+            serialize_ledger_jsonl(&ledger_entries)
+        } else {
+            ledger_raw
+        };
+        let prompt = render_ledger_prompt(&ledger_entries);
+        let ids = tok.encode(&prompt, true);
+
+        let _ = self.park_active()?;
+        if self.workspaces.contains_key(name) {
+            self.drop_workspace(name)?;
+        }
+        let mut br = NeuralKvBranch::new(
+            Arc::clone(&self.slabs),
+            model.cfg.n_layer,
+            model.cfg.n_kv_embd,
+        );
+        let t0 = Instant::now();
+        let _ = model.forward_tokens_batched(&ids, &mut br, false)?;
+        br.commit_all_tails()?;
+        let rebuild_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let ws_dir = self.state_dir.join(sanitize_name(name));
+        fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir {}: {e}", ws_dir.display()))?;
+        let local_ledger = ws_dir.join("ledger.jsonl");
+        fs::write(&local_ledger, &ledger_out)
+            .map_err(|e| format!("write {}: {e}", local_ledger.display()))?;
+        let baseline_snapshot = capture_snapshot_or_empty(&workspace_root);
+        let committed = br.tokens_committed;
+
+        self.workspaces.insert(
+            name.to_string(),
+            CpuWorkspaceEntry {
+                name: name.to_string(),
+                workspace_root,
+                parent_root: None,
+                git_worktree: None,
+                immutable_rel_paths,
+                taint,
+                ledger_path: local_ledger,
+                ledger_entries,
+                baseline_snapshot,
+                checkpoint_parked: None,
+                checkpoint_ledger_len: None,
+                slot: CpuBranchSlot::Active(br),
+                committed_tokens: committed,
+                initial_prefill_ms: rebuild_ms,
+                poisoned: false,
+            },
+        );
+        self.active_name = Some(name.to_string());
+        Ok((committed, rebuild_ms))
+    }
+
     pub fn auto_load_dir(
         &mut self,
         auto_dir: &Path,
         expected_model_sha: Sha256Digest,
+    ) -> Result<usize, String> {
+        self.auto_load_dir_inner(auto_dir, expected_model_sha, None)
+    }
+
+    /// Reload saved CPU workspaces, automatically self-healing any dangling `<tool_call>` ledger
+    /// via `rebuild_from_ledger`.
+    pub fn auto_load_dir_with_heal(
+        &mut self,
+        auto_dir: &Path,
+        expected_model_sha: Sha256Digest,
+        model: &QwenModel,
+        tok: &QwenBpeTokenizer,
+    ) -> Result<usize, String> {
+        self.auto_load_dir_inner(auto_dir, expected_model_sha, Some((model, tok)))
+    }
+
+    fn auto_load_dir_inner(
+        &mut self,
+        auto_dir: &Path,
+        expected_model_sha: Sha256Digest,
+        rebuild_ctx: Option<(&QwenModel, &QwenBpeTokenizer)>,
     ) -> Result<usize, String> {
         let Some((_backend, items)) = read_auto_save_manifest(auto_dir)? else {
             return Ok(0);
@@ -1379,17 +1570,45 @@ impl CpuWorkspaceManager {
         let mut target_active: Option<String> = None;
         for item in &items {
             let sub_dir = auto_dir.join(&item.subdir);
-            if self
-                .wake_workspace_from_nvme(
+            let ledger_file = sub_dir.join("ledger.jsonl");
+            let mut needs_rebuild = false;
+            if let Ok(raw) = fs::read_to_string(&ledger_file) {
+                if let Ok(entries) = parse_ledger_jsonl(&raw) {
+                    let (healed, removed) = heal_dangling_tool_call_ledger(&entries);
+                    if removed > 0 {
+                        let _ = fs::write(&ledger_file, serialize_ledger_jsonl(&healed));
+                        needs_rebuild = true;
+                    }
+                }
+            }
+            let ok = if !needs_rebuild
+                && self
+                    .wake_workspace_from_nvme(
+                        &item.name,
+                        item.workspace_root.clone(),
+                        &sub_dir,
+                        item.immutable_rel_paths.clone(),
+                        item.taint,
+                        expected_model_sha,
+                    )
+                    .is_ok()
+            {
+                true
+            } else if let Some((model, tok)) = rebuild_ctx {
+                self.rebuild_from_ledger(
                     &item.name,
                     item.workspace_root.clone(),
                     &sub_dir,
                     item.immutable_rel_paths.clone(),
                     item.taint,
-                    expected_model_sha,
+                    model,
+                    tok,
                 )
                 .is_ok()
-            {
+            } else {
+                false
+            };
+            if ok {
                 loaded += 1;
                 if let Some(ref pr) = item.parent_root {
                     if let Some(entry) = self.workspaces.get_mut(&item.name) {

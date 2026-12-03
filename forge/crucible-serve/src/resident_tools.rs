@@ -8,21 +8,208 @@
 //!   `W^X` `WASIp2` tool store primitives (`list_wasm_tools`, `invoke_wasm_tool`, `forge_wasm_tool`)
 //!   with defense-in-depth taint and `O_NOFOLLOW` enforcement.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::agent_loop::{
-    grep_workspace_files, list_workspace_files, read_workspace_file_ranged,
-    run_workspace_cargo_test_with_opts,
-};
+use crate::agent_loop::run_workspace_cargo_test_with_opts;
 use crate::protocol::ParsedToolCall;
 use crate::sandbox_exec::{
-    is_immutable_rel_path, read_workspace_file_nofollow, write_workspace_file_nofollow,
+    is_immutable_rel_path, read_workspace_file_nofollow, resolve_workspace_path_no_symlinks,
+    write_workspace_file_nofollow,
 };
 use crate::wasm_orchestrator::WasmTurnOrchestrator;
 use crate::wasm_tool_store::WasmToolStore;
 use crate::workspace_mux::WorkspaceTaint;
+
+const IGNORED_WORKSPACE_DIRS: &[&str] = &[
+    "target",
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "__pycache__",
+    "coverage",
+    ".next",
+    ".nuxt",
+];
+
+/// Recursively list relative file paths under `workspace_root`, skipping hidden entries,
+/// `target/`, `node_modules/`, and generated build/vendor directories.
+pub fn list_workspace_files(workspace_root: &Path) -> Result<Vec<String>, String> {
+    let root_canon = fs::canonicalize(workspace_root)
+        .map_err(|e| format!("canonicalize workspace {}: {e}", workspace_root.display()))?;
+    let mut out = Vec::new();
+    let mut stack = vec![root_canon.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)
+            .map_err(|e| format!("read_dir {}: {e}", dir.display()))?
+            .flatten()
+        {
+            let path = entry.path();
+            let name_s = entry.file_name().to_string_lossy().into_owned();
+            if name_s.starts_with('.') || IGNORED_WORKSPACE_DIRS.contains(&name_s.as_str()) {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                if let Ok(rel) = path.strip_prefix(&root_canon) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn should_skip_grep_file(rel: &str, pat: &str) -> bool {
+    let file_name = rel.rsplit('/').next().unwrap_or(rel);
+    if file_name.ends_with(".map") && !pat.contains(".map") {
+        return true;
+    }
+    if file_name.ends_with(".min.js") && !pat.contains(".min.js") {
+        return true;
+    }
+    if file_name.ends_with(".min.css") && !pat.contains(".min.css") {
+        return true;
+    }
+    let is_lock = file_name.ends_with(".lock")
+        || matches!(
+            file_name,
+            "Cargo.lock" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock"
+        );
+    if is_lock && !pat.contains(".lock") && !pat.to_ascii_lowercase().contains("lock") {
+        return true;
+    }
+    false
+}
+
+/// Search workspace text files for substring `pattern`, skipping generated bundles (`*.map`,
+/// `*.min.js`, `*.min.css`, lockfiles unless `pattern` mentions them) and returning up to `40` hits.
+pub fn grep_workspace_files(workspace_root: &Path, pattern: &str) -> Result<String, String> {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return Err("empty grep pattern".into());
+    }
+    let mut hits = Vec::new();
+    for rel in list_workspace_files(workspace_root)? {
+        if should_skip_grep_file(&rel, pat) {
+            continue;
+        }
+        let fp = resolve_workspace_path(workspace_root, &rel)?;
+        if fs::metadata(&fp)
+            .map(|m| m.len() > 256 * 1024)
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&fp) else {
+            continue;
+        };
+        for (idx, line) in content.lines().enumerate() {
+            if line.contains(pat) {
+                let snippet: String = line.trim().chars().take(160).collect();
+                hits.push(format!("{rel}:{}: {snippet}", idx + 1));
+                if hits.len() >= 40 {
+                    hits.push("... (truncated at 40 matches)".into());
+                    return Ok(hits.join("\n"));
+                }
+            }
+        }
+    }
+    Ok(if hits.is_empty() {
+        format!("No matches for '{pat}'.")
+    } else {
+        hits.join("\n")
+    })
+}
+
+/// Resolve `rel` strictly inside `workspace_root`, rejecting absolute paths, `..`, and symlinks.
+pub fn resolve_workspace_path(workspace_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    resolve_workspace_path_no_symlinks(workspace_root, rel)
+}
+
+/// Read a 1-indexed line range `[start_line..=end_line]` (`O_NOFOLLOW`), bounded on exact line
+/// boundaries by both `MAX_LINES = 200` and `MAX_BYTES = 12_288` so headers always report exact
+/// line coverage and never get mid-range chopped by downstream tool-response formatting.
+pub fn read_workspace_file_ranged(
+    workspace_root: &Path,
+    rel: &str,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<String, String> {
+    const MAX_LINES: usize = 200;
+    const MAX_BYTES: usize = 12_288;
+    let s = read_workspace_file_nofollow(workspace_root, rel)?;
+    let lines: Vec<&str> = s.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return Ok(format!("[{rel}: lines 0..0 of 0 (empty file)]"));
+    }
+    let start = start_line.unwrap_or(1).max(1);
+    if start > total {
+        return Ok(format!(
+            "[{rel}: requested start_line={start} exceeds total {total} lines]"
+        ));
+    }
+    let req_end = end_line
+        .unwrap_or(start + MAX_LINES - 1)
+        .max(start)
+        .min(start + MAX_LINES - 1)
+        .min(total);
+
+    let mut body = String::new();
+    let mut actual_end = start - 1;
+    let mut byte_truncated = false;
+    for (offset, line) in lines[(start - 1)..req_end].iter().enumerate() {
+        let extra = if offset == 0 { line.len() } else { 1 + line.len() };
+        if offset > 0 && body.len() + extra > MAX_BYTES {
+            byte_truncated = true;
+            break;
+        }
+        if offset > 0 {
+            body.push('\n');
+        }
+        body.push_str(line);
+        actual_end = start + offset;
+    }
+
+    if byte_truncated {
+        Ok(format!(
+            "[{rel}: lines {start}..{actual_end} of {total}]\n{body}\n[truncated at 12 KiB; pass start_line={} end_line={} to read more]",
+            actual_end + 1,
+            (actual_end + MAX_LINES).min(total)
+        ))
+    } else if actual_end < total {
+        Ok(format!(
+            "[{rel}: lines {start}..{actual_end} of {total}]\n{body}\n[truncated; pass start_line={} end_line={} to read more]",
+            actual_end + 1,
+            (actual_end + MAX_LINES).min(total)
+        ))
+    } else {
+        Ok(format!("[{rel}: lines {start}..{actual_end} of {total}]\n{body}"))
+    }
+}
+
+/// Inject a synthesis notice into a formatted `<tool_response>` ChatML turn when the final tool
+/// step budget has been reached, instructing the model to reply in plain text without `<tool_call>`.
+pub fn inject_step_limit_note(chatml_turn: &str) -> String {
+    const NOTE: &str = "\n[Note: tool step limit reached. Synthesize a concise plain-text answer now from the gathered context; do not emit <tool_call>.]\n";
+    if let Some(pos) = chatml_turn.rfind("<|im_end|>") {
+        let mut out = String::with_capacity(chatml_turn.len() + NOTE.len());
+        out.push_str(&chatml_turn[..pos]);
+        out.push_str(NOTE);
+        out.push_str(&chatml_turn[pos..]);
+        out
+    } else {
+        format!("{chatml_turn}{NOTE}")
+    }
+}
 
 const OPEN_TAG: &str = "<tool_call>";
 const CLOSE_TAG: &str = "</tool_call>";
@@ -179,7 +366,18 @@ pub fn format_tool_trace(calls: &[ParsedToolCall]) -> String {
     let mut parts = Vec::with_capacity(calls.len());
     for c in calls {
         let arg = match c.name.as_str() {
-            "read_file" | "edit_file" => c
+            "read_file" => {
+                let p = c.input.get("path").and_then(Value::as_str).unwrap_or("");
+                let s = parse_opt_usize(c.input.get("start_line"));
+                let e = parse_opt_usize(c.input.get("end_line"));
+                match (s, e) {
+                    (Some(sv), Some(ev)) => format!("{p}:{sv}..{ev}"),
+                    (Some(sv), None) => format!("{p}:{sv}.."),
+                    (None, Some(ev)) => format!("{p}:1..{ev}"),
+                    (None, None) => p.to_string(),
+                }
+            }
+            "edit_file" => c
                 .input
                 .get("path")
                 .and_then(Value::as_str)
@@ -700,5 +898,136 @@ mod tests {
         assert_eq!(emitted.join(""), "Vec<u8>");
         f.finish(&mut |s| emitted.push(s.to_string()));
         assert_eq!(emitted.join(""), "Vec<u8>");
+    }
+
+    #[test]
+    fn read_file_byte_bounded_line_exact_covers_380_lines_in_two_reads() {
+        let root = std::env::temp_dir().join(format!(
+            "crucible-v371-read-ranged-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 380 lines x ~64 bytes = ~24 KiB (> 12 KiB per read, <= 24 KiB total)
+        let mut doc = String::new();
+        for i in 1..=380 {
+            doc.push_str(&format!(
+                "LINE_{i:03}: fieldsmith deterministic architecture note padding text\n"
+            ));
+        }
+        fs::write(root.join("VISION.md"), &doc).unwrap();
+
+        let p1 = read_workspace_file_ranged(&root, "VISION.md", Some(1), Some(200)).unwrap();
+        assert!(p1.contains("[truncated at 12 KiB; pass start_line="));
+        let header1 = p1.lines().next().unwrap();
+        assert!(header1.starts_with("[VISION.md: lines 1.."));
+        assert!(header1.ends_with(" of 380]"));
+        let end1: usize = header1
+            .split("..")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(end1 > 150 && end1 < 200, "unexpected end1={end1}");
+        assert!(p1.contains(&format!("LINE_{end1:03}:")));
+        assert!(!p1.contains(&format!("LINE_{:03}:", end1 + 1)));
+
+        // Second read from exact continuation `end1 + 1` covers up to line 380 with 0 gaps!
+        let p2 = read_workspace_file_ranged(&root, "VISION.md", Some(end1 + 1), Some(380)).unwrap();
+        assert!(p2.contains(&format!("LINE_{:03}:", end1 + 1)));
+        let header2 = p2.lines().next().unwrap();
+        let end2: usize = header2
+            .split("..")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // If 380 lines exceeded 24 KiB by a few lines, a 3rd read finishes; here ~24.3 KiB -> check exact continuity
+        if end2 < 380 {
+            let p3 =
+                read_workspace_file_ranged(&root, "VISION.md", Some(end2 + 1), Some(380)).unwrap();
+            assert!(p3.starts_with(&format!("[VISION.md: lines {}..380 of 380]", end2 + 1)));
+            assert!(p3.contains("LINE_380:"));
+            assert!(!p3.contains("[truncated"));
+        } else {
+            assert_eq!(end2, 380);
+            assert!(p2.contains("LINE_380:"));
+            assert!(!p2.contains("[truncated"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_tool_trace_shows_ranged_read_file_lines() {
+        let calls = vec![
+            ParsedToolCall {
+                id: "1".into(),
+                name: "read_file".into(),
+                input: json!({"path": "VISION.md", "start_line": 200, "end_line": 380}),
+            },
+            ParsedToolCall {
+                id: "2".into(),
+                name: "read_file".into(),
+                input: json!({"path": "VISION.md", "start_line": 200}),
+            },
+            ParsedToolCall {
+                id: "3".into(),
+                name: "read_file".into(),
+                input: json!({"path": "ROADMAP.md"}),
+            },
+        ];
+        assert_eq!(
+            format_tool_trace(&calls),
+            "read_file(VISION.md:200..380), read_file(VISION.md:200..), read_file(ROADMAP.md)"
+        );
+    }
+
+    #[test]
+    fn grep_and_list_skip_node_modules_source_maps_and_lockfiles() {
+        let root = std::env::temp_dir().join(format!(
+            "crucible-v371-grep-filter-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("web/node_modules/@babel/core")).unwrap();
+        fs::create_dir_all(root.join("dist")).unwrap();
+
+        fs::write(root.join("src/lib.rs"), "// TODO: real priority item\n").unwrap();
+        fs::write(
+            root.join("web/node_modules/@babel/core/index.js.map"),
+            "{\"mappings\":\"TODO: noisy babel sourcemap\"}\n",
+        )
+        .unwrap();
+        fs::write(root.join("dist/bundle.min.js"), "// TODO: dist bundle\n").unwrap();
+        fs::write(root.join("src/app.js.map"), "// TODO: inline map\n").unwrap();
+        fs::write(root.join("Cargo.lock"), "# TODO: lockfile noise\n").unwrap();
+
+        let files = list_workspace_files(&root).unwrap();
+        assert!(files.iter().any(|f| f == "src/lib.rs"));
+        assert!(!files.iter().any(|f| f.contains("node_modules")));
+        assert!(!files.iter().any(|f| f.starts_with("dist/")));
+
+        let hits = grep_workspace_files(&root, "TODO").unwrap();
+        assert!(hits.contains("src/lib.rs:1: // TODO: real priority item"));
+        assert!(!hits.contains("node_modules"));
+        assert!(!hits.contains(".js.map"));
+        assert!(!hits.contains("Cargo.lock"));
+
+        let note = inject_step_limit_note(
+            "<|im_start|>user\n<tool_response>\n[read_file]\nok\n</tool_response>\n<|im_end|>\n<|im_start|>assistant\n",
+        );
+        assert!(note.contains("tool step limit reached"));
+        assert!(note.contains("<|im_end|>"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -33,7 +33,8 @@ use crate::git_worktree::{
     is_git_repo, promote_to_git_branch_verified, remove_worktree, GitWorktreeMeta,
 };
 use crate::resident_tools::{
-    execute_resident_tool_call, format_tool_trace, ToolAskMetrics, ToolCallStreamFilter,
+    execute_resident_tool_call, format_tool_trace, inject_step_limit_note, ToolAskMetrics,
+    ToolCallStreamFilter,
 };
 use crate::sandbox_exec::{is_immutable_rel_path, WorkspaceSnapshot};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
@@ -448,6 +449,50 @@ pub fn parse_ledger_jsonl(raw: &str) -> Result<Vec<LedgerEntry>, String> {
 }
 
 /// Build the exact chat prompt string represented by a Canonical Replay Ledger.
+/// Self-heal a saved session ledger by truncating any dangling `assistant` `<tool_call>` that
+/// lacks a subsequent `<tool_response>` user turn (along with its incomplete trailing tool turn).
+/// Returns `(healed_entries, removed_count)`.
+pub fn heal_dangling_tool_call_ledger(entries: &[LedgerEntry]) -> (Vec<LedgerEntry>, usize) {
+    let mut cut_at = entries.len();
+    for (i, e) in entries.iter().enumerate() {
+        if e.role == "assistant" && e.content.contains("<tool_call>") {
+            let has_response = entries
+                .get(i + 1)
+                .map(|n| n.role == "user" && n.content.contains("<tool_response>"))
+                .unwrap_or(false);
+            if !has_response {
+                cut_at = i;
+                break;
+            }
+        }
+    }
+    // Also peel back any trailing incomplete tool_call/tool_response loop entries (and the
+    // unanswered user question that started the aborted turn if we truncated anything).
+    let mut healed = entries[..cut_at].to_vec();
+    let had_dangling = cut_at < entries.len();
+    while let Some(last) = healed.last() {
+        let is_tool_resp = last.role == "user" && last.content.contains("<tool_response>");
+        let is_tool_call = last.role == "assistant" && last.content.contains("<tool_call>");
+        if is_tool_resp || is_tool_call {
+            healed.pop();
+        } else {
+            break;
+        }
+    }
+    if had_dangling && healed.len() > 2 {
+        if let Some(last) = healed.last() {
+            if last.role == "user" {
+                healed.pop();
+            }
+        }
+    }
+    let removed = entries.len().saturating_sub(healed.len());
+    for (idx, e) in healed.iter_mut().enumerate() {
+        e.seq = idx;
+    }
+    (healed, removed)
+}
+
 pub fn render_ledger_prompt(entries: &[LedgerEntry]) -> String {
     let mut prompt = String::new();
     for e in entries {
@@ -1259,30 +1304,44 @@ impl WorkspaceManager {
         let mut target_active: Option<String> = None;
         for item in &items {
             let sub_dir = auto_dir.join(&item.subdir);
-            match self.wake_workspace_from_nvme(
-                &item.name,
-                item.workspace_root.clone(),
-                &sub_dir,
-                item.immutable_rel_paths.clone(),
-                item.taint,
-                expected_model_sha,
-                engine,
-                pools,
-            ) {
-                Ok(_) => loaded += 1,
-                Err(_) => {
-                    let _ = self.rebuild_from_ledger(
+            let ledger_file = sub_dir.join("ledger.jsonl");
+            let mut needs_rebuild = false;
+            if let Ok(raw) = fs::read_to_string(&ledger_file) {
+                if let Ok(entries) = parse_ledger_jsonl(&raw) {
+                    let (healed, removed) = heal_dangling_tool_call_ledger(&entries);
+                    if removed > 0 {
+                        let _ = fs::write(&ledger_file, serialize_ledger_jsonl(&healed));
+                        needs_rebuild = true;
+                    }
+                }
+            }
+            if !needs_rebuild
+                && self
+                    .wake_workspace_from_nvme(
                         &item.name,
                         item.workspace_root.clone(),
                         &sub_dir,
                         item.immutable_rel_paths.clone(),
                         item.taint,
+                        expected_model_sha,
                         engine,
                         pools,
-                        tok,
-                    )?;
-                    loaded += 1;
-                }
+                    )
+                    .is_ok()
+            {
+                loaded += 1;
+            } else {
+                let _ = self.rebuild_from_ledger(
+                    &item.name,
+                    item.workspace_root.clone(),
+                    &sub_dir,
+                    item.immutable_rel_paths.clone(),
+                    item.taint,
+                    engine,
+                    pools,
+                    tok,
+                )?;
+                loaded += 1;
             }
             if let Some(ref pr) = item.parent_root {
                 if let Some(entry) = self.workspaces.get_mut(&item.name) {
@@ -1381,7 +1440,13 @@ impl WorkspaceManager {
         let ledger_path = snap_dir.join("ledger.jsonl");
         let ledger_raw = fs::read_to_string(&ledger_path)
             .map_err(|e| format!("read {}: {e}", ledger_path.display()))?;
-        let ledger_entries = parse_ledger_jsonl(&ledger_raw)?;
+        let parsed_entries = parse_ledger_jsonl(&ledger_raw)?;
+        let (ledger_entries, removed) = heal_dangling_tool_call_ledger(&parsed_entries);
+        let ledger_out = if removed > 0 {
+            serialize_ledger_jsonl(&ledger_entries)
+        } else {
+            ledger_raw
+        };
         let prompt = render_ledger_prompt(&ledger_entries);
         let ids = tok.encode(&prompt, true);
 
@@ -1397,7 +1462,7 @@ impl WorkspaceManager {
         let ws_dir = self.state_dir.join(sanitize_name(name));
         fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir {}: {e}", ws_dir.display()))?;
         let local_ledger = ws_dir.join("ledger.jsonl");
-        fs::write(&local_ledger, &ledger_raw)
+        fs::write(&local_ledger, &ledger_out)
             .map_err(|e| format!("write {}: {e}", local_ledger.display()))?;
         let baseline_snapshot = capture_snapshot_or_empty(&workspace_root);
 
@@ -1891,6 +1956,7 @@ impl WorkspaceManager {
                 filter.push(&step_raw[emitted_bytes..], &mut emit_visible);
             }
             filter.finish(&mut emit_visible);
+            drop(emit_visible);
 
             total_out_tokens += step_out.len();
             total_committed_delta += step_out.len();
@@ -1914,9 +1980,108 @@ impl WorkspaceManager {
 
             match decision {
                 OrchestratorDecision::FinishSummary { .. }
-                | OrchestratorDecision::AbortBudget { .. }
                 | OrchestratorDecision::ContinueWithFeedback { .. }
                 | OrchestratorDecision::RequestRollbackAndRetry { .. } => {
+                    break;
+                }
+                OrchestratorDecision::AbortBudget { .. } => {
+                    // Safety net: model still emitted `<tool_call>` after step budget exhausted.
+                    // Close the dangling `<tool_call>` with a synthetic `<tool_response>` and force
+                    // one plain-text synthesis pass so stdout is never blank and ledger stays valid.
+                    let synth_prefix = "Based on the workspace files, ";
+                    let synth_user = "<tool_response>\n[tool limit reached; answer in plain text now]\n</tool_response>";
+                    let synth_chunk = format!(
+                        "<|im_end|>\n<|im_start|>user\n{synth_user}\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{synth_prefix}"
+                    );
+                    let synth_ids = tok.encode(&synth_chunk, true);
+                    new_ledger.push(LedgerEntry {
+                        seq: next_seq,
+                        role: "user".into(),
+                        content: synth_user.to_string(),
+                        token_count: synth_ids.len(),
+                    });
+                    next_seq += 1;
+
+                    let t_spf = Instant::now();
+                    let first_synth_tok = {
+                        let entry = self
+                            .workspaces
+                            .get_mut(&active)
+                            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                        let br = match &mut entry.slot {
+                            BranchSlot::ActiveGpu(b) => b,
+                            BranchSlot::ParkedDdr5(_) => {
+                                return Err("active workspace not on GPU".into());
+                            }
+                        };
+                        let (st, _) = engine.prefill_tokens_batched(
+                            &synth_ids, true, false, pools, br,
+                        )?;
+                        total_committed_delta += synth_ids.len();
+                        st.next_token
+                    };
+                    total_prefill_ms += t_spf.elapsed().as_secs_f64() * 1000.0;
+
+                    let need_prefix = visible_answer.trim().is_empty();
+                    let mut emit_synth = |piece: &str| {
+                        visible_answer.push_str(piece);
+                        on_piece(piece);
+                    };
+                    if need_prefix {
+                        emit_synth(synth_prefix);
+                    }
+                    let mut sfilter = ToolCallStreamFilter::new();
+                    let t_sdec = Instant::now();
+                    let mut synth_out = Vec::with_capacity(max_tokens_per_step);
+                    let mut cur_s = first_synth_tok;
+                    let mut s_emitted = 0usize;
+                    {
+                        let entry = self
+                            .workspaces
+                            .get_mut(&active)
+                            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                        let br = match &mut entry.slot {
+                            BranchSlot::ActiveGpu(b) => b,
+                            BranchSlot::ParkedDdr5(_) => {
+                                return Err("active workspace not on GPU".into());
+                            }
+                        };
+                        while synth_out.len() < max_tokens_per_step {
+                            if is_stop(cur_s) {
+                                break;
+                            }
+                            synth_out.push(cur_s);
+                            let decoded = tok.decode(&synth_out);
+                            if decoded.contains("<tool_call>") {
+                                break;
+                            }
+                            if decoded.len() > s_emitted
+                                && !decoded[s_emitted..].contains('\u{FFFD}')
+                            {
+                                sfilter.push(&decoded[s_emitted..], &mut emit_synth);
+                                s_emitted = decoded.len();
+                            }
+                            if synth_out.len() >= max_tokens_per_step {
+                                break;
+                            }
+                            let s = engine.forward_token(cur_s, true, pools, br)?;
+                            cur_s = s.next_token;
+                        }
+                    }
+                    total_decode_ms += t_sdec.elapsed().as_secs_f64() * 1000.0;
+                    let s_raw = tok.decode(&synth_out);
+                    if s_raw.len() > s_emitted {
+                        sfilter.push(&s_raw[s_emitted..], &mut emit_synth);
+                    }
+                    sfilter.finish(&mut emit_synth);
+                    total_out_tokens += synth_out.len();
+                    total_committed_delta += synth_out.len();
+                    new_ledger.push(LedgerEntry {
+                        seq: next_seq,
+                        role: "assistant".into(),
+                        content: format!("{synth_prefix}{}", s_raw.split("<tool_call>").next().unwrap_or("")),
+                        token_count: synth_out.len(),
+                    });
                     break;
                 }
                 OrchestratorDecision::DenyPolicy { reason, detail } => {
@@ -1955,15 +2120,20 @@ impl WorkspaceManager {
                         .iter()
                         .map(|(n, o)| (n.as_str(), o.as_str()))
                         .collect();
-                    let (fmt, fmt_us) = orchestrator.format_tool_response(&refs, 8192)?;
+                    let (fmt, fmt_us) = orchestrator.format_tool_response(&refs, 24_576)?;
                     orchestrator_latencies_us.push(fmt_us);
 
-                    let delta_chunk = format!("<|im_end|>\n{}", fmt.chatml_turn);
+                    let turn_body = if step_idx == max_tool_steps {
+                        inject_step_limit_note(&fmt.chatml_turn)
+                    } else {
+                        fmt.chatml_turn
+                    };
+                    let delta_chunk = format!("<|im_end|>\n{turn_body}");
                     next_prefill_ids = tok.encode(&delta_chunk, true);
                     new_ledger.push(LedgerEntry {
                         seq: next_seq,
                         role: "user".into(),
-                        content: fmt.chatml_turn,
+                        content: turn_body,
                         token_count: next_prefill_ids.len(),
                     });
                     next_seq += 1;
@@ -2175,5 +2345,51 @@ mod tests {
         assert!(loaded[0].was_active);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn heal_dangling_tool_call_ledger_recovers_aborted_turn_and_preserves_clean_ledger() {
+        let clean = vec![
+            LedgerEntry { seq: 0, role: "system".into(), content: "sys".into(), token_count: 10 },
+            LedgerEntry { seq: 1, role: "user".into(), content: "ctx".into(), token_count: 20 },
+            LedgerEntry { seq: 2, role: "user".into(), content: "hi".into(), token_count: 2 },
+            LedgerEntry { seq: 3, role: "assistant".into(), content: "hello".into(), token_count: 2 },
+        ];
+        let (healed_clean, removed_clean) = heal_dangling_tool_call_ledger(&clean);
+        assert_eq!(removed_clean, 0);
+        assert_eq!(healed_clean.len(), 4);
+
+        // Simulate fieldsmith seq=0..19 ending on dangling `<tool_call>` with no `<tool_response>`
+        let mut broken = clean.clone();
+        broken.push(LedgerEntry {
+            seq: 4,
+            role: "user".into(),
+            content: "what is the next priority?".into(),
+            token_count: 6,
+        });
+        broken.push(LedgerEntry {
+            seq: 5,
+            role: "assistant".into(),
+            content: "<tool_call><function=read_file><parameter=path>VISION.md</parameter></function></tool_call>".into(),
+            token_count: 15,
+        });
+        broken.push(LedgerEntry {
+            seq: 6,
+            role: "user".into(),
+            content: "<tool_response>\n[read_file]\n...\n</tool_response>".into(),
+            token_count: 40,
+        });
+        broken.push(LedgerEntry {
+            seq: 7,
+            role: "assistant".into(),
+            content: "<tool_call><function=read_file><parameter=path>VISION.md</parameter></function></tool_call>".into(),
+            token_count: 15,
+        });
+
+        let (healed, removed) = heal_dangling_tool_call_ledger(&broken);
+        assert_eq!(removed, 4);
+        assert_eq!(healed.len(), 4);
+        assert_eq!(healed.last().unwrap().content, "hello");
+        assert!(!healed.iter().any(|e| e.content.contains("<tool_call>")));
     }
 }
