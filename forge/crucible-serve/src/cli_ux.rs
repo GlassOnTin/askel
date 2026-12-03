@@ -1,0 +1,793 @@
+//! Portable zero-config model & artifact discovery, compact workspace context
+//! building, and minimalist interactive slash-command parsing for `crucible` (`V32`).
+//!
+//! Pure Rust `std` with zero new dependencies and zero hardcoded user paths.
+
+use std::cmp::Reverse;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crucible_runtime::gguf::{GgufFile, GgufValue};
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+
+/// Metadata for a discovered local GGUF model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredModel {
+    pub path: PathBuf,
+    pub arch: String,
+    pub file_bytes: u64,
+    pub display_name: String,
+    pub quant_hint: String,
+    pub source: &'static str,
+}
+
+impl DiscoveredModel {
+    pub fn is_cpu_compatible(&self) -> bool {
+        matches!(self.arch.as_str(), "qwen2" | "qwen3")
+    }
+
+    pub fn is_gpu_compatible(&self) -> bool {
+        matches!(self.arch.as_str(), "qwen4exp" | "qwen35" | "qwen3_5")
+    }
+}
+
+/// Infer a lowercase quantization hint from a GGUF filename.
+pub fn infer_quant_hint(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for tag in [
+        "q4_k", "q5_k", "q6_k", "q8_0", "q5_0", "q5_1", "q4_0", "iq4_nl", "bf16", "f16",
+    ] {
+        if name.contains(tag) {
+            return tag.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Filter out non-standalone auxiliary GGUFs (vision projectors, draft heads, split shards).
+pub fn is_auxiliary_gguf(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name.starts_with("mmproj") || name.contains("mmproj") {
+        return true;
+    }
+    if name.starts_with("dflash-") || name.starts_with("mtp-") {
+        return true;
+    }
+    if name.contains("-mtp-") && !name.contains("merged") {
+        return true;
+    }
+    if name.contains("-of-0") {
+        return true;
+    }
+    false
+}
+
+/// Peek a GGUF header without loading weights to read `general.architecture` and size.
+pub fn peek_gguf_model(path: &Path, source: &'static str) -> Option<DiscoveredModel> {
+    if !path.is_file() || is_auxiliary_gguf(path) {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    let gguf = GgufFile::open(path).ok()?;
+    let arch = gguf
+        .metadata
+        .get("general.architecture")
+        .and_then(GgufValue::as_str)
+        .unwrap_or("unknown")
+        .to_ascii_lowercase();
+    let display_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model")
+        .to_string();
+    let quant_hint = infer_quant_hint(path);
+    Some(DiscoveredModel {
+        path: path.to_path_buf(),
+        arch,
+        file_bytes: meta.len(),
+        display_name,
+        quant_hint,
+        source,
+    })
+}
+
+fn quant_rank(q: &str) -> u8 {
+    match q {
+        "q4_k" => 0,
+        "q5_k" => 1,
+        "q6_k" => 2,
+        "q8_0" => 3,
+        "q5_1" => 4,
+        "q5_0" => 5,
+        "q4_0" => 6,
+        _ => 7,
+    }
+}
+
+fn cpu_size_tier(bytes: u64) -> u8 {
+    // Prefer 1.5B-7B (~800 MiB .. 6 GiB) over 0.5B (< 800 MiB) or oversized (> 6 GiB)
+    if (800 * MIB..=6 * GIB).contains(&bytes) {
+        0
+    } else if bytes < 800 * MIB {
+        1
+    } else {
+        2
+    }
+}
+
+/// Deterministically choose the best model from a candidate slice for CPU or GPU mode.
+pub fn select_best_model(
+    candidates: &[DiscoveredModel],
+    prefer_gpu: bool,
+) -> Option<DiscoveredModel> {
+    if prefer_gpu {
+        let mut gpu: Vec<&DiscoveredModel> = candidates
+            .iter()
+            .filter(|m| m.is_gpu_compatible())
+            .collect();
+        gpu.sort_by_key(|m| {
+            let merged_rank: u8 = if m.display_name.to_ascii_lowercase().contains("merged") {
+                0
+            } else {
+                1
+            };
+            (merged_rank, Reverse(m.file_bytes), m.display_name.clone())
+        });
+        gpu.first().copied().cloned()
+    } else {
+        let mut cpu: Vec<&DiscoveredModel> = candidates
+            .iter()
+            .filter(|m| m.is_cpu_compatible())
+            .collect();
+        cpu.sort_by_key(|m| {
+            (
+                quant_rank(&m.quant_hint),
+                cpu_size_tier(m.file_bytes),
+                m.display_name.clone(),
+            )
+        });
+        cpu.first().copied().cloned()
+    }
+}
+
+/// Standard portable model search directories in strict priority order:
+/// 1. `${XDG_CACHE_HOME:-$HOME/.cache}/crucible/models`
+/// 2. `${XDG_DATA_HOME:-$HOME/.local/share}/crucible/models`
+/// 3. `$HOME/models` (including 1 level of subdirectories)
+/// 4. `/tmp/crucible-v26-quants` (lowest-priority local dev fallback)
+pub fn default_model_search_dirs() -> Vec<(PathBuf, &'static str, bool)> {
+    let home = env::var("HOME").ok().filter(|s| !s.trim().is_empty());
+    let xdg_cache = env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let xdg_data = env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let mut dirs = Vec::new();
+    if let Some(c) = xdg_cache {
+        dirs.push((PathBuf::from(c).join("crucible/models"), "xdg-cache", false));
+    } else if let Some(ref h) = home {
+        dirs.push((
+            PathBuf::from(h).join(".cache/crucible/models"),
+            "xdg-cache",
+            false,
+        ));
+    }
+
+    if let Some(d) = xdg_data {
+        dirs.push((PathBuf::from(d).join("crucible/models"), "xdg-data", false));
+    } else if let Some(ref h) = home {
+        dirs.push((
+            PathBuf::from(h).join(".local/share/crucible/models"),
+            "xdg-data",
+            false,
+        ));
+    }
+
+    if let Some(ref h) = home {
+        dirs.push((PathBuf::from(h).join("models"), "home-models", true));
+    }
+
+    dirs.push((PathBuf::from("/tmp/crucible-v26-quants"), "tmp-fallback", false));
+    dirs
+}
+
+/// Default persistent session directory (`${XDG_STATE_HOME:-$HOME/.local/state}/crucible/sessions`).
+pub fn default_state_dir() -> PathBuf {
+    if let Ok(state) = env::var("XDG_STATE_HOME") {
+        if !state.trim().is_empty() {
+            return PathBuf::from(state).join("crucible/sessions");
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".local/state/crucible/sessions");
+        }
+    }
+    env::temp_dir().join("crucible-sessions")
+}
+
+fn collect_ggufs_in_dir(dir: &Path, source: &'static str, recurse_1: bool) -> Vec<DiscoveredModel> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+
+    for p in entries {
+        if p.is_file() {
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false)
+            {
+                paths.push(p);
+            }
+        } else if recurse_1 && p.is_dir() {
+            if let Ok(sub_rd) = fs::read_dir(&p) {
+                let mut sub: Vec<PathBuf> = sub_rd.flatten().map(|e| e.path()).collect();
+                sub.sort();
+                for sp in sub {
+                    if sp.is_file()
+                        && sp
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("gguf"))
+                            .unwrap_or(false)
+                    {
+                        paths.push(sp);
+                    }
+                }
+            }
+        }
+    }
+
+    paths
+        .into_iter()
+        .filter_map(|p| peek_gguf_model(&p, source))
+        .collect()
+}
+
+/// Calm 4-line onboarding hint when no compatible GGUF is found locally.
+pub fn missing_model_hint(prefer_gpu: bool) -> String {
+    if prefer_gpu {
+        "No compatible GPU GGUF model (qwen4exp) found.\n\
+         Drop a model into ~/.cache/crucible/models/ or pass --model <path> (or CRUCIBLE_MODEL).\n\
+         For zero-GPU CPU mode, drop a Qwen2.5 or Qwen3 GGUF (Q4_K_M recommended) into ~/.cache/crucible/models/.\n\
+         Note: `crucible test` and `crucible doctor` work immediately with no model."
+            .to_string()
+    } else {
+        "No compatible CPU GGUF model (qwen2/qwen3) found.\n\
+         Drop a Qwen2.5 or Qwen3 GGUF (e.g. qwen2.5-1.5b-q4_k_m.gguf) into ~/.cache/crucible/models/.\n\
+         Or specify one directly via --model <path> or CRUCIBLE_MODEL=<path>.\n\
+         Note: `crucible test` and `crucible doctor` work immediately with no model."
+            .to_string()
+    }
+}
+
+/// Testable model discovery core: `explicit > env_model > dirs[0] > dirs[1] > ...`.
+pub fn discover_model_in_dirs(
+    prefer_gpu: bool,
+    explicit: Option<&Path>,
+    env_model: Option<&str>,
+    dirs: &[(PathBuf, &'static str, bool)],
+) -> Result<DiscoveredModel, String> {
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            return Err(format!("model not found: {}", p.display()));
+        }
+        return peek_gguf_model(p, "explicit").ok_or_else(|| {
+            format!("{} is not a readable standalone GGUF model", p.display())
+        });
+    }
+
+    if let Some(env_p) = env_model.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(env_p);
+        if !pb.is_file() {
+            return Err(format!("CRUCIBLE_MODEL not found: {}", pb.display()));
+        }
+        return peek_gguf_model(&pb, "CRUCIBLE_MODEL").ok_or_else(|| {
+            format!(
+                "CRUCIBLE_MODEL ({}) is not a readable standalone GGUF model",
+                pb.display()
+            )
+        });
+    }
+
+    for (dir, source, recurse_1) in dirs {
+        let found = collect_ggufs_in_dir(dir, source, *recurse_1);
+        if let Some(best) = select_best_model(&found, prefer_gpu) {
+            return Ok(best);
+        }
+    }
+
+    Err(missing_model_hint(prefer_gpu))
+}
+
+/// Discover the best local GGUF model using the standard priority order.
+pub fn discover_model(
+    prefer_gpu: bool,
+    explicit: Option<&Path>,
+) -> Result<DiscoveredModel, String> {
+    let env_model = env::var("CRUCIBLE_MODEL").ok();
+    let dirs = default_model_search_dirs();
+    discover_model_in_dirs(prefer_gpu, explicit, env_model.as_deref(), &dirs)
+}
+
+/// Discover all compatible GGUF models across standard directories (for `crucible doctor`).
+pub fn discover_all_models() -> Vec<DiscoveredModel> {
+    let mut out = Vec::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    if let Ok(env_p) = env::var("CRUCIBLE_MODEL") {
+        let pb = PathBuf::from(env_p.trim());
+        if let Some(m) = peek_gguf_model(&pb, "CRUCIBLE_MODEL") {
+            seen.push(m.path.clone());
+            out.push(m);
+        }
+    }
+    for (dir, source, recurse_1) in default_model_search_dirs() {
+        for m in collect_ggufs_in_dir(&dir, source, recurse_1) {
+            if (m.is_cpu_compatible() || m.is_gpu_compatible()) && !seen.contains(&m.path) {
+                seen.push(m.path.clone());
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// Locate a repository artifact (e.g. `artifacts/agent-orchestrator.wasm` or
+/// `target/qwen4_sm120.cubin`) via env override, CWD, or `current_exe()` ancestor search.
+pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
+    if let Ok(val) = env::var(env_var) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            let pb = PathBuf::from(trimmed);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let cand = cwd.join(rel_path);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..6 {
+            let Some(dir) = cur else { break };
+            let cand = dir.join(rel_path);
+            if cand.is_file() {
+                return Some(cand);
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+/// Locate the Crucible repository root (`rust-toolchain.toml` + `Cargo.toml`) from CWD or `current_exe()`.
+pub fn discover_repo_root() -> Option<PathBuf> {
+    if let Ok(cwd) = env::current_dir() {
+        if cwd.join("rust-toolchain.toml").is_file() && cwd.join("Cargo.toml").is_file() {
+            return Some(cwd);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..6 {
+            let Some(dir) = cur else { break };
+            if dir.join("rust-toolchain.toml").is_file() && dir.join("Cargo.toml").is_file() {
+                return Some(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+/// Safely detect the current Git branch name for a workspace without inheriting ambient git env.
+pub fn detect_git_branch(ws_dir: &Path) -> Option<String> {
+    if !ws_dir.join(".git").exists() {
+        return None;
+    }
+    let out = Command::new("git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+        ])
+        .arg(ws_dir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let br = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if br.is_empty() {
+        None
+    } else {
+        Some(br)
+    }
+}
+
+/// Derive a clean default workspace name from a directory path.
+pub fn workspace_name_from_dir(ws_dir: &Path) -> String {
+    let canonical = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
+    canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_string()
+}
+
+/// Build a bounded compact repository summary (`Cargo.toml`, top-level entries, `src/` filenames,
+/// and small `src/lib.rs` snippet when `<= 1.5 KiB`) so initial prefill stays fast (`< 1 s`).
+pub fn build_compact_repo_context(ws_dir: &Path) -> String {
+    let name = workspace_name_from_dir(ws_dir);
+    let mut out = format!("Workspace: {name}\n");
+    if let Some(br) = detect_git_branch(ws_dir) {
+        out.push_str(&format!("Branch: {br}\n"));
+    }
+
+    if let Ok(rd) = fs::read_dir(ws_dir) {
+        let mut top: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !matches!(n.as_str(), ".git" | "target" | "node_modules"))
+            .collect();
+        top.sort();
+        top.truncate(32);
+        if !top.is_empty() {
+            out.push_str("Files: ");
+            out.push_str(&top.join(", "));
+            out.push('\n');
+        }
+    }
+
+    let cargo_toml = ws_dir.join("Cargo.toml");
+    if let Ok(text) = fs::read_to_string(&cargo_toml) {
+        out.push_str("\n--- Cargo.toml ---\n");
+        for line in text.lines().take(32) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    let src_dir = ws_dir.join("src");
+    if let Ok(rd) = fs::read_dir(&src_dir) {
+        let mut src_files: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        src_files.sort();
+        src_files.truncate(32);
+        if !src_files.is_empty() {
+            out.push_str("\nsrc/: ");
+            out.push_str(&src_files.join(", "));
+            out.push('\n');
+        }
+        // Include tiny src/lib.rs or src/main.rs directly so single-file crates have exact context.
+        for fname in ["lib.rs", "main.rs"] {
+            let p = src_dir.join(fname);
+            if let Ok(meta) = fs::metadata(&p) {
+                if meta.len() > 0 && meta.len() <= 1536 {
+                    if let Ok(code) = fs::read_to_string(&p) {
+                        out.push_str(&format!("\n--- src/{fname} ---\n"));
+                        out.push_str(&code);
+                        if !code.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Hard cap at 2,560 bytes so prefill stays crisp on CPU.
+    if out.len() > 2560 {
+        let mut end = 2560;
+        while !out.is_char_boundary(end) && end > 0 {
+            end -= 1;
+        }
+        out.truncate(end);
+        out.push_str("\n...[truncated]\n");
+    }
+    out
+}
+
+/// Parsed minimalist interactive input line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashCommand {
+    Help,
+    Open { dir: PathBuf, untrusted: bool },
+    Switch(String),
+    Fork(String),
+    Test,
+    Diff,
+    Rollback,
+    Promote(Option<String>),
+    List,
+    Status,
+    Drop(Option<String>),
+    Fix(String),
+    Quit,
+    Ask(String),
+    Unknown(String),
+}
+
+/// Parse an interactive line: plain text defaults to `Ask`, leading `/` dispatches slash commands.
+pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with('/') {
+        return Some(SlashCommand::Ask(trimmed.to_string()));
+    }
+    let mut parts = trimmed.split_whitespace();
+    let cmd = parts.next().unwrap_or("");
+    let rest: Vec<&str> = parts.collect();
+    match cmd {
+        "/help" | "/?" => Some(SlashCommand::Help),
+        "/quit" | "/exit" => Some(SlashCommand::Quit),
+        "/test" => Some(SlashCommand::Test),
+        "/diff" => Some(SlashCommand::Diff),
+        "/rollback" => Some(SlashCommand::Rollback),
+        "/list" => Some(SlashCommand::List),
+        "/status" => Some(SlashCommand::Status),
+        "/open" => {
+            let mut dir: Option<PathBuf> = None;
+            let mut untrusted = false;
+            for tok in rest {
+                if tok == "--untrusted" {
+                    untrusted = true;
+                } else if dir.is_none() {
+                    dir = Some(PathBuf::from(tok));
+                }
+            }
+            match dir {
+                Some(d) => Some(SlashCommand::Open { dir: d, untrusted }),
+                None => Some(SlashCommand::Unknown("usage: /open <dir> [--untrusted]".into())),
+            }
+        }
+        "/switch" => match rest.first() {
+            Some(name) => Some(SlashCommand::Switch((*name).to_string())),
+            None => Some(SlashCommand::Unknown("usage: /switch <name>".into())),
+        },
+        "/fork" => match rest.first() {
+            Some(label) => Some(SlashCommand::Fork((*label).to_string())),
+            None => Some(SlashCommand::Unknown("usage: /fork <label>".into())),
+        },
+        "/promote" => {
+            let msg = rest.join(" ");
+            let msg = msg.trim().trim_matches('"').trim_matches('\'').to_string();
+            Some(SlashCommand::Promote(if msg.is_empty() {
+                None
+            } else {
+                Some(msg)
+            }))
+        }
+        "/drop" => Some(SlashCommand::Drop(rest.first().map(|s| (*s).to_string()))),
+        "/fix" => {
+            let task = rest.join(" ");
+            if task.trim().is_empty() {
+                Some(SlashCommand::Unknown("usage: /fix <task>".into()))
+            } else {
+                Some(SlashCommand::Fix(task))
+            }
+        }
+        other => Some(SlashCommand::Unknown(format!(
+            "unknown command '{other}' (type /help)"
+        ))),
+    }
+}
+
+/// Format a human-readable size in MiB or GiB.
+pub fn format_size(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal valid GGUF v3 file on disk with `general.architecture = <arch>`
+    /// so discovery tests exercise real `GgufFile::open` header peeking without external fixtures.
+    fn write_tiny_gguf(path: &Path, arch: &str) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&0u64.to_le_bytes()); // n_tensors = 0
+        buf.extend_from_slice(&1u64.to_le_bytes()); // n_kv = 1
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING = 8
+        let val = arch.as_bytes();
+        buf.extend_from_slice(&(val.len() as u64).to_le_bytes());
+        buf.extend_from_slice(val);
+        // Align data section to 32 bytes
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, &buf).unwrap();
+    }
+
+    fn mk_tmp(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "crucible-v32-cliux-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn model_discovery_priority_and_missing_hint() {
+        let root = mk_tmp("prio");
+        let explicit = root.join("explicit/qwen2.5-1.5b-q4_k_m.gguf");
+        let env_p = root.join("env/qwen2.5-1.5b-q4_k_m.gguf");
+        let xdg_cache = root.join("xdg_cache");
+        let xdg_data = root.join("xdg_data");
+        write_tiny_gguf(&explicit, "qwen2");
+        write_tiny_gguf(&env_p, "qwen2");
+        write_tiny_gguf(&xdg_cache.join("qwen2.5-1.5b-q4_k_m.gguf"), "qwen2");
+        write_tiny_gguf(&xdg_data.join("qwen2.5-1.5b-q4_k_m.gguf"), "qwen2");
+
+        let dirs = vec![
+            (xdg_cache.clone(), "xdg-cache", false),
+            (xdg_data.clone(), "xdg-data", false),
+        ];
+
+        // 1. Explicit wins over CRUCIBLE_MODEL and XDG
+        let m1 = discover_model_in_dirs(false, Some(&explicit), env_p.to_str(), &dirs).unwrap();
+        assert_eq!(m1.source, "explicit");
+        assert_eq!(m1.path, explicit);
+
+        // 2. CRUCIBLE_MODEL wins over XDG cache & data
+        let m2 = discover_model_in_dirs(false, None, env_p.to_str(), &dirs).unwrap();
+        assert_eq!(m2.source, "CRUCIBLE_MODEL");
+        assert_eq!(m2.path, env_p);
+
+        // 3. XDG cache wins over XDG data
+        let m3 = discover_model_in_dirs(false, None, None, &dirs).unwrap();
+        assert_eq!(m3.source, "xdg-cache");
+
+        // 4. Removing XDG cache falls through to XDG data
+        fs::remove_dir_all(&xdg_cache).unwrap();
+        let m4 = discover_model_in_dirs(false, None, None, &dirs).unwrap();
+        assert_eq!(m4.source, "xdg-data");
+
+        // 5. Missing model returns calm 4-line hint mentioning ~/.cache/crucible/models/ and doctor/test
+        fs::remove_dir_all(&xdg_data).unwrap();
+        let err = discover_model_in_dirs(false, None, None, &dirs).unwrap_err();
+        assert_eq!(err.lines().count(), 4);
+        assert!(err.contains("~/.cache/crucible/models/"));
+        assert!(err.contains("crucible test"));
+        assert!(err.contains("crucible doctor"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_and_quant_preference_cpu_and_gpu() {
+        let mk = |name: &str, arch: &str, bytes: u64| DiscoveredModel {
+            path: PathBuf::from(format!("/models/{name}.gguf")),
+            arch: arch.to_string(),
+            file_bytes: bytes,
+            display_name: name.to_string(),
+            quant_hint: infer_quant_hint(Path::new(&format!("{name}.gguf"))),
+            source: "test",
+        };
+
+        let candidates = vec![
+            mk("qwen2.5-0.5b-q4_k_m", "qwen2", 400 * MIB),
+            mk("qwen2.5-1.5b-q8_0", "qwen2", 1800 * MIB),
+            mk("qwen2.5-1.5b-q6_k", "qwen2", 1400 * MIB),
+            mk("qwen2.5-1.5b-q4_k_m", "qwen2", 1100 * MIB),
+            mk("Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged", "qwen4exp", 105 * GIB),
+        ];
+
+        // CPU mode prefers q4_k over q8_0/q6_k and 1.5b over 0.5b
+        let best_cpu = select_best_model(&candidates, false).unwrap();
+        assert_eq!(best_cpu.display_name, "qwen2.5-1.5b-q4_k_m");
+
+        // GPU mode selects qwen4exp
+        let best_gpu = select_best_model(&candidates, true).unwrap();
+        assert_eq!(best_gpu.arch, "qwen4exp");
+        assert!(best_gpu.display_name.contains("merged"));
+
+        // Auxiliary files are rejected
+        assert!(is_auxiliary_gguf(Path::new("mmproj-BF16.gguf")));
+        assert!(is_auxiliary_gguf(Path::new("mtp-Qwen3.8-Q8_0.gguf")));
+        assert!(is_auxiliary_gguf(Path::new("model-00001-of-00002.gguf")));
+        assert!(!is_auxiliary_gguf(Path::new(
+            "Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf"
+        )));
+    }
+
+    #[test]
+    fn slash_command_parser_covers_all_modes_and_plain_ask() {
+        assert_eq!(parse_interactive_line("   "), None);
+        assert_eq!(
+            parse_interactive_line("What does add do?"),
+            Some(SlashCommand::Ask("What does add do?".into()))
+        );
+        assert_eq!(
+            parse_interactive_line("/fork exp"),
+            Some(SlashCommand::Fork("exp".into()))
+        );
+        assert_eq!(parse_interactive_line("/test"), Some(SlashCommand::Test));
+        assert_eq!(parse_interactive_line("/diff"), Some(SlashCommand::Diff));
+        assert_eq!(
+            parse_interactive_line("/rollback"),
+            Some(SlashCommand::Rollback)
+        );
+        assert_eq!(
+            parse_interactive_line("/promote"),
+            Some(SlashCommand::Promote(None))
+        );
+        assert_eq!(
+            parse_interactive_line("/promote Fix add overflow"),
+            Some(SlashCommand::Promote(Some("Fix add overflow".into())))
+        );
+        assert_eq!(
+            parse_interactive_line("/open ./inbox --untrusted"),
+            Some(SlashCommand::Open {
+                dir: PathBuf::from("./inbox"),
+                untrusted: true,
+            })
+        );
+        assert_eq!(
+            parse_interactive_line("/open ./app"),
+            Some(SlashCommand::Open {
+                dir: PathBuf::from("./app"),
+                untrusted: false,
+            })
+        );
+        assert_eq!(
+            parse_interactive_line("/switch demo"),
+            Some(SlashCommand::Switch("demo".into()))
+        );
+        assert_eq!(
+            parse_interactive_line("/drop demo@exp"),
+            Some(SlashCommand::Drop(Some("demo@exp".into())))
+        );
+        assert_eq!(
+            parse_interactive_line("/fix repair failing unit test"),
+            Some(SlashCommand::Fix("repair failing unit test".into()))
+        );
+        assert_eq!(parse_interactive_line("/quit"), Some(SlashCommand::Quit));
+    }
+}

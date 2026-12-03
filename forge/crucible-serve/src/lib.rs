@@ -3,6 +3,7 @@
 
 #[allow(dead_code)]
 pub mod agent_loop;
+pub mod cli_ux;
 pub mod cpu_mux;
 pub mod git_worktree;
 #[allow(dead_code)]

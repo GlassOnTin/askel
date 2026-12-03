@@ -34,34 +34,34 @@ One thin native floor owns the hardware. Everything above it moves into KV+SSM s
 - Workspace `cargo test --offline` runs inside unprivileged `bwrap` with read-only `tests/`, `Cargo.toml`, `Cargo.lock`, and `build.rs` (the same `run_contained_cargo_test` domain the agent harness uses; humans invoke it directly as `crucible-bwrap-test --ws <dir>`).
 - `crucible-bwrap-test --selfcheck` re-runs the whole workspace with the session bus scrubbed (`DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR` removed) and rejects toolchains older than the `rust-toolchain.toml` pin, so no test silently depends on a desktop session or a stale `PATH` toolchain.
 
-## Quickstart (CPU Laptop, `0 MiB` GPU VRAM)
+## Quickstart (`0 MiB` GPU VRAM by Default)
 
-Runs on any x86_64 Linux machine with rustup, `bwrap`, and a `Qwen2.5` or `Qwen3` GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, or `Q8_0`). `--backend auto` inspects `general.architecture` in the GGUF header and routes `qwen2`/`qwen3` to pure-Rust `AVX-512 VNNI` CPU execution at `0 MiB` VRAM without loading `libcuda.so`. The toolchain is pinned in `rust-toolchain.toml` (`wasmtime 51` requires `rustc >= 1.97.0`).
+Runs on any x86_64 Linux machine with rustup, `bwrap`, and a `Qwen2.5` or `Qwen3` GGUF (`Q4_K_M`, `Q5_K_M`, `Q6_K`, or `Q8_0`) placed in `~/.cache/crucible/models/` (or passed via `--model` / `CRUCIBLE_MODEL`). The toolchain is pinned in `rust-toolchain.toml` (`wasmtime 51` requires `rustc >= 1.97.0`). `crucible doctor` and `crucible test` work immediately with no model.
+
+```bash
+cargo build --release --bin crucible
+./target/release/crucible demo
+cd my-project && /path/to/crucible
+```
+
+Top-level `crucible` modes (zero-GPU CPU default at `0 MiB` VRAM; `--gpu` opts into dual-GPU `qwen4exp`):
+
+```text
+crucible [dir]            open workspace interactively (plain text streams ask; /help for slash commands)
+crucible demo [--auto]    guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)
+crucible test [dir]       run contained bwrap `cargo test --offline` (no model required)
+crucible ask <prompt...>  single-shot streamed answer with automatic NVMe session save/wake
+crucible doctor           check bwrap, rustc pin, containment mode, wasm, models, and GPUs
+```
+
+Inside the interactive prompt (`my-crate> ` or `my-crate@exp> `): type plain text to ask, or use `/open <dir> [--untrusted]`, `/switch <name>`, `/fork <label>`, `/test`, `/diff`, `/rollback`, `/promote [commit message]`, `/list`, `/status`, `/drop [name]`, `/fix <task>` (`--gpu`), and `/quit`.
+
+Low-level workspace binaries (`crucible-mux`, `crucible-agent`, `crucible-serve`, `crucible-bwrap-test`) remain available unchanged:
 
 ```bash
 cargo build --release --workspace
 cargo test --workspace
 ./target/release/crucible-bwrap-test --selfcheck
-
-export CRUCIBLE_MODEL=/path/to/qwen2.5-1.5b-q4_k_m.gguf
-./target/release/crucible-mux --backend auto --auto-save /tmp/crucible-sessions
-```
-
-Inside `crucible-mux` (`fork` creates an isolated `git worktree` branch `crucible/<label>` for Git repos, with `WorkspaceSnapshot` fallback for non-Git directories):
-
-```text
-open ws/app ./my-crate
-open ws/inbox ./external --taint untrusted
-status
-list
-ask Summarize the crate layout
-switch ws/app
-fork ws/app exp
-diff
-promote ws/app@exp --commit "Fix failing tests"
-rollback
-save ws/app /tmp/snap-app
-quit
 ```
 
 ## Multi-GPU Workstation (`--backend gpu`)
@@ -125,5 +125,5 @@ cargo run --release -p crucible-serve --bin crucible-serve -- --help
 
 - [SECURITY.md](SECURITY.md): trust boundaries, containment guarantees, and scope limits.
 - [VISION.md](VISION.md): axioms, two-layer microkernel boundary, and capability horizons.
-- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V31`).
+- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V32`).
 - [LICENSE](LICENSE): GNU Affero General Public License v3.0 or later.
