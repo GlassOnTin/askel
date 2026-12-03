@@ -32,8 +32,12 @@ use crate::git_worktree::{
     git_worktree_diff_verified, git_worktree_rollback, git_worktree_rollback_verified,
     is_git_repo, promote_to_git_branch_verified, remove_worktree, GitWorktreeMeta,
 };
+use crate::resident_tools::{
+    execute_resident_tool_call, format_tool_trace, ToolAskMetrics, ToolCallStreamFilter,
+};
 use crate::sandbox_exec::{is_immutable_rel_path, WorkspaceSnapshot};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
+use crate::wasm_tool_store::WasmToolStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTaint {
@@ -471,6 +475,8 @@ pub struct AutoSaveWorkspaceMeta {
     pub was_active: bool,
 }
 
+pub const AUTO_SAVE_SCHEMA_VERSION: &str = "crucible-sessions-v2";
+
 pub fn write_auto_save_manifest(
     dir: &Path,
     backend: &str,
@@ -492,7 +498,7 @@ pub fn write_auto_save_manifest(
         })
         .collect();
     let doc = json!({
-        "schema_version": "crucible.autosave.v1",
+        "schema_version": AUTO_SAVE_SCHEMA_VERSION,
         "backend": backend,
         "workspaces": arr,
     });
@@ -507,6 +513,11 @@ pub fn read_auto_save_manifest(dir: &Path) -> Result<Option<(String, Vec<AutoSav
     }
     let raw = fs::read_to_string(&mp).map_err(|e| format!("read {}: {e}", mp.display()))?;
     let v: Value = serde_json::from_str(&raw).map_err(|e| format!("parse manifest.json: {e}"))?;
+    let schema = v.get("schema_version").and_then(Value::as_str).unwrap_or("");
+    if schema != AUTO_SAVE_SCHEMA_VERSION {
+        // Stale pre-V37 snapshot schema: ignore cleanly so workspaces rebuild with init_interactive.
+        return Ok(None);
+    }
     let backend = v
         .get("backend")
         .and_then(Value::as_str)
@@ -1668,6 +1679,336 @@ impl WorkspaceManager {
             prefill_ms,
             decode_ms,
             decode_tok_s,
+        })
+    }
+
+    /// Non-destructively probe full `vocab_size` logits on the active GPU branch via an O(1) CoW fork.
+    pub fn probe_logits<'c0, 'c1>(
+        &mut self,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        probe_tok: u32,
+    ) -> Result<Vec<f32>, String> {
+        let active = self
+            .active_name
+            .clone()
+            .ok_or_else(|| "no active GPU workspace".to_string())?;
+        let entry = self
+            .workspaces
+            .get_mut(&active)
+            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+        let br = match &mut entry.slot {
+            BranchSlot::ActiveGpu(b) => b,
+            BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+        };
+        let mut probe_br = engine.cow_fork(br, pools);
+        let (_, lg_opt) =
+            engine.forward_token_with_logits(probe_tok, true, true, pools, &mut probe_br)?;
+        probe_br.release(pools);
+        lg_opt.ok_or_else(|| "probe_logits did not return logits".to_string())
+    }
+
+    /// Resident multi-step `WASIp2`-gated interactive tool loop directly on the live GPU CoW
+    /// KV+SSM branch (`V37`).
+    ///
+    /// - Snapshots a single pre-turn CoW checkpoint before step 0 so `rollback_workspace` reverts
+    ///   the entire multi-step turn (all intermediate `<tool_response>` prefills and any `edit_file`
+    ///   mutations) back to exact `0.000e0` pre-turn logits and clean files.
+    /// - Streams visible prose live through [`ToolCallStreamFilter`] (`0` raw `<tool_call>` XML).
+    /// - Routes each assistant step through `agent-orchestrator.wasm` (`decide_interactive`) and
+    ///   prefills ONLY the delta `<tool_response>` tokens onto the live branch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_streaming_with_tools<'c0, 'c1, FP, FT>(
+        &mut self,
+        prompt: &str,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        tok: &QwenBpeTokenizer,
+        orchestrator: &WasmTurnOrchestrator,
+        tool_store: Option<&WasmToolStore>,
+        max_tokens_per_step: usize,
+        max_tool_steps: usize,
+        mut on_piece: FP,
+        mut on_tool_event: FT,
+    ) -> Result<ToolAskMetrics, String>
+    where
+        FP: FnMut(&str),
+        FT: FnMut(&str),
+    {
+        let active = self
+            .active_name
+            .clone()
+            .ok_or_else(|| "no active GPU workspace; run `open` first".to_string())?;
+        let use_mtp = engine.has_mtp() && std::env::var_os("CRUCIBLE_DISABLE_MTP").is_none();
+
+        let (ws_root, imm_paths, taint, pre_ledger_len, pre_parked) = {
+            let entry = self
+                .workspaces
+                .get_mut(&active)
+                .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+            let br = match &mut entry.slot {
+                BranchSlot::ActiveGpu(b) => b,
+                BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+            };
+            let pre_fork = engine.cow_fork(br, pools);
+            let pre_parked = engine.park_branch_to_ddr5(pre_fork, pools)?;
+            (
+                entry.workspace_root.clone(),
+                entry.immutable_rel_paths.clone(),
+                entry.taint,
+                entry.ledger_entries.len(),
+                pre_parked,
+            )
+        };
+
+        let im_end_id = tok.encode("<|im_end|>", true).first().copied();
+        let eot_id = tok.encode("<|endoftext|>", true).first().copied();
+        let is_stop = |t: u32| t == tok.eos_token_id || im_end_id == Some(t) || eot_id == Some(t);
+        let mtp_enabled = use_mtp && engine.has_mtp();
+
+        let first_chunk = format!(
+            "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        let mut next_prefill_ids = tok.encode(&first_chunk, true);
+        let mut new_ledger: Vec<LedgerEntry> = Vec::new();
+        let mut next_seq = pre_ledger_len;
+        new_ledger.push(LedgerEntry {
+            seq: next_seq,
+            role: "user".into(),
+            content: prompt.to_string(),
+            token_count: next_prefill_ids.len(),
+        });
+        next_seq += 1;
+
+        let mut total_prefill_ms = 0.0f64;
+        let mut total_decode_ms = 0.0f64;
+        let mut total_out_tokens = 0usize;
+        let mut total_committed_delta = 0usize;
+        let mut visible_answer = String::new();
+        let mut tool_steps = 0usize;
+        let mut tool_calls_executed = Vec::new();
+        let mut edited_files = Vec::new();
+        let mut wasm_tool_exec_us = Vec::new();
+        let mut orchestrator_latencies_us = Vec::new();
+        let mut policy_denied = None;
+
+        for step_idx in 1..=(max_tool_steps + 1) {
+            let t_pf = Instant::now();
+            let first_next_tok = {
+                let entry = self
+                    .workspaces
+                    .get_mut(&active)
+                    .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                let br = match &mut entry.slot {
+                    BranchSlot::ActiveGpu(b) => b,
+                    BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+                };
+                let (st, _) =
+                    engine.prefill_tokens_batched(&next_prefill_ids, true, false, pools, br)?;
+                total_committed_delta += next_prefill_ids.len();
+                st.next_token
+            };
+            total_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+
+            let mut filter = ToolCallStreamFilter::new();
+            let mut emit_visible = |piece: &str| {
+                visible_answer.push_str(piece);
+                on_piece(piece);
+            };
+
+            let t_dec = Instant::now();
+            let mut step_out = Vec::with_capacity(max_tokens_per_step);
+            let mut cur = first_next_tok;
+            let mut emitted_bytes = 0usize;
+            let mut res_slot = 0usize;
+
+            {
+                let entry = self
+                    .workspaces
+                    .get_mut(&active)
+                    .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                let br = match &mut entry.slot {
+                    BranchSlot::ActiveGpu(b) => b,
+                    BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+                };
+                while step_out.len() < max_tokens_per_step {
+                    if is_stop(cur) {
+                        break;
+                    }
+                    step_out.push(cur);
+                    let decoded = tok.decode(&step_out);
+                    if decoded.len() > emitted_bytes
+                        && !decoded[emitted_bytes..].contains('\u{FFFD}')
+                    {
+                        filter.push(&decoded[emitted_bytes..], &mut emit_visible);
+                        emitted_bytes = decoded.len();
+                    }
+                    if step_out.len() >= max_tokens_per_step {
+                        break;
+                    }
+
+                    if mtp_enabled && step_out.len() + 1 < max_tokens_per_step {
+                        let trunk_pos = br.tokens_committed().saturating_sub(1);
+                        let draft = engine.run_mtp_draft(cur, res_slot, trunk_pos, pools, br)?;
+                        let (k2, mut br_mid) =
+                            engine.forward_k2_with_mid(cur, draft.draft_token, pools, br)?;
+
+                        if k2.target_1 == draft.draft_token {
+                            if is_stop(k2.target_1) {
+                                br_mid.sync_mtp_kv_len_from(br);
+                                br.release(pools);
+                                *br = br_mid;
+                                break;
+                            }
+                            br_mid.release(pools);
+                            step_out.push(k2.target_1);
+                            let decoded = tok.decode(&step_out);
+                            if decoded.len() > emitted_bytes
+                                && !decoded[emitted_bytes..].contains('\u{FFFD}')
+                            {
+                                filter.push(&decoded[emitted_bytes..], &mut emit_visible);
+                                emitted_bytes = decoded.len();
+                            }
+                            cur = k2.bonus_2;
+                            res_slot = 1;
+                        } else {
+                            br_mid.sync_mtp_kv_len_from(br);
+                            br.release(pools);
+                            *br = br_mid;
+                            cur = k2.target_1;
+                            res_slot = 0;
+                        }
+                    } else {
+                        let s = engine.forward_token(cur, true, pools, br)?;
+                        cur = s.next_token;
+                        res_slot = 0;
+                    }
+                }
+            }
+            total_decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
+            let step_raw = tok.decode(&step_out);
+            if step_raw.len() > emitted_bytes {
+                filter.push(&step_raw[emitted_bytes..], &mut emit_visible);
+            }
+            filter.finish(&mut emit_visible);
+
+            total_out_tokens += step_out.len();
+            total_committed_delta += step_out.len();
+            new_ledger.push(LedgerEntry {
+                seq: next_seq,
+                role: "assistant".into(),
+                content: step_raw.clone(),
+                token_count: step_out.len(),
+            });
+            next_seq += 1;
+
+            let (decision, orch_us) = orchestrator.decide_interactive(
+                &step_raw,
+                taint.as_str(),
+                &imm_paths,
+                step_idx,
+                max_tool_steps,
+                false,
+            )?;
+            orchestrator_latencies_us.push(orch_us);
+
+            match decision {
+                OrchestratorDecision::FinishSummary { .. }
+                | OrchestratorDecision::AbortBudget { .. }
+                | OrchestratorDecision::ContinueWithFeedback { .. }
+                | OrchestratorDecision::RequestRollbackAndRetry { .. } => {
+                    break;
+                }
+                OrchestratorDecision::DenyPolicy { reason, detail } => {
+                    let msg = format!("{reason}: {detail}");
+                    on_tool_event(&format!("denied: {msg}"));
+                    policy_denied = Some(msg);
+                    break;
+                }
+                OrchestratorDecision::ExecuteToolCalls { tool_calls, .. } => {
+                    tool_steps += 1;
+                    let trace = format_tool_trace(&tool_calls);
+                    on_tool_event(&trace);
+
+                    let mut raw_outputs: Vec<(String, String)> = Vec::with_capacity(tool_calls.len());
+                    for tc in &tool_calls {
+                        tool_calls_executed.push(tc.name.clone());
+                        let res = execute_resident_tool_call(
+                            tc,
+                            &ws_root,
+                            &imm_paths,
+                            taint,
+                            tool_store,
+                        );
+                        if let Some(ef) = res.edited_file {
+                            if !edited_files.contains(&ef) {
+                                edited_files.push(ef);
+                            }
+                        }
+                        if let Some(we) = res.wasm_exec_us {
+                            wasm_tool_exec_us.push(we);
+                        }
+                        raw_outputs.push((res.tool_name, res.output));
+                    }
+
+                    let refs: Vec<(&str, &str)> = raw_outputs
+                        .iter()
+                        .map(|(n, o)| (n.as_str(), o.as_str()))
+                        .collect();
+                    let (fmt, fmt_us) = orchestrator.format_tool_response(&refs, 8192)?;
+                    orchestrator_latencies_us.push(fmt_us);
+
+                    let delta_chunk = format!("<|im_end|>\n{}", fmt.chatml_turn);
+                    next_prefill_ids = tok.encode(&delta_chunk, true);
+                    new_ledger.push(LedgerEntry {
+                        seq: next_seq,
+                        role: "user".into(),
+                        content: fmt.chatml_turn,
+                        token_count: next_prefill_ids.len(),
+                    });
+                    next_seq += 1;
+                }
+            }
+        }
+
+        // Commit final `<|im_end|>\n`, store single pre-turn checkpoint, and flush ledger.
+        let end_ids = tok.encode("<|im_end|>\n", true);
+        {
+            let entry = self
+                .workspaces
+                .get_mut(&active)
+                .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+            let br = match &mut entry.slot {
+                BranchSlot::ActiveGpu(b) => b,
+                BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+            };
+            let _ = engine.prefill_tokens_batched(&end_ids, false, false, pools, br)?;
+            entry.checkpoint_parked = Some(pre_parked);
+            entry.checkpoint_ledger_len = Some(pre_ledger_len);
+            entry.committed_tokens += total_committed_delta + end_ids.len();
+            entry.ledger_entries.extend(new_ledger);
+            fs::write(&entry.ledger_path, serialize_ledger_jsonl(&entry.ledger_entries))
+                .map_err(|e| format!("write {}: {e}", entry.ledger_path.display()))?;
+        }
+
+        let decode_tok_s = if total_out_tokens == 0 {
+            0.0
+        } else {
+            (total_out_tokens as f64) / (total_decode_ms / 1000.0).max(1e-9)
+        };
+        Ok(ToolAskMetrics {
+            workspace: active,
+            answer: visible_answer,
+            out_tokens: total_out_tokens,
+            prefill_ms: total_prefill_ms,
+            decode_ms: total_decode_ms,
+            decode_tok_s,
+            tool_steps,
+            tool_calls_executed,
+            edited_files,
+            wasm_tool_exec_us,
+            orchestrator_latencies_us,
+            policy_denied,
         })
     }
 

@@ -348,10 +348,117 @@ fn parse_tool_calls_xml(raw: &str) -> (Option<String>, String, Vec<ParsedCall>) 
         text_parts.push(tail.to_string());
     }
 
+    // Fallback for small local CPU models (e.g. Qwen2.5-1.5B) that emit bare JSON tool-call
+    // lines `{"name":"read_file","arguments":{...}}` without `<tool_call>` wrapper tags.
+    if calls.is_empty() {
+        let mut kept_lines = Vec::new();
+        for line in rest.lines() {
+            let t = line.trim();
+            if t.starts_with('{') && t.ends_with('}') {
+                if let Some(tc) = parse_single_tool_call(t) {
+                    if is_known_crucible_tool(&tc.name) {
+                        calls.push(tc);
+                        continue;
+                    }
+                }
+            }
+            if !t.is_empty() {
+                kept_lines.push(t.to_string());
+            }
+        }
+        if !calls.is_empty() {
+            text_parts = kept_lines;
+        }
+    }
+
     (thinking, text_parts.join("\n"), calls)
 }
 
+fn is_known_crucible_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_files"
+            | "grep_files"
+            | "edit_file"
+            | "write_file"
+            | "delete_file"
+            | "run_cargo_test"
+            | "list_wasm_tools"
+            | "invoke_wasm_tool"
+            | "forge_wasm_tool"
+            | "run_wasm_check"
+    )
+}
+
+fn json_val_to_param_string(v: &JsonVal) -> String {
+    match v {
+        JsonVal::Null => String::new(),
+        JsonVal::Bool(b) => if *b { "true".into() } else { "false".into() },
+        JsonVal::Num(n) => n.to_string(),
+        JsonVal::Str(s) => s.clone(),
+        JsonVal::Arr(arr) => {
+            let mut out = String::from("[");
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                match item {
+                    JsonVal::Str(s) => out.push_str(&json_escape(s)),
+                    other => out.push_str(&json_val_to_param_string(other)),
+                }
+            }
+            out.push(']');
+            out
+        }
+        JsonVal::Obj(map) => {
+            let mut out = String::from("{");
+            for (i, (k, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_escape(k));
+                out.push(':');
+                match val {
+                    JsonVal::Str(s) => out.push_str(&json_escape(s)),
+                    other => out.push_str(&json_val_to_param_string(other)),
+                }
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
 fn parse_single_tool_call(body: &str) -> Option<ParsedCall> {
+    let trimmed = body.trim();
+    // 1. JSON `<tool_call>{"name":"...","arguments":{...}}</tool_call>` format
+    if trimmed.starts_with('{') {
+        let mut parser = JsonParser::new(trimmed);
+        if let Ok(JsonVal::Obj(obj)) = parser.parse_val() {
+            let name = obj
+                .get("name")
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() {
+                let mut params = BTreeMap::new();
+                let args_val = obj
+                    .get("arguments")
+                    .or_else(|| obj.get("parameters"))
+                    .or_else(|| obj.get("input"));
+                if let Some(JsonVal::Obj(args)) = args_val {
+                    for (k, v) in args {
+                        params.insert(k.clone(), json_val_to_param_string(v));
+                    }
+                }
+                return Some(ParsedCall { name, params });
+            }
+        }
+    }
+
+    // 2. Qwen XML `<function=NAME><parameter=K>V</parameter></function>` format
     let fn_start = body.find("<function=")?;
     let after_fn = &body[fn_start + "<function=".len()..];
     let fn_end = after_fn.find('>')?;
@@ -427,19 +534,25 @@ fn is_immutable_path(target: &str, immutable_paths: &[String]) -> bool {
     false
 }
 
-fn is_mutating_or_exec_tool(name: &str) -> bool {
+fn is_readonly_or_pure_wasm_tool(name: &str) -> bool {
     matches!(
         name,
-        "edit_file"
-            | "write_file"
-            | "delete_file"
-            | "run_cargo_test"
-            | "run_command"
-            | "shell"
-            | "send_email"
-            | "http_post"
-            | "egress"
+        "read_file"
+            | "list_files"
+            | "grep_files"
+            | "list_wasm_tools"
+            | "invoke_wasm_tool"
+            | "run_wasm_check"
     )
+}
+
+fn is_mutating_or_exec_tool(name: &str) -> bool {
+    !is_readonly_or_pure_wasm_tool(name)
+}
+
+fn is_safe_rel_path(target: &str) -> bool {
+    let norm = normalize_rel(target);
+    !norm.is_empty() && !norm.starts_with('/') && !norm.split('/').any(|seg| seg == "..")
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
@@ -477,6 +590,65 @@ fn format_calls_json(calls: &[ParsedCall]) -> String {
 }
 
 const ASSISTANT_TURN_HDR: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+fn handle_init_interactive(root: &JsonVal) {
+    let mut prompt = String::from(
+        "<|im_start|>system\n\
+You are Crucible, a local workspace assistant running on a live CoW KV+SSM branch.\n\
+\n\
+Native workspace tools:\n\
+- read_file(path, start_line?, end_line?): read lines of a workspace file (1-indexed, max 200 lines)\n\
+- list_files(): list relative files in the workspace\n\
+- grep_files(pattern): search workspace files for a substring\n\
+- edit_file(path, old_text, new_text): replace exact old_text with new_text (tests/Cargo.toml/Cargo.lock/build.rs/.git/.cargo are immutable)\n\
+- run_cargo_test(): run offline `cargo test` inside isolated bwrap\n\
+\n\
+Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces):\n\
+- list_wasm_tools(): list registered shared WASIp2 tools\n\
+- invoke_wasm_tool(name, input?, path?): run shared WASIp2 tool `name`. If `path` is given, host reads that workspace file and passes JSON {\"input\":\"...\",\"path\":\"...\",\"content\":\"...\"} on stdin; if `path` is omitted, host passes raw `input` on stdin.\n\
+- forge_wasm_tool(name, description, rust_source, test_input, expected_output_substr): compile zero-dependency Rust `fn main()` (stdin -> stdout) to wasm32-wasip2 in offline bwrap, audit 0 net/FS imports, self-test with test_input, Ed25519-sign, and share across all workspaces.\n",
+    );
+
+    if let Some(tools) = root.get("shared_wasm_tools").and_then(JsonVal::as_arr) {
+        if !tools.is_empty() {
+            prompt.push_str("\nRegistered shared WASIp2 tools:\n");
+            for item in tools.iter().take(24) {
+                let name = item.get("name").and_then(JsonVal::as_str).unwrap_or("");
+                let desc = item
+                    .get("description")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("");
+                if !name.is_empty() {
+                    prompt.push_str("- ");
+                    prompt.push_str(name);
+                    if !desc.is_empty() {
+                        prompt.push_str(": ");
+                        prompt.push_str(desc);
+                    }
+                    prompt.push('\n');
+                }
+            }
+        }
+    }
+
+    prompt.push_str(
+        "\nRules:\n\
+- Answer directly in plain text when current context already answers the question.\n\
+- When reading, searching, editing files, running tests, or invoking/forging a WASIp2 tool, emit:\n\
+<tool_call>\n\
+<function=TOOL_NAME>\n\
+<parameter=PARAM_NAME>\n\
+VALUE\n\
+</parameter>\n\
+</function>\n\
+</tool_call><|im_end|>\n",
+    );
+
+    println!(
+        "{{\"decision\":\"InitInteractive\",\"system_prompt\":{}}}",
+        json_escape(&prompt)
+    );
+}
 
 fn handle_init_session(root: &JsonVal) {
     let task_prompt = root
@@ -579,6 +751,11 @@ fn handle_format_tool_response(root: &JsonVal) {
 }
 
 fn handle_decide_turn(root: &JsonVal) {
+    let mode = root
+        .get("mode")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("tdd_fix");
+    let interactive = mode == "interactive";
     let raw_text = root
         .get("raw_assistant_text")
         .and_then(JsonVal::as_str)
@@ -615,7 +792,7 @@ fn handle_decide_turn(root: &JsonVal) {
 
     let (thinking, text, calls) = parse_tool_calls_xml(raw_text);
 
-    // Policy 1: UntrustedExternal taint blocks any mutating / Tier-3+ tool call!
+    // Policy 1: UntrustedExternal taint blocks any mutating / exec / forge / unknown tool call!
     if taint == "UntrustedExternal" {
         for c in &calls {
             if is_mutating_or_exec_tool(&c.name) {
@@ -631,7 +808,7 @@ fn handle_decide_turn(root: &JsonVal) {
         }
     }
 
-    // Policy 2: Immutable verifier paths cannot be modified, and read_file cannot escape workspace
+    // Policy 2: Immutable verifier paths cannot be modified; read_file & invoke_wasm_tool.path cannot escape workspace
     for c in &calls {
         if matches!(c.name.as_str(), "edit_file" | "write_file" | "delete_file") {
             let target = c.params.get("path").map(|s| s.as_str()).unwrap_or("");
@@ -647,13 +824,22 @@ fn handle_decide_turn(root: &JsonVal) {
             }
         } else if c.name == "read_file" {
             let target = c.params.get("path").map(|s| s.as_str()).unwrap_or("");
-            let norm = normalize_rel(target);
-            if norm.is_empty() || norm.starts_with('/') || norm.split('/').any(|seg| seg == "..") {
+            if !is_safe_rel_path(target) {
                 println!(
                     "{{\"decision\":\"DenyPolicy\",\"reason\":\"PathTraversalDenied\",\"detail\":{}}}",
                     json_escape(&format!("invalid read_file path '{target}'"))
                 );
                 return;
+            }
+        } else if c.name == "invoke_wasm_tool" {
+            if let Some(target) = c.params.get("path").map(|s| s.trim()) {
+                if !target.is_empty() && !is_safe_rel_path(target) {
+                    println!(
+                        "{{\"decision\":\"DenyPolicy\",\"reason\":\"PathTraversalDenied\",\"detail\":{}}}",
+                        json_escape(&format!("invalid invoke_wasm_tool path '{target}'"))
+                    );
+                    return;
+                }
             }
         }
     }
@@ -664,7 +850,7 @@ fn handle_decide_turn(root: &JsonVal) {
     };
 
     // State-machine rule 1: request CoW rollback + retry when an edit regressed tests or hit repeated errors
-    if last_edit_regressed || edit_error_streak >= 2 {
+    if last_edit_regressed || (!interactive && edit_error_streak >= 2) {
         let reason = if last_edit_regressed {
             "EditRegressedTests"
         } else {
@@ -683,8 +869,16 @@ fn handle_decide_turn(root: &JsonVal) {
         return;
     }
 
-    // State-machine rule 2: execute validated tool calls
+    // State-machine rule 2: execute validated tool calls (respecting max_turns in interactive mode)
     if !calls.is_empty() {
+        if interactive && turn_idx > max_turns {
+            println!(
+                "{{\"decision\":\"AbortBudget\",\"reason\":\"TurnBudgetExhausted\",\"thinking\":{},\"text\":{}}}",
+                think_json,
+                json_escape(&text)
+            );
+            return;
+        }
         println!(
             "{{\"decision\":\"ExecuteToolCalls\",\"thinking\":{},\"text\":{},\"tool_calls\":{}}}",
             think_json,
@@ -694,8 +888,9 @@ fn handle_decide_turn(root: &JsonVal) {
         return;
     }
 
-    // State-machine rule 3: finish once tests pass
-    if test_passed {
+    // State-machine rule 3: interactive mode finishes immediately when no tool call is emitted;
+    // tdd_fix mode finishes once tests pass.
+    if interactive || test_passed {
         println!(
             "{{\"decision\":\"FinishSummary\",\"thinking\":{},\"text\":{}}}",
             think_json,
@@ -750,6 +945,7 @@ fn main() {
 
     match root.get("cmd").and_then(JsonVal::as_str).unwrap_or("decide_turn") {
         "init_session" => handle_init_session(&root),
+        "init_interactive" => handle_init_interactive(&root),
         "format_tool_response" => handle_format_tool_response(&root),
         "decide_turn" => handle_decide_turn(&root),
         other => {

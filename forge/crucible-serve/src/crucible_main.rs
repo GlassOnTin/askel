@@ -30,12 +30,14 @@ use crucible_serve::cli_ux::{
     build_compact_repo_context, default_state_dir, detect_and_pin_gpu_topology, detect_git_branch,
     discover_all_models, discover_artifact, discover_model, discover_repo_root, format_size,
     parse_interactive_line, select_best_model, workspace_name_from_dir, DiscoveredModel,
-    GpuTopology, SlashCommand, INTERACTIVE_CHAT_SYSTEM_PROMPT,
+    GpuTopology, SlashCommand,
 };
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
+use crucible_serve::resident_tools::build_interactive_system_prompt;
 use crucible_serve::sandbox_exec::{default_immutable_rel_paths, run_contained_cargo_test};
 use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
+use crucible_serve::wasm_tool_store::WasmToolStore;
 use crucible_serve::workspace_mux::{format_workspace_table, WorkspaceManager, WorkspaceTaint};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -92,7 +94,7 @@ fn print_main_help() {
 
 fn print_slash_help() {
     println!(
-        "Commands (plain text streams directly to ask):\n\
+        "Commands (plain text streams directly to ask with resident WASIp2 tools):\n\
          \x20 /open <dir> [--untrusted]   open another workspace (parks current to DDR5)\n\
          \x20 /switch <name>              instant DDR5 workspace switch\n\
          \x20 /fork <label>               O(1) CoW fork + git worktree (crucible/<label>)\n\
@@ -101,11 +103,45 @@ fn print_slash_help() {
          \x20 /rollback                   revert files/worktree and CoW model state\n\
          \x20 /promote [commit message]   commit edits to crucible/<label> (blocks untrusted)\n\
          \x20 /list | /status             list workspaces or show active status\n\
+         \x20 /tools                      list shared Ed25519-signed WASIp2 tools\n\
+         \x20 /reset                      rebuild active workspace KV+SSM branch with fresh repo & tool context\n\
          \x20 /drop [name]                release workspace and prune unpromoted worktree\n\
          \x20 /fix <task>                 run contained WASIp2 coding agent (--gpu)\n\
          \x20 /quit                       auto-save sessions and exit\n\
          Keys: Up/Down history · Ctrl-R reverse search · Tab complete · Left/Right/Home/End/Ctrl-A/E/U/K/W/L"
     );
+}
+
+fn print_tool_event(trace: &str) {
+    if io::stdout().is_terminal() {
+        println!("\x1b[2m  -> {trace}\x1b[0m");
+    } else {
+        println!("  -> {trace}");
+    }
+}
+
+fn print_shared_tools(store: Option<&WasmToolStore>) {
+    let Some(store) = store else {
+        println!("shared WASIp2 tool store unavailable");
+        return;
+    };
+    match store.list_tools() {
+        Ok(tools) if tools.is_empty() => {
+            println!("0 shared WASIp2 tools in {}", store.root_dir().display());
+        }
+        Ok(tools) => {
+            println!(
+                "shared WASIp2 tools ({} in {}):",
+                tools.len(),
+                store.root_dir().display()
+            );
+            for t in tools {
+                let short = &t.sha256[..t.sha256.len().min(12)];
+                println!("  {:<20} {short}  {:>7} B  {}", t.name, t.byte_len, t.description);
+            }
+        }
+        Err(e) => eprintln!("error reading tool store: {e}"),
+    }
 }
 
 fn sha256_file_head4m(path: &Path) -> Result<[u8; 32], String> {
@@ -412,6 +448,8 @@ struct CpuSession {
     model: QwenModel,
     tok: QwenBpeTokenizer,
     mgr: CpuWorkspaceManager,
+    orch: Option<WasmTurnOrchestrator>,
+    tool_store: Option<WasmToolStore>,
     save_dir: Option<PathBuf>,
 }
 
@@ -429,6 +467,8 @@ impl CpuSession {
         let gguf = Arc::new(GgufFile::open(&discovered.path)?);
         let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
         let model = QwenModel::from_gguf(gguf, cfg.threads)?;
+        let orch = resolve_wasm(cfg).and_then(|p| WasmTurnOrchestrator::load(&p).ok());
+        let tool_store = WasmToolStore::open_default().ok();
         let mut mgr = CpuWorkspaceManager::new(state_dir.clone())?;
         let save_dir = if auto_save && !cfg.no_save {
             let _ = mgr.auto_load_dir(&state_dir, model_sha);
@@ -442,8 +482,14 @@ impl CpuSession {
             model,
             tok,
             mgr,
+            orch,
+            tool_store,
             save_dir,
         })
+    }
+
+    fn interactive_system_prompt(&self) -> String {
+        build_interactive_system_prompt(self.orch.as_ref(), self.tool_store.as_ref())
     }
 
     fn open_or_wake_dir(
@@ -464,13 +510,14 @@ impl CpuSession {
             }
         }
         let ctx_text = build_compact_repo_context(&canon);
+        let sys_prompt = self.interactive_system_prompt();
         let (toks, ms) = self.mgr.open_workspace_with_system_prompt(
             &name,
             canon,
             default_immutable_rel_paths(),
             taint,
             &ctx_text,
-            INTERACTIVE_CHAT_SYSTEM_PROMPT,
+            &sys_prompt,
             &self.model,
             &self.tok,
         )?;
@@ -641,6 +688,33 @@ impl CpuSession {
                     self.mgr.list_workspaces().len()
                 );
             }
+            SlashCommand::Tools => print_shared_tools(self.tool_store.as_ref()),
+            SlashCommand::Reset => {
+                let active = self
+                    .mgr
+                    .active_name()
+                    .ok_or_else(|| "no active workspace to reset".to_string())?
+                    .to_string();
+                let (root, imm, taint) = self
+                    .mgr
+                    .get(&active)
+                    .map(|w| (w.workspace_root.clone(), w.immutable_rel_paths.clone(), w.taint))
+                    .ok_or_else(|| format!("workspace '{active}' not found"))?;
+                self.mgr.drop_workspace(&active)?;
+                let ctx_text = build_compact_repo_context(&root);
+                let sys_prompt = self.interactive_system_prompt();
+                let (toks, ms) = self.mgr.open_workspace_with_system_prompt(
+                    &active,
+                    root,
+                    imm,
+                    taint,
+                    &ctx_text,
+                    &sys_prompt,
+                    &self.model,
+                    &self.tok,
+                )?;
+                println!("reset {active} · {toks} tok · {ms:.0} ms");
+            }
             SlashCommand::Drop(name_opt) => {
                 let target = name_opt
                     .or_else(|| self.mgr.active_name().map(str::to_string))
@@ -655,16 +729,41 @@ impl CpuSession {
             }
             SlashCommand::Ask(prompt) => {
                 let mut stdout = io::stdout();
-                let m = self
-                    .mgr
-                    .ask_streaming(&prompt, &self.model, &self.tok, 128, |piece| {
-                        let _ = stdout.write_all(piece.as_bytes());
-                        let _ = stdout.flush();
-                    })?;
-                println!(
-                    "\n({} tok · {:.1} tok/s)",
-                    m.out_tokens, m.decode_tok_s
-                );
+                if let Some(ref orch) = self.orch {
+                    let m = self.mgr.ask_streaming_with_tools(
+                        &prompt,
+                        &self.model,
+                        &self.tok,
+                        orch,
+                        self.tool_store.as_ref(),
+                        256,
+                        8,
+                        |piece| {
+                            let _ = stdout.write_all(piece.as_bytes());
+                            let _ = stdout.flush();
+                        },
+                        |trace| print_tool_event(trace),
+                    )?;
+                    if m.tool_steps > 0 {
+                        println!(
+                            "\n({} tok · {:.1} tok/s · {} tool step(s))",
+                            m.out_tokens, m.decode_tok_s, m.tool_steps
+                        );
+                    } else {
+                        println!("\n({} tok · {:.1} tok/s)", m.out_tokens, m.decode_tok_s);
+                    }
+                } else {
+                    let m = self
+                        .mgr
+                        .ask_streaming(&prompt, &self.model, &self.tok, 128, |piece| {
+                            let _ = stdout.write_all(piece.as_bytes());
+                            let _ = stdout.flush();
+                        })?;
+                    println!(
+                        "\n({} tok · {:.1} tok/s)",
+                        m.out_tokens, m.decode_tok_s
+                    );
+                }
             }
         }
         Ok(true)
@@ -683,7 +782,8 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
     let wasm_path = resolve_wasm(cfg).ok_or_else(|| {
         "missing artifacts/agent-orchestrator.wasm (set CRUCIBLE_WASM)".to_string()
     })?;
-    let _orch = WasmTurnOrchestrator::load(&wasm_path)?;
+    let orch = WasmTurnOrchestrator::load(&wasm_path)?;
+    let tool_store = WasmToolStore::open_default()?;
 
     let topo = detect_and_pin_gpu_topology(cfg.explicit_gpus.as_deref());
     let model_sha = sha256_file_head4m(&discovered.path)?;
@@ -778,13 +878,14 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
         (t, t0.elapsed().as_secs_f64() * 1000.0, true)
     } else {
         let ctx_text = build_compact_repo_context(&canon);
+        let sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
         let (t, m) = mgr.open_workspace_with_system_prompt(
             &ws_name,
             canon.clone(),
             default_immutable_rel_paths(),
             WorkspaceTaint::Clean,
             &ctx_text,
-            INTERACTIVE_CHAT_SYSTEM_PROMPT,
+            &sys_prompt,
             &mut engine,
             &mut pools,
             &tok,
@@ -851,13 +952,14 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     WorkspaceTaint::Clean
                 };
                 let ctx_text = build_compact_repo_context(&c);
+                let sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
                 let (t, m) = mgr.open_workspace_with_system_prompt(
                     &name,
                     c,
                     default_immutable_rel_paths(),
                     taint,
                     &ctx_text,
-                    INTERACTIVE_CHAT_SYSTEM_PROMPT,
+                    &sys_prompt,
                     &mut engine,
                     &mut pools,
                     &tok,
@@ -928,6 +1030,36 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                 }
                 Ok(true)
             }
+            SlashCommand::Tools => {
+                print_shared_tools(Some(&tool_store));
+                Ok(true)
+            }
+            SlashCommand::Reset => {
+                let active = mgr
+                    .active_name()
+                    .ok_or_else(|| "no active workspace to reset".to_string())?
+                    .to_string();
+                let (root, imm, taint) = mgr
+                    .get(&active)
+                    .map(|w| (w.workspace_root.clone(), w.immutable_rel_paths.clone(), w.taint))
+                    .ok_or_else(|| format!("workspace '{active}' not found"))?;
+                mgr.drop_workspace(&active, &engine, &mut pools)?;
+                let ctx_text = build_compact_repo_context(&root);
+                let sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
+                let (t, m) = mgr.open_workspace_with_system_prompt(
+                    &active,
+                    root,
+                    imm,
+                    taint,
+                    &ctx_text,
+                    &sys_prompt,
+                    &mut engine,
+                    &mut pools,
+                    &tok,
+                )?;
+                println!("reset {active} · {t} tok · {m:.0} ms");
+                Ok(true)
+            }
             SlashCommand::Drop(name_opt) => {
                 let target = name_opt
                     .or_else(|| mgr.active_name().map(str::to_string))
@@ -971,18 +1103,29 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
             }
             SlashCommand::Ask(prompt) => {
                 let mut stdout = io::stdout();
-                let m = mgr.ask_streaming(
+                let m = mgr.ask_streaming_with_tools(
                     &prompt,
                     &mut engine,
                     &mut pools,
                     &tok,
+                    &orch,
+                    Some(&tool_store),
                     512,
+                    8,
                     |piece| {
                         let _ = stdout.write_all(piece.as_bytes());
                         let _ = stdout.flush();
                     },
+                    |trace| print_tool_event(trace),
                 )?;
-                println!("\n({} tok · {:.1} tok/s)", m.out_tokens, m.decode_tok_s);
+                if m.tool_steps > 0 {
+                    println!(
+                        "\n({} tok · {:.1} tok/s · {} tool step(s))",
+                        m.out_tokens, m.decode_tok_s, m.tool_steps
+                    );
+                } else {
+                    println!("\n({} tok · {:.1} tok/s)", m.out_tokens, m.decode_tok_s);
+                }
                 Ok(true)
             }
         })();
@@ -1253,16 +1396,44 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
     let mut session = CpuSession::boot(cfg, state_dir, true)?;
     let _ = session.open_or_wake_dir(ws_dir, WorkspaceTaint::Clean)?;
     let mut stdout = io::stdout();
-    let m = session
-        .mgr
-        .ask_streaming(prompt, &session.model, &session.tok, 128, |piece| {
-            let _ = stdout.write_all(piece.as_bytes());
-            let _ = stdout.flush();
-        })?;
-    println!(
-        "\n({} tok · {:.1} tok/s · 0 MiB VRAM)",
-        m.out_tokens, m.decode_tok_s
-    );
+    if let Some(ref orch) = session.orch {
+        let m = session.mgr.ask_streaming_with_tools(
+            prompt,
+            &session.model,
+            &session.tok,
+            orch,
+            session.tool_store.as_ref(),
+            256,
+            8,
+            |piece| {
+                let _ = stdout.write_all(piece.as_bytes());
+                let _ = stdout.flush();
+            },
+            |trace| print_tool_event(trace),
+        )?;
+        if m.tool_steps > 0 {
+            println!(
+                "\n({} tok · {:.1} tok/s · {} tool step(s) · 0 MiB VRAM)",
+                m.out_tokens, m.decode_tok_s, m.tool_steps
+            );
+        } else {
+            println!(
+                "\n({} tok · {:.1} tok/s · 0 MiB VRAM)",
+                m.out_tokens, m.decode_tok_s
+            );
+        }
+    } else {
+        let m = session
+            .mgr
+            .ask_streaming(prompt, &session.model, &session.tok, 128, |piece| {
+                let _ = stdout.write_all(piece.as_bytes());
+                let _ = stdout.flush();
+            })?;
+        println!(
+            "\n({} tok · {:.1} tok/s · 0 MiB VRAM)",
+            m.out_tokens, m.decode_tok_s
+        );
+    }
     session.save_if_enabled();
     session.mgr.close_all();
     Ok(())

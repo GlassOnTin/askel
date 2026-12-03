@@ -277,7 +277,29 @@ impl WasmTurnOrchestrator {
         ))
     }
 
-    /// Route one assistant turn through the full `WASIp2` turn-state machine.
+    /// Build the interactive resident-tool system prompt inside Wasm (`init_interactive`).
+    pub fn init_interactive(
+        &self,
+        shared_wasm_tools: &[(&str, &str)],
+    ) -> Result<(String, f64), String> {
+        let arr: Vec<Value> = shared_wasm_tools
+            .iter()
+            .map(|(name, desc)| json!({ "name": name, "description": desc }))
+            .collect();
+        let payload = json!({
+            "cmd": "init_interactive",
+            "shared_wasm_tools": arr,
+        });
+        let (val, us) = self.invoke_json(&payload)?;
+        let system_prompt = val
+            .get("system_prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "init_interactive missing system_prompt".to_string())?
+            .to_string();
+        Ok((system_prompt, us))
+    }
+
+    /// Route one assistant turn through the full `WASIp2` turn-state machine (`mode = "tdd_fix"`).
     #[allow(clippy::too_many_arguments)]
     pub fn decide_turn(
         &self,
@@ -290,8 +312,61 @@ impl WasmTurnOrchestrator {
         edit_error_streak: usize,
         last_edit_regressed: bool,
     ) -> Result<(OrchestratorDecision, f64), String> {
+        self.decide_turn_with_mode(
+            "tdd_fix",
+            raw_assistant_text,
+            workspace_taint,
+            immutable_paths,
+            turn_idx,
+            max_turns,
+            test_passed,
+            edit_error_streak,
+            last_edit_regressed,
+        )
+    }
+
+    /// Route one interactive `ask` step through `agent-orchestrator.wasm` (`mode = "interactive"`).
+    /// Finishes immediately when no `<tool_call>` is emitted (unless `last_edit_regressed` is true),
+    /// and enforces `UntrustedExternal`, `immutable_paths`, and `read_file`/`invoke_wasm_tool` path safety.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_interactive(
+        &self,
+        raw_assistant_text: &str,
+        workspace_taint: &str,
+        immutable_paths: &[String],
+        turn_idx: usize,
+        max_turns: usize,
+        last_edit_regressed: bool,
+    ) -> Result<(OrchestratorDecision, f64), String> {
+        self.decide_turn_with_mode(
+            "interactive",
+            raw_assistant_text,
+            workspace_taint,
+            immutable_paths,
+            turn_idx,
+            max_turns,
+            false,
+            0,
+            last_edit_regressed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decide_turn_with_mode(
+        &self,
+        mode: &str,
+        raw_assistant_text: &str,
+        workspace_taint: &str,
+        immutable_paths: &[String],
+        turn_idx: usize,
+        max_turns: usize,
+        test_passed: bool,
+        edit_error_streak: usize,
+        last_edit_regressed: bool,
+    ) -> Result<(OrchestratorDecision, f64), String> {
         let payload = json!({
             "cmd": "decide_turn",
+            "mode": mode,
             "raw_assistant_text": raw_assistant_text,
             "workspace_taint": workspace_taint,
             "immutable_paths": immutable_paths,
@@ -521,6 +596,52 @@ mod tests {
             orch.decide_turn(valid, "Clean", &imm, 2, 12, false, 0, false).unwrap().0,
             OrchestratorDecision::ExecuteToolCalls { ref tool_calls, .. }
             if tool_calls.len() == 2 && tool_calls[0].name == "read_file" && tool_calls[1].name == "edit_file"
+        ));
+    }
+
+    #[test]
+    fn wasm_interactive_mode_dual_format_and_taint_enforced() {
+        let orch = WasmTurnOrchestrator::load_default().expect("load agent-orchestrator.wasm");
+        let imm = vec!["Cargo.toml".to_string(), "tests/".to_string()];
+
+        // 1. init_interactive lists shared WASIp2 tools and defines native + wasm primitives
+        let (sys, _) = orch
+            .init_interactive(&[("line_stats", "Count lines and bytes on stdin")])
+            .unwrap();
+        assert!(sys.contains("<|im_start|>system"));
+        assert!(sys.contains("invoke_wasm_tool"));
+        assert!(sys.contains("forge_wasm_tool"));
+        assert!(sys.contains("line_stats: Count lines and bytes on stdin"));
+
+        // 2. Plain text finishes immediately in interactive mode (does NOT demand run_cargo_test)
+        assert!(matches!(
+            orch.decide_interactive("The answer is 42.", "Clean", &imm, 1, 8, false).unwrap().0,
+            OrchestratorDecision::FinishSummary { ref text, .. } if text == "The answer is 42."
+        ));
+
+        // 3. JSON <tool_call> format parses cleanly alongside XML
+        let json_tc = "<tool_call>\n{\"name\":\"invoke_wasm_tool\",\"arguments\":{\"name\":\"line_stats\",\"path\":\"README.md\"}}\n</tool_call>";
+        assert!(matches!(
+            orch.decide_interactive(json_tc, "UntrustedExternal", &imm, 1, 8, false).unwrap().0,
+            OrchestratorDecision::ExecuteToolCalls { ref tool_calls, .. }
+            if tool_calls.len() == 1
+                && tool_calls[0].name == "invoke_wasm_tool"
+                && tool_calls[0].input["name"] == "line_stats"
+                && tool_calls[0].input["path"] == "README.md"
+        ));
+
+        // 4. UntrustedExternal permits read_file + list_wasm_tools + invoke_wasm_tool, blocks forge_wasm_tool
+        let forge_tc = "<tool_call>\n<function=forge_wasm_tool>\n<parameter=name>t1</parameter>\n<parameter=description>d</parameter>\n<parameter=rust_source>fn main(){}</parameter>\n<parameter=test_input>x</parameter>\n<parameter=expected_output_substr>x</parameter>\n</function>\n</tool_call>";
+        assert!(matches!(
+            orch.decide_interactive(forge_tc, "UntrustedExternal", &imm, 1, 8, false).unwrap().0,
+            OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "TaintEscalationDenied"
+        ));
+
+        // 5. invoke_wasm_tool.path traversal denied
+        let bad_wasm_path = "<tool_call>\n<function=invoke_wasm_tool>\n<parameter=name>line_stats</parameter>\n<parameter=path>../secret.txt</parameter>\n</function>\n</tool_call>";
+        assert!(matches!(
+            orch.decide_interactive(bad_wasm_path, "Clean", &imm, 1, 8, false).unwrap().0,
+            OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "PathTraversalDenied"
         ));
     }
 }

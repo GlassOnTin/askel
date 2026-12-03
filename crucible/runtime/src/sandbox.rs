@@ -206,24 +206,19 @@ impl Wasip2Sandbox {
     }
 
     /// Load, validate WASIp2 component magic, AOT-precompile into `r-xp` code, and pre-link a
-    /// `.wasm` tool under `name`.
-    pub fn load_component_file(&self, name: &str, path: &Path) -> Result<(usize, usize, f64), String> {
-        let wasm_bytes = fs::read(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    /// `.wasm` tool under `name` directly from in-memory bytes.
+    pub fn load_component_bytes(&self, name: &str, wasm_bytes: &[u8]) -> Result<(usize, usize, f64), String> {
         if wasm_bytes.len() < 8
             || wasm_bytes[0..4] != [0x00, 0x61, 0x73, 0x6d]
             || wasm_bytes[4..8] != [0x0d, 0x00, 0x01, 0x00]
         {
-            return Err(format!(
-                "{} is not a valid WASIp2 component binary",
-                path.display()
-            ));
+            return Err(format!("{name} is not a valid WASIp2 component binary"));
         }
 
         let t0 = Instant::now();
         let cwasm_bytes = self
             .engine
-            .precompile_component(&wasm_bytes)
+            .precompile_component(wasm_bytes)
             .map_err(|e| format!("precompile_component({name}) failed: {e}"))?;
         let aot_compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -249,6 +244,15 @@ impl Wasip2Sandbox {
             },
         );
         Ok(meta)
+    }
+
+    /// Load, validate WASIp2 component magic, AOT-precompile into `r-xp` code, and pre-link a
+    /// `.wasm` tool under `name`.
+    pub fn load_component_file(&self, name: &str, path: &Path) -> Result<(usize, usize, f64), String> {
+        let wasm_bytes = fs::read(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        self.load_component_bytes(name, &wasm_bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn loaded_tools(&self) -> Vec<(String, usize, usize, f64)> {

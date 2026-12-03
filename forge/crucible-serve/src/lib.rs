@@ -9,6 +9,8 @@ pub mod git_worktree;
 pub mod line_editor;
 #[allow(dead_code)]
 pub mod protocol;
+pub mod resident_tools;
 pub mod sandbox_exec;
 pub mod wasm_orchestrator;
+pub mod wasm_tool_store;
 pub mod workspace_mux;

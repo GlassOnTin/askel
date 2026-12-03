@@ -550,6 +550,8 @@ pub enum SlashCommand {
     Promote(Option<String>),
     List,
     Status,
+    Tools,
+    Reset,
     Drop(Option<String>),
     Fix(String),
     Quit,
@@ -577,6 +579,8 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
         "/rollback" => Some(SlashCommand::Rollback),
         "/list" => Some(SlashCommand::List),
         "/status" => Some(SlashCommand::Status),
+        "/tools" => Some(SlashCommand::Tools),
+        "/reset" => Some(SlashCommand::Reset),
         "/open" => {
             let mut dir: Option<PathBuf> = None;
             let mut untrusted = false;

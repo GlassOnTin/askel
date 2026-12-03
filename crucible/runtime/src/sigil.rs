@@ -107,6 +107,30 @@ impl AuthorKeypair {
     }
 }
 
+/// Strictly verify an Ed25519 signature (`signature_hex`, 64 bytes) over `msg` against
+/// `public_key_hex` (32 bytes).
+pub fn verify_ed25519_signature(
+    public_key_hex: &str,
+    msg: &[u8],
+    signature_hex: &str,
+) -> Result<(), String> {
+    let pk_bytes = decode_hex(public_key_hex.trim())
+        .map_err(|e| format!("InvalidSignature: bad public_key hex: {e}"))?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| "InvalidSignature: public_key must be 32 bytes".to_string())?;
+    let vk = VerifyingKey::from_bytes(&pk_arr)
+        .map_err(|e| format!("InvalidSignature: malformed Ed25519 public key: {e}"))?;
+    let sig_bytes = decode_hex(signature_hex.trim())
+        .map_err(|e| format!("InvalidSignature: bad signature hex: {e}"))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "InvalidSignature: signature must be 64 bytes".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify_strict(msg, &sig)
+        .map_err(|e| format!("InvalidSignature: Ed25519 verify_strict failed: {e}"))
+}
+
 /// Explicit allowlist of trusted Ed25519 author public keys. Empty by default (deny-all).
 #[derive(Debug, Clone, Default)]
 pub struct TrustedKeyStore {
