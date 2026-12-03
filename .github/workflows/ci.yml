@@ -20,18 +20,35 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap python3-pil
 
-      - name: Install pinned Rust toolchain
+      - name: Install pinned Rust toolchain and wasm32-wasip2 target
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup default 1.97.1
+          rustup target add wasm32-wasip2
           rustc --version
           cargo --version
 
-      - name: Build release workspace
-        run: cargo build --release --workspace
+      - name: Rebuild agent-orchestrator.wasm from source and audit WASI imports
+        run: |
+          cargo build --manifest-path crucible/wasm-tools/agent-orchestrator/Cargo.toml \
+            --target wasm32-wasip2 --release --locked
+          BUILT=crucible/wasm-tools/agent-orchestrator/target/wasm32-wasip2/release/agent-orchestrator.wasm
+          python3 - "$BUILT" <<'PY'
+          import sys
+          data = open(sys.argv[1], "rb").read()
+          forbidden = [b"wasi:sockets", b"wasi:http", b"wasi:filesystem"]
+          hits = [f.decode() for f in forbidden if f in data]
+          if hits:
+              sys.exit(f"ERROR: forbidden WASI imports in rebuilt agent-orchestrator.wasm: {hits}")
+          print(f"OK: rebuilt agent-orchestrator.wasm ({len(data)} bytes, 0 net/FS WASI imports)")
+          PY
+          cp "$BUILT" artifacts/agent-orchestrator.wasm
 
-      - name: Run workspace unit tests
-        run: cargo test --workspace
+      - name: Build release workspace (--locked)
+        run: cargo build --release --workspace --locked
+
+      - name: Run workspace unit tests (--locked)
+        run: cargo test --workspace --locked
 
       - name: Run headless bwrap selfcheck
         run: ./target/release/crucible-bwrap-test --selfcheck
@@ -48,7 +65,7 @@ jobs:
       - name: Audit crucible-runtime dynamic library purity
         run: |
           ldd target/release/crucible-runtime
-          if ldd target/release/crucible-runtime | grep -E 'libcuda|libpython|libssl'; then
+          if ldd target/release/crucible-runtime | grep -E 'libcuda|libpython|libssl|libstdc'; then
             echo "ERROR: forbidden dynamic dependency linked into crucible-runtime"
             exit 1
           fi
@@ -59,7 +76,7 @@ jobs:
             forge/crucible-serve/src/ \
             crucible/runtime/src/qwen_engine.rs \
             .github/ \
-            README.md VISION.md AGENTS.md CLAUDE.md; then
+            README.md SECURITY.md VISION.md AGENTS.md CLAUDE.md; then
             echo "ERROR: hardcoded user home path found"
             exit 1
           fi

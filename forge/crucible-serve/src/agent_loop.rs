@@ -17,7 +17,9 @@ use crucible_runtime::gguf::QwenBpeTokenizer;
 use crucible_runtime::sandbox::Wasip2Sandbox;
 use serde_json::{json, Value};
 
-use crate::git_worktree::{git_worktree_rollback, is_git_repo};
+use crate::git_worktree::{
+    git_worktree_rollback, git_worktree_rollback_verified, is_git_repo, GitWorktreeMeta,
+};
 use crate::protocol::ParsedToolCall;
 use crate::sandbox_exec::{
     is_immutable_rel_path, read_workspace_file_nofollow, resolve_workspace_path_no_symlinks,
@@ -25,6 +27,32 @@ use crate::sandbox_exec::{
     DEFAULT_IMMUTABLE_PATHS,
 };
 use crate::wasm_orchestrator::{CandidateStrategy, OrchestratorDecision, WasmTurnOrchestrator};
+
+/// Fail-closed workspace rollback helper: verifies git worktree metadata (when present), rolls back
+/// files cleanly, and marks `git_wt` poisoned on any failure so callers abort and refuse promotion.
+pub fn fail_closed_workspace_rollback(
+    workspace_root: &Path,
+    git_wt: Option<&mut GitWorktreeMeta>,
+    snap: Option<&WorkspaceSnapshot>,
+) -> Result<(), String> {
+    if let Some(meta) = git_wt {
+        if let Err(e) = git_worktree_rollback_verified(meta) {
+            meta.poisoned = true;
+            return Err(format!("RollbackFailed (worktree poisoned): {e}"));
+        }
+        return Ok(());
+    }
+    if is_git_repo(workspace_root) {
+        return git_worktree_rollback(workspace_root)
+            .map_err(|e| format!("RollbackFailed (git rollback failed): {e}"));
+    }
+    if let Some(s) = snap {
+        return s
+            .restore_to(workspace_root)
+            .map_err(|e| format!("RollbackFailed (snapshot restore failed): {e}"));
+    }
+    Err("RollbackFailed: no verified git worktree or baseline WorkspaceSnapshot available".into())
+}
 
 pub const EOS_IM_END: u32 = 248046;
 pub const EOS_ENDOFTEXT: u32 = 248044;
@@ -664,10 +692,17 @@ fn run_wasip2_turn_loop<'c0, 'c1>(
                 let mut rej = transcript.clone();
                 rej.push(json!({"role": "assistant", "content": format!("Speculative edit regressed tests ({reason}); rolled back via WASIp2 RequestRollbackAndRetry.")}));
                 rejected_transcripts.push(rej);
-                if is_git_repo(ctx.workspace_root) {
-                    let _ = git_worktree_rollback(ctx.workspace_root);
-                } else if let Some(ref snap) = last_good_snap {
-                    let _ = snap.restore_to(ctx.workspace_root);
+                if let Err(rb_err) = fail_closed_workspace_rollback(
+                    ctx.workspace_root,
+                    None,
+                    last_good_snap.as_ref(),
+                ) {
+                    if let Some(mut old_b) = last_good_branch.take() {
+                        engine.cow_rollback(&mut old_b, pools);
+                    }
+                    return Err(format!(
+                        "AbortRollbackDiverged ({reason}): {rb_err}; aborting generation and refusing promote"
+                    ));
                 }
                 if let Some(good_br) = last_good_branch.take() {
                     engine.cow_rollback(branch, pools);

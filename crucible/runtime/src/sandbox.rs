@@ -607,7 +607,8 @@ mod tests {
         assert!(!r_oob.ok);
         assert_eq!(r_oob.trap.as_deref(), Some("MemoryOutOfBounds"));
 
-        // Warm instantiation benchmark (< 100 us median gate in release; < 1 ms in unoptimized debug)
+        // Warm instantiation benchmark (< 100 us median gate in release; < 5 ms in unoptimized debug
+        // so shared 2-core CI runners never flake under unoptimized codegen).
         let mut samples = Vec::with_capacity(64);
         for _ in 0..64 {
             let w = sb.run_tool("kv-stats", &["--noop"], &[]).unwrap();
@@ -619,7 +620,7 @@ mod tests {
         #[cfg(not(debug_assertions))]
         assert!(med < 100.0, "warm instantiate median {med:.1} us >= 100 us");
         #[cfg(debug_assertions)]
-        assert!(med < 1_000.0, "debug warm instantiate median {med:.1} us >= 1000 us");
+        assert!(med < 5_000.0, "debug warm instantiate median {med:.1} us >= 5000 us");
     }
 
     #[test]

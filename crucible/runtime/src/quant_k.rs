@@ -2717,6 +2717,8 @@ unsafe fn dot_panel16_q4_k_q8_k_vnni<const NR: usize>(
         }
         let vd = unsafe { _mm512_load_ps(pb.d.as_ptr()) };
         let vneg_dmin = unsafe { _mm512_load_ps(pb.neg_dmin.as_ptr()) };
+        let mut blk_i32 = [vzero; NR];
+        let mut min_f32 = [_mm512_setzero_ps(); NR];
         for chunk in 0..4 {
             let mut acc_lo = [vzero; NR];
             let mut acc_hi = [vzero; NR];
@@ -2743,34 +2745,31 @@ unsafe fn dot_panel16_q4_k_q8_k_vnni<const NR: usize>(
             }
             let sb0 = chunk * 2;
             let sb1 = sb0 + 1;
-            let sc0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe {
+            let sc0 = _mm512_cvtepu8_epi32(unsafe {
                 _mm_loadu_si128(pb.sc[sb0].as_ptr() as *const __m128i)
-            }));
-            let sc1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe {
+            });
+            let sc1 = _mm512_cvtepu8_epi32(unsafe {
                 _mm_loadu_si128(pb.sc[sb1].as_ptr() as *const __m128i)
-            }));
+            });
             let m0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe {
                 _mm_loadu_si128(pb.min[sb0].as_ptr() as *const __m128i)
             }));
             let m1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe {
                 _mm_loadu_si128(pb.min[sb1].as_ptr() as *const __m128i)
             }));
-            let vd0 = _mm512_mul_ps(vd, sc0);
-            let vd1 = _mm512_mul_ps(vd, sc1);
-            let vm0 = _mm512_mul_ps(vneg_dmin, m0);
-            let vm1 = _mm512_mul_ps(vneg_dmin, m1);
-
             for t in 0..NR {
                 let xb = unsafe { &*xs[t].add(bi) };
-                let s_both = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(acc_hi[t]),
-                    vd1,
-                    _mm512_mul_ps(_mm512_cvtepi32_ps(acc_lo[t]), vd0),
-                );
-                let mut acc_t = _mm512_fmadd_ps(s_both, _mm512_set1_ps(xb.d), row_acc[t]);
-                acc_t = _mm512_fmadd_ps(vm0, _mm512_set1_ps(xb.bsums32_f32[sb0]), acc_t);
-                row_acc[t] = _mm512_fmadd_ps(vm1, _mm512_set1_ps(xb.bsums32_f32[sb1]), acc_t);
+                blk_i32[t] = _mm512_add_epi32(blk_i32[t], _mm512_mullo_epi32(acc_lo[t], sc0));
+                blk_i32[t] = _mm512_add_epi32(blk_i32[t], _mm512_mullo_epi32(acc_hi[t], sc1));
+                min_f32[t] = _mm512_fmadd_ps(m0, _mm512_set1_ps(xb.bsums32_f32[sb0]), min_f32[t]);
+                min_f32[t] = _mm512_fmadd_ps(m1, _mm512_set1_ps(xb.bsums32_f32[sb1]), min_f32[t]);
             }
+        }
+        for t in 0..NR {
+            let xb = unsafe { &*xs[t].add(bi) };
+            let vdx = _mm512_mul_ps(vd, _mm512_set1_ps(xb.d));
+            let acc_t = _mm512_fmadd_ps(_mm512_cvtepi32_ps(blk_i32[t]), vdx, row_acc[t]);
+            row_acc[t] = _mm512_fmadd_ps(min_f32[t], vneg_dmin, acc_t);
         }
     }
     for t in 0..NR {
@@ -2808,6 +2807,8 @@ unsafe fn dot_panel16_q5_k_q8_k_vnni<const NR: usize>(
         }
         let vd = unsafe { _mm512_load_ps(pb.d.as_ptr()) };
         let vneg_dmin = unsafe { _mm512_load_ps(pb.neg_dmin.as_ptr()) };
+        let mut blk_i32 = [vzero; NR];
+        let mut min_f32 = [_mm512_setzero_ps(); NR];
         for chunk in 0..4 {
             let mut acc_lo = [vzero; NR];
             let mut acc_hi = [vzero; NR];
@@ -2836,34 +2837,31 @@ unsafe fn dot_panel16_q5_k_q8_k_vnni<const NR: usize>(
             }
             let sb0 = chunk * 2;
             let sb1 = sb0 + 1;
-            let sc0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe {
+            let sc0 = _mm512_cvtepu8_epi32(unsafe {
                 _mm_loadu_si128(pb.sc[sb0].as_ptr() as *const __m128i)
-            }));
-            let sc1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe {
+            });
+            let sc1 = _mm512_cvtepu8_epi32(unsafe {
                 _mm_loadu_si128(pb.sc[sb1].as_ptr() as *const __m128i)
-            }));
+            });
             let m0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe {
                 _mm_loadu_si128(pb.min[sb0].as_ptr() as *const __m128i)
             }));
             let m1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe {
                 _mm_loadu_si128(pb.min[sb1].as_ptr() as *const __m128i)
             }));
-            let vd0 = _mm512_mul_ps(vd, sc0);
-            let vd1 = _mm512_mul_ps(vd, sc1);
-            let vm0 = _mm512_mul_ps(vneg_dmin, m0);
-            let vm1 = _mm512_mul_ps(vneg_dmin, m1);
-
             for t in 0..NR {
                 let xb = unsafe { &*xs[t].add(bi) };
-                let s_both = _mm512_fmadd_ps(
-                    _mm512_cvtepi32_ps(acc_hi[t]),
-                    vd1,
-                    _mm512_mul_ps(_mm512_cvtepi32_ps(acc_lo[t]), vd0),
-                );
-                let mut acc_t = _mm512_fmadd_ps(s_both, _mm512_set1_ps(xb.d), row_acc[t]);
-                acc_t = _mm512_fmadd_ps(vm0, _mm512_set1_ps(xb.bsums32_f32[sb0]), acc_t);
-                row_acc[t] = _mm512_fmadd_ps(vm1, _mm512_set1_ps(xb.bsums32_f32[sb1]), acc_t);
+                blk_i32[t] = _mm512_add_epi32(blk_i32[t], _mm512_mullo_epi32(acc_lo[t], sc0));
+                blk_i32[t] = _mm512_add_epi32(blk_i32[t], _mm512_mullo_epi32(acc_hi[t], sc1));
+                min_f32[t] = _mm512_fmadd_ps(m0, _mm512_set1_ps(xb.bsums32_f32[sb0]), min_f32[t]);
+                min_f32[t] = _mm512_fmadd_ps(m1, _mm512_set1_ps(xb.bsums32_f32[sb1]), min_f32[t]);
             }
+        }
+        for t in 0..NR {
+            let xb = unsafe { &*xs[t].add(bi) };
+            let vdx = _mm512_mul_ps(vd, _mm512_set1_ps(xb.d));
+            let acc_t = _mm512_fmadd_ps(_mm512_cvtepi32_ps(blk_i32[t]), vdx, row_acc[t]);
+            row_acc[t] = _mm512_fmadd_ps(min_f32[t], vneg_dmin, acc_t);
         }
     }
     for t in 0..NR {
@@ -2900,6 +2898,7 @@ unsafe fn dot_panel16_q6_k_q8_k_vnni<const NR: usize>(
             }
         }
         let vd = unsafe { _mm512_load_ps(pb.d.as_ptr()) };
+        let mut blk_i32 = [vzero; NR];
         for pair in 0..8 {
             let sb0 = pair * 2;
             let sb1 = sb0 + 1;
@@ -2964,24 +2963,27 @@ unsafe fn dot_panel16_q6_k_q8_k_vnni<const NR: usize>(
                 }
             }
 
-            let sc0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(unsafe {
+            let sc0 = _mm512_cvtepi8_epi32(unsafe {
                 _mm_loadu_si128(pb.sc[sb0].as_ptr() as *const __m128i)
-            }));
-            let sc1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(unsafe {
+            });
+            let sc1 = _mm512_cvtepi8_epi32(unsafe {
                 _mm_loadu_si128(pb.sc[sb1].as_ptr() as *const __m128i)
-            }));
-            let vd0 = _mm512_mul_ps(vd, sc0);
-            let vd1 = _mm512_mul_ps(vd, sc1);
+            });
 
             for t in 0..NR {
                 let xb = unsafe { &*xs[t].add(bi) };
                 let b0 = _mm512_set1_epi32((xb.bsums[sb0] as i32) << 5);
                 let b1 = _mm512_set1_epi32((xb.bsums[sb1] as i32) << 5);
-                let net_lo = _mm512_cvtepi32_ps(_mm512_sub_epi32(acc_lo[t], b0));
-                let net_hi = _mm512_cvtepi32_ps(_mm512_sub_epi32(acc_hi[t], b1));
-                let s_both = _mm512_fmadd_ps(net_hi, vd1, _mm512_mul_ps(net_lo, vd0));
-                row_acc[t] = _mm512_fmadd_ps(s_both, _mm512_set1_ps(xb.d), row_acc[t]);
+                let net_lo = _mm512_sub_epi32(acc_lo[t], b0);
+                let net_hi = _mm512_sub_epi32(acc_hi[t], b1);
+                blk_i32[t] = _mm512_add_epi32(blk_i32[t], _mm512_mullo_epi32(net_lo, sc0));
+                blk_i32[t] = _mm512_add_epi32(blk_i32[t], _mm512_mullo_epi32(net_hi, sc1));
             }
+        }
+        for t in 0..NR {
+            let xb = unsafe { &*xs[t].add(bi) };
+            let vdx = _mm512_mul_ps(vd, _mm512_set1_ps(xb.d));
+            row_acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(blk_i32[t]), vdx, row_acc[t]);
         }
     }
     for t in 0..NR {
@@ -3070,9 +3072,10 @@ unsafe fn dot_panel16_q4_k_q8_k_vnni_1(
             }
         }
         let xb = unsafe { &*x.add(bi) };
-        let vd = unsafe { _mm512_load_ps(pb.d.as_ptr()) };
+        let vd = _mm512_mul_ps(unsafe { _mm512_load_ps(pb.d.as_ptr()) }, _mm512_set1_ps(xb.d));
         let vneg_dmin = unsafe { _mm512_load_ps(pb.neg_dmin.as_ptr()) };
-        let vxd = _mm512_set1_ps(xb.d);
+        let mut blk_i32 = vzero;
+        let mut min_f32 = _mm512_setzero_ps();
         for chunk in 0..4 {
             let mut alo0 = vzero;
             let mut ahi0 = vzero;
@@ -3097,23 +3100,17 @@ unsafe fn dot_panel16_q4_k_q8_k_vnni_1(
             }
             let sb0 = chunk * 2;
             let sb1 = sb0 + 1;
-            let sc0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(pb.sc[sb0].as_ptr() as *const __m128i) }));
-            let sc1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(pb.sc[sb1].as_ptr() as *const __m128i) }));
+            let sc0 = _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(pb.sc[sb0].as_ptr() as *const __m128i) });
+            let sc1 = _mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(pb.sc[sb1].as_ptr() as *const __m128i) });
             let m0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(pb.min[sb0].as_ptr() as *const __m128i) }));
             let m1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(unsafe { _mm_loadu_si128(pb.min[sb1].as_ptr() as *const __m128i) }));
-            let vd0 = _mm512_mul_ps(vd, sc0);
-            let vd1 = _mm512_mul_ps(vd, sc1);
-            let vm0 = _mm512_mul_ps(vneg_dmin, m0);
-            let vm1 = _mm512_mul_ps(vneg_dmin, m1);
-            let s_both = _mm512_fmadd_ps(
-                _mm512_cvtepi32_ps(_mm512_add_epi32(ahi0, ahi1)),
-                vd1,
-                _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(alo0, alo1)), vd0),
-            );
-            let mut acc_t = _mm512_fmadd_ps(s_both, vxd, row_acc);
-            acc_t = _mm512_fmadd_ps(vm0, _mm512_set1_ps(xb.bsums32_f32[sb0]), acc_t);
-            row_acc = _mm512_fmadd_ps(vm1, _mm512_set1_ps(xb.bsums32_f32[sb1]), acc_t);
+            blk_i32 = _mm512_add_epi32(blk_i32, _mm512_mullo_epi32(_mm512_add_epi32(alo0, alo1), sc0));
+            blk_i32 = _mm512_add_epi32(blk_i32, _mm512_mullo_epi32(_mm512_add_epi32(ahi0, ahi1), sc1));
+            min_f32 = _mm512_fmadd_ps(m0, _mm512_set1_ps(xb.bsums32_f32[sb0]), min_f32);
+            min_f32 = _mm512_fmadd_ps(m1, _mm512_set1_ps(xb.bsums32_f32[sb1]), min_f32);
         }
+        row_acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(blk_i32), vd, row_acc);
+        row_acc = _mm512_fmadd_ps(min_f32, vneg_dmin, row_acc);
     }
     unsafe { _mm512_storeu_ps(out.as_mut_ptr(), row_acc) };
 }
@@ -3150,8 +3147,8 @@ unsafe fn dot_panel16_q6_k_q8_k_vnni_1(
             }
         }
         let xb = unsafe { &*x.add(bi) };
-        let vd = unsafe { _mm512_load_ps(pb.d.as_ptr()) };
-        let vxd = _mm512_set1_ps(xb.d);
+        let vd = _mm512_mul_ps(unsafe { _mm512_load_ps(pb.d.as_ptr()) }, _mm512_set1_ps(xb.d));
+        let mut blk_i32 = vzero;
         for pair in 0..8 {
             let sb0 = pair * 2;
             let sb1 = sb0 + 1;
@@ -3178,17 +3175,16 @@ unsafe fn dot_panel16_q6_k_q8_k_vnni_1(
                 alo1 = _mm512_dpbusd_epi32(alo1, w_lo1, xlo1);
                 ahi1 = _mm512_dpbusd_epi32(ahi1, w_hi1, xhi1);
             }
-            let sc0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(unsafe { _mm_loadu_si128(pb.sc[sb0].as_ptr() as *const __m128i) }));
-            let sc1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(unsafe { _mm_loadu_si128(pb.sc[sb1].as_ptr() as *const __m128i) }));
-            let vd0 = _mm512_mul_ps(vd, sc0);
-            let vd1 = _mm512_mul_ps(vd, sc1);
+            let sc0 = _mm512_cvtepi8_epi32(unsafe { _mm_loadu_si128(pb.sc[sb0].as_ptr() as *const __m128i) });
+            let sc1 = _mm512_cvtepi8_epi32(unsafe { _mm_loadu_si128(pb.sc[sb1].as_ptr() as *const __m128i) });
             let b0 = _mm512_set1_epi32((xb.bsums[sb0] as i32) << 5);
             let b1 = _mm512_set1_epi32((xb.bsums[sb1] as i32) << 5);
-            let net0 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_add_epi32(alo0, alo1), b0));
-            let net1 = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_add_epi32(ahi0, ahi1), b1));
-            let s_both = _mm512_fmadd_ps(net1, vd1, _mm512_mul_ps(net0, vd0));
-            row_acc = _mm512_fmadd_ps(s_both, vxd, row_acc);
+            let net0 = _mm512_sub_epi32(_mm512_add_epi32(alo0, alo1), b0);
+            let net1 = _mm512_sub_epi32(_mm512_add_epi32(ahi0, ahi1), b1);
+            blk_i32 = _mm512_add_epi32(blk_i32, _mm512_mullo_epi32(net0, sc0));
+            blk_i32 = _mm512_add_epi32(blk_i32, _mm512_mullo_epi32(net1, sc1));
         }
+        row_acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(blk_i32), vd, row_acc);
     }
     unsafe { _mm512_storeu_ps(out.as_mut_ptr(), row_acc) };
 }

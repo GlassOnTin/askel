@@ -439,8 +439,8 @@ fn run_gate1_cpu_git_worktree() -> Result<String, String> {
     assert_all_gpus_zero("gate1-end")?;
 
     println!(
-        "  CPU open+fork : ws/cpu-repo ({toks} tok in {open_ms:.1} ms) -> {branch_name} (cow_fork={:.1} us)",
-        fork_m.cow_fork_us
+        "  CPU open+fork : ws/cpu-repo ({toks} tok in {open_ms:.1} ms) -> {branch_name} (cow_fork={:.1} us, git_worktree={:.1} ms)",
+        fork_m.cow_fork_us, fork_m.git_worktree_ms
     );
     println!(
         "  Rollback+Diff : {rb_msg} | cpu_kv_logit_diff={kv_rollback_diff:.3e} | .gitignore preserved=true"
@@ -536,8 +536,8 @@ fn run_gate2_live_rollback_recovery(git_rev: &str) -> Result<String, String> {
         .status();
     let _ = mgr.park_active_to_ddr5(&engine, &mut pools)?;
     println!(
-        "  [2/6] WorkspaceManager opened ws/v28-repo ({open_toks} tok in {open_ms:.1} ms) & forked git worktree {git_branch} in {:.1} us",
-        fork_m.cow_fork_us
+        "  [2/6] WorkspaceManager opened ws/v28-repo ({open_toks} tok in {open_ms:.1} ms) & forked git worktree {git_branch} (cow_fork={:.1} us, git_worktree={:.1} ms)",
+        fork_m.cow_fork_us, fork_m.git_worktree_ms
     );
 
     // 4. Build clean checkpoint on live 125B branch (Turn 1: run_cargo_test observes real failures)

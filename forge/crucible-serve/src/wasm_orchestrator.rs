@@ -482,12 +482,24 @@ mod tests {
             OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "TaintEscalationDenied"
         ));
 
-        // 4. ImmutablePathDenied
+        // 4. ImmutablePathDenied (including always-denied .git and .cargo even with empty immutable_paths)
         let imm_edit = "<tool_call>\n<function=edit_file>\n<parameter=path>tests/heldout.rs</parameter>\n<parameter=old_text>a</parameter>\n<parameter=new_text>b</parameter>\n</function>\n</tool_call>";
         assert!(matches!(
             orch.decide_turn(imm_edit, "Clean", &imm, 1, 12, false, 0, false).unwrap().0,
             OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "ImmutablePathDenied"
         ));
+        for forbidden in [".git", ".git/config", ".gitmodules", ".gitattributes", ".cargo/config.toml"] {
+            let call = format!(
+                "<tool_call>\n<function=edit_file>\n<parameter=path>{forbidden}</parameter>\n<parameter=old_text>a</parameter>\n<parameter=new_text>b</parameter>\n</function>\n</tool_call>"
+            );
+            assert!(
+                matches!(
+                    orch.decide_turn(&call, "Clean", &[], 1, 12, false, 0, false).unwrap().0,
+                    OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "ImmutablePathDenied"
+                ),
+                "expected ImmutablePathDenied for '{forbidden}' even with empty immutable_paths"
+            );
+        }
 
         // 5. PathTraversalDenied
         let trav = "<tool_call>\n<function=read_file>\n<parameter=path>../../etc/passwd</parameter>\n</function>\n</tool_call>";

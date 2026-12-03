@@ -19,8 +19,9 @@ use crucible_runtime::sha256::{sha256_bytes, Sha256Digest};
 use crucible_runtime::slab::{SlabKind, SlabStore};
 
 use crate::git_worktree::{
-    create_worktree_fork, format_worktree_branch_name, git_worktree_diff, git_worktree_rollback,
-    is_git_repo, promote_to_git_branch, remove_worktree, GitWorktreeMeta,
+    create_worktree_fork, format_worktree_branch_name, git_worktree_diff,
+    git_worktree_diff_verified, git_worktree_rollback, git_worktree_rollback_verified,
+    is_git_repo, promote_to_git_branch_verified, remove_worktree, GitWorktreeMeta,
 };
 use crate::sandbox_exec::{run_contained_cargo_test, WorkspaceSnapshot};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
@@ -265,6 +266,7 @@ pub struct CpuWorkspaceEntry {
     pub slot: CpuBranchSlot,
     pub committed_tokens: usize,
     pub initial_prefill_ms: f64,
+    pub poisoned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -282,6 +284,7 @@ pub struct CpuForkMetrics {
     pub parent: String,
     pub child: String,
     pub cow_fork_us: f64,
+    pub git_worktree_ms: f64,
     pub parent_park_ms: f64,
     pub git_branch: Option<String>,
 }
@@ -426,6 +429,7 @@ impl CpuWorkspaceManager {
                 slot: CpuBranchSlot::Active(br),
                 committed_tokens: committed,
                 initial_prefill_ms: prefill_ms,
+                poisoned: false,
             },
         );
         self.active_name = Some(name.to_string());
@@ -527,20 +531,26 @@ impl CpuWorkspaceManager {
             .map_err(|e| format!("write {}: {e}", ledger_path.display()))?;
 
         let parent_snap = capture_snapshot_or_empty(&parent.workspace_root);
-        let (child_root, parent_root_opt, git_wt_opt) = if parent.workspace_root.exists() {
-            let isolated = ws_dir.join("worktree");
-            if is_git_repo(&parent.workspace_root) {
-                let branch = format_worktree_branch_name(branch_label);
-                let wt_meta = create_worktree_fork(&parent.workspace_root, &branch, &isolated)?;
-                let pr = wt_meta.parent_repo.clone();
-                (wt_meta.worktree_dir.clone(), Some(pr), Some(wt_meta))
+        let t_wt = Instant::now();
+        let (child_root, parent_root_opt, git_wt_opt, git_worktree_ms) =
+            if parent.workspace_root.exists() {
+                let isolated = ws_dir.join("worktree");
+                // P0.1: Never invoke host `git worktree` on UntrustedExternal repositories!
+                if parent.taint != WorkspaceTaint::UntrustedExternal
+                    && is_git_repo(&parent.workspace_root)
+                {
+                    let branch = format_worktree_branch_name(branch_label);
+                    let wt_meta = create_worktree_fork(&parent.workspace_root, &branch, &isolated)?;
+                    let wt_ms = t_wt.elapsed().as_secs_f64() * 1000.0;
+                    let pr = wt_meta.parent_repo.clone();
+                    (wt_meta.worktree_dir.clone(), Some(pr), Some(wt_meta), wt_ms)
+                } else {
+                    parent_snap.materialize_into(&isolated)?;
+                    (isolated, Some(parent.workspace_root.clone()), None, 0.0)
+                }
             } else {
-                parent_snap.materialize_into(&isolated)?;
-                (isolated, Some(parent.workspace_root.clone()), None)
-            }
-        } else {
-            (parent.workspace_root.clone(), None, None)
-        };
+                (parent.workspace_root.clone(), None, None, 0.0)
+            };
         let git_branch_out = git_wt_opt.as_ref().map(|w| w.branch_name.clone());
 
         let ckpt_ledger_len = Some(ledger_entries.len());
@@ -559,6 +569,7 @@ impl CpuWorkspaceManager {
             slot: child_slot,
             committed_tokens: parent.committed_tokens,
             initial_prefill_ms: 0.0,
+            poisoned: false,
         };
         self.workspaces.insert(child_name.clone(), entry);
         self.active_name = Some(child_name.clone());
@@ -567,6 +578,7 @@ impl CpuWorkspaceManager {
             parent: parent_name.to_string(),
             child: child_name,
             cow_fork_us,
+            git_worktree_ms,
             parent_park_ms,
             git_branch: git_branch_out,
         })
@@ -580,7 +592,16 @@ impl CpuWorkspaceManager {
             .workspaces
             .get(name)
             .ok_or_else(|| format!("workspace '{name}' not found"))?;
-        if entry.git_worktree.is_some() || is_git_repo(&entry.workspace_root) {
+        if entry.poisoned {
+            return Err(format!(
+                "WorkspacePoisoned: workspace '{name}' is poisoned after a prior rollback or metadata failure"
+            ));
+        }
+        if let Some(ref wt) = entry.git_worktree {
+            git_worktree_diff_verified(wt)
+        } else if entry.taint != WorkspaceTaint::UntrustedExternal
+            && is_git_repo(&entry.workspace_root)
+        {
             git_worktree_diff(&entry.workspace_root)
         } else {
             compute_workspace_diff(&entry.baseline_snapshot, &entry.workspace_root)
@@ -604,16 +625,30 @@ impl CpuWorkspaceManager {
             .workspaces
             .get_mut(&name)
             .ok_or_else(|| format!("workspace '{name}' not found"))?;
+        if entry.poisoned {
+            return Err(format!(
+                "WorkspacePoisoned: refusing to promote poisoned workspace '{}'",
+                entry.name
+            ));
+        }
         let res = if let Some(ref mut wt) = entry.git_worktree {
             let msg = commit_msg.unwrap_or("");
-            let gp = promote_to_git_branch(
+            let gp = match promote_to_git_branch_verified(
                 &entry.name,
                 entry.taint,
-                &entry.workspace_root,
-                &wt.branch_name,
+                wt,
                 &entry.immutable_rel_paths,
                 msg,
-            )?;
+            ) {
+                Ok(gp) => gp,
+                Err(e) => {
+                    if e.contains("WorktreeMetadataTampered") {
+                        wt.poisoned = true;
+                        entry.poisoned = true;
+                    }
+                    return Err(e);
+                }
+            };
             wt.promoted_commit_sha = Some(gp.commit_sha.clone());
             PromoteResult {
                 workspace: entry.name.clone(),
@@ -668,10 +703,24 @@ impl CpuWorkspaceManager {
             .get_mut(&name)
             .ok_or_else(|| format!("workspace '{name}' not found"))?;
         if entry.workspace_root.exists() {
-            if entry.git_worktree.is_some() || is_git_repo(&entry.workspace_root) {
-                git_worktree_rollback(&entry.workspace_root)?;
+            let rb_res = if let Some(ref mut wt) = entry.git_worktree {
+                let r = git_worktree_rollback_verified(wt);
+                if r.is_err() {
+                    wt.poisoned = true;
+                }
+                r
+            } else if entry.taint != WorkspaceTaint::UntrustedExternal
+                && is_git_repo(&entry.workspace_root)
+            {
+                git_worktree_rollback(&entry.workspace_root)
             } else {
-                entry.baseline_snapshot.restore_to(&entry.workspace_root)?;
+                entry.baseline_snapshot.restore_to(&entry.workspace_root)
+            };
+            if let Err(e) = rb_res {
+                entry.poisoned = true;
+                return Err(format!(
+                    "RollbackFailed (workspace '{name}' marked poisoned): {e}"
+                ));
             }
         }
         let mut kv_reverted = false;
@@ -719,6 +768,8 @@ impl CpuWorkspaceManager {
                 Some(&wt.branch_name),
                 delete_unpromoted_branch,
             );
+        } else if entry.parent_root.is_some() && entry.workspace_root.starts_with(&self.state_dir) {
+            let _ = fs::remove_dir_all(&entry.workspace_root);
         }
         if self.active_name.as_deref() == Some(name) {
             self.active_name = None;
@@ -1000,6 +1051,7 @@ impl CpuWorkspaceManager {
                 slot: CpuBranchSlot::Active(br),
                 committed_tokens: committed,
                 initial_prefill_ms: wake_ms,
+                poisoned: false,
             },
         );
         self.active_name = Some(name.to_string());
@@ -1086,7 +1138,15 @@ impl CpuWorkspaceManager {
                         (p.approx_bytes() as f64) / (1024.0 * 1024.0),
                     ),
                 };
-                let dirty_files = if w.git_worktree.is_some() || is_git_repo(&w.workspace_root) {
+                let dirty_files = if w.poisoned {
+                    0
+                } else if let Some(ref wt) = w.git_worktree {
+                    git_worktree_diff_verified(wt)
+                        .map(|d| d.total_dirty())
+                        .unwrap_or(0)
+                } else if w.taint != WorkspaceTaint::UntrustedExternal
+                    && is_git_repo(&w.workspace_root)
+                {
                     git_worktree_diff(&w.workspace_root)
                         .map(|d| d.total_dirty())
                         .unwrap_or(0)
@@ -1149,5 +1209,130 @@ mod tests {
         ));
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn untrusted_external_skips_git_worktree_and_failed_rollback_poisons_promote() {
+        use crate::sandbox_exec::default_immutable_rel_paths;
+        use std::process::Command;
+
+        let base = std::env::temp_dir().join(format!(
+            "crucible-v30-cpumux-poison-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let state_dir = base.join("state");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+        let git_ok = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-b", "main"]);
+        git_ok(&["config", "user.name", "Tester"]);
+        git_ok(&["config", "user.email", "test@example.com"]);
+        git_ok(&["add", "-A"]);
+        git_ok(&["commit", "-m", "init"]);
+
+        let mut mgr = CpuWorkspaceManager::new(state_dir.clone()).unwrap();
+        let dummy_parked = ParkedCpuState {
+            n_layer: 1,
+            n_kv_embd: 16,
+            tokens_committed: 1,
+            layer_pages: vec![vec![(1, vec![0u8; 16])]],
+        };
+        // Insert two entries directly (no GGUF needed for unit-testing fork/rollback/poison logic!):
+        // ws/untrusted starts Parked, ws/clean starts Active (preserving single-active invariant).
+        for (idx, (name, taint)) in [
+            ("ws/untrusted", WorkspaceTaint::UntrustedExternal),
+            ("ws/clean", WorkspaceTaint::Clean),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ldir = state_dir.join(sanitize_name(name));
+            fs::create_dir_all(&ldir).unwrap();
+            let lpath = ldir.join("ledger.jsonl");
+            fs::write(&lpath, "").unwrap();
+            let slot = if idx == 0 {
+                CpuBranchSlot::Parked(dummy_parked.clone())
+            } else {
+                let br = wake_cpu_branch(&dummy_parked, Arc::clone(&mgr.slabs)).unwrap();
+                CpuBranchSlot::Active(br)
+            };
+            mgr.workspaces.insert(
+                name.to_string(),
+                CpuWorkspaceEntry {
+                    name: name.to_string(),
+                    workspace_root: repo.clone(),
+                    parent_root: None,
+                    git_worktree: None,
+                    immutable_rel_paths: default_immutable_rel_paths(),
+                    taint,
+                    ledger_path: lpath,
+                    ledger_entries: Vec::new(),
+                    baseline_snapshot: WorkspaceSnapshot::capture(&repo).unwrap(),
+                    checkpoint_parked: Some(dummy_parked.clone()),
+                    checkpoint_ledger_len: Some(0),
+                    slot,
+                    committed_tokens: 1,
+                    initial_prefill_ms: 0.0,
+                    poisoned: false,
+                },
+            );
+            if idx == 1 {
+                mgr.active_name = Some(name.to_string());
+            }
+        }
+
+        // 1. UntrustedExternal MUST NOT create a host git worktree (uses WorkspaceSnapshot fallback!)
+        let ut_fork = mgr.fork_sub_branch("ws/untrusted", "probe").unwrap();
+        assert!(
+            ut_fork.git_branch.is_none(),
+            "UntrustedExternal must never use host git worktree"
+        );
+        assert_eq!(ut_fork.git_worktree_ms, 0.0);
+        let ut_entry = mgr.get("ws/untrusted@probe").unwrap();
+        assert!(ut_entry.git_worktree.is_none());
+        assert!(!ut_entry.workspace_root.join(".git").exists());
+
+        // 2. Clean repo fork creates verified git worktree; tampering .git mid-rollback MUST fail
+        //    closed, mark workspace poisoned, and refuse subsequent promote even if .git is restored!
+        let cl_fork = mgr.fork_sub_branch("ws/clean", "fix").unwrap();
+        assert!(cl_fork.git_branch.is_some());
+        let wt_root = mgr.get("ws/clean@fix").unwrap().workspace_root.clone();
+        let saved_dot_git = fs::read_to_string(wt_root.join(".git")).unwrap();
+        fs::write(wt_root.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+        fs::remove_file(wt_root.join(".git")).unwrap();
+
+        let rb_err = mgr.rollback_workspace(Some("ws/clean@fix")).unwrap_err();
+        assert!(
+            rb_err.contains("RollbackFailed") && rb_err.contains("WorktreeMetadataTampered"),
+            "expected fail-closed rollback error, got: {rb_err}"
+        );
+        assert!(mgr.get("ws/clean@fix").unwrap().poisoned);
+
+        // Even after restoring `.git`, poisoned workspace MUST refuse promote and diff!
+        fs::write(wt_root.join(".git"), saved_dot_git).unwrap();
+        let prom_err = mgr
+            .promote_workspace_with_message(Some("ws/clean@fix"), Some("should fail"))
+            .unwrap_err();
+        assert!(
+            prom_err.contains("WorkspacePoisoned"),
+            "poisoned workspace must refuse promote, got: {prom_err}"
+        );
+        assert!(mgr
+            .diff_workspace(Some("ws/clean@fix"))
+            .unwrap_err()
+            .contains("WorkspacePoisoned"));
+
+        mgr.close_all();
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -77,20 +77,21 @@ export CRUCIBLE_CUBIN=target/qwen4_sm120.cubin
 ./target/release/crucible-serve --bind 127.0.0.1:18790
 ```
 
-## Measured Numbers (`V23`-`V29`)
+## Measured Numbers (`V23`-`V30`)
 
 Single-run canonical measurements on Ryzen 9 9950X (`16` threads, `MemoryMax=16G`) and dual RTX 5090 (`01:00.0` PCIe Gen 5 x16 + `19:00.0` USB4/TB5 eGPU; third GPU `49:00.0` at `0 MiB`).
 
 | Capability | Measured Result | Notes |
 | :--- | :--- | :--- |
-| CPU-only `1.5B` `Q4_K_M` (`16` threads, `0 MiB` VRAM, `V29`) | `1,192.1 tok/s` prefill, `43.8 tok/s` decode (`N=3` median) | `16`-row `AVX-512 VNNI` panel repacking (`2.45x` vs raw, `107.4%` of `llama.cpp` `1,109.9` / `52.5 tok/s`); `B=128` vs seq diff `0.000e0` |
+| CPU-only `1.5B` `Q4_K_M` (`16` threads, `0 MiB` VRAM, `V29`/`V30`) | `1,192.1`-`1,227.2 tok/s` prefill, `43.5`-`43.8 tok/s` decode (`N=3` median) | Warm-prefill lead (`+0.6%` to `+7.4%`) and decode deficit (`-16.6%` to `-17.3%`) vs `llama.cpp` (`~8%`-`12%` higher combined `512p+32d` latency before `183 ms` cold repack); standalone peak RSS `1,002.2 MiB` raw vs `1,972.5 MiB` repacked; `B=128` vs seq `0.000e0` |
+| CPU-only 256-step repack quality (`Q4_K_M`, `4x64` tok, `V30`) | `5/256` top-1 flips (`1.95%`), `95.08%` top-5 overlap, `mean_KL = 6.43e-3` | `2/4` exact `64/64` vs `llama-completion` (`code`, `math`); `p99_KL = 5.51e-2` |
 | CPU-only 3-project switch (`1.5B` `Q4_K_M`, `0 MiB` VRAM) | `79.7 ms` vs `454.9 ms` prefill (`5.7x`); `0.000e0` logit diff | Streaming `ask` + `rollback` `0.000e0`; NVMe cold wake `157.2 ms` (`0.000e0`) |
 | Dual-GPU 4-project switch (`125B`, `12,673` tok) | `513.6 ms` vs `88.7 s` prefill (`172.6x`); `0.000e0` logit diff | `1` active GPU workspace; `0` GPU slabs when parked |
 | Cross-process NVMe wake (`125B`, `421.3 MiB`) | `1.56 s` (`56.8x` vs prefill); `0.000e0` across `248,320` logits | 1-byte tamper and stale ledger rejected (`SnapshotStaleOrCorrupt`) |
-| `W^X` `WASIp2` turn-state machine (`agent-orchestrator.wasm`) | `111 KiB`, `0` net/FS imports, `rwxp = 0`, `16.0 us` warm med | `7/7` probes pass (`init_session`, `<=8 KiB` format, taint, rollback); `agent_loop.rs` `1,003` LOC |
-| `git worktree` + live `125B` `RequestRollbackAndRetry` (`V28`) | `0.000e0` CoW rollback (`248,320` logits) -> `4`-turn recovery (`23.9 s`) | Real `git diff` + `promote` commit on `crucible/fix` (parent `main` untouched); `1` validated preference pair |
-| Horizon 4 self-hosting (2-crate Crucible snapshot in `bwrap`) | `3/3` candidates solved both regressions (`4p/0f` post-promote) | Winner `c0`: `2` turns (`12.8 s`); `3x` CoW fork `519.1 us` (`27,354` tok saved); rollback `0.000e0` |
-| `bwrap` workspace containment | `5/5` adversarial escape probes blocked | No `$HOME`, no `~/.ssh`, no host loopback, `--ro-bind` `tests/` |
+| `W^X` `WASIp2` turn-state machine (`agent-orchestrator.wasm`) | `110 KiB`, `0` net/FS imports, `rwxp = 0`, `16.0 us` warm med | Denies `.git`/`.cargo` unconditionally; `agent_loop.rs` `1,038` LOC |
+| `git worktree` + live `125B` rollback-path test (`V28`) | `0.000e0` CoW rollback (`248,320` logits) -> `4`-turn recovery (`23.9 s`) | Injected speculative compile regression triggered `RequestRollbackAndRetry`; promoted on `crucible/fix` (parent `main` untouched); `1` preference pair |
+| Horizon 4 self-hosting (2-crate Crucible snapshot in `bwrap`) | `3/3` candidates solved both regressions (`4p/0f` immutable verifier tests) | Winner `c0`: `2` turns (`12.8 s`); `3x` CoW fork `519.1 us` (`27,354` tok saved); rollback `0.000e0` |
+| `bwrap` + host Git containment (`V23`/`V30`) | `9/9` adversarial probes blocked (`0` host hook executions) | `.git` RO, `.cargo` empty RO (`runner`/`rustc-wrapper` blocked), `gitdir:` verified, `prlimit` fallback, fail-closed rollback poison |
 | 2-bug real crate (`fieldsmith-mesh`, `7,937` LOC) | `3/3` candidates solved both bugs (`3p/0f` immutable tests) | Seeded `c1`: `3` turns (`26.8 s`) vs greedy `c0`: `12` turns (`93.2 s`) |
 | `2,239`-tok prefill (`N=3` median vs `llama.cpp` `87a068c00`) | `156.33` vs `185.05 tok/s` (`llama-completion -t 16`) | `llama-completion` is faster on matched non-speculative prefill |
 | Decode (`N=3` median vs `llama.cpp` `87a068c00`) | `K=1`: `19.54` vs `21.83 tok/s`; `K=2` MTP: `27.52`/`29.83 tok/s` | `llama-completion` is faster on `K=1`; `K=2` MTP is speculative |
@@ -121,6 +122,7 @@ cargo run --release -p crucible-serve --bin crucible-serve -- --help
 
 ## Documentation
 
+- [SECURITY.md](SECURITY.md): trust boundaries, containment guarantees, and scope limits.
 - [VISION.md](VISION.md): axioms, two-layer microkernel boundary, and capability horizons.
-- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V29`).
+- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V30`).
 - [LICENSE](LICENSE): GNU Affero General Public License v3.0 or later.

@@ -25,7 +25,7 @@ You are Crucible's native resident Rust engineering agent. You have access to th
 {\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search workspace files for a substring pattern and return path:line: snippet matches\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}}}
 {\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a 1-indexed line range of a workspace file (defaults to lines 1..=200 and reports [path: lines X..Y of TOTAL])\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}}
 {\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List relative file paths in the workspace (ignoring target/ and .git/)\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}}
-{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exact old_text with new_text in a workspace file (tests/, Cargo.toml, Cargo.lock, and build.rs are immutable)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"description\":\"Replace exact old_text with new_text in a workspace file (tests/, Cargo.toml, Cargo.lock, build.rs, .git, and .cargo are immutable)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}}
 {\"type\":\"function\",\"function\":{\"name\":\"run_wasm_check\",\"description\":\"Run the W^X WASIp2 statement-parse tool on CSV input\",\"parameters\":{\"type\":\"object\",\"properties\":{\"csv\":{\"type\":\"string\"}},\"required\":[\"csv\"]}}}
 </tools>
 
@@ -399,9 +399,20 @@ fn normalize_rel(p: &str) -> String {
     s
 }
 
+const ALWAYS_IMMUTABLE_CONTROL_PATHS: &[&str] =
+    &[".git", ".gitmodules", ".gitattributes", ".cargo"];
+
 fn is_immutable_path(target: &str, immutable_paths: &[String]) -> bool {
     let norm = normalize_rel(target);
     if norm.is_empty() || norm.starts_with('/') || norm.split('/').any(|c| c == "..") {
+        return true;
+    }
+    for always in ALWAYS_IMMUTABLE_CONTROL_PATHS {
+        if norm == *always || norm.starts_with(&format!("{always}/")) {
+            return true;
+        }
+    }
+    if norm.split('/').any(|c| c == ".git" || c == ".cargo") {
         return true;
     }
     for rule in immutable_paths {

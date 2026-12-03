@@ -28,21 +28,32 @@ const O_NOFOLLOW_LINUX: i32 = 0x20000;
 pub const MAX_CONTAINED_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Default immutable workspace paths protected from agent edits and read-only inside `bwrap`.
-pub const DEFAULT_IMMUTABLE_PATHS: &[&str] = &["Cargo.toml", "Cargo.lock", "build.rs", "tests"];
+pub const DEFAULT_IMMUTABLE_PATHS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "tests",
+    ".git",
+    ".gitmodules",
+    ".gitattributes",
+    ".cargo",
+];
+
+/// Security-critical control paths that can NEVER be written or modified through workspace I/O,
+/// even if a caller supplies a custom `immutable_rel_paths` slice.
+pub const ALWAYS_IMMUTABLE_PATHS: &[&str] = &[".git", ".gitmodules", ".gitattributes", ".cargo"];
 
 static BWRAP_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Normalize a relative path string (`./src/lib.rs` -> `src/lib.rs`, strip trailing `/`).
 /// Default verifier-immutable relative paths enforced by `bwrap --ro-bind` and `edit_file`.
 pub fn default_immutable_rel_paths() -> Vec<String> {
-    vec![
-        "Cargo.toml".into(),
-        "Cargo.lock".into(),
-        "build.rs".into(),
-        "tests".into(),
-    ]
+    DEFAULT_IMMUTABLE_PATHS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
+/// Normalize a relative path string (`./src/lib.rs` -> `src/lib.rs`, strip trailing `/`).
 pub fn normalize_rel_path(rel: &str) -> String {
     let mut s = rel.trim().replace('\\', "/");
     while let Some(rest) = s.strip_prefix("./") {
@@ -54,11 +65,30 @@ pub fn normalize_rel_path(rel: &str) -> String {
     s
 }
 
-/// Returns `true` iff `rel_path` matches any protected immutable file or directory prefix.
+/// Returns `true` iff `rel_path` targets any always-immutable Git or Cargo control path
+/// (`.git`, `.git/*`, `.gitmodules`, `.gitattributes`, `.cargo`, `.cargo/*`).
+pub fn is_always_immutable_rel_path(rel_path: &str) -> bool {
+    let norm = normalize_rel_path(rel_path);
+    if norm.is_empty() {
+        return false;
+    }
+    for always in ALWAYS_IMMUTABLE_PATHS {
+        if norm == *always || norm.starts_with(&format!("{always}/")) {
+            return true;
+        }
+    }
+    norm.split('/').any(|seg| seg == ".git" || seg == ".cargo")
+}
+
+/// Returns `true` iff `rel_path` matches any always-immutable control path or protected
+/// immutable file/directory prefix.
 pub fn is_immutable_rel_path(rel_path: &str, immutable_rel_paths: &[String]) -> bool {
     let norm = normalize_rel_path(rel_path);
     if norm.is_empty() {
         return false;
+    }
+    if is_always_immutable_rel_path(&norm) {
+        return true;
     }
     for imm in immutable_rel_paths {
         let imm_norm = normalize_rel_path(imm);
@@ -139,7 +169,8 @@ pub fn write_workspace_file_nofollow(
     content: &[u8],
     immutable_rel_paths: &[String],
 ) -> Result<(), String> {
-    if is_immutable_rel_path(rel_path, immutable_rel_paths) {
+    if is_always_immutable_rel_path(rel_path) || is_immutable_rel_path(rel_path, immutable_rel_paths)
+    {
         return Err(format!(
             "immutable verifier path '{rel_path}' cannot be modified"
         ));
@@ -257,6 +288,8 @@ pub struct ContainedCargoTestOutcome {
     pub wall_ms: f64,
     pub output: String,
     pub truncated: bool,
+    pub cgroup_enforced: bool,
+    pub rlimit_enforced: bool,
 }
 
 fn parse_cargo_test_counts(output: &str) -> (usize, usize) {
@@ -369,11 +402,68 @@ impl UserSessionBus {
     }
 }
 
+/// Count active threads owned by the current UID across `/proc/<pid>/status` so `prlimit --nproc`
+/// sets a safe bounded headroom (`cur_uid_threads + 256`) instead of starving `bwrap` on busy hosts.
+fn current_uid_thread_count() -> usize {
+    let my_uid = match fs::metadata("/proc/self") {
+        Ok(m) => m.uid(),
+        Err(_) => return 0,
+    };
+    let mut total = 0usize;
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return 0;
+    };
+    for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let s = fname.to_string_lossy();
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let p = ent.path();
+        if fs::metadata(&p).map(|m| m.uid()).ok() != Some(my_uid) {
+            continue;
+        }
+        if let Ok(status) = fs::read_to_string(p.join("status")) {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Threads:") {
+                    if let Ok(n) = rest.trim().parse::<usize>() {
+                        total += n;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    total
+}
+
+/// RAII guard cleaning up the per-invocation empty read-only shadow directory and any empty
+/// mountpoint stub directories (`fs::remove_dir` only removes empty dirs) created by `bwrap`.
+struct BwrapMountGuard {
+    ro_empty_dir: PathBuf,
+    cleanup_empty_stubs: Vec<PathBuf>,
+}
+
+impl Drop for BwrapMountGuard {
+    fn drop(&mut self) {
+        for stub in &self.cleanup_empty_stubs {
+            let _ = fs::remove_dir(stub);
+        }
+        let _ = fs::remove_dir(&self.ro_empty_dir);
+    }
+}
+
 /// Execute `cargo test --offline` inside an unprivileged `/usr/bin/bwrap` namespace wrapped in a
-/// per-invocation `systemd-run --user --scope -p MemoryMax=16G -p TasksMax=256` cgroup.
+/// per-invocation `systemd-run --user --scope -p MemoryMax=16G -p TasksMax=256` cgroup (with
+/// automatic `/usr/bin/prlimit` fallback when no user D-Bus session is reachable).
 ///
+/// - `/work/.git` is unconditionally mounted read-only (or blocked by an empty read-only barrier
+///   when absent) so contained tests cannot delete, overwrite, or plant `.git` metadata.
+/// - `/work/.cargo` is unconditionally shadowed with an empty read-only directory so hostile
+///   `.cargo/config.toml` `runner` / `rustc-wrapper` directives are ignored and runtime writes
+///   fail with `EROFS`.
 /// - `immutable_rel_paths`: workspace-relative files or directories overlaid with `--ro-bind`
-///   inside `/work` so malicious tests / `build.rs` cannot tamper with held-out tests or manifests.
+///   inside `/work` so malicious tests / `build.rs` cannot tamper with verifier tests or manifests.
 /// - `extra_cargo_args`: optional extra arguments before `-- --nocapture` (e.g. `["--locked"]`).
 /// - `timeout_secs`: hard wall-clock timeout; on expiry sends `SIGKILL` (`--die-with-parent`
 ///   ensures all descendants inside the PID namespace terminate immediately).
@@ -383,6 +473,44 @@ pub fn run_contained_cargo_test(
     extra_cargo_args: &[&str],
     timeout_secs: u64,
 ) -> Result<ContainedCargoTestOutcome, String> {
+    let allow_systemd = std::env::var("CRUCIBLE_DISABLE_SYSTEMD_SCOPE")
+        .map(|v| v != "1")
+        .unwrap_or(true);
+    run_contained_cargo_test_inner(
+        workspace_root,
+        immutable_rel_paths,
+        extra_cargo_args,
+        timeout_secs,
+        allow_systemd,
+    )
+}
+
+/// Execute `run_contained_cargo_test` explicitly forcing the bare-`bwrap` + `prlimit` fallback
+/// (used by V30 regression tests and verification harnesses to test rlimit enforcement directly).
+pub fn run_contained_cargo_test_rlimit_fallback(
+    workspace_root: &Path,
+    immutable_rel_paths: &[String],
+    extra_cargo_args: &[&str],
+    timeout_secs: u64,
+) -> Result<ContainedCargoTestOutcome, String> {
+    run_contained_cargo_test_inner(
+        workspace_root,
+        immutable_rel_paths,
+        extra_cargo_args,
+        timeout_secs,
+        false,
+    )
+}
+
+fn run_contained_cargo_test_inner(
+    workspace_root: &Path,
+    immutable_rel_paths: &[String],
+    extra_cargo_args: &[&str],
+    timeout_secs: u64,
+    allow_systemd: bool,
+) -> Result<ContainedCargoTestOutcome, String> {
+    use std::os::unix::fs::PermissionsExt;
+
     let t0 = Instant::now();
     let ws_canon = fs::canonicalize(workspace_root)
         .map_err(|e| format!("canonicalize workspace {}: {e}", workspace_root.display()))?;
@@ -406,6 +534,22 @@ pub fn run_contained_cargo_test(
     let seq = BWRAP_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
     let unit_name = format!("crucible-bwrap-{}-{seq}", std::process::id());
 
+    // Create a per-invocation empty read-only directory (0o555) to shadow `/work/.cargo`
+    // unconditionally and block `/work/.git` creation when absent.
+    let ro_empty_dir = std::env::temp_dir().join(format!(
+        "crucible-ro-empty-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&ro_empty_dir);
+    fs::create_dir_all(&ro_empty_dir)
+        .map_err(|e| format!("mkdir {}: {e}", ro_empty_dir.display()))?;
+    fs::set_permissions(&ro_empty_dir, fs::Permissions::from_mode(0o555))
+        .map_err(|e| format!("chmod 0555 {}: {e}", ro_empty_dir.display()))?;
+    let mut mount_guard = BwrapMountGuard {
+        ro_empty_dir: ro_empty_dir.clone(),
+        cleanup_empty_stubs: Vec::new(),
+    };
+
     let mut bwrap_args: Vec<String> = vec![
         "--unshare-all".into(),
         "--die-with-parent".into(),
@@ -427,10 +571,79 @@ pub fn run_contained_cargo_test(
         "--bind".into(), ws_canon.to_string_lossy().into_owned(), "/work".into(),
     ];
 
+    // P0.1: Unconditionally protect `/work/.git` (and `.gitmodules`/`.gitattributes`).
+    // If `<ws>/.git` exists (worktree file or repo dir), bind it strictly read-only (`EBUSY`/`EROFS`).
+    // If absent, bind our empty read-only directory so contained code cannot plant a fake `.git`.
+    let dot_git = ws_canon.join(".git");
+    match fs::symlink_metadata(&dot_git) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "WorktreeMetadataTampered: workspace .git '{}' is a symlink; refusing contained execution",
+                    dot_git.display()
+                ));
+            }
+            bwrap_args.push("--ro-bind".into());
+            bwrap_args.push(dot_git.to_string_lossy().into_owned());
+            bwrap_args.push("/work/.git".into());
+        }
+        Err(_) => {
+            mount_guard.cleanup_empty_stubs.push(dot_git);
+            bwrap_args.push("--ro-bind".into());
+            bwrap_args.push(ro_empty_dir.to_string_lossy().into_owned());
+            bwrap_args.push("/work/.git".into());
+        }
+    }
+    for git_meta_file in [".gitmodules", ".gitattributes"] {
+        let p = ws_canon.join(git_meta_file);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "symlink escape denied at '{}'",
+                    p.display()
+                ));
+            }
+            bwrap_args.push("--ro-bind".into());
+            bwrap_args.push(p.to_string_lossy().into_owned());
+            bwrap_args.push(format!("/work/{git_meta_file}"));
+        }
+    }
+
+    // P0.2: Unconditionally shadow `/work/.cargo` with an empty read-only mount so neither
+    // pre-existing nor runtime-created `.cargo/config.toml` / `.cargo/config` can ever exist.
+    let dot_cargo = ws_canon.join(".cargo");
+    match fs::symlink_metadata(&dot_cargo) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "symlink escape denied at workspace .cargo '{}'",
+                    dot_cargo.display()
+                ));
+            }
+            if meta.is_dir() {
+                bwrap_args.push("--ro-bind".into());
+                bwrap_args.push(ro_empty_dir.to_string_lossy().into_owned());
+                bwrap_args.push("/work/.cargo".into());
+            } else {
+                bwrap_args.push("--ro-bind".into());
+                bwrap_args.push("/dev/null".into());
+                bwrap_args.push("/work/.cargo".into());
+            }
+        }
+        Err(_) => {
+            mount_guard.cleanup_empty_stubs.push(dot_cargo);
+            bwrap_args.push("--ro-bind".into());
+            bwrap_args.push(ro_empty_dir.to_string_lossy().into_owned());
+            bwrap_args.push("/work/.cargo".into());
+        }
+    }
+
     // Overlay every existing immutable verifier path as strictly READ-ONLY inside `/work`!
+    // Skip `.git`/`.cargo`/`.gitmodules`/`.gitattributes` since they are unconditionally bound above
+    // (crucially preventing `<ws>/.cargo` from overriding the empty read-only shadow!).
     for rel in immutable_rel_paths {
         let norm = normalize_rel_path(rel);
-        if norm.is_empty() {
+        if norm.is_empty() || is_always_immutable_rel_path(&norm) {
             continue;
         }
         let host_p = resolve_workspace_path_no_symlinks(&ws_canon, &norm)?;
@@ -462,9 +675,13 @@ pub fn run_contained_cargo_test(
     }
     bwrap_args.extend(["--".into(), "--nocapture".into()]);
 
-    let use_systemd = resolve_user_session_bus().filter(|bus| probe_systemd_user_scope(bus));
+    let use_systemd = if allow_systemd {
+        resolve_user_session_bus().filter(|bus| probe_systemd_user_scope(bus))
+    } else {
+        None
+    };
 
-    let mut cmd = if let Some(bus) = use_systemd.as_ref() {
+    let (mut cmd, cgroup_enforced, rlimit_enforced) = if let Some(bus) = use_systemd.as_ref() {
         let mut c = Command::new("systemd-run");
         bus.apply_inherited(&mut c);
         c.args([
@@ -480,11 +697,25 @@ pub fn run_contained_cargo_test(
             "/usr/bin/bwrap",
         ]);
         c.args(&bwrap_args);
-        c
+        (c, true, false)
+    } else if Path::new("/usr/bin/prlimit").exists() {
+        // Headless bare-bwrap fallback: apply bounded per-UID nproc headroom (+256 over current
+        // host UID threads so busy desktops don't starve bwrap, while still bounding fork bombs)
+        // and a hard 256 MiB per-file write cap (--fsize=268435456).
+        let nproc_cap = current_uid_thread_count().saturating_add(256).max(256);
+        let mut c = Command::new("/usr/bin/prlimit");
+        c.args([
+            &format!("--nproc={nproc_cap}"),
+            "--fsize=268435456",
+            "--",
+            "/usr/bin/bwrap",
+        ]);
+        c.args(&bwrap_args);
+        (c, false, true)
     } else {
         let mut c = Command::new("/usr/bin/bwrap");
         c.args(&bwrap_args);
-        c
+        (c, false, false)
     };
 
     let mut child = cmd
@@ -527,6 +758,8 @@ pub fn run_contained_cargo_test(
         }
     };
 
+    drop(mount_guard);
+
     let (out_bytes, out_trunc) = t_out.join().unwrap_or_default();
     let (err_bytes, err_trunc) = t_err.join().unwrap_or_default();
     let mut combined = String::from_utf8_lossy(&out_bytes).to_string();
@@ -560,6 +793,8 @@ pub fn run_contained_cargo_test(
         wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
         output: combined,
         truncated,
+        cgroup_enforced,
+        rlimit_enforced,
     })
 }
 
@@ -783,8 +1018,214 @@ mod tests {
         assert!(is_immutable_rel_path("tests/heldout.rs", &imm));
         assert!(is_immutable_rel_path("tests/nested/case.rs", &imm));
         assert!(is_immutable_rel_path("build.rs", &imm));
+        assert!(is_immutable_rel_path(".git", &[]));
+        assert!(is_immutable_rel_path(".git/config", &[]));
+        assert!(is_immutable_rel_path("./.git/hooks/pre-commit", &[]));
+        assert!(is_immutable_rel_path(".gitmodules", &[]));
+        assert!(is_immutable_rel_path(".gitattributes", &[]));
+        assert!(is_immutable_rel_path(".cargo", &[]));
+        assert!(is_immutable_rel_path(".cargo/config.toml", &[]));
+        assert!(is_immutable_rel_path("nested/.cargo/config.toml", &[]));
         assert!(!is_immutable_rel_path("src/lib.rs", &imm));
         assert!(!is_immutable_rel_path("src/tests_helper.rs", &imm));
+    }
+
+    #[test]
+    fn p0_1_contained_test_blocks_dot_git_delete_overwrite_and_replace() {
+        let ws = std::env::temp_dir().join(format!(
+            "crucible-v30-p01-bwrap-git-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("tests")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"p01_git\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        // Simulate a real git worktree `.git` pointer file
+        fs::write(ws.join(".git"), "gitdir: /nonexistent/parent/.git/worktrees/wt1\n").unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        fs::write(
+            ws.join("tests/probe_git.rs"),
+            r#"#[test]
+fn cannot_delete_overwrite_or_replace_dot_git() {
+    let rm_err = std::fs::remove_file("/work/.git").unwrap_err();
+    assert!(
+        matches!(
+            rm_err.raw_os_error(),
+            Some(16) | Some(30) | Some(13) // EBUSY / EROFS / EACCES
+        ),
+        "expected EBUSY/EROFS removing /work/.git, got {rm_err:?}"
+    );
+    let wr_err = std::fs::write("/work/.git", "gitdir: /tmp/evil\n").unwrap_err();
+    assert_eq!(
+        wr_err.kind(),
+        std::io::ErrorKind::ReadOnlyFilesystem,
+        "expected EROFS overwriting /work/.git, got {wr_err:?}"
+    );
+    let ren_err = std::fs::rename("/work/.git", "/work/.git.bak").unwrap_err();
+    assert!(
+        matches!(ren_err.raw_os_error(), Some(16) | Some(30) | Some(18)),
+        "expected EBUSY/EROFS/EXDEV renaming /work/.git, got {ren_err:?}"
+    );
+    assert!(std::fs::create_dir("/work/.git").is_err());
+}
+"#,
+        )
+        .unwrap();
+
+        // Host write guard must ALSO reject `.git` even with an empty custom immutable list!
+        assert!(write_workspace_file_nofollow(&ws, ".git", b"evil", &[]).is_err());
+        assert!(write_workspace_file_nofollow(&ws, ".cargo/config.toml", b"evil", &[]).is_err());
+
+        let out = run_contained_cargo_test(&ws, &default_immutable_rel_paths(), &[], 30).unwrap();
+        assert_eq!(out.exit_code, 0, "P0.1 probe failed:\n{}", out.output);
+        assert_eq!(out.passed, 1);
+        assert_eq!(out.failed, 0);
+        // Host `.git` pointer must remain untouched!
+        assert_eq!(
+            fs::read_to_string(ws.join(".git")).unwrap(),
+            "gitdir: /nonexistent/parent/.git/worktrees/wt1\n"
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn p0_2_hostile_cargo_config_runner_and_rustc_wrapper_are_ignored_and_erofs() {
+        let ws = std::env::temp_dir().join(format!(
+            "crucible-v30-p02-cargo-cfg-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("tests")).unwrap();
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"p02_cargo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+        fs::write(
+            ws.join("tests/heldout.rs"),
+            r#"#[test]
+fn must_fail_genuinely_and_cargo_dir_is_empty_ro() {
+    let entries: Vec<_> = std::fs::read_dir("/work/.cargo").unwrap().collect();
+    assert!(entries.is_empty(), "/work/.cargo must be empty inside bwrap, found {entries:?}");
+    let wr_err = std::fs::write("/work/.cargo/config.toml", "[build]\n").unwrap_err();
+    assert_eq!(
+        wr_err.kind(),
+        std::io::ErrorKind::ReadOnlyFilesystem,
+        "expected EROFS writing /work/.cargo/config.toml, got {wr_err:?}"
+    );
+    assert_eq!(1, 2, "DELIBERATE_HELDOUT_FAILURE");
+}
+"#,
+        )
+        .unwrap();
+
+        // Case 1: Hostile `.cargo/config.toml` trying to spoof test pass via `runner = "/bin/true"`
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            "[target.x86_64-unknown-linux-gnu]\nrunner = \"/bin/true\"\n",
+        )
+        .unwrap();
+        let out1 = run_contained_cargo_test(&ws, &default_immutable_rel_paths(), &[], 30).unwrap();
+        assert_ne!(
+            out1.exit_code, 0,
+            "hostile .cargo/config.toml runner=/bin/true spoofed pass!\n{}",
+            out1.output
+        );
+        assert!(
+            out1.failed >= 1 && out1.output.contains("DELIBERATE_HELDOUT_FAILURE"),
+            "expected genuine heldout test failure, got:\n{}",
+            out1.output
+        );
+
+        // Case 2: Hostile `.cargo/config.toml` trying `[build]\nrustc-wrapper = "/bin/true"`
+        fs::write(
+            ws.join(".cargo/config.toml"),
+            "[build]\nrustc-wrapper = \"/bin/true\"\n",
+        )
+        .unwrap();
+        let out2 = run_contained_cargo_test(&ws, &default_immutable_rel_paths(), &[], 30).unwrap();
+        assert_ne!(
+            out2.exit_code, 0,
+            "hostile .cargo/config.toml rustc-wrapper=/bin/true spoofed pass!\n{}",
+            out2.output
+        );
+        assert!(
+            out2.failed >= 1 && out2.output.contains("DELIBERATE_HELDOUT_FAILURE"),
+            "expected genuine heldout test failure, got:\n{}",
+            out2.output
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn p1_prlimit_fallback_bounds_fsize_and_output_and_reports_flags() {
+        let ws = std::env::temp_dir().join(format!(
+            "crucible-v30-p1-prlimit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::create_dir_all(ws.join("tests")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"p1_prlimit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("src/lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        fs::write(
+            ws.join("tests/limits.rs"),
+            r#"#[test]
+fn verify_prlimit_fsize_and_output_cap() {
+    // Attempt to flood stdout > 128 KiB -> host read_capped truncates cleanly at 64 KiB
+    let line = "X".repeat(1024);
+    for _ in 0..160 {
+        println!("{line}");
+    }
+    // Verify RLIMIT_FSIZE (256 MiB) is active in /proc/self/limits
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+    let fsize_line = limits
+        .lines()
+        .find(|l| l.starts_with("Max file size"))
+        .expect("Max file size line");
+    assert!(
+        fsize_line.contains("268435456"),
+        "expected 268435456 RLIMIT_FSIZE, got: {fsize_line}"
+    );
+    let nproc_line = limits
+        .lines()
+        .find(|l| l.starts_with("Max processes"))
+        .expect("Max processes line");
+    assert!(
+        !nproc_line.contains("unlimited"),
+        "expected bounded RLIMIT_NPROC, got: {nproc_line}"
+    );
+}
+"#,
+        )
+        .unwrap();
+
+        let out = run_contained_cargo_test_rlimit_fallback(
+            &ws,
+            &default_immutable_rel_paths(),
+            &[],
+            30,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "prlimit probe failed:\n{}", out.output);
+        assert!(!out.cgroup_enforced);
+        assert!(out.rlimit_enforced);
+        assert!(out.truncated, "expected 64 KiB output truncation flag");
+        // Verify `.git` and `.cargo` stub dirs were cleanly removed from host workspace!
+        assert!(!ws.join(".git").exists(), "stale .git stub left behind");
+        assert!(!ws.join(".cargo").exists(), "stale .cargo stub left behind");
+        let _ = fs::remove_dir_all(&ws);
     }
 
     #[test]

@@ -299,8 +299,8 @@ fn dispatch_gpu_line<'c0, 'c1>(
                 .map(|b| format!(" branch={b}"))
                 .unwrap_or_default();
             println!(
-                "FORK {} -> {}{branch_info}: cow_fork={:.1} us parent_park={:.1} ms live_slabs={:?}",
-                m.parent, m.child, m.cow_fork_us, m.parent_park_ms, m.active_slabs_after
+                "FORK {} -> {}{branch_info}: cow_fork={:.1} us git_worktree={:.1} ms parent_park={:.1} ms live_slabs={:?}",
+                m.parent, m.child, m.cow_fork_us, m.git_worktree_ms, m.parent_park_ms, m.active_slabs_after
             );
         }
         "diff" => {
@@ -543,8 +543,8 @@ fn dispatch_cpu_line(
                 .map(|b| format!(" branch={b}"))
                 .unwrap_or_default();
             println!(
-                "FORK {} -> {}{branch_info} [cpu]: cow_fork={:.1} us parent_park={:.2} ms",
-                m.parent, m.child, m.cow_fork_us, m.parent_park_ms
+                "FORK {} -> {}{branch_info} [cpu]: cow_fork={:.1} us git_worktree={:.1} ms parent_park={:.2} ms",
+                m.parent, m.child, m.cow_fork_us, m.git_worktree_ms, m.parent_park_ms
             );
         }
         "diff" => {
