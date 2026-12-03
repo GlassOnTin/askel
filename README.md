@@ -66,7 +66,7 @@ cargo test --workspace
 
 ## Multi-GPU Workstation (`--backend gpu`)
 
-Uses `146` custom `sm_120` SASS kernels (`0` cuBLAS, `0` spills: `Q8_1` + `__dp4a` `MMVQ`, Blackwell INT8 Tensor Core `mma.sync` `MMQ`, GPU expert-grouped MoE, in-graph GPU QSA Top-K, and coalesced zero-copy CoW GDN) plus `AVX-512 VNNI` CPU MoE. Auto-detects `3x` GPUs (`0,1,2`, `TriQwen4Engine`, `100.0%` expert + MTP residency in `96 GiB` GDDR7) when `/dev/nvidia2` is online, and falls back to `CUDA_VISIBLE_DEVICES=0,1` (`DualQwen4V17Engine`) when the third GPU is isolated on `vfio-pci` (overridable via `--gpus 0,1` or `CUDA_VISIBLE_DEVICES`). Runtime `dlopen("libnvidia-ml.so.1")` telemetry powers sub-15ms `crucible doctor` (`11.1 ms` median) and live `/status` without linking `libcuda` or `libnvidia-ml`.
+Uses `154` custom `sm_120` SASS kernels (`0` cuBLAS, `0` `STL`/`LDL` spills verified by `scripts/verify_sass_sm120.py`: `Q8_1` + `__dp4a` `MMVQ`, Blackwell INT8 `IMMA` `MMQ`, `HMMA` causal FlashAttention-2 prefill, `170`-SM Split-KV Flash-Decode, GPU expert-grouped MoE, deterministic in-graph GPU QSA Top-K, fused `hc_4stream_mix_q8_1`, concurrent `2`-slot `K=2` MoE, and coalesced zero-copy CoW GDN) plus `AVX-512 VNNI` CPU MoE. Auto-detects `3x` GPUs (`0,1,2`, `TriQwen4Engine`, `100.0%` expert + MTP residency in `96 GiB` GDDR7) when `/dev/nvidia2` is online, and falls back to `CUDA_VISIBLE_DEVICES=0,1` (`DualQwen4V17Engine`) when the third GPU is isolated on `vfio-pci` (overridable via `--gpus 0,1` or `CUDA_VISIBLE_DEVICES`). Runtime `dlopen("libnvidia-ml.so.1")` telemetry powers sub-15ms `crucible doctor` (`11.1 ms` median) and live `/status` without linking `libcuda` or `libnvidia-ml`.
 
 ```bash
 export CRUCIBLE_MODEL=/path/to/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf
@@ -77,15 +77,15 @@ export CRUCIBLE_CUBIN=target/qwen4_sm120.cubin
 ./target/release/crucible-serve --bind 127.0.0.1:18790
 ```
 
-## Measured Numbers (`V23`-`V35`)
+## Measured Numbers (`V23`-`V36`)
 
-Single-run canonical measurements on Ryzen 9 9950X (`16` threads, `MemoryMax=16G`), dual RTX 5090 (`01:00.0` PCIe Gen 5 x16 + `19:00.0` USB4/TB5 eGPU; third GPU `49:00.0` at `0 MiB` for `V23`-`V31`), and `3x` RTX 5090 (`01:00.0` + `19:00.0` + `49:00.0`, `96 GiB` GDDR7 for `V34`-`V35`).
+Single-run canonical measurements on Ryzen 9 9950X (`16` threads, `MemoryMax=16G`), dual RTX 5090 (`01:00.0` PCIe Gen 5 x16 + `19:00.0` USB4/TB5 eGPU; third GPU `49:00.0` at `0 MiB` for `V23`-`V31`), and `3x` RTX 5090 (`01:00.0` + `19:00.0` + `49:00.0`, `96 GiB` GDDR7 for `V34`-`V36`).
 
 | Capability | Measured Result | Notes |
 | :--- | :--- | :--- |
-| `3x` RTX 5090 `TriQwen4Engine` (`125B`, `V35`, `N=3` median) | Load `43.68 s` vs `77.01 s` (`1.76x` faster); `2,264`-tok pp `2,506.2` vs `1,791.1 tok/s` (`1.40x` faster, `9.37x` over V34); decode at `2,264` tok `K=1` `68.8` / `K=2 MTP` `72.4 tok/s` vs `96.5 tok/s` (`llama-completion -ngl 99 -fa on`) | `25,088/25,088` (`100.0%`) experts resident (`49/49` full layers); `<= 2k` ctx reaches `79.4-80.8 tok/s` `K=1` / `90.1-95.6 tok/s` `K=2 MTP`; 256-step `MMQ`/`MMVQ` vs FP32 `1/256` flips (`0.39%`), `mean_KL = 3.277e-4`; `[8, 8, 8]` in-graph QSA replays (`0` rollbacks at `pos = 2,272`); `133.8 ms` DDR5 wake (`0.000e0`), `497.7 ms` NVMe cold wake (`0.000e0`), `11.1 ms` `crucible doctor`; `llama-completion` remains faster on steady decode |
+| `3x` RTX 5090 `TriQwen4Engine` (`125B`, `V36`, `N=3` median) | `2,258`-tok pp `2,663.2` vs `1,716.2 tok/s` (`1.55x` faster, `9.96x` over V34); decode at `2,258` tok `K=1` `76.0` / `K=2 MTP` `76.2 tok/s` vs `96.5 tok/s` (`llama-completion -ngl 999`); `8K` (`8,192` tok) `74.0 tok/s` (`+7.2%` over legacy) | `25,088/25,088` (`100.0%`) experts resident (`43.57 s` load); `154/154` `sm_120` kernels `0` `STL`/`LDL` spills; `HMMA` FA2 prefill `KL = 2.564e-5`; `<= 2k` ctx reaches `81.0-82.4 tok/s` `K=1` / `94.7-101.1 tok/s` `K=2 MTP` (`32/32` parity); `[31, 31, 31]` in-graph QSA replays (`0` rollbacks); `134.3 ms` DDR5 wake (`0.000e0`), `498.2 ms` NVMe cold wake (`0.000e0`); `llama-completion` remains faster on steady `> 2k` decode |
 | Bare-metal `vfio-pci` `QMDV05_00` (`0000:49:00.0`, `V31`) | `7/7` production `qwen4_sm120.cubin` outputs bit-exact vs `CUDA 13.3` (`0000:01:00.0`) | Zero `libcuda` in PVH guest; `3/3` boots identical (`0/0/0` AER); `256 KiB` VRAM-to-VRAM `0xCAB5` CoW SSM fork `41.5 us` / rollback `42.0 us` (`0.000e0`); `P8` boot clocks |
-| CPU-only `1.5B` `Q4_K_M` (`16` threads, `0 MiB` VRAM, `V29`/`V30`) | `1,192.1`-`1,227.2 tok/s` prefill, `43.5`-`43.8 tok/s` decode (`N=3` median) | Warm-prefill lead (`+0.6%` to `+7.4%`) and decode deficit (`-16.6%` to `-17.3%`) vs `llama.cpp` (`~8%`-`12%` higher combined `512p+32d` latency before `183 ms` cold repack); standalone peak RSS `1,002.2 MiB` raw vs `1,972.5 MiB` repacked; `B=128` vs seq `0.000e0` |
+| CPU-only `1.5B` `Q4_K_M` (`16` threads, `0 MiB` VRAM, `V36`) | `1,310.6 tok/s` prefill (`+11.0%`), `48.24 [45.98..50.08] tok/s` decode (`93.5%`, `N=3` median vs `llama.cpp` `1,181.3` / `51.62 tok/s`) | Zero-copy paged `SlabStore` GQA (`0` `copy_layer_kv_flat`), group-fused AVX-512 online softmax, `dot_panel16_q5_k_q8_k_vnni_1` + 2-row `Q4_K`; `64/64` exact parity (`128/128` across 4 quants in `v29-verify`); decode rose `+10.6%` over V29 (`43.6 -> 48.24 tok/s`), `-6.5%` gap remains |
 | CPU-only 256-step repack quality (`Q4_K_M`, `4x64` tok, `V30`) | `5/256` top-1 flips (`1.95%`), `95.08%` top-5 overlap, `mean_KL = 6.43e-3` | `2/4` exact `64/64` vs `llama-completion` (`code`, `math`); `p99_KL = 5.51e-2` |
 | CPU-only 3-project switch (`1.5B` `Q4_K_M`, `0 MiB` VRAM) | `79.7 ms` vs `454.9 ms` prefill (`5.7x`); `0.000e0` logit diff | Streaming `ask` + `rollback` `0.000e0`; NVMe cold wake `157.2 ms` (`0.000e0`) |
 | Dual-GPU 4-project switch (`125B`, `12,673` tok) | `513.6 ms` vs `88.7 s` prefill (`172.6x`); `0.000e0` logit diff | `1` active GPU workspace; `0` GPU slabs when parked |
@@ -126,5 +126,5 @@ cargo run --release -p crucible-serve --bin crucible-serve -- --help
 
 - [SECURITY.md](SECURITY.md): trust boundaries, containment guarantees, and scope limits.
 - [VISION.md](VISION.md): axioms, two-layer microkernel boundary, and capability horizons.
-- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V35`).
+- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V36`).
 - [LICENSE](LICENSE): GNU Affero General Public License v3.0 or later.

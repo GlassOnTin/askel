@@ -517,7 +517,9 @@ fn parse_single_tool_call_body(body: &str, call_idx: usize) -> Option<ParsedTool
 pub fn parse_assistant_output(raw: &str, started_in_thinking: bool) -> ParsedAssistantOutput {
     let mut s = raw
         .replace("<|im_end|>", "")
-        .replace("<|endoftext|>", "");
+        .replace("<|endoftext|>", "")
+        .replace("<|im_start|>tool\n", "")
+        .replace("<|im_start|>tool", "");
 
     let mut thinking: Option<String> = None;
     if started_in_thinking {
@@ -540,6 +542,13 @@ pub fn parse_assistant_output(raw: &str, started_in_thinking: bool) -> ParsedAss
             combined.push_str(&after[end_idx + "</think>".len()..]);
             s = combined;
         }
+    } else if let Some(end_idx) = s.find("</think>") {
+        // Official Qwen4 compact thinking: prompt template opens `<think>`, assistant emits bare `</think>`.
+        let th = s[..end_idx].trim().to_string();
+        if !th.is_empty() {
+            thinking = Some(th);
+        }
+        s = s[end_idx + "</think>".len()..].to_string();
     }
 
     let mut tool_calls = Vec::new();
@@ -981,5 +990,25 @@ mod tests {
         let plain = parse_assistant_output("Done", false);
         let resp_len = build_openai_json_response("chatcmpl_2", 1700000001, "qwen3.8-flash-next", &plain, 10, 64, true);
         assert_eq!(resp_len["choices"][0]["finish_reason"], "length");
+    }
+
+    #[test]
+    fn parses_qwen4_bare_think_xml_function_and_json_tool_calls() {
+        let raw_xml = "Check cargo test first.\n</think>\n\n<tool_call>\n<function=edit_file>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n<parameter=line>\n42\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        let parsed = parse_assistant_output(raw_xml, false);
+        assert_eq!(parsed.thinking.as_deref(), Some("Check cargo test first."));
+        assert_eq!(parsed.text, "");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "edit_file");
+        assert_eq!(parsed.tool_calls[0].input["path"], "src/lib.rs");
+        assert_eq!(parsed.tool_calls[0].input["line"], 42);
+
+        let raw_json = "</think>\nRunning check.\n<tool_call>{\"name\":\"run_cargo_test\",\"arguments\":{\"pkg\":\"crucible-runtime\"}}</tool_call>";
+        let pj = parse_assistant_output(raw_json, false);
+        assert!(pj.thinking.is_none());
+        assert_eq!(pj.text, "Running check.");
+        assert_eq!(pj.tool_calls.len(), 1);
+        assert_eq!(pj.tool_calls[0].name, "run_cargo_test");
+        assert_eq!(pj.tool_calls[0].input["pkg"], "crucible-runtime");
     }
 }

@@ -14,12 +14,16 @@ use crucible_runtime::qwen4_block::Qwen4Config;
 use crucible_runtime::qwen_engine::f16_to_f32;
 
 use crate::cuda_driver::{
-    CUdeviceptr, CUfunction, CudaContext, CudaEvent, CudaGraphExec, CudaModule, CudaStream,
-    DevBuf, PinnedBuf,
+    CUdeviceptr, CudaContext, CudaEvent, CudaGraphExec, CudaModule, CudaStream, DevBuf,
 };
 use crate::hot_cache::{
     compute_dynamic_cache_slots, compute_stage_slot_stride, plan_prewarm_layers,
     GpuHotExpertCache, EXPERTS_PER_LAYER, HOT_CACHE_VRAM_MARGIN_BYTES, MAX_CACHE_LAYERS,
+};
+pub(crate) use crate::kernels::*;
+pub use crate::kernels::{
+    Blk47CapturedStep, Blk47LoraWeights, Blk47WeightRefs, K2StepTelemetry, MtpDraftResult,
+    StepTelemetry,
 };
 use crate::moe_pool::MoeThreadPool;
 use crate::paged_kv::{NATIVE_MAX_CTX, NATIVE_MAX_PAGES, QSA_POOL_RATIO, QSA_TOP_K_BLOCKS};
@@ -37,6 +41,7 @@ pub(crate) const IQ4_NL_BLOCK_BYTES: usize = 18;
 pub const MAX_SEQ_LEN: usize = NATIVE_MAX_CTX;
 pub const MAX_QSA_BLOCKS: usize = MAX_SEQ_LEN / QSA_POOL_RATIO;
 pub const MAX_PREFILL_BATCH: usize = 1024;
+pub(crate) const SPLIT_KV_STRIPES: usize = 8;
 
 // Static `cuGraphExec` indirect slab pointer table layout (`121 <= 128` u64s = 1 KiB).
 pub(crate) const MAX_GRAPH_SLABS: usize = 128;
@@ -48,507 +53,68 @@ pub(crate) const KV_V_PTR_BASE: usize = 85; // up to 12 KV layers: 85..97
 pub(crate) const IDX_RAW_PTR_BASE: usize = 97; // up to 12 KV layers: 97..109
 pub(crate) const IDX_POOL_PTR_BASE: usize = 109; // up to 12 KV layers: 109..121
 
-// ===========================================================================
-// Recycled Reference-Counted GPU VRAM O(1) Copy-on-Write Slab Pool
-// ===========================================================================
-
-// ===========================================================================
-// GPU Weights & Scratch
-// ===========================================================================
-
-pub(crate) struct GpuTensor<'ctx> {
-    pub(crate) buf: DevBuf<'ctx>,
-    pub(crate) ggml_type: GgmlType,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct HostTensorView {
-    pub(crate) off: usize,
-    pub(crate) len: usize,
-    pub(crate) ggml_type: GgmlType,
-    pub(crate) row_bytes: usize,
-}
-
-pub(crate) struct GpuHcMixer<'ctx> {
-    pub(crate) norm: DevBuf<'ctx>,
-    pub(crate) down: GpuTensor<'ctx>,
-    pub(crate) up: GpuTensor<'ctx>,
-    pub(crate) inject: Option<GpuTensor<'ctx>>,
-}
-
-pub(crate) struct HybridMoe<'ctx> {
-    pub(crate) gate_inp: GpuTensor<'ctx>,
-    pub(crate) shexp_gate_inp: DevBuf<'ctx>,
-    pub(crate) shexp_gate: GpuTensor<'ctx>,
-    pub(crate) shexp_up: GpuTensor<'ctx>,
-    pub(crate) shexp_down: GpuTensor<'ctx>,
-    pub(crate) gate_exps: HostTensorView,
-    pub(crate) up_exps: HostTensorView,
-    pub(crate) down_exps: HostTensorView,
-    pub(crate) up_off_in_slot: u64,
-    pub(crate) down_off_in_slot: u64,
-}
-
-pub(crate) struct GpuSsmWeights<'ctx> {
-    pub(crate) attn_qkv: GpuTensor<'ctx>,
-    pub(crate) attn_gate: GpuTensor<'ctx>,
-    pub(crate) ssm_conv1d: DevBuf<'ctx>,
-    pub(crate) ssm_a: DevBuf<'ctx>,
-    pub(crate) ssm_dt_bias: DevBuf<'ctx>,
-    pub(crate) ssm_alpha: GpuTensor<'ctx>,
-    pub(crate) ssm_beta: GpuTensor<'ctx>,
-    pub(crate) ssm_norm: DevBuf<'ctx>,
-    pub(crate) ssm_out: GpuTensor<'ctx>,
-}
-
-pub(crate) struct GpuFullAttnWeights<'ctx> {
-    pub(crate) attn_q: GpuTensor<'ctx>,
-    pub(crate) attn_k: GpuTensor<'ctx>,
-    pub(crate) attn_v: GpuTensor<'ctx>,
-    pub(crate) attn_q_norm: DevBuf<'ctx>,
-    pub(crate) attn_k_norm: DevBuf<'ctx>,
-    pub(crate) attn_output: GpuTensor<'ctx>,
-    pub(crate) indexer_q_proj: GpuTensor<'ctx>,
-    pub(crate) indexer_k_proj: GpuTensor<'ctx>,
-    pub(crate) indexer_q_norm: DevBuf<'ctx>,
-    pub(crate) indexer_k_norm: DevBuf<'ctx>,
-    pub(crate) compress_ratio: usize,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct FullAttnRefs {
-    pub(crate) attn_q: (CUdeviceptr, GgmlType),
-    pub(crate) attn_k: (CUdeviceptr, GgmlType),
-    pub(crate) attn_v: (CUdeviceptr, GgmlType),
-    pub(crate) attn_q_norm: CUdeviceptr,
-    pub(crate) attn_k_norm: CUdeviceptr,
-    pub(crate) attn_output: (CUdeviceptr, GgmlType),
-    pub(crate) indexer_q_proj: (CUdeviceptr, GgmlType),
-    pub(crate) indexer_k_proj: (CUdeviceptr, GgmlType),
-    pub(crate) indexer_q_norm: CUdeviceptr,
-    pub(crate) indexer_k_norm: CUdeviceptr,
-    pub(crate) compress_ratio: usize,
-}
-
-impl<'ctx> GpuFullAttnWeights<'ctx> {
-    pub(crate) fn refs(&self) -> FullAttnRefs {
-        FullAttnRefs {
-            attn_q: (self.attn_q.buf.ptr, self.attn_q.ggml_type),
-            attn_k: (self.attn_k.buf.ptr, self.attn_k.ggml_type),
-            attn_v: (self.attn_v.buf.ptr, self.attn_v.ggml_type),
-            attn_q_norm: self.attn_q_norm.ptr,
-            attn_k_norm: self.attn_k_norm.ptr,
-            attn_output: (self.attn_output.buf.ptr, self.attn_output.ggml_type),
-            indexer_q_proj: (self.indexer_q_proj.buf.ptr, self.indexer_q_proj.ggml_type),
-            indexer_k_proj: (self.indexer_k_proj.buf.ptr, self.indexer_k_proj.ggml_type),
-            indexer_q_norm: self.indexer_q_norm.ptr,
-            indexer_k_norm: self.indexer_k_norm.ptr,
-            compress_ratio: self.compress_ratio,
-        }
+/// Partition `n_trunk` transformer layers evenly across `n_stages` pipeline GPUs.
+/// Remainder layers are placed on the trailing stages (e.g., `40` across `3` -> `13/13/14`;
+/// `48` across `3` -> `16/16/16`; `40` across `2` -> `20/20`; `48` across `2` -> `24/24`).
+pub fn partition_layers(n_trunk: usize, n_stages: usize) -> Vec<(usize, usize)> {
+    assert!(n_stages > 0, "n_stages must be > 0");
+    let base = n_trunk / n_stages;
+    let rem = n_trunk % n_stages;
+    let mut out = Vec::with_capacity(n_stages);
+    let mut cur = 0usize;
+    for i in 0..n_stages {
+        let len = base + usize::from(i >= n_stages - rem);
+        out.push((cur, cur + len));
+        cur += len;
     }
+    out
 }
 
-pub(crate) enum GpuMixer<'ctx> {
-    Ssm { ssm_slot: usize, w: GpuSsmWeights<'ctx> },
-    FullAttn { kv_slot: usize, w: GpuFullAttnWeights<'ctx> },
+/// Resolve the GGUF metadata architecture prefix (`qwen4` or `qwen4exp`).
+pub fn gguf_arch_prefix(gguf: &GgufFile) -> &str {
+    gguf.metadata
+        .get("general.architecture")
+        .and_then(GgufValue::as_str)
+        .unwrap_or("qwen4exp")
 }
 
-pub(crate) struct HybridLayer<'ctx> {
-    pub(crate) hc_attn: GpuHcMixer<'ctx>,
-    pub(crate) mixer: GpuMixer<'ctx>,
-    pub(crate) hc_ffn: GpuHcMixer<'ctx>,
-    pub(crate) moe: HybridMoe<'ctx>,
-}
-
-pub(crate) struct HybridPle<'ctx> {
-    pub(crate) layer_idx: usize,
-    pub(crate) ngram_size: usize,
-    pub(crate) heads_per_ngram: usize,
-    pub(crate) head_dim: usize,
-    pub(crate) conv_kernel: usize,
-    pub(crate) eos_token_id: u32,
-    pub(crate) multipliers: Vec<u64>,
-    pub(crate) head_offsets: Vec<u64>,
-    pub(crate) head_vocab_sizes: Vec<u64>,
-    pub(crate) table_off: usize,
-    pub(crate) table_len: usize,
-    pub(crate) ple_key: GpuTensor<'ctx>,
-    pub(crate) ple_value: GpuTensor<'ctx>,
-    pub(crate) ple_norm_key: DevBuf<'ctx>,
-    pub(crate) ple_norm_query: DevBuf<'ctx>,
-    pub(crate) ple_norm_conv: DevBuf<'ctx>,
-    pub(crate) ple_conv1d: DevBuf<'ctx>,
-}
-
-pub(crate) struct HybridMtp<'ctx> {
-    pub(crate) enorm: DevBuf<'ctx>,
-    pub(crate) hnorm: DevBuf<'ctx>,
-    pub(crate) eh_proj: GpuTensor<'ctx>,
-    pub(crate) block: HybridLayer<'ctx>,
-}
-
-pub(crate) struct Kernels {
-    pub(crate) gemv_q8_0: CUfunction,
-    pub(crate) gemv_q4_k: CUfunction,
-    pub(crate) gemv_q5_0: CUfunction,
-    pub(crate) gemv_q5_1: CUfunction,
-    pub(crate) gemv_q5_k: CUfunction,
-    pub(crate) gemv_q6_k: CUfunction,
-    pub(crate) gemv_iq4_nl: CUfunction,
-    pub(crate) gemv_bf16: CUfunction,
-    pub(crate) gemv_f32: CUfunction,
-    pub(crate) gemv2_q8_0: CUfunction,
-    pub(crate) gemv2_q4_k: CUfunction,
-    pub(crate) gemv2_q5_0: CUfunction,
-    pub(crate) gemv2_q5_1: CUfunction,
-    pub(crate) gemv2_q5_k: CUfunction,
-    pub(crate) gemv2_q6_k: CUfunction,
-    pub(crate) gemv2_bf16: CUfunction,
-    pub(crate) gemv2_f32: CUfunction,
-    pub(crate) moe_lookup_slots: CUfunction,
-    pub(crate) moe_lookup_slots_accum: CUfunction,
-    pub(crate) moe_ind_gu_q4k: CUfunction,
-    pub(crate) moe_ind_gu_q5k: CUfunction,
-    pub(crate) moe_ind_dn_q51: CUfunction,
-    pub(crate) moe_ind_dn_q80: CUfunction,
-    pub(crate) hc_norm: CUfunction,
-    pub(crate) hc_silu: CUfunction,
-    pub(crate) hc_mix: CUfunction,
-    pub(crate) hc_combine: CUfunction,
-    pub(crate) gdn_rec: CUfunction,
-    pub(crate) qsa_score: CUfunction,
-    pub(crate) qsa_mask: CUfunction,
-    pub(crate) qsa_gqa: CUfunction,
-    pub(crate) moe_router: CUfunction,
-    pub(crate) rmsnorm: CUfunction,
-    pub(crate) swiglu: CUfunction,
-    pub(crate) hc_bcast: CUfunction,
-    pub(crate) ssm_conv: CUfunction,
-    pub(crate) split_q: CUfunction,
-    pub(crate) head_rope: CUfunction,
-    pub(crate) kv_append: CUfunction,
-    pub(crate) qsa_pool4: CUfunction,
-    pub(crate) attn_gate: CUfunction,
-    pub(crate) moe_merge: CUfunction,
-    pub(crate) ple_gate: CUfunction,
-    pub(crate) ple_conv: CUfunction,
-    pub(crate) mtp_cat: CUfunction,
-    pub(crate) argmax1: CUfunction,
-    pub(crate) argmax2: CUfunction,
-    // V17 static `cuGraphExec` indirect/dynamic kernels + live blk.47 LoRA forward
-    pub(crate) ple_conv_ind: CUfunction,
-    pub(crate) ssm_conv_ind: CUfunction,
-    pub(crate) gdn_rec_ind: CUfunction,
-    pub(crate) split_q_dyn: CUfunction,
-    pub(crate) head_rope_dyn: CUfunction,
-    pub(crate) qsa_pool4_ind: CUfunction,
-    pub(crate) kv_append_ind: CUfunction,
-    pub(crate) qsa_gqa_ind: CUfunction,
-    pub(crate) copy_slab_ind: CUfunction,
-    pub(crate) lora_fwd_a: CUfunction,
-    pub(crate) lora_fwd_b_add: CUfunction,
-    // V21 batched prompt-chunk prefill GEMM, HC/MoE, and lazy paged FP16 KV + QSA Top-2048 kernels
-    pub(crate) gemm_b_q8_0: CUfunction,
-    pub(crate) gemm_b_q4_k: CUfunction,
-    pub(crate) gemm_b_q5_0: CUfunction,
-    pub(crate) gemm_b_q5_1: CUfunction,
-    pub(crate) gemm_b_q5_k: CUfunction,
-    pub(crate) gemm_b_q6_k: CUfunction,
-    pub(crate) gemm_b_bf16: CUfunction,
-    pub(crate) gemm_b_f32: CUfunction,
-    pub(crate) hc_bcast_b: CUfunction,
-    pub(crate) hc_norm_b: CUfunction,
-    pub(crate) hc_silu_b: CUfunction,
-    pub(crate) hc_mix_b: CUfunction,
-    pub(crate) hc_combine_b: CUfunction,
-    pub(crate) swiglu_b: CUfunction,
-    pub(crate) moe_router_b: CUfunction,
-    pub(crate) moe_lookup_b: CUfunction,
-    pub(crate) moe_ind_gu_b_q4k: CUfunction,
-    pub(crate) moe_ind_gu_b_q5k: CUfunction,
-    pub(crate) moe_ind_dn_b_q51: CUfunction,
-    pub(crate) moe_ind_dn_b_q80: CUfunction,
-    pub(crate) moe_merge_b: CUfunction,
-    pub(crate) kv_append_pf16: CUfunction,
-    pub(crate) kv_append_pf16_ind: CUfunction,
-    pub(crate) qsa_pool4_pf16: CUfunction,
-    pub(crate) qsa_pool4_pf16_ind: CUfunction,
-    pub(crate) qsa_score_pf16: CUfunction,
-    pub(crate) qsa_gqa_pf16: CUfunction,
-    pub(crate) qsa_gqa_pf16_ind: CUfunction,
-    // V22 batched SSM + batched paged FP16 FullAttn/QSA kernels
-    pub(crate) ssm_conv_b: CUfunction,
-    pub(crate) gdn_rec_b: CUfunction,
-    pub(crate) split_q_b: CUfunction,
-    pub(crate) head_rope_b: CUfunction,
-    pub(crate) kv_append_pf16_b: CUfunction,
-    pub(crate) qsa_pool4_pf16_b: CUfunction,
-    pub(crate) qsa_score_pf16_b: CUfunction,
-    pub(crate) qsa_gqa_pf16_b: CUfunction,
-    // V35 Q8_1 + __dp4a MMVQ + INT8 Tensor Core MMQ + GPU expert-grouped MoE + in-graph GPU QSA
-    pub(crate) quantize_q8_1_b: CUfunction,
-    pub(crate) mmvq_q8_0: CUfunction,
-    pub(crate) mmvq_q4_k: CUfunction,
-    pub(crate) mmvq_q5_k: CUfunction,
-    pub(crate) mmvq_q6_k: CUfunction,
-    pub(crate) mmvq_q5_1: CUfunction,
-    pub(crate) mmvq2_q8_0: CUfunction,
-    pub(crate) mmvq2_q4_k: CUfunction,
-    pub(crate) mmvq2_q5_k: CUfunction,
-    pub(crate) mmvq2_q6_k: CUfunction,
-    pub(crate) mmvq2_q5_1: CUfunction,
-    pub(crate) moe_ind_gu_q4k_dp4a: CUfunction,
-    pub(crate) moe_ind_gu_q5k_dp4a: CUfunction,
-    pub(crate) moe_ind_dn_q51_dp4a: CUfunction,
-    pub(crate) moe_ind_dn_q80_dp4a: CUfunction,
-    pub(crate) mmq_b_q4_k: CUfunction,
-    pub(crate) mmq_b_q5_k: CUfunction,
-    pub(crate) mmq_b_q8_0: CUfunction,
-    pub(crate) mmq_b_q5_1: CUfunction,
-    pub(crate) mmq_b_q6_k: CUfunction,
-    pub(crate) moe_group_tokens: CUfunction,
-    pub(crate) moe_grouped_gu_q4k: CUfunction,
-    pub(crate) moe_grouped_gu_q5k: CUfunction,
-    pub(crate) moe_grouped_dn_q51: CUfunction,
-    pub(crate) moe_grouped_dn_q80: CUfunction,
-    pub(crate) moe_grouped_reduce: CUfunction,
-    pub(crate) qsa_score_pf16_dyn: CUfunction,
-    pub(crate) qsa_select_top_k: CUfunction,
-    pub(crate) qsa_gqa_pf16_dyn_ind: CUfunction,
-    pub(crate) gdn_rec_ind_cow: CUfunction,
-}
-
-pub(crate) struct BatchScratch<'ctx> {
-    pub(crate) embd: DevBuf<'ctx>,
-    pub(crate) res_hc: DevBuf<'ctx>,
-    pub(crate) hc_xn: DevBuf<'ctx>,
-    pub(crate) hc_lo: DevBuf<'ctx>,
-    pub(crate) hc_gate: DevBuf<'ctx>,
-    pub(crate) cur: DevBuf<'ctx>,
-    pub(crate) inject: DevBuf<'ctx>,
-    pub(crate) qkv: DevBuf<'ctx>,
-    pub(crate) z_gate: DevBuf<'ctx>,
-    pub(crate) alpha: DevBuf<'ctx>,
-    pub(crate) beta: DevBuf<'ctx>,
-    pub(crate) y_inner: DevBuf<'ctx>,
-    pub(crate) q_and_gate: DevBuf<'ctx>,
-    pub(crate) k: DevBuf<'ctx>,
-    pub(crate) v: DevBuf<'ctx>,
-    pub(crate) attn_out: DevBuf<'ctx>,
-    pub(crate) idx_k: DevBuf<'ctx>,
-    pub(crate) idx_q: DevBuf<'ctx>,
-    pub(crate) idx_scores: DevBuf<'ctx>,
-    pub(crate) kept_blocks: DevBuf<'ctx>,
-    pub(crate) layer_out: DevBuf<'ctx>,
-    pub(crate) router_logits: DevBuf<'ctx>,
-    pub(crate) top_ids: DevBuf<'ctx>,
-    pub(crate) top_wts: DevBuf<'ctx>,
-    pub(crate) hit_slots: DevBuf<'ctx>,
-    pub(crate) miss_cnts: DevBuf<'ctx>,
-    pub(crate) shexp_g: DevBuf<'ctx>,
-    pub(crate) shexp_u: DevBuf<'ctx>,
-    pub(crate) shexp_d: DevBuf<'ctx>,
-    pub(crate) ind_inter: DevBuf<'ctx>,
-    pub(crate) moe_gpu_acc: DevBuf<'ctx>,
-    pub(crate) moe_cpu: DevBuf<'ctx>,
-    pub(crate) ple_emb: DevBuf<'ctx>,
-    pub(crate) cur_q8: DevBuf<'ctx>,
-    pub(crate) x_q8: DevBuf<'ctx>,
-    pub(crate) moe_offsets: DevBuf<'ctx>,
-    pub(crate) moe_sorted_toks: DevBuf<'ctx>,
-    pub(crate) moe_sorted_k: DevBuf<'ctx>,
-    pub(crate) moe_sorted_wts: DevBuf<'ctx>,
-    pub(crate) grouped_inter_q8: DevBuf<'ctx>,
-    pub(crate) moe_dn_tmp: DevBuf<'ctx>,
-}
-
-pub(crate) struct DualBuf<'ctx> {
-    pub(crate) b: [DevBuf<'ctx>; 2],
-}
-
-impl<'ctx> DualBuf<'ctx> {
-    pub(crate) fn alloc(ctx: &'ctx CudaContext, nbytes: usize) -> Result<Self, String> {
-        Ok(Self {
-            b: [ctx.alloc_zeroed(nbytes)?, ctx.alloc_zeroed(nbytes)?],
+/// Read an architecture-scoped `u64` metadata value, checking `{arch}.{key}` then `qwen4exp.{key}`.
+pub fn gguf_get_arch_u64(gguf: &GgufFile, key: &str) -> Option<u64> {
+    let arch = gguf_arch_prefix(gguf);
+    gguf.metadata
+        .get(&format!("{arch}.{key}"))
+        .and_then(GgufValue::as_u64)
+        .or_else(|| {
+            if arch != "qwen4exp" {
+                gguf.metadata
+                    .get(&format!("qwen4exp.{key}"))
+                    .and_then(GgufValue::as_u64)
+            } else {
+                None
+            }
         })
-    }
-    #[inline]
-    pub(crate) fn ptr(&self, s: usize) -> CUdeviceptr {
-        self.b[s].ptr
-    }
 }
 
-pub(crate) struct Scratch<'ctx> {
-    pub(crate) embd: DualBuf<'ctx>,
-    pub(crate) res_hc: DualBuf<'ctx>,
-    pub(crate) hc_xn: DualBuf<'ctx>,
-    pub(crate) hc_lo: DualBuf<'ctx>,
-    pub(crate) hc_gate: DualBuf<'ctx>,
-    pub(crate) cur: DualBuf<'ctx>,
-    pub(crate) inject: DualBuf<'ctx>,
-    pub(crate) qkv: DualBuf<'ctx>,
-    pub(crate) conv_out: DevBuf<'ctx>,
-    pub(crate) z_gate: DualBuf<'ctx>,
-    pub(crate) alpha: DualBuf<'ctx>,
-    pub(crate) beta: DualBuf<'ctx>,
-    pub(crate) y_inner: DualBuf<'ctx>,
-    pub(crate) q_and_gate: DualBuf<'ctx>,
-    pub(crate) q: DevBuf<'ctx>,
-    pub(crate) attn_gate: DevBuf<'ctx>,
-    pub(crate) k: DualBuf<'ctx>,
-    pub(crate) v: DualBuf<'ctx>,
-    pub(crate) attn_out: DualBuf<'ctx>,
-    pub(crate) idx_k: DualBuf<'ctx>,
-    pub(crate) idx_q: DevBuf<'ctx>,
-    pub(crate) idx_scores: DevBuf<'ctx>,
-    pub(crate) kept_blocks: DevBuf<'ctx>,
-    pub(crate) qsa_n_kept: DevBuf<'ctx>,
-    pub(crate) cur_q8: DualBuf<'ctx>,
-    pub(crate) x_q8: DualBuf<'ctx>,
-    pub(crate) ind_inter_q8: DualBuf<'ctx>,
-    pub(crate) kv_k_ptrs0: Vec<DevBuf<'ctx>>,
-    pub(crate) kv_v_ptrs0: Vec<DevBuf<'ctx>>,
-    pub(crate) idx_ptrs0: Vec<DevBuf<'ctx>>,
-    pub(crate) kv_k_ptrs1: Vec<DevBuf<'ctx>>,
-    pub(crate) kv_v_ptrs1: Vec<DevBuf<'ctx>>,
-    pub(crate) idx_ptrs1: Vec<DevBuf<'ctx>>,
-    pub(crate) layer_out: DualBuf<'ctx>,
-    pub(crate) router_logits: DualBuf<'ctx>,
-    pub(crate) top_ids: DualBuf<'ctx>,
-    pub(crate) top_wts: DualBuf<'ctx>,
-    pub(crate) hit_slots: DualBuf<'ctx>,
-    pub(crate) miss_cnt: DualBuf<'ctx>,
-    pub(crate) total_misses: DevBuf<'ctx>,
-    pub(crate) shexp_g: DualBuf<'ctx>,
-    pub(crate) shexp_u: DualBuf<'ctx>,
-    pub(crate) shexp_d: DualBuf<'ctx>,
-    pub(crate) ind_inter: DualBuf<'ctx>, // [top_k * n_ff] per token slot!
-    pub(crate) moe_gpu_acc: DualBuf<'ctx>,
-    pub(crate) moe_cpu: DualBuf<'ctx>,
-    pub(crate) ple_emb: DualBuf<'ctx>,
-    pub(crate) ple_key_raw: DevBuf<'ctx>,
-    pub(crate) ple_val_raw: DevBuf<'ctx>,
-    pub(crate) ple_key: DevBuf<'ctx>,
-    pub(crate) ple_query: DevBuf<'ctx>,
-    pub(crate) ple_gated: DevBuf<'ctx>,
-    pub(crate) ple_normed: DevBuf<'ctx>,
-    pub(crate) step_meta: DevBuf<'ctx>,   // [2] i32 = [pos0, pos1]
-    pub(crate) ptrs_snap: DevBuf<'ctx>,   // [MAX_GRAPH_SLABS] u64
-    pub(crate) ptrs0: DevBuf<'ctx>,       // [MAX_GRAPH_SLABS] u64
-    pub(crate) ptrs1: DevBuf<'ctx>,       // [MAX_GRAPH_SLABS] u64
-    pub(crate) lora_mid: DevBuf<'ctx>,    // [64] f32 scratch for live blk.47 LoRA
-    pub(crate) logits: DualBuf<'ctx>,
-    pub(crate) arg_vals: DevBuf<'ctx>,
-    pub(crate) arg_idxs: DevBuf<'ctx>,
-    pub(crate) arg_out_v: DualBuf<'ctx>,
-    pub(crate) arg_out_i: DualBuf<'ctx>,
-    pub(crate) mtp_enorm: DevBuf<'ctx>,
-    pub(crate) mtp_hnorm: DevBuf<'ctx>,
-    pub(crate) mtp_eh_cat: DevBuf<'ctx>,
-    pub(crate) mtp_res_hc: DevBuf<'ctx>,
-    pub(crate) batch: BatchScratch<'ctx>,
-}
-
-pub(crate) struct PinnedBounce<'ctx> {
-    pub(crate) embd: [PinnedBuf<'ctx, f32>; 2],
-    pub(crate) ple_emb: [PinnedBuf<'ctx, f32>; 2],
-    pub(crate) cur_ffn: [PinnedBuf<'ctx, f32>; 2],
-    pub(crate) moe_out: [PinnedBuf<'ctx, f32>; 2],
-    pub(crate) top_ids: [PinnedBuf<'ctx, i32>; 2],
-    pub(crate) top_wts: [PinnedBuf<'ctx, f32>; 2],
-    pub(crate) miss_cnt: [PinnedBuf<'ctx, i32>; 2],
-    pub(crate) total_misses: PinnedBuf<'ctx, i32>,
-    pub(crate) arg_i: [PinnedBuf<'ctx, i32>; 2],
-    pub(crate) logits: PinnedBuf<'ctx, f32>,
-    pub(crate) step_meta: PinnedBuf<'ctx, i32>,
-    pub(crate) ptrs_snap: PinnedBuf<'ctx, u64>,
-    pub(crate) ptrs0: PinnedBuf<'ctx, u64>,
-    pub(crate) ptrs1: PinnedBuf<'ctx, u64>,
-    pub(crate) kv_k_ptrs0: Vec<PinnedBuf<'ctx, u64>>,
-    pub(crate) kv_v_ptrs0: Vec<PinnedBuf<'ctx, u64>>,
-    pub(crate) idx_ptrs0: Vec<PinnedBuf<'ctx, u64>>,
-    pub(crate) kv_k_ptrs1: Vec<PinnedBuf<'ctx, u64>>,
-    pub(crate) kv_v_ptrs1: Vec<PinnedBuf<'ctx, u64>>,
-    pub(crate) idx_ptrs1: Vec<PinnedBuf<'ctx, u64>>,
-    pub(crate) idx_scores: PinnedBuf<'ctx, f32>,
-    pub(crate) kept_blocks: PinnedBuf<'ctx, i32>,
-    pub(crate) b_embd: PinnedBuf<'ctx, f32>,
-    pub(crate) b_ple_emb: PinnedBuf<'ctx, f32>,
-    pub(crate) b_cur_ffn: PinnedBuf<'ctx, f32>,
-    pub(crate) b_moe_out: PinnedBuf<'ctx, f32>,
-    pub(crate) b_top_ids: PinnedBuf<'ctx, i32>,
-    pub(crate) b_top_wts: PinnedBuf<'ctx, f32>,
-    pub(crate) b_hit_slots: PinnedBuf<'ctx, i32>,
-    pub(crate) b_miss_cnts: PinnedBuf<'ctx, i32>,
-    pub(crate) b_kept_blocks: PinnedBuf<'ctx, i32>,
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct StepTelemetry {
-    pub next_token: u32,
-    pub total_ms: f64,
-    pub cpu_launch_ms: f64,
-    pub graph_launch_us: f64,
-    pub cpu_miss_ms: f64,
-    pub sync_wait_ms: f64,
-    pub peak_rss_mib: f64,
-    pub fast_path_hit: bool,
-    pub logits: Option<Vec<f32>>,
-}
-
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct K2StepTelemetry {
-    pub target_1: u32,
-    pub bonus_2: u32,
-    pub cpu_launch_ms: f64,
-    pub graph_launch_us: f64,
-    pub peak_rss_mib: f64,
-    pub fast_path_hit: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct MtpDraftResult {
-    pub draft_token: u32,
-    pub mtp_ms: f64,
-}
-
-/// Captured frozen pre-`blk.47` + routed-MoE activations for a single token (Deliverable 2B).
-#[derive(Debug, Clone)]
-pub struct Blk47CapturedStep {
-    pub res_in: Vec<f32>,      // [10240]
-    pub inject_attn: Vec<f32>, // [4]
-    pub attn_out: Vec<f32>,    // [6144]
-    pub moe_routed: Vec<f32>,  // [2560]
-}
-
-/// Live Rank-16 `LoRA` adapter attached to `blk.47.attn_output` and `blk.47.ffn_down_shexp`.
-pub struct Blk47LoraWeights<'ctx> {
-    pub attn_a: DevBuf<'ctx>,  // [rank * 6144]
-    pub attn_b: DevBuf<'ctx>,  // [2560 * rank]
-    pub shexp_a: DevBuf<'ctx>, // [rank * 640]
-    pub shexp_b: DevBuf<'ctx>, // [2560 * rank]
-    pub rank: usize,
-    pub scale: f32,
-}
-
-/// Raw device pointers to already-uploaded `125B` `blk.47` + `output_hc` + `LM head` weights.
-#[derive(Debug, Clone, Copy)]
-pub struct Blk47WeightRefs {
-    pub attn_output_ptr: CUdeviceptr,
-    pub hc_ffn_norm_ptr: CUdeviceptr,
-    pub hc_ffn_down_ptr: CUdeviceptr,
-    pub hc_ffn_up_ptr: CUdeviceptr,
-    pub hc_ffn_inject_ptr: CUdeviceptr,
-    pub shexp_gate_inp_ptr: CUdeviceptr,
-    pub shexp_gate_ptr: CUdeviceptr,
-    pub shexp_up_ptr: CUdeviceptr,
-    pub shexp_down_ptr: CUdeviceptr,
-    pub output_hc_norm_ptr: CUdeviceptr,
-    pub output_hc_down_ptr: CUdeviceptr,
-    pub output_hc_up_ptr: CUdeviceptr,
-    pub output_weight_ptr: CUdeviceptr,
+/// Determine the trunk layer count (`block_count - nextn_predict_layers`) from GGUF metadata,
+/// supporting both `Qwen3.8-Flash-Next` (`qwen4exp`, `49 - 1 = 48`) and official `Qwen4` (`40`, `48`, etc.).
+pub fn gguf_trunk_layer_count(gguf: &GgufFile) -> Result<usize, String> {
+    let block_count = gguf_get_arch_u64(gguf, "block_count")
+        .ok_or("missing block_count in GGUF metadata")? as usize;
+    let nextn = match gguf_get_arch_u64(gguf, "nextn_predict_layers") {
+        Some(v) => v as usize,
+        None => {
+            if block_count > 0
+                && gguf
+                    .tensor_bytes(&format!("blk.{}.nextn.eh_proj.weight", block_count - 1))
+                    .is_ok()
+            {
+                1
+            } else {
+                0
+            }
+        }
+    };
+    Ok(block_count.saturating_sub(nextn))
 }
 
 pub struct HybridQwen4V17Engine<'ctx> {
@@ -613,6 +179,10 @@ pub struct HybridQwen4V17Engine<'ctx> {
     pub use_mmvq: bool,
     /// V35: enable `Q8_1` + Blackwell INT8 Tensor Core `MMQ` & expert-grouped MoE prefill (`true` by default).
     pub use_mmq: bool,
+    /// V36: enable `170`-SM Split-KV Flash-Decode + fused sigmoid gate (`true` by default; `CRUCIBLE_DISABLE_SPLIT_KV=1` disables).
+    pub use_split_kv: bool,
+    /// V36: enable Blackwell `HMMA` Tensor-Core FlashAttention-2 prefill (`true` by default; `CRUCIBLE_DISABLE_FLASH_ATTN=1` disables).
+    pub use_flash_attn: bool,
 }
 
 fn align256(n: usize) -> usize {
@@ -750,6 +320,36 @@ fn upload_moe<'ctx>(
     })
 }
 
+fn upload_dense_ffn<'ctx>(
+    ctx: &'ctx CudaContext,
+    gguf: &GgufFile,
+    blk: usize,
+    n_ff: usize,
+) -> Result<GpuDenseFfn<'ctx>, String> {
+    Ok(GpuDenseFfn {
+        gate: upload_gpu_tensor(ctx, gguf, &format!("blk.{blk}.ffn_gate.weight"))?,
+        up: upload_gpu_tensor(ctx, gguf, &format!("blk.{blk}.ffn_up.weight"))?,
+        down: upload_gpu_tensor(ctx, gguf, &format!("blk.{blk}.ffn_down.weight"))?,
+        n_ff,
+    })
+}
+
+fn upload_ffn<'ctx>(
+    ctx: &'ctx CudaContext,
+    gguf: &GgufFile,
+    blk: usize,
+    n_embd: usize,
+    expert_count: usize,
+    n_ff_exp: usize,
+    n_ff_dense: usize,
+) -> Result<HybridFfn<'ctx>, String> {
+    if expert_count == 0 {
+        Ok(HybridFfn::Dense(upload_dense_ffn(ctx, gguf, blk, n_ff_dense)?))
+    } else {
+        Ok(HybridFfn::Moe(upload_moe(ctx, gguf, blk, n_embd, n_ff_exp)?))
+    }
+}
+
 impl<'ctx> HybridQwen4V17Engine<'ctx> {
     pub fn load(
         ctx: &'ctx CudaContext,
@@ -758,17 +358,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         cpu_threads: usize,
         hot_cache_slots: usize,
     ) -> Result<Self, String> {
-        let block_count = gguf
-            .metadata
-            .get("qwen4exp.block_count")
-            .and_then(GgufValue::as_u64)
-            .ok_or("missing qwen4exp.block_count")? as usize;
-        let nextn = gguf
-            .metadata
-            .get("qwen4exp.nextn_predict_layers")
-            .and_then(GgufValue::as_u64)
-            .unwrap_or(1) as usize;
-        let n_trunk = block_count.saturating_sub(nextn);
+        let n_trunk = gguf_trunk_layer_count(&gguf)?;
         Self::load_stage(ctx, module, gguf, cpu_threads, hot_cache_slots, 0, n_trunk, true)
     }
 
@@ -783,29 +373,59 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         has_lm_and_mtp: bool,
     ) -> Result<Self, String> {
         ctx.set_current()?;
+        let arch = gguf_arch_prefix(&gguf).to_string();
         let get_u = |k: &str, default: Option<usize>| -> Result<usize, String> {
-            match gguf
-                .metadata
-                .get(&format!("qwen4exp.{k}"))
-                .and_then(GgufValue::as_u64)
-            {
+            match gguf_get_arch_u64(&gguf, k) {
                 Some(v) => Ok(v as usize),
-                None => default.ok_or_else(|| format!("missing qwen4exp.{k}")),
+                None => default.ok_or_else(|| format!("missing {arch}.{k}")),
             }
+        };
+        let get_f32 = |k: &str, default: f32| -> f32 {
+            gguf.metadata
+                .get(&format!("{arch}.{k}"))
+                .and_then(GgufValue::as_f32)
+                .or_else(|| {
+                    gguf.metadata
+                        .get(&format!("qwen4exp.{k}"))
+                        .and_then(GgufValue::as_f32)
+                })
+                .unwrap_or(default)
+        };
+        let get_u64_arr = |k: &str| -> Result<Vec<u64>, String> {
+            read_u64_meta_arr(&gguf, &format!("{arch}.{k}"))
+                .or_else(|_| read_u64_meta_arr(&gguf, &format!("qwen4exp.{k}")))
         };
 
         let block_count = get_u("block_count", None)?;
-        let nextn_predict_layers = get_u("nextn_predict_layers", Some(1))?;
+        let nextn_predict_layers = match gguf_get_arch_u64(&gguf, "nextn_predict_layers") {
+            Some(v) => v as usize,
+            None => {
+                if block_count > 0
+                    && gguf
+                        .tensor_bytes(&format!("blk.{}.nextn.eh_proj.weight", block_count - 1))
+                        .is_ok()
+                {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
         let n_trunk = block_count.saturating_sub(nextn_predict_layers);
         let n_embd = get_u("embedding_length", None)?;
         let n_head = get_u("attention.head_count", None)?;
         let n_head_kv = get_u("attention.head_count_kv", None)?;
         let head_dim = get_u("attention.key_length", Some(256))?;
         let rope_dim = get_u("rope.dimension_count", Some(64))?;
-        let expert_count = get_u("expert_count", Some(512))?;
-        let expert_used_count = get_u("expert_used_count", Some(10))?;
+        let expert_count = get_u("expert_count", Some(0))?;
+        let expert_used_count = if expert_count == 0 {
+            0
+        } else {
+            get_u("expert_used_count", Some(10))?
+        };
         let n_ff_exp = get_u("expert_feed_forward_length", Some(640))?;
         let n_ff_shexp = get_u("expert_shared_feed_forward_length", Some(640))?;
+        let n_ff_dense = get_u("feed_forward_length", Some(n_ff_shexp))?;
         let ssm_conv_kernel = get_u("ssm.conv_kernel", Some(4))?;
         let ssm_state_size = get_u("ssm.state_size", Some(128))?;
         let ssm_group_count = get_u("ssm.group_count", Some(16))?;
@@ -817,23 +437,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let indexer_n_head = get_u("attention.indexer.head_count", Some(4))?;
         let indexer_head_size = get_u("attention.indexer.key_length", Some(128))?;
         let indexer_top_k = get_u("attention.indexer.top_k", Some(2048))?;
-        let rope_freq_base = gguf
-            .metadata
-            .get("qwen4exp.rope.freq_base")
-            .and_then(GgufValue::as_f32)
-            .unwrap_or(10_000_000.0) as f64;
-        let rms_eps = gguf
-            .metadata
-            .get("qwen4exp.attention.layer_norm_rms_epsilon")
-            .and_then(GgufValue::as_f32)
-            .unwrap_or(1e-6);
+        let rope_freq_base = get_f32("rope.freq_base", 10_000_000.0) as f64;
+        let rms_eps = get_f32("attention.layer_norm_rms_epsilon", 1e-6);
         let name = gguf
             .metadata
             .get("general.name")
             .and_then(GgufValue::as_str)
-            .unwrap_or("Qwen3.8-Flash-Next")
+            .unwrap_or("Qwen4")
             .to_string();
-        let compress_ratios = read_u64_meta_arr(&gguf, "qwen4exp.attention.compress_ratios")
+        let compress_ratios = get_u64_arr("attention.compress_ratios")
             .unwrap_or_else(|_| vec![0; block_count]);
 
         let (embd_info, embd_slice) = gguf.tensor_bytes("token_embd.weight")?;
@@ -842,132 +454,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         let stream = ctx.create_stream()?;
         let ev_lookup = ctx.create_event()?;
-        let k = Kernels {
-            gemv_q8_0: module.get_fn("gemv_q8_0_sm120")?,
-            gemv_q4_k: module.get_fn("gemv_q4_k_sm120")?,
-            gemv_q5_0: module.get_fn("gemv_q5_0_sm120")?,
-            gemv_q5_1: module.get_fn("gemv_q5_1_sm120")?,
-            gemv_q5_k: module.get_fn("gemv_q5_k_sm120")?,
-            gemv_q6_k: module.get_fn("gemv_q6_k_sm120")?,
-            gemv_iq4_nl: module.get_fn("gemv_iq4_nl_sm120")?,
-            gemv_bf16: module.get_fn("gemv_bf16_sm120")?,
-            gemv_f32: module.get_fn("gemv_f32_sm120")?,
-            gemv2_q8_0: module.get_fn("gemv2_q8_0_sm120")?,
-            gemv2_q4_k: module.get_fn("gemv2_q4_k_sm120")?,
-            gemv2_q5_0: module.get_fn("gemv2_q5_0_sm120")?,
-            gemv2_q5_1: module.get_fn("gemv2_q5_1_sm120")?,
-            gemv2_q5_k: module.get_fn("gemv2_q5_k_sm120")?,
-            gemv2_q6_k: module.get_fn("gemv2_q6_k_sm120")?,
-            gemv2_bf16: module.get_fn("gemv2_bf16_sm120")?,
-            gemv2_f32: module.get_fn("gemv2_f32_sm120")?,
-            moe_lookup_slots: module.get_fn("moe_lookup_slots_sm120")?,
-            moe_lookup_slots_accum: module.get_fn("moe_lookup_slots_accum_sm120")?,
-            moe_ind_gu_q4k: module.get_fn("moe_indirect_gate_up_swiglu_q4_k_sm120")?,
-            moe_ind_gu_q5k: module.get_fn("moe_indirect_gate_up_swiglu_q5_k_sm120")?,
-            moe_ind_dn_q51: module.get_fn("moe_indirect_down_reduce_q5_1_sm120")?,
-            moe_ind_dn_q80: module.get_fn("moe_indirect_down_reduce_q8_0_sm120")?,
-            hc_norm: module.get_fn("hc_4stream_norm_sm120")?,
-            hc_silu: module.get_fn("hc_4stream_silu_scale_sm120")?,
-            hc_mix: module.get_fn("hc_4stream_mix_sm120")?,
-            hc_combine: module.get_fn("hc_4stream_combine_sm120")?,
-            gdn_rec: module.get_fn("gdn_recurrence_sm120")?,
-            qsa_score: module.get_fn("qsa_score_blocks_sm120")?,
-            qsa_mask: module.get_fn("qsa_build_eviction_mask_sm120")?,
-            qsa_gqa: module.get_fn("qsa_sparse_gqa_sm120")?,
-            moe_router: module.get_fn("moe_router_top10_sm120")?,
-            rmsnorm: module.get_fn("rmsnorm_sm120")?,
-            swiglu: module.get_fn("swiglu_mul_sm120")?,
-            hc_bcast: module.get_fn("hc_broadcast_embd_sm120")?,
-            ssm_conv: module.get_fn("ssm_conv1d_silu_sm120")?,
-            split_q: module.get_fn("qwen4_split_q_gate_norm_rope_sm120")?,
-            head_rope: module.get_fn("head_rmsnorm_partial_rope_sm120")?,
-            kv_append: module.get_fn("kv_append_sm120")?,
-            qsa_pool4: module.get_fn("qsa_pool4_norm_rope_sm120")?,
-            attn_gate: module.get_fn("attn_sigmoid_gate_sm120")?,
-            moe_merge: module.get_fn("moe_merge_shexp_sm120")?,
-            ple_gate: module.get_fn("ple_gate_sm120")?,
-            ple_conv: module.get_fn("ple_dilated_conv_add_sm120")?,
-            mtp_cat: module.get_fn("mtp_concat_eh_sm120")?,
-            argmax1: module.get_fn("argmax_f32_stage1_sm120")?,
-            argmax2: module.get_fn("argmax_f32_stage2_sm120")?,
-            ple_conv_ind: module.get_fn("ple_dilated_conv_add_ind_sm120")?,
-            ssm_conv_ind: module.get_fn("ssm_conv1d_silu_ind_sm120")?,
-            gdn_rec_ind: module.get_fn("gdn_recurrence_ind_sm120")?,
-            split_q_dyn: module.get_fn("qwen4_split_q_gate_norm_rope_dyn_sm120")?,
-            head_rope_dyn: module.get_fn("head_rmsnorm_partial_rope_dyn_sm120")?,
-            qsa_pool4_ind: module.get_fn("qsa_pool4_norm_rope_ind_sm120")?,
-            kv_append_ind: module.get_fn("kv_append_ind_sm120")?,
-            qsa_gqa_ind: module.get_fn("qsa_sparse_gqa_ind_sm120")?,
-            copy_slab_ind: module.get_fn("copy_slab_ind_sm120")?,
-            lora_fwd_a: module.get_fn("lora_fwd_a_sm120")?,
-            lora_fwd_b_add: module.get_fn("lora_fwd_b_add_sm120")?,
-            gemm_b_q8_0: module.get_fn("gemm_batch_q8_0_sm120")?,
-            gemm_b_q4_k: module.get_fn("gemm_batch_q4_k_sm120")?,
-            gemm_b_q5_0: module.get_fn("gemm_batch_q5_0_sm120")?,
-            gemm_b_q5_1: module.get_fn("gemm_batch_q5_1_sm120")?,
-            gemm_b_q5_k: module.get_fn("gemm_batch_q5_k_sm120")?,
-            gemm_b_q6_k: module.get_fn("gemm_batch_q6_k_sm120")?,
-            gemm_b_bf16: module.get_fn("gemm_batch_bf16_sm120")?,
-            gemm_b_f32: module.get_fn("gemm_batch_f32_sm120")?,
-            hc_bcast_b: module.get_fn("hc_broadcast_embd_batch_sm120")?,
-            hc_norm_b: module.get_fn("hc_4stream_norm_batch_sm120")?,
-            hc_silu_b: module.get_fn("hc_4stream_silu_scale_batch_sm120")?,
-            hc_mix_b: module.get_fn("hc_4stream_mix_batch_sm120")?,
-            hc_combine_b: module.get_fn("hc_4stream_combine_batch_sm120")?,
-            swiglu_b: module.get_fn("swiglu_mul_batch_sm120")?,
-            moe_router_b: module.get_fn("moe_router_top10_batch_sm120")?,
-            moe_lookup_b: module.get_fn("moe_lookup_slots_batch_sm120")?,
-            moe_ind_gu_b_q4k: module.get_fn("moe_indirect_gate_up_swiglu_batch_q4_k_sm120")?,
-            moe_ind_gu_b_q5k: module.get_fn("moe_indirect_gate_up_swiglu_batch_q5_k_sm120")?,
-            moe_ind_dn_b_q51: module.get_fn("moe_indirect_down_reduce_batch_q5_1_sm120")?,
-            moe_ind_dn_b_q80: module.get_fn("moe_indirect_down_reduce_batch_q8_0_sm120")?,
-            moe_merge_b: module.get_fn("moe_merge_shexp_batch_sm120")?,
-            kv_append_pf16: module.get_fn("kv_append_paged_f16_sm120")?,
-            kv_append_pf16_ind: module.get_fn("kv_append_paged_f16_ind_sm120")?,
-            qsa_pool4_pf16: module.get_fn("qsa_pool4_paged_f16_sm120")?,
-            qsa_pool4_pf16_ind: module.get_fn("qsa_pool4_paged_f16_ind_sm120")?,
-            qsa_score_pf16: module.get_fn("qsa_score_blocks_paged_f16_sm120")?,
-            qsa_gqa_pf16: module.get_fn("qsa_sparse_gqa_paged_f16_sm120")?,
-            qsa_gqa_pf16_ind: module.get_fn("qsa_sparse_gqa_paged_f16_ind_sm120")?,
-            ssm_conv_b: module.get_fn("ssm_conv1d_silu_batch_sm120")?,
-            gdn_rec_b: module.get_fn("gdn_recurrence_batch_sm120")?,
-            split_q_b: module.get_fn("qwen4_split_q_gate_norm_rope_batch_sm120")?,
-            head_rope_b: module.get_fn("head_rmsnorm_partial_rope_batch_sm120")?,
-            kv_append_pf16_b: module.get_fn("kv_append_paged_f16_batch_sm120")?,
-            qsa_pool4_pf16_b: module.get_fn("qsa_pool4_paged_f16_batch_sm120")?,
-            qsa_score_pf16_b: module.get_fn("qsa_score_blocks_paged_f16_batch_sm120")?,
-            qsa_gqa_pf16_b: module.get_fn("qsa_sparse_gqa_paged_f16_batch_sm120")?,
-            quantize_q8_1_b: module.get_fn("quantize_q8_1_batch_sm120")?,
-            mmvq_q8_0: module.get_fn("mmvq_q8_0_sm120")?,
-            mmvq_q4_k: module.get_fn("mmvq_q4_k_sm120")?,
-            mmvq_q5_k: module.get_fn("mmvq_q5_k_sm120")?,
-            mmvq_q6_k: module.get_fn("mmvq_q6_k_sm120")?,
-            mmvq_q5_1: module.get_fn("mmvq_q5_1_sm120")?,
-            mmvq2_q8_0: module.get_fn("mmvq2_q8_0_sm120")?,
-            mmvq2_q4_k: module.get_fn("mmvq2_q4_k_sm120")?,
-            mmvq2_q5_k: module.get_fn("mmvq2_q5_k_sm120")?,
-            mmvq2_q6_k: module.get_fn("mmvq2_q6_k_sm120")?,
-            mmvq2_q5_1: module.get_fn("mmvq2_q5_1_sm120")?,
-            moe_ind_gu_q4k_dp4a: module.get_fn("moe_ind_gu_q4k_dp4a_sm120")?,
-            moe_ind_gu_q5k_dp4a: module.get_fn("moe_ind_gu_q5k_dp4a_sm120")?,
-            moe_ind_dn_q51_dp4a: module.get_fn("moe_ind_dn_q51_dp4a_sm120")?,
-            moe_ind_dn_q80_dp4a: module.get_fn("moe_ind_dn_q80_dp4a_sm120")?,
-            mmq_b_q4_k: module.get_fn("mmq_batch_q4_k_sm120")?,
-            mmq_b_q5_k: module.get_fn("mmq_batch_q5_k_sm120")?,
-            mmq_b_q8_0: module.get_fn("mmq_batch_q8_0_sm120")?,
-            mmq_b_q5_1: module.get_fn("mmq_batch_q5_1_sm120")?,
-            mmq_b_q6_k: module.get_fn("mmq_batch_q6_k_sm120")?,
-            moe_group_tokens: module.get_fn("moe_group_tokens_sm120")?,
-            moe_grouped_gu_q4k: module.get_fn("moe_grouped_gu_q4k_sm120")?,
-            moe_grouped_gu_q5k: module.get_fn("moe_grouped_gu_q5k_sm120")?,
-            moe_grouped_dn_q51: module.get_fn("moe_grouped_dn_q51_sm120")?,
-            moe_grouped_dn_q80: module.get_fn("moe_grouped_dn_q80_sm120")?,
-            moe_grouped_reduce: module.get_fn("moe_grouped_reduce_sm120")?,
-            qsa_score_pf16_dyn: module.get_fn("qsa_score_blocks_paged_f16_dyn_sm120")?,
-            qsa_select_top_k: module.get_fn("qsa_select_top_k_sm120")?,
-            qsa_gqa_pf16_dyn_ind: module.get_fn("qsa_sparse_gqa_paged_f16_dyn_ind_sm120")?,
-            gdn_rec_ind_cow: module.get_fn("gdn_recurrence_ind_cow_sm120")?,
-        };
+        let k = Kernels::load(module)?;
 
         let (output_hc, output_weight) = if has_lm_and_mtp {
             (
@@ -985,7 +472,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             (None, None)
         };
 
-        let ple = if let Ok(ple_layers) = read_u64_meta_arr(&gguf, "qwen4exp.ple.layers") {
+        let ple = if let Ok(ple_layers) = get_u64_arr("ple.layers") {
             if let Some(&il_u64) = ple_layers.first() {
                 let il = il_u64 as usize;
                 if layer_start <= il && il < layer_end {
@@ -994,9 +481,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     let head_dim_ple = get_u("embedding_length_per_layer_input", Some(160))?;
                     let conv_kernel = get_u("ple.conv_kernel", Some(4))?;
                     let eos_token_id = get_u("ple.eos_token_id", Some(248044))? as u32;
-                    let multipliers = read_u64_meta_arr(&gguf, "qwen4exp.ple.layer_multipliers")?;
-                    let head_offsets = read_u64_meta_arr(&gguf, "qwen4exp.ple.head_offsets")?;
-                    let head_vocab_sizes = read_u64_meta_arr(&gguf, "qwen4exp.ple.head_vocab_sizes")?;
+                    let multipliers = get_u64_arr("ple.layer_multipliers")?;
+                    let head_offsets = get_u64_arr("ple.head_offsets")?;
+                    let head_vocab_sizes = get_u64_arr("ple.head_vocab_sizes")?;
                     let (_, t_sl) = gguf.tensor_bytes("per_layer_token_embd.weight")?;
                     let table_off = (t_sl.as_ptr() as usize) - (gguf.raw_bytes().as_ptr() as usize);
                     let table_len = t_sl.len();
@@ -1083,16 +570,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 kv_slot += 1;
                 GpuMixer::FullAttn { kv_slot: slot, w }
             };
-            let moe = upload_moe(ctx, &gguf, il, n_embd, n_ff_exp)?;
+            let ffn = upload_ffn(ctx, &gguf, il, n_embd, expert_count, n_ff_exp, n_ff_dense)?;
             layers.push(HybridLayer {
                 hc_attn,
                 mixer,
                 hc_ffn,
-                moe,
+                ffn,
             });
         }
 
-        let mtp = if has_lm_and_mtp {
+        let mtp = if has_lm_and_mtp && nextn_predict_layers > 0 {
             let mtp_idx = n_trunk;
             let mtp_block = HybridLayer {
                 hc_attn: upload_hc_mixer(
@@ -1127,7 +614,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     &format!("blk.{mtp_idx}.hc_ffn_up.weight"),
                     Some(&format!("blk.{mtp_idx}.hc_ffn_inject.weight")),
                 )?,
-                moe: upload_moe(ctx, &gguf, mtp_idx, n_embd, n_ff_exp)?,
+                ffn: upload_ffn(ctx, &gguf, mtp_idx, n_embd, expert_count, n_ff_exp, n_ff_dense)?,
             };
             Some(HybridMtp {
                 enorm: upload_f32_tensor(ctx, &gguf, &format!("blk.{mtp_idx}.nextn.enorm.weight"))?,
@@ -1143,8 +630,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let qkv_dim = 2 * ssm_group_count * ssm_state_size + ssm_inner_size;
         let q_dim = n_head * head_dim;
         let kv_dim = n_head_kv * head_dim;
-        let n_kv_total = kv_slot + if has_lm_and_mtp { 1 } else { 0 };
+        let n_kv_total = kv_slot + usize::from(mtp.is_some());
         let bmax = MAX_PREFILL_BATCH;
+        let exp_alloc = expert_count.max(1);
+        let topk_alloc = expert_used_count.max(1);
+        let ff_exp_alloc = n_ff_exp.max(32);
+        let ff_sh_alloc = n_ff_shexp.max(n_ff_dense).max(32);
 
         let mut kv_k_ptrs0 = Vec::with_capacity(n_kv_total);
         let mut kv_v_ptrs0 = Vec::with_capacity(n_kv_total);
@@ -1184,33 +675,34 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             idx_scores: ctx.alloc_zeroed(128 * 8192 * 4)?, // 128-tok sub-batch x up to 32k ctx (4 MiB)
             kept_blocks: ctx.alloc_zeroed(128 * QSA_TOP_K_BLOCKS * 4)?,
             layer_out: ctx.alloc_zeroed(bmax * n_embd * 4)?,
-            router_logits: ctx.alloc_zeroed(bmax * expert_count * 4)?,
-            top_ids: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
-            top_wts: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
-            hit_slots: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
+            router_logits: ctx.alloc_zeroed(bmax * exp_alloc * 4)?,
+            top_ids: ctx.alloc_zeroed(bmax * topk_alloc * 4)?,
+            top_wts: ctx.alloc_zeroed(bmax * topk_alloc * 4)?,
+            hit_slots: ctx.alloc_zeroed(bmax * topk_alloc * 4)?,
             miss_cnts: ctx.alloc_zeroed(bmax * 4)?,
-            shexp_g: ctx.alloc_zeroed(bmax * n_ff_shexp * 4)?,
-            shexp_u: ctx.alloc_zeroed(bmax * n_ff_shexp * 4)?,
+            shexp_g: ctx.alloc_zeroed(bmax * ff_sh_alloc * 4)?,
+            shexp_u: ctx.alloc_zeroed(bmax * ff_sh_alloc * 4)?,
             shexp_d: ctx.alloc_zeroed(bmax * n_embd * 4)?,
-            ind_inter: ctx.alloc_zeroed(bmax * expert_used_count * n_ff_exp * 4)?,
+            ind_inter: ctx.alloc_zeroed(bmax * topk_alloc * ff_exp_alloc * 4)?,
             moe_gpu_acc: ctx.alloc_zeroed(bmax * n_embd * 4)?,
             moe_cpu: ctx.alloc_zeroed(bmax * n_embd * 4)?,
             ple_emb: ctx.alloc_zeroed(bmax * n_embd * 4)?,
             cur_q8: ctx.alloc_zeroed(bmax * (n_embd / 32) * Q8_1_BLOCK_BYTES)?,
             x_q8: ctx.alloc_zeroed(
-                bmax * (hc_dim.max(q_dim).max(ssm_inner_size).max(n_embd) / 32) * Q8_1_BLOCK_BYTES,
+                bmax * (hc_dim.max(q_dim).max(ssm_inner_size).max(n_embd).max(ff_sh_alloc) / 32)
+                    * Q8_1_BLOCK_BYTES,
             )?,
-            moe_offsets: ctx.alloc_zeroed((expert_count + 1) * 4)?,
-            moe_sorted_toks: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
-            moe_sorted_k: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
-            moe_sorted_wts: ctx.alloc_zeroed(bmax * expert_used_count * 4)?,
+            moe_offsets: ctx.alloc_zeroed((exp_alloc + 1) * 4)?,
+            moe_sorted_toks: ctx.alloc_zeroed(bmax * topk_alloc * 4)?,
+            moe_sorted_k: ctx.alloc_zeroed(bmax * topk_alloc * 4)?,
+            moe_sorted_wts: ctx.alloc_zeroed(bmax * topk_alloc * 4)?,
             grouped_inter_q8: ctx.alloc_zeroed(
-                bmax * expert_used_count * (n_ff_exp / 32) * Q8_1_BLOCK_BYTES,
+                bmax * topk_alloc * (ff_exp_alloc / 32) * Q8_1_BLOCK_BYTES,
             )?,
-            moe_dn_tmp: ctx.alloc_zeroed(bmax * expert_used_count * n_embd * 4)?,
+            moe_dn_tmp: ctx.alloc_zeroed(bmax * topk_alloc * n_embd * 4)?,
         };
 
-        let max_in_dim = hc_dim.max(q_dim).max(ssm_inner_size).max(n_embd);
+        let max_in_dim = hc_dim.max(q_dim).max(ssm_inner_size).max(n_embd).max(ff_sh_alloc);
         let sc = Scratch {
             embd: DualBuf::alloc(ctx, n_embd * 4)?,
             res_hc: DualBuf::alloc(ctx, hc_dim * 4)?,
@@ -1236,9 +728,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             idx_scores: ctx.alloc_zeroed(MAX_QSA_BLOCKS * 4)?,
             kept_blocks: ctx.alloc_zeroed(QSA_TOP_K_BLOCKS * 4)?,
             qsa_n_kept: ctx.alloc_zeroed(4)?,
+            split_kv_out: ctx.alloc_zeroed(n_head * SPLIT_KV_STRIPES * head_dim * 4)?,
+            split_kv_ml: ctx.alloc_zeroed(n_head * SPLIT_KV_STRIPES * 2 * 4)?,
             cur_q8: DualBuf::alloc(ctx, (n_embd / 32) * Q8_1_BLOCK_BYTES)?,
             x_q8: DualBuf::alloc(ctx, (max_in_dim / 32) * Q8_1_BLOCK_BYTES)?,
-            ind_inter_q8: DualBuf::alloc(ctx, expert_used_count * (n_ff_exp / 32) * Q8_1_BLOCK_BYTES)?,
+            ind_inter_q8: DualBuf::alloc(ctx, topk_alloc * (ff_exp_alloc / 32) * Q8_1_BLOCK_BYTES)?,
             kv_k_ptrs0,
             kv_v_ptrs0,
             idx_ptrs0,
@@ -1246,16 +740,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             kv_v_ptrs1,
             idx_ptrs1,
             layer_out: DualBuf::alloc(ctx, n_embd * 4)?,
-            router_logits: DualBuf::alloc(ctx, expert_count * 4)?,
-            top_ids: DualBuf::alloc(ctx, expert_used_count * 4)?,
-            top_wts: DualBuf::alloc(ctx, expert_used_count * 4)?,
-            hit_slots: DualBuf::alloc(ctx, expert_used_count * 4)?,
+            router_logits: DualBuf::alloc(ctx, exp_alloc * 4)?,
+            top_ids: DualBuf::alloc(ctx, topk_alloc * 4)?,
+            top_wts: DualBuf::alloc(ctx, topk_alloc * 4)?,
+            hit_slots: DualBuf::alloc(ctx, topk_alloc * 4)?,
             miss_cnt: DualBuf::alloc(ctx, 4)?,
             total_misses: ctx.alloc_zeroed(4)?,
-            shexp_g: DualBuf::alloc(ctx, n_ff_shexp * 4)?,
-            shexp_u: DualBuf::alloc(ctx, n_ff_shexp * 4)?,
+            shexp_g: DualBuf::alloc(ctx, ff_sh_alloc * 4)?,
+            shexp_u: DualBuf::alloc(ctx, ff_sh_alloc * 4)?,
             shexp_d: DualBuf::alloc(ctx, n_embd * 4)?,
-            ind_inter: DualBuf::alloc(ctx, expert_used_count * n_ff_exp * 4)?,
+            ind_inter: DualBuf::alloc(ctx, topk_alloc * ff_exp_alloc * 4)?,
             moe_gpu_acc: DualBuf::alloc(ctx, n_embd * 4)?,
             moe_cpu: DualBuf::alloc(ctx, n_embd * 4)?,
             ple_emb: DualBuf::alloc(ctx, n_embd * 4)?,
@@ -1302,8 +796,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ple_emb: [ctx.alloc_pinned(n_embd)?, ctx.alloc_pinned(n_embd)?],
             cur_ffn: [ctx.alloc_pinned(n_embd)?, ctx.alloc_pinned(n_embd)?],
             moe_out: [ctx.alloc_pinned(n_embd)?, ctx.alloc_pinned(n_embd)?],
-            top_ids: [ctx.alloc_pinned(expert_used_count)?, ctx.alloc_pinned(expert_used_count)?],
-            top_wts: [ctx.alloc_pinned(expert_used_count)?, ctx.alloc_pinned(expert_used_count)?],
+            top_ids: [ctx.alloc_pinned(topk_alloc)?, ctx.alloc_pinned(topk_alloc)?],
+            top_wts: [ctx.alloc_pinned(topk_alloc)?, ctx.alloc_pinned(topk_alloc)?],
             miss_cnt: [ctx.alloc_pinned(1)?, ctx.alloc_pinned(1)?],
             total_misses: ctx.alloc_pinned(1)?,
             arg_i: [ctx.alloc_pinned(1)?, ctx.alloc_pinned(1)?],
@@ -1324,55 +818,64 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             b_ple_emb: ctx.alloc_pinned(bmax * n_embd)?,
             b_cur_ffn: ctx.alloc_pinned(bmax * n_embd)?,
             b_moe_out: ctx.alloc_pinned(bmax * n_embd)?,
-            b_top_ids: ctx.alloc_pinned(bmax * expert_used_count)?,
-            b_top_wts: ctx.alloc_pinned(bmax * expert_used_count)?,
-            b_hit_slots: ctx.alloc_pinned(bmax * expert_used_count)?,
+            b_top_ids: ctx.alloc_pinned(bmax * topk_alloc)?,
+            b_top_wts: ctx.alloc_pinned(bmax * topk_alloc)?,
+            b_hit_slots: ctx.alloc_pinned(bmax * topk_alloc)?,
             b_miss_cnts: ctx.alloc_pinned(bmax)?,
             b_kept_blocks: ctx.alloc_pinned(128 * QSA_TOP_K_BLOCKS)?,
         };
 
         // Compute tight per-stage 256-byte-aligned slot_stride and dynamic GDDR7 HotExpertCache size
         // AFTER all trunk/LM/MTP/scratch allocations so we pack maximum experts with 2.2 GiB headroom.
-        let mut expert_triples: Vec<(usize, usize, usize)> =
-            Vec::with_capacity(layers.len() + usize::from(mtp.is_some()));
-        for l in &layers {
-            expert_triples.push((
-                n_ff_exp * l.moe.gate_exps.row_bytes,
-                n_ff_exp * l.moe.up_exps.row_bytes,
-                n_embd * l.moe.down_exps.row_bytes,
-            ));
-        }
-        if let Some(ref m) = mtp {
-            expert_triples.push((
-                n_ff_exp * m.block.moe.gate_exps.row_bytes,
-                n_ff_exp * m.block.moe.up_exps.row_bytes,
-                n_embd * m.block.moe.down_exps.row_bytes,
-            ));
-        }
-        let layer_strides: Vec<usize> = expert_triples
-            .iter()
-            .map(|&(g, u, d)| align256(g) + align256(u) + align256(d))
-            .collect();
-        let stage_slot_stride = compute_stage_slot_stride(&expert_triples);
-        let max_stage_experts =
-            (layers.len() + usize::from(mtp.is_some())) * EXPERTS_PER_LAYER;
-        let (free_vram_bytes, _) = ctx.mem_info_bytes()?;
-        let hot_cache = if hot_cache_slots == 0 {
-            GpuHotExpertCache::new_dynamic_exact(
-                ctx,
-                &layer_strides,
-                free_vram_bytes,
-                HOT_CACHE_VRAM_MARGIN_BYTES,
-            )?
+        // Dense Qwen4 (`expert_count == 0`) skips the MoE expert cache entirely.
+        let hot_cache = if expert_count == 0 {
+            GpuHotExpertCache::new_with_stride(ctx, 1, 256)?
         } else {
-            let dynamic_max = compute_dynamic_cache_slots(
-                free_vram_bytes,
-                HOT_CACHE_VRAM_MARGIN_BYTES,
-                stage_slot_stride,
-                max_stage_experts,
-            );
-            let resolved_slots = hot_cache_slots.min(dynamic_max).max(1);
-            GpuHotExpertCache::new_with_stride(ctx, resolved_slots, stage_slot_stride)?
+            let mut expert_triples: Vec<(usize, usize, usize)> =
+                Vec::with_capacity(layers.len() + usize::from(mtp.is_some()));
+            for l in &layers {
+                if let HybridFfn::Moe(ref m) = l.ffn {
+                    expert_triples.push((
+                        n_ff_exp * m.gate_exps.row_bytes,
+                        n_ff_exp * m.up_exps.row_bytes,
+                        n_embd * m.down_exps.row_bytes,
+                    ));
+                }
+            }
+            if let Some(ref m) = mtp {
+                if let HybridFfn::Moe(ref mm) = m.block.ffn {
+                    expert_triples.push((
+                        n_ff_exp * mm.gate_exps.row_bytes,
+                        n_ff_exp * mm.up_exps.row_bytes,
+                        n_embd * mm.down_exps.row_bytes,
+                    ));
+                }
+            }
+            let layer_strides: Vec<usize> = expert_triples
+                .iter()
+                .map(|&(g, u, d)| align256(g) + align256(u) + align256(d))
+                .collect();
+            let stage_slot_stride = compute_stage_slot_stride(&expert_triples);
+            let max_stage_experts =
+                (layers.len() + usize::from(mtp.is_some())) * EXPERTS_PER_LAYER;
+            let (free_vram_bytes, _) = ctx.mem_info_bytes()?;
+            if hot_cache_slots == 0 {
+                GpuHotExpertCache::new_dynamic_exact(
+                    ctx,
+                    &layer_strides,
+                    free_vram_bytes,
+                    HOT_CACHE_VRAM_MARGIN_BYTES,
+                )?
+            } else {
+                let dynamic_max = compute_dynamic_cache_slots(
+                    free_vram_bytes,
+                    HOT_CACHE_VRAM_MARGIN_BYTES,
+                    stage_slot_stride,
+                    max_stage_experts,
+                );
+                let resolved_slots = hot_cache_slots.min(dynamic_max).max(1);
+                GpuHotExpertCache::new_with_stride(ctx, resolved_slots, stage_slot_stride)?
+            }
         };
 
         let cfg = Qwen4Config {
@@ -1433,14 +936,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             output_hc,
             output_weight,
             mtp,
-            moe_pool: MoeThreadPool::new(cpu_threads, expert_used_count, n_ff_exp),
+            moe_pool: MoeThreadPool::new(cpu_threads, topk_alloc, ff_exp_alloc),
             touched_moe_ranges: Vec::with_capacity(2048),
             promote_on_miss: true,
             yarn_scale: 1.0,
             qsa_evicted_blocks_total: 0,
             qsa_sparse_steps: 0,
             usb4_promote_threshold: 0,
-            usb4_miss_counts: vec![0u16; (layer_end - layer_start + 1) * expert_count],
+            usb4_miss_counts: vec![0u16; (layer_end - layer_start + 1) * exp_alloc],
             pending_usb4_promotions: Vec::with_capacity(1024),
             last_k2_misses: 1,
             kv_vram_page_budget: usize::MAX,
@@ -1449,12 +952,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             kv_access_clock: 1,
             use_mmvq: std::env::var_os("CRUCIBLE_DISABLE_MMVQ").is_none(),
             use_mmq: std::env::var_os("CRUCIBLE_DISABLE_MMQ").is_none(),
+            use_split_kv: std::env::var_os("CRUCIBLE_DISABLE_SPLIT_KV").is_none(),
+            use_flash_attn: std::env::var_os("CRUCIBLE_DISABLE_FLASH_ATTN").is_none(),
         })
     }
 
     pub fn new_branch(&self, pool: &mut GpuSlabPool<'ctx>) -> Result<HybridCowBranch, String> {
         self.ctx.set_current()?;
-        let n_kv_total = self.n_kv_layers + if self.has_lm_and_mtp { 1 } else { 0 };
+        let n_kv_total = self.n_kv_layers + usize::from(self.mtp.is_some());
         HybridCowBranch::new(
             self.ctx,
             pool,
@@ -1487,6 +992,20 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.use_mmq = enabled;
     }
 
+    pub fn set_use_split_kv(&mut self, enabled: bool) {
+        if self.use_split_kv != enabled {
+            self.use_split_kv = enabled;
+            self.graph_k1_nolm = None;
+            self.graph_k1_lm = None;
+            self.graph_k2_nolm = None;
+            self.graph_k2_lm = None;
+        }
+    }
+
+    pub fn set_use_flash_attn(&mut self, enabled: bool) {
+        self.use_flash_attn = enabled;
+    }
+
     pub fn reset_fast_path_stats(&mut self) {
         self.fast_path_commits = 0;
         self.fast_path_rollbacks = 0;
@@ -1500,6 +1019,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
     ///
     /// Returns `(experts_loaded, full_512_layers, elapsed_ms)`.
     pub fn prewarm_hot_cache(&mut self) -> Result<(usize, usize, f64), String> {
+        if self.cfg.expert_count == 0 {
+            return Ok((0, self.layers.len(), 0.0));
+        }
         self.ctx.set_current()?;
         let t0 = std::time::Instant::now();
         let n_trunk = self.layers.len();
@@ -1539,10 +1061,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 continue;
             };
             let (g_view, u_view, d_view) = if local_layer < n_trunk {
-                let m = &self.layers[local_layer].moe;
+                let Ok(m) = self.layers[local_layer].ffn.as_moe() else {
+                    continue;
+                };
                 (m.gate_exps, m.up_exps, m.down_exps)
             } else if let Some(ref mtp) = self.mtp {
-                let m = &mtp.block.moe;
+                let Ok(m) = mtp.block.ffn.as_moe() else {
+                    continue;
+                };
                 (m.gate_exps, m.up_exps, m.down_exps)
             } else {
                 continue;
@@ -1617,10 +1143,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             for (rel_idx, count) in sub_plan {
                 let local_layer = unpinned_layers[rel_idx];
                 let (g_view, u_view, d_view) = if local_layer < n_trunk {
-                    let m = &self.layers[local_layer].moe;
+                    let Ok(m) = self.layers[local_layer].ffn.as_moe() else {
+                        continue;
+                    };
                     (m.gate_exps, m.up_exps, m.down_exps)
                 } else if let Some(ref mtp) = self.mtp {
-                    let m = &mtp.block.moe;
+                    let Ok(m) = mtp.block.ffn.as_moe() else {
+                        continue;
+                    };
                     (m.gate_exps, m.up_exps, m.down_exps)
                 } else {
                     continue;
@@ -1780,16 +1310,17 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         };
         let ohc = self.output_hc.as_ref().ok_or("stage has no output_hc")?;
         let ow = self.output_weight.as_ref().ok_or("stage has no output_weight")?;
+        let layer_moe = layer.ffn.as_moe()?;
         Ok(Blk47WeightRefs {
             attn_output_ptr,
             hc_ffn_norm_ptr: layer.hc_ffn.norm.ptr,
             hc_ffn_down_ptr: layer.hc_ffn.down.buf.ptr,
             hc_ffn_up_ptr: layer.hc_ffn.up.buf.ptr,
             hc_ffn_inject_ptr: layer.hc_ffn.inject.as_ref().unwrap().buf.ptr,
-            shexp_gate_inp_ptr: layer.moe.shexp_gate_inp.ptr,
-            shexp_gate_ptr: layer.moe.shexp_gate.buf.ptr,
-            shexp_up_ptr: layer.moe.shexp_up.buf.ptr,
-            shexp_down_ptr: layer.moe.shexp_down.buf.ptr,
+            shexp_gate_inp_ptr: layer_moe.shexp_gate_inp.ptr,
+            shexp_gate_ptr: layer_moe.shexp_gate.buf.ptr,
+            shexp_up_ptr: layer_moe.shexp_up.buf.ptr,
+            shexp_down_ptr: layer_moe.shexp_down.buf.ptr,
             output_hc_norm_ptr: ohc.norm.ptr,
             output_hc_down_ptr: ohc.down.buf.ptr,
             output_hc_up_ptr: ohc.up.buf.ptr,
@@ -1840,7 +1371,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         }
         self.launch_hc_combine(self.sc.res_hc.ptr(0), self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
         self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[0].hc_ffn, 0)?;
-        let moe = &self.layers[0].moe;
+        let moe = self.layers[0].ffn.as_moe()?;
         self.launch_gemv(&moe.gate_inp, self.sc.cur.ptr(0), self.sc.router_logits.ptr(0), self.cfg.expert_count, n_embd)?;
         {
             let mut prl = self.sc.router_logits.ptr(0);
@@ -2267,7 +1798,23 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.ctx.launch_on(st, self.k.hc_silu, [self.hc_low_rank.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
         }
         self.launch_gemv(&hc.up, self.sc.hc_lo.ptr(slot), self.sc.hc_gate.ptr(slot), hc_dim, self.hc_low_rank)?;
-        {
+        if self.use_mmvq && n_embd % 32 == 0 {
+            let mut pxn = self.sc.hc_xn.ptr(slot);
+            let mut pg = self.sc.hc_gate.ptr(slot);
+            let mut pm = self.sc.cur.ptr(slot);
+            let mut pq8 = self.sc.cur_q8.ptr(slot);
+            let mut ne = n_embd as i32;
+            let mut hm = mult as i32;
+            let mut a: [*mut c_void; 6] = [
+                &mut pxn as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+                &mut pq8 as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+                &mut hm as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.hc_mix_q8_1, [(n_embd / 32) as u32, 1, 1], [32, 1, 1], 0, &mut a)?;
+        } else {
             let mut pxn = self.sc.hc_xn.ptr(slot);
             let mut pg = self.sc.hc_gate.ptr(slot);
             let mut pm = self.sc.cur.ptr(slot);
@@ -2281,12 +1828,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 &mut hm as *mut _ as *mut c_void,
             ];
             self.ctx.launch_on(st, self.k.hc_mix, [n_embd.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            if self.use_mmvq {
+                self.launch_quantize_q8_1(self.sc.cur.ptr(slot), self.sc.cur_q8.ptr(slot), 1, n_embd)?;
+            }
         }
         if let Some(ref inj) = hc.inject {
             self.launch_gemv(inj, self.sc.hc_xn.ptr(slot), self.sc.inject.ptr(slot), mult, hc_dim)?;
-        }
-        if self.use_mmvq {
-            self.launch_quantize_q8_1(self.sc.cur.ptr(slot), self.sc.cur_q8.ptr(slot), 1, n_embd)?;
         }
         Ok(())
     }
@@ -2325,27 +1872,47 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.ctx.launch_on(st, self.k.hc_silu, [self.hc_low_rank.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
         }
         self.launch_gemv2(&hc.up, &self.sc.hc_lo, &self.sc.hc_gate, hc_dim, self.hc_low_rank)?;
-        for slot in 0..2 {
-            let mut pxn = self.sc.hc_xn.ptr(slot);
-            let mut pg = self.sc.hc_gate.ptr(slot);
-            let mut pm = self.sc.cur.ptr(slot);
-            let mut ne = n_embd as i32;
-            let mut hm = mult as i32;
-            let mut a: [*mut c_void; 5] = [
-                &mut pxn as *mut _ as *mut c_void,
-                &mut pg as *mut _ as *mut c_void,
-                &mut pm as *mut _ as *mut c_void,
-                &mut ne as *mut _ as *mut c_void,
-                &mut hm as *mut _ as *mut c_void,
-            ];
-            self.ctx.launch_on(st, self.k.hc_mix, [n_embd.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        if self.use_mmvq && n_embd % 32 == 0 {
+            for slot in 0..2 {
+                let mut pxn = self.sc.hc_xn.ptr(slot);
+                let mut pg = self.sc.hc_gate.ptr(slot);
+                let mut pm = self.sc.cur.ptr(slot);
+                let mut pq8 = self.sc.cur_q8.ptr(slot);
+                let mut ne = n_embd as i32;
+                let mut hm = mult as i32;
+                let mut a: [*mut c_void; 6] = [
+                    &mut pxn as *mut _ as *mut c_void,
+                    &mut pg as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                    &mut pq8 as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut hm as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_mix_q8_1, [(n_embd / 32) as u32, 1, 1], [32, 1, 1], 0, &mut a)?;
+            }
+        } else {
+            for slot in 0..2 {
+                let mut pxn = self.sc.hc_xn.ptr(slot);
+                let mut pg = self.sc.hc_gate.ptr(slot);
+                let mut pm = self.sc.cur.ptr(slot);
+                let mut ne = n_embd as i32;
+                let mut hm = mult as i32;
+                let mut a: [*mut c_void; 5] = [
+                    &mut pxn as *mut _ as *mut c_void,
+                    &mut pg as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut hm as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_mix, [n_embd.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            if self.use_mmvq {
+                self.launch_quantize_q8_1(self.sc.cur.ptr(0), self.sc.cur_q8.ptr(0), 1, n_embd)?;
+                self.launch_quantize_q8_1(self.sc.cur.ptr(1), self.sc.cur_q8.ptr(1), 1, n_embd)?;
+            }
         }
         if let Some(ref inj) = hc.inject {
             self.launch_gemv2(inj, &self.sc.hc_xn, &self.sc.inject, mult, hc_dim)?;
-        }
-        if self.use_mmvq {
-            self.launch_quantize_q8_1(self.sc.cur.ptr(0), self.sc.cur_q8.ptr(0), 1, n_embd)?;
-            self.launch_quantize_q8_1(self.sc.cur.ptr(1), self.sc.cur_q8.ptr(1), 1, n_embd)?;
         }
         Ok(())
     }
@@ -2372,5 +1939,19 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             &mut a,
         )
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::partition_layers;
+
+    #[test]
+    fn partition_layers_handles_40_and_48_for_dual_and_tri() {
+        assert_eq!(partition_layers(40, 3), vec![(0, 13), (13, 26), (26, 40)]);
+        assert_eq!(partition_layers(40, 2), vec![(0, 20), (20, 40)]);
+        assert_eq!(partition_layers(48, 3), vec![(0, 16), (16, 32), (32, 48)]);
+        assert_eq!(partition_layers(48, 2), vec![(0, 24), (24, 48)]);
+        assert_eq!(partition_layers(36, 3), vec![(0, 12), (12, 24), (24, 36)]);
+        assert_eq!(partition_layers(38, 3), vec![(0, 12), (12, 25), (25, 38)]);
+    }
 }

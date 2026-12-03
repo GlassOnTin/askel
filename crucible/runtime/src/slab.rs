@@ -528,6 +528,34 @@ impl SlabStore {
         Ok(f(slice))
     }
 
+    /// Resolve a sequence of live DDR5 slab IDs into read-only `(ptr, byte_len, meta)` tuples
+    /// under a single mutex acquisition with zero payload copies.
+    ///
+    /// Safety invariant for callers: each `SlabId` must retain `refcount >= 1` for the entire
+    /// lifetime during which the returned pointers are dereferenced (arenas are append-only mmap
+    /// regions whose base addresses never move while `SlabStore` lives).
+    pub fn resolve_live_slab_ptrs(
+        &self,
+        ids: &[(SlabId, usize)],
+        out: &mut Vec<(*const u8, usize, usize)>,
+    ) -> Result<(), String> {
+        out.clear();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let inner = self.inner.lock().map_err(|_| "slab store poisoned".to_string())?;
+        out.reserve(ids.len());
+        for &(id, meta) in ids {
+            let rec = inner
+                .slabs
+                .get(&id)
+                .ok_or_else(|| format!("slab {} not live in DDR5", id.short_hex()))?;
+            let ptr = unsafe { inner.arenas[rec.arena_idx].base.add(rec.offset) } as *const u8;
+            out.push((ptr, rec.len, meta));
+        }
+        Ok(())
+    }
+
     pub fn contains_live(&self, id: SlabId) -> bool {
         self.inner
             .lock()

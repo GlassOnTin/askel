@@ -2,8 +2,8 @@
 //! Sparse Attention Indexer (`QSA`) + `248,320`-vocab LM Head + `blk.48` `MTP` Draft Head
 //! executor for `Qwen3.8-Flash-Next` (`qwen4exp`, `106 GiB` GGUF) under `MemoryMax=16G`.
 //!
-//! Equations match `/home/ian/models/llama.cpp/src/models/qwen4exp.cpp` and
-//! `/home/ian/models/llama.cpp/src/models/delta-net-base.cpp` verbatim:
+//! Equations match upstream `llama.cpp` `src/models/qwen4exp.cpp` and
+//! `src/models/delta-net-base.cpp` verbatim:
 //! - 4-stream hyper-connections (`hc_mult = 4`, `hc_low_rank = 320`): grouped per-stream RMSNorm,
 //!   low-rank SiLU gate (`1/4` scale), sigmoid-gated mean collapse, and `2*sigmoid(inject/4)` scatter.
 //! - `blk.1` Per-Layer N-Gram Hash Embedding (`PLE`, `IQ4_NL` table, 16 heads × 160 dim, signed-sqrt

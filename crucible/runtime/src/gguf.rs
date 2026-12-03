@@ -735,6 +735,7 @@ pub struct QwenBpeTokenizer {
     pub eos_token_id: u32,
     pub bos_token_id: u32,
     pub add_bos: bool,
+    pub ignore_merges: bool,
     token_to_id: HashMap<String, u32>,
     merges: HashMap<(String, String), usize>,
     special_tokens: Vec<(String, u32)>,
@@ -765,6 +766,17 @@ impl QwenBpeTokenizer {
             .get("tokenizer.ggml.add_bos_token")
             .and_then(GgufValue::as_bool)
             .unwrap_or(false);
+        let pre_name = gguf
+            .metadata
+            .get("tokenizer.ggml.pre")
+            .and_then(GgufValue::as_str);
+        let explicit_ignore = gguf
+            .metadata
+            .get("tokenizer.ggml.ignore_merges")
+            .and_then(GgufValue::as_bool)
+            .unwrap_or(false);
+        // Official Qwen4 (`llama.cpp#33626`) uses tiktoken-style `ignore_merges = true`.
+        let ignore_merges = explicit_ignore || matches!(pre_name, Some("qwen4"));
 
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         let mut special_tokens = Vec::new();
@@ -793,12 +805,42 @@ impl QwenBpeTokenizer {
             eos_token_id,
             bos_token_id,
             add_bos,
+            ignore_merges,
             token_to_id,
             merges,
             special_tokens,
             byte_to_char,
             char_to_byte,
         })
+    }
+
+    /// Construct a minimal tokenizer directly from vocab/merges for unit testing.
+    pub fn from_parts(
+        tokens: Vec<String>,
+        merges_list: Vec<(&str, &str)>,
+        ignore_merges: bool,
+    ) -> Self {
+        let mut token_to_id = HashMap::with_capacity(tokens.len());
+        for (i, t) in tokens.iter().enumerate() {
+            token_to_id.insert(t.clone(), i as u32);
+        }
+        let mut merges = HashMap::with_capacity(merges_list.len());
+        for (rank, (a, b)) in merges_list.into_iter().enumerate() {
+            merges.insert((a.to_string(), b.to_string()), rank);
+        }
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
+        Self {
+            tokens,
+            eos_token_id: 0,
+            bos_token_id: 0,
+            add_bos: false,
+            ignore_merges,
+            token_to_id,
+            merges,
+            special_tokens: Vec::new(),
+            byte_to_char,
+            char_to_byte,
+        }
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -859,6 +901,19 @@ impl QwenBpeTokenizer {
     }
 
     fn bpe_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
+        // Official Qwen4 (`tokenizer.ggml.pre == "qwen4"`): tiktoken `ignore_merges = true`
+        // emits an exact whole-piece vocab hit directly before running BPE merge ranks.
+        if self.ignore_merges {
+            let whole: String = chunk
+                .as_bytes()
+                .iter()
+                .map(|&b| self.byte_to_char[b as usize])
+                .collect();
+            if let Some(&id) = self.token_to_id.get(&whole) {
+                out.push(id);
+                return;
+            }
+        }
         // Convert UTF-8 bytes into GPT-2 unicode symbols
         let mut symbols: Vec<String> = chunk
             .as_bytes()
@@ -1082,12 +1137,31 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn qwen4_ignore_merges_emits_whole_vocab_piece_directly() {
+        let vocab = vec![
+            "a".to_string(),
+            "b".to_string(),
+            "c".to_string(),
+            "ab".to_string(),
+            "abc".to_string(),
+        ];
+        // Deliberately omit ("ab", "c") merge so classic BPE yields ["ab", "c"] = [3, 2],
+        // whereas Qwen4 `ignore_merges = true` emits whole vocab piece ["abc"] = [4].
+        let tok_classic = QwenBpeTokenizer::from_parts(vocab.clone(), vec![("a", "b")], false);
+        let tok_qwen4 = QwenBpeTokenizer::from_parts(vocab, vec![("a", "b")], true);
+        assert_eq!(tok_classic.encode("abc", false), vec![3, 2]);
+        assert_eq!(tok_qwen4.encode("abc", false), vec![4]);
+        assert_eq!(tok_qwen4.decode(&[4]), "abc");
+    }
+
+    #[test]
     fn zero_copy_gguf_v3_parses_0_5b_and_106g_qwen38_under_200ms() {
-        let p05 = Path::new("/home/ian/models/e2e-share/qwen2.5-0.5b-instruct-q8_0.gguf");
+        let home = std::env::var("HOME").unwrap_or_default();
+        let p05 = std::path::PathBuf::from(&home).join("models/e2e-share/qwen2.5-0.5b-instruct-q8_0.gguf");
         if !p05.is_file() {
             return;
         }
-        let f05 = GgufFile::open(p05).expect("open 0.5B GGUF");
+        let f05 = GgufFile::open(&p05).expect("open 0.5B GGUF");
         let s05 = f05.summary();
         assert_eq!(s05.version, 3);
         assert_eq!(s05.architecture, "qwen2");
@@ -1112,12 +1186,11 @@ mod tests {
             ]
         );
 
-        let p106 = Path::new(
-            "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf",
-        );
+        let p106 = std::path::PathBuf::from(&home)
+            .join("models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf");
         if p106.is_file() {
             let t0 = Instant::now();
-            let f106 = GgufFile::open(p106).expect("open 106 GiB GGUF");
+            let f106 = GgufFile::open(&p106).expect("open 106 GiB GGUF");
             let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let s106 = f106.summary();
             assert_eq!(s106.version, 3);

@@ -16,7 +16,8 @@ use crucible_runtime::qwen4_block::current_vm_rss_mib;
 
 use crate::cuda_driver::{CudaContext, CudaModule, PinnedBuf};
 use crate::engine::{
-    GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine, MtpDraftResult, MAX_PREFILL_BATCH,
+    gguf_trunk_layer_count, partition_layers, GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine,
+    MtpDraftResult, MAX_PREFILL_BATCH,
 };
 
 /// Pipeline stage boundaries for `48`-layer `Qwen3.8-Flash-Next` (`16` + `16` + `16`).
@@ -141,7 +142,7 @@ pub struct TriQwen4Engine<'c0, 'c1, 'c2> {
 
 #[inline]
 fn stage_use_graph_k1(stage: &HybridQwen4V17Engine<'_>, last_misses: u64, freeze: bool) -> bool {
-    if stage.hot_cache.full_layer_count() >= stage.layers.len() {
+    if stage.cfg.expert_count == 0 || stage.hot_cache.full_layer_count() >= stage.layers.len() {
         return true;
     }
     !freeze && stage.hot_cache.occupied() >= 1200 && last_misses == 0
@@ -149,7 +150,7 @@ fn stage_use_graph_k1(stage: &HybridQwen4V17Engine<'_>, last_misses: u64, freeze
 
 #[inline]
 fn stage_use_graph_k2(stage: &HybridQwen4V17Engine<'_>, freeze: bool) -> bool {
-    if stage.hot_cache.full_layer_count() >= stage.layers.len() {
+    if stage.cfg.expert_count == 0 || stage.hot_cache.full_layer_count() >= stage.layers.len() {
         return true;
     }
     !freeze && stage.hot_cache.occupied() >= 1200 && stage.last_k2_misses == 0
@@ -196,6 +197,12 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         slots_per_gpu: usize,
         prewarm: bool,
     ) -> Result<Self, String> {
+        let n_trunk = gguf_trunk_layer_count(&gguf)?;
+        let parts = partition_layers(n_trunk, 3);
+        let (s0_start, s0_end) = parts[0];
+        let (s1_start, s1_end) = parts[1];
+        let (s2_start, s2_end) = parts[2];
+
         ctx0.set_current()?;
         let stage0 = HybridQwen4V17Engine::load_stage(
             ctx0,
@@ -203,8 +210,8 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             Arc::clone(&gguf),
             cpu_threads,
             slots_per_gpu,
-            0,
-            TRI_SPLIT_1,
+            s0_start,
+            s0_end,
             false,
         )?;
         let hc_dim = stage0.hc_mult * stage0.cfg.n_embd;
@@ -227,8 +234,8 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             Arc::clone(&gguf),
             cpu_threads,
             slots_per_gpu,
-            TRI_SPLIT_1,
-            TRI_SPLIT_2,
+            s1_start,
+            s1_end,
             false,
         )?;
         stage1.usb4_promote_threshold = 2;
@@ -240,8 +247,8 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
             gguf,
             cpu_threads,
             slots_per_gpu,
-            TRI_SPLIT_2,
-            48,
+            s2_start,
+            s2_end,
             true,
         )?;
         stage2.usb4_promote_threshold = 2;
@@ -331,6 +338,18 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         self.stage0.set_use_mmq(enabled);
         self.stage1.set_use_mmq(enabled);
         self.stage2.set_use_mmq(enabled);
+    }
+
+    pub fn set_use_split_kv(&mut self, enabled: bool) {
+        self.stage0.set_use_split_kv(enabled);
+        self.stage1.set_use_split_kv(enabled);
+        self.stage2.set_use_split_kv(enabled);
+    }
+
+    pub fn set_use_flash_attn(&mut self, enabled: bool) {
+        self.stage0.set_use_flash_attn(enabled);
+        self.stage1.set_use_flash_attn(enabled);
+        self.stage2.set_use_flash_attn(enabled);
     }
 
     pub fn use_vnni(&self) -> bool {

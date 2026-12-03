@@ -30,8 +30,8 @@ use crucible_runtime::v18_verify::cmd_verify_v18;
 use crucible_runtime::v19_verify::cmd_verify_v19;
 use crucible_runtime::v20_verify::cmd_verify_v20;
 use crucible_runtime::v9_verify::{
-    cmd_cold_compile, cmd_cold_wake, cmd_verify_v9, DEFAULT_LLAMA_BIN_DIR, DEFAULT_MODEL_05B,
-    DEFAULT_MODEL_106G, DEFAULT_MODEL_15B,
+    cmd_cold_compile, cmd_cold_wake, cmd_verify_v9, default_llama_bin_dir, default_model_05b,
+    default_model_106g, default_model_15b,
 };
 use crucible_trajectories::json::{parse_json, Json};
 use crucible_trajectories::{
@@ -1095,7 +1095,7 @@ fn main() {
         _ => ".cache/v8-slabs",
     });
     let mut traj_out: Option<PathBuf> = None;
-    let mut model_path = PathBuf::from(DEFAULT_MODEL_05B);
+    let mut model_path = default_model_05b();
     let mut serve_model_opt: Option<PathBuf> = None;
     let mut upstream_url_opt: Option<String> = None;
     let mut upstream_format_str = "openai".to_string();
@@ -1103,10 +1103,10 @@ fn main() {
     let mut upstream_api_key_env: Option<String> = None;
     let mut grant_policies: Vec<String> = Vec::new();
     let mut issue_tier4: Vec<String> = Vec::new();
-    let mut model_05b = PathBuf::from(DEFAULT_MODEL_05B);
-    let mut model_15b = PathBuf::from(DEFAULT_MODEL_15B);
-    let mut model_106g = PathBuf::from(DEFAULT_MODEL_106G);
-    let mut llama_bin_dir = PathBuf::from(DEFAULT_LLAMA_BIN_DIR);
+    let mut model_05b = default_model_05b();
+    let mut model_15b = default_model_15b();
+    let mut model_106g = default_model_106g();
+    let mut llama_bin_dir = default_llama_bin_dir();
     let mut app_name = "app/bench".to_string();
 
     let mut i = 0;

@@ -29,11 +29,26 @@ use crate::sandbox::inspect_proc_self_maps;
 use crate::sha256::{digest_to_hex, sha256_bytes, Sha256};
 use crate::slab::SlabStore;
 
-pub const DEFAULT_MODEL_05B: &str = "/home/ian/models/e2e-share/qwen2.5-0.5b-instruct-q8_0.gguf";
-pub const DEFAULT_MODEL_15B: &str = "/home/ian/models/e2e-share/qwen2.5-1.5b-instruct-q8_0.gguf";
-pub const DEFAULT_MODEL_106G: &str =
-    "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf";
-pub const DEFAULT_LLAMA_BIN_DIR: &str = "/home/ian/models/llama.cpp/build-cuda-master/bin";
+pub fn default_model_05b() -> std::path::PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join("models/e2e-share/qwen2.5-0.5b-instruct-q8_0.gguf")
+}
+
+pub fn default_model_15b() -> std::path::PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join("models/e2e-share/qwen2.5-1.5b-instruct-q8_0.gguf")
+}
+
+pub fn default_model_106g() -> std::path::PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home)
+        .join("models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf")
+}
+
+pub fn default_llama_bin_dir() -> std::path::PathBuf {
+    let home = env::var("HOME").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(home).join("models/llama.cpp/build-cuda-master/bin")
+}
 
 const COLD_LEDGER_TEXT: &str =
     "Base Root: Crucible engineering ledger. Material Al6061-T6 has yield strength 276 MPa. The capital of France";

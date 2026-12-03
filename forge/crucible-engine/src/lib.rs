@@ -27,6 +27,8 @@ pub mod graph_exec;
 #[allow(dead_code)]
 pub mod hot_cache;
 #[allow(dead_code)]
+pub(crate) mod kernels;
+#[allow(dead_code)]
 pub mod moe_pool;
 pub mod nvml;
 pub mod paged_kv;

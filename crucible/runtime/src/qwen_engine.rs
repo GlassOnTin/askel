@@ -17,13 +17,13 @@ use crucible_trajectories::json::{parse_json, Json};
 
 use crate::gguf::{GgmlType, GgufFile, GgufValue, QwenBpeTokenizer};
 use crate::quant_k::{
-    dequant_row_ggml, dot_bf16_f32, dot_f16_f32_scalar, dot_f32_bytes, dot_f32_slice,
-    dot_ggml_row_multi, dot_q4_k_q8_k, dot_q4_k_q8_k_multi, dot_q5_0_f32_scalar, dot_q5_1_q8_0,
-    dot_q5_1_q8_0_multi, dot_q5_k_q8_k, dot_q5_k_q8_k_multi, dot_q6_k_q8_k, dot_q6_k_q8_k_multi,
-    dot_q8_0_q8_0, dot_q8_0_q8_0_multi, gemv_ggml, gemv_ggml_scalar, has_avx512_quant,
-    has_avx512_vnni, quantize_row_q8_0, quantize_row_q8_k, repack_panel16_q4_k,
-    repack_panel16_q5_k, repack_panel16_q6_k, repack_panel16_q8_0, row_byte_stride, BlockQ8K,
-    BlockQ8_0, RepackedMatrix, QK_K,
+    dequant_row_ggml, dot_2rows_q4_k_q8_k, dot_bf16_f32, dot_f16_f32_scalar, dot_f32_bytes,
+    dot_f32_slice, dot_ggml_row_multi, dot_q4_k_q8_k, dot_q4_k_q8_k_multi, dot_q5_0_f32_scalar,
+    dot_q5_1_q8_0, dot_q5_1_q8_0_multi, dot_q5_k_q8_k, dot_q5_k_q8_k_multi, dot_q6_k_q8_k,
+    dot_q6_k_q8_k_multi, dot_q8_0_q8_0, dot_q8_0_q8_0_multi, gemv_ggml, gemv_ggml_scalar,
+    has_avx512_quant, has_avx512_vnni, quantize_row_q8_0, quantize_row_q8_k,
+    repack_panel16_q4_k, repack_panel16_q5_k, repack_panel16_q6_k, repack_panel16_q8_0,
+    row_byte_stride, BlockQ8K, BlockQ8_0, RepackedMatrix, QK_K,
 };
 use crate::sha256::{digest_to_hex, sha256_bytes};
 use crate::slab::{SlabId, SlabKind, SlabStore};
@@ -204,6 +204,13 @@ fn read_tensor_f32(gguf: &GgufFile, name: &str) -> Result<Vec<f32>, String> {
 }
 
 pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx512_quant() && x.len() >= 16 {
+            unsafe { rms_norm_avx512(x, weight, eps, out) };
+            return;
+        }
+    }
     let mut sum_sq = 0.0f64;
     for &v in x {
         let vf = v as f64;
@@ -212,6 +219,45 @@ pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     let inv_rms = (1.0f64 / ((sum_sq / (x.len() as f64)) + (eps as f64)).sqrt()) as f32;
     for i in 0..x.len() {
         out[i] = x[i] * inv_rms * weight[i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma")]
+unsafe fn rms_norm_avx512(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    let n = x.len();
+    let xp = x.as_ptr();
+    let wp = weight.as_ptr();
+    let op = out.as_mut_ptr();
+    let mut acc0 = _mm512_setzero_pd();
+    let mut acc1 = _mm512_setzero_pd();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v0 = _mm512_cvtps_pd(unsafe { _mm256_loadu_ps(xp.add(i)) });
+        let v1 = _mm512_cvtps_pd(unsafe { _mm256_loadu_ps(xp.add(i + 8)) });
+        acc0 = _mm512_fmadd_pd(v0, v0, acc0);
+        acc1 = _mm512_fmadd_pd(v1, v1, acc1);
+        i += 16;
+    }
+    let mut sum_sq = _mm512_reduce_add_pd(_mm512_add_pd(acc0, acc1));
+    while i < n {
+        let vf = x[i] as f64;
+        sum_sq += vf * vf;
+        i += 1;
+    }
+    let inv_rms = (1.0f64 / ((sum_sq / (n as f64)) + (eps as f64)).sqrt()) as f32;
+    let vinv = _mm512_set1_ps(inv_rms);
+    let mut j = 0usize;
+    while j + 16 <= n {
+        let xv = unsafe { _mm512_loadu_ps(xp.add(j)) };
+        let wv = unsafe { _mm512_loadu_ps(wp.add(j)) };
+        unsafe { _mm512_storeu_ps(op.add(j), _mm512_mul_ps(_mm512_mul_ps(xv, vinv), wv)) };
+        j += 16;
+    }
+    while j < n {
+        out[j] = x[j] * inv_rms * weight[j];
+        j += 1;
     }
 }
 
@@ -310,11 +356,14 @@ impl<T> SendMutPtr<T> {
     }
 }
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 struct PoolInner {
     n_threads: usize,
-    epoch: AtomicU64,
-    done: AtomicUsize,
-    parked: AtomicUsize,
+    epoch: CachePadded<AtomicU64>,
+    done: CachePadded<AtomicUsize>,
+    parked: CachePadded<AtomicUsize>,
     shutdown: AtomicBool,
     job_fn: UnsafeCell<Option<fn(usize, usize, *const ())>>,
     job_ctx: UnsafeCell<*const ()>,
@@ -339,9 +388,9 @@ impl CpuMatmulPool {
         let n_threads = threads.max(1);
         let inner = Arc::new(PoolInner {
             n_threads,
-            epoch: AtomicU64::new(0),
-            done: AtomicUsize::new(0),
-            parked: AtomicUsize::new(0),
+            epoch: CachePadded(AtomicU64::new(0)),
+            done: CachePadded(AtomicUsize::new(0)),
+            parked: CachePadded(AtomicUsize::new(0)),
             shutdown: AtomicBool::new(false),
             job_fn: UnsafeCell::new(None),
             job_ctx: UnsafeCell::new(std::ptr::null()),
@@ -355,11 +404,11 @@ impl CpuMatmulPool {
                 let mut seen_epoch = 0u64;
                 loop {
                     // Brief hot spin between back-to-back layer matmuls (~150 us)
-                    let mut cur_epoch = shared.epoch.load(Ordering::Acquire);
+                    let mut cur_epoch = shared.epoch.0.load(Ordering::Acquire);
                     if cur_epoch == seen_epoch {
-                        for _ in 0..60_000 {
+                        for _ in 0..80_000 {
                             std::hint::spin_loop();
-                            cur_epoch = shared.epoch.load(Ordering::Acquire);
+                            cur_epoch = shared.epoch.0.load(Ordering::Acquire);
                             if cur_epoch != seen_epoch || shared.shutdown.load(Ordering::Acquire) {
                                 break;
                             }
@@ -369,17 +418,17 @@ impl CpuMatmulPool {
                         return;
                     }
                     if cur_epoch == seen_epoch {
-                        shared.parked.fetch_add(1, Ordering::SeqCst);
+                        shared.parked.0.fetch_add(1, Ordering::SeqCst);
                         let mut guard = shared.park_mu.lock().unwrap();
                         loop {
-                            cur_epoch = shared.epoch.load(Ordering::SeqCst);
+                            cur_epoch = shared.epoch.0.load(Ordering::SeqCst);
                             if cur_epoch != seen_epoch || shared.shutdown.load(Ordering::SeqCst) {
                                 break;
                             }
                             guard = shared.park_cv.wait(guard).unwrap();
                         }
                         drop(guard);
-                        shared.parked.fetch_sub(1, Ordering::SeqCst);
+                        shared.parked.0.fetch_sub(1, Ordering::SeqCst);
                         if shared.shutdown.load(Ordering::Acquire) {
                             return;
                         }
@@ -388,7 +437,7 @@ impl CpuMatmulPool {
                     let f = unsafe { (*shared.job_fn.get()).unwrap() };
                     let ctx = unsafe { *shared.job_ctx.get() };
                     f(tid, shared.n_threads, ctx);
-                    shared.done.fetch_add(1, Ordering::Release);
+                    shared.done.0.fetch_add(1, Ordering::Release);
                 }
             }));
         }
@@ -422,15 +471,15 @@ impl CpuMatmulPool {
             *self.inner.job_fn.get() = Some(trampoline::<F>);
             *self.inner.job_ctx.get() = (&f as *const F) as *const ();
         }
-        self.inner.done.store(0, Ordering::Relaxed);
-        self.inner.epoch.fetch_add(1, Ordering::SeqCst);
-        if self.inner.parked.load(Ordering::SeqCst) > 0 {
+        self.inner.done.0.store(0, Ordering::Relaxed);
+        self.inner.epoch.0.fetch_add(1, Ordering::SeqCst);
+        if self.inner.parked.0.load(Ordering::SeqCst) > 0 {
             let _p = self.inner.park_mu.lock().unwrap();
             self.inner.park_cv.notify_all();
         }
         // Main thread runs slice 0
         f(0, n_threads);
-        while self.inner.done.load(Ordering::Acquire) < n_workers {
+        while self.inner.done.0.load(Ordering::Acquire) < n_workers {
             std::hint::spin_loop();
         }
     }
@@ -678,7 +727,8 @@ impl QuantMatrix {
     }
 
     /// Evaluate output rows `r0..r1` for a single token (`NR = 1` decode), writing into `dst[r0..r1]`.
-    /// Uses 16-row repacked AVX-512 VNNI panels when available and falls back cleanly for any tail `< 16` rows.
+    /// Uses compact raw GGUF weight rows (minimal DDR5 footprint + 2-row shared `x_q8k` VNNI for `Q4_K`),
+    /// reserving 16-row `RepackedMatrix` panels for compute-bound batched prefill (`B >= 2`).
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub unsafe fn eval_rows_single_vnni(
@@ -693,7 +743,21 @@ impl QuantMatrix {
         dst: *mut f32,
     ) {
         let mut r = r0;
-        if let Some(ref rep) = self.repacked {
+        if self.ggml_type == GgmlType::Q4K {
+            while r + 2 <= r1 {
+                let (mut v0, mut v1) =
+                    dot_2rows_q4_k_q8_k(self.row_slice(raw, r), self.row_slice(raw, r + 1), x_q8k);
+                if let Some(b) = bias {
+                    v0 += b[r];
+                    v1 += b[r + 1];
+                }
+                unsafe {
+                    *dst.add(r) = v0;
+                    *dst.add(r + 1) = v1;
+                }
+                r += 2;
+            }
+        } else if let Some(ref rep) = self.repacked {
             let max_aligned = (rep.n_panels() * 16).min(r1);
             if r % 16 == 0 {
                 let mut out16 = [0.0f32; 16];
@@ -715,6 +779,51 @@ impl QuantMatrix {
                 val += b[r];
             }
             unsafe { *dst.add(r) = val };
+            r += 1;
+        }
+    }
+
+    /// Evaluate output rows `r0..r1` for a single token (`NR = 1` decode), accumulating directly
+    /// into `dst[r0..r1]` (`dst[r] += dot(W[r], x)`), fusing residual adds into `wo`/`wdown`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub unsafe fn eval_rows_single_vnni_add(
+        &self,
+        raw: &[u8],
+        r0: usize,
+        r1: usize,
+        x_f32: &[f32],
+        x_q8k: &[BlockQ8K],
+        x_q8_0: &[BlockQ8_0],
+        dst: *mut f32,
+    ) {
+        let mut r = r0;
+        if self.ggml_type == GgmlType::Q4K {
+            while r + 2 <= r1 {
+                let (v0, v1) =
+                    dot_2rows_q4_k_q8_k(self.row_slice(raw, r), self.row_slice(raw, r + 1), x_q8k);
+                unsafe {
+                    *dst.add(r) += v0;
+                    *dst.add(r + 1) += v1;
+                }
+                r += 2;
+            }
+        } else if let Some(ref rep) = self.repacked {
+            let max_aligned = (rep.n_panels() * 16).min(r1);
+            if r % 16 == 0 {
+                let mut out16 = [0.0f32; 16];
+                while r + 16 <= max_aligned {
+                    rep.dot_panel16_single(r / 16, x_q8k, x_q8_0, &mut out16);
+                    for i in 0..16 {
+                        unsafe { *dst.add(r + i) += out16[i] };
+                    }
+                    r += 16;
+                }
+            }
+        }
+        while r < r1 {
+            let val = self.dot_row_vnni(raw, r, x_f32, x_q8k, x_q8_0);
+            unsafe { *dst.add(r) += val };
             r += 1;
         }
     }
@@ -801,6 +910,18 @@ impl QuantMatrix {
 
 #[inline]
 fn row_range_aligned(total_rows: usize, tid: usize, n_threads: usize) -> (usize, usize) {
+    let n_panels = total_rows / 16;
+    if n_panels >= n_threads {
+        let p0 = (tid * n_panels) / n_threads;
+        let p1 = ((tid + 1) * n_panels) / n_threads;
+        let start = p0 * 16;
+        let end = if tid + 1 == n_threads {
+            total_rows
+        } else {
+            p1 * 16
+        };
+        return (start, end);
+    }
     let chunk = total_rows.div_ceil(n_threads).div_ceil(16) * 16;
     let start = (tid * chunk).min(total_rows);
     let end = (start + chunk).min(total_rows);
@@ -841,6 +962,19 @@ struct LayerWeights {
     wdown: QuantMatrix,
 }
 
+/// Zero-copy read-only view of one committed `SlabStore` KV page or active tail buffer.
+#[derive(Clone, Copy)]
+struct KvPageView {
+    k_ptr: *const f32,
+    v_ptr: *const f32,
+    n_toks: usize,
+    start_pos: usize,
+}
+unsafe impl Send for KvPageView {}
+unsafe impl Sync for KvPageView {}
+
+const MAX_GQA_STRIPES: usize = 8;
+
 /// Reusable per-call scratch buffers for single-token decode (eliminates per-token `Vec` and
 /// `600 KiB` `mmap`/`munmap` logits allocation overhead across `generate_greedy` loops).
 struct DecodeScratch {
@@ -850,11 +984,12 @@ struct DecodeScratch {
     k: Vec<f32>,
     v: Vec<f32>,
     attn_out: Vec<f32>,
-    proj: Vec<f32>,
     ffn_hidden: Vec<f32>,
-    scores: Vec<f32>,
-    k_flat: Vec<f32>,
-    v_flat: Vec<f32>,
+    raw_slab_ptrs: Vec<(*const u8, usize, usize)>,
+    kv_pages: Vec<KvPageView>,
+    gqa_stripe_acc: Vec<f32>,
+    gqa_stripe_m: Vec<f32>,
+    gqa_stripe_l: Vec<f32>,
     q8k_embd: Vec<BlockQ8K>,
     q8_0_embd: Vec<BlockQ8_0>,
     q8k_q: Vec<BlockQ8K>,
@@ -873,11 +1008,12 @@ impl DecodeScratch {
             k: vec![0.0f32; c.n_kv_embd],
             v: vec![0.0f32; c.n_kv_embd],
             attn_out: vec![0.0f32; c.n_q_embd],
-            proj: vec![0.0f32; c.n_embd],
             ffn_hidden: vec![0.0f32; c.n_ff],
-            scores: Vec::new(),
-            k_flat: Vec::new(),
-            v_flat: Vec::new(),
+            raw_slab_ptrs: Vec::with_capacity(64),
+            kv_pages: Vec::with_capacity(64),
+            gqa_stripe_acc: vec![0.0f32; MAX_GQA_STRIPES * c.n_head * c.head_dim],
+            gqa_stripe_m: vec![f32::NEG_INFINITY; MAX_GQA_STRIPES * c.n_head],
+            gqa_stripe_l: vec![0.0f32; MAX_GQA_STRIPES * c.n_head],
             q8k_embd: if c.n_embd % QK_K == 0 { vec![BlockQ8K::default(); c.n_embd / QK_K] } else { Vec::new() },
             q8_0_embd: if c.n_embd % 32 == 0 { vec![BlockQ8_0::default(); c.n_embd / 32] } else { Vec::new() },
             q8k_q: if c.n_q_embd % QK_K == 0 { vec![BlockQ8K::default(); c.n_q_embd / QK_K] } else { Vec::new() },
@@ -1187,6 +1323,32 @@ impl QwenModel {
         });
     }
 
+    #[inline]
+    fn matvec_vnni_add(
+        &self,
+        raw: &[u8],
+        mat: &QuantMatrix,
+        x_f32: &[f32],
+        x_q8k: &[BlockQ8K],
+        x_q8_0: &[BlockQ8_0],
+        out: &mut [f32],
+    ) {
+        let n_rows = mat.n_rows;
+        if self.pool.num_threads() <= 1 || n_rows < 128 {
+            unsafe {
+                mat.eval_rows_single_vnni_add(raw, 0, n_rows, x_f32, x_q8k, x_q8_0, out.as_mut_ptr());
+            }
+            return;
+        }
+        let out_ptr = SendMutPtr(out.as_mut_ptr());
+        self.pool.run(|tid, nt| {
+            let (r0, r1) = row_range_aligned(n_rows, tid, nt);
+            unsafe {
+                mat.eval_rows_single_vnni_add(raw, r0, r1, x_f32, x_q8k, x_q8_0, out_ptr.ptr());
+            }
+        });
+    }
+
     /// Execute one token forward pass using reusable `DecodeScratch` (zero per-token heap allocs).
     fn forward_token_with_scratch(
         &self,
@@ -1203,18 +1365,11 @@ impl QwenModel {
 
         let pos = kv.tokens_committed;
         let total_t = pos + 1;
-        if sc.scores.len() < total_t {
-            sc.scores.resize(total_t, 0.0);
-        }
-        let need_kv_floats = total_t * c.n_kv_embd;
-        if sc.k_flat.len() < need_kv_floats {
-            sc.k_flat.resize(need_kv_floats, 0.0);
-            sc.v_flat.resize(need_kv_floats, 0.0);
-        }
         self.embd.dequant_row(raw, token_id as usize, &mut sc.x)?;
 
         let kv_group = c.n_head / c.n_head_kv;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        let nt = self.pool.num_threads();
 
         for l in 0..c.n_layer {
             let lw = &self.layers[l];
@@ -1285,86 +1440,106 @@ impl QwenModel {
 
             kv.append_layer_kv(l, &sc.k, &sc.v)?;
 
-            // Copy layer KV ONCE (1 lock per slab instead of 24) and run lock-free GQA!
-            kv.copy_layer_kv_flat(l, &mut sc.k_flat[..need_kv_floats], &mut sc.v_flat[..need_kv_floats])?;
-            sc.attn_out.fill(0.0);
-            if total_t >= 64 && self.pool.num_threads() > 1 {
+            // Zero-copy direct read-only page view over SlabStore hugepages + active tail (0 bytes copied!)
+            kv.resolve_layer_kv_pages(l, &mut sc.raw_slab_ptrs, &mut sc.kv_pages)?;
+
+            // GQA group-fused single-pass online-softmax AVX-512 attention:
+            // All `kv_group` query heads sharing `kv_h` read each cached (K[p], V[p]) row ONCE.
+            // Striped across `(kv_h, pos_stripe)` when `nt > n_head_kv` so all CPU cores execute.
+            let n_stripes = if total_t >= 64 && nt > 1 {
+                (nt / c.n_head_kv).clamp(1, MAX_GQA_STRIPES)
+            } else {
+                1
+            };
+            let n_tasks = c.n_head_kv * n_stripes;
+            if n_tasks > 1 && total_t >= 32 && nt > 1 {
                 let q_ref = &sc.q;
-                let k_flat = &sc.k_flat[..need_kv_floats];
-                let v_flat = &sc.v_flat[..need_kv_floats];
-                let attn_ptr = SendMutPtr(sc.attn_out.as_mut_ptr());
-                self.pool.run(|tid, nt| {
-                    let h_chunk = c.n_head.div_ceil(nt);
-                    let h0 = (tid * h_chunk).min(c.n_head);
-                    let h1 = (h0 + h_chunk).min(c.n_head);
-                    if h0 >= h1 {
-                        return;
-                    }
-                    let mut stack_scores = [0.0f32; 2048];
-                    let mut heap_scores: Vec<f32> = Vec::new();
-                    let scores: &mut [f32] = if total_t <= stack_scores.len() {
-                        &mut stack_scores[..total_t]
-                    } else {
-                        heap_scores.resize(total_t, 0.0);
-                        &mut heap_scores[..total_t]
-                    };
-                    for h in h0..h1 {
-                        let kv_h = h / kv_group;
-                        let qh = &q_ref[h * c.head_dim..(h + 1) * c.head_dim];
-                        let mut mx = f32::NEG_INFINITY;
-                        for p in 0..total_t {
-                            let kb = p * c.n_kv_embd + kv_h * c.head_dim;
-                            let s = dot_f32_slice(qh, &k_flat[kb..kb + c.head_dim]) * scale;
-                            scores[p] = s;
-                            if s > mx {
-                                mx = s;
-                            }
+                let pages_ref = &sc.kv_pages;
+                let n_kv_embd = c.n_kv_embd;
+                let head_dim = c.head_dim;
+                let n_head = c.n_head;
+                let acc_ptr = SendMutPtr(sc.gqa_stripe_acc.as_mut_ptr());
+                let m_ptr = SendMutPtr(sc.gqa_stripe_m.as_mut_ptr());
+                let l_ptr = SendMutPtr(sc.gqa_stripe_l.as_mut_ptr());
+                self.pool.run(|tid, nt_live| {
+                    let mut task = tid;
+                    while task < n_tasks {
+                        let kv_h = task / n_stripes;
+                        let stripe = task % n_stripes;
+                        let p0 = (stripe * total_t) / n_stripes;
+                        let p1 = ((stripe + 1) * total_t) / n_stripes;
+                        let h0 = kv_h * kv_group;
+                        let m_base = stripe * n_head + h0;
+                        let acc_base = (stripe * n_head + h0) * head_dim;
+                        unsafe {
+                            let acc_sl = std::slice::from_raw_parts_mut(
+                                acc_ptr.ptr().add(acc_base),
+                                kv_group * head_dim,
+                            );
+                            let m_sl = std::slice::from_raw_parts_mut(m_ptr.ptr().add(m_base), kv_group);
+                            let l_sl = std::slice::from_raw_parts_mut(l_ptr.ptr().add(m_base), kv_group);
+                            gqa_group_paged_range(
+                                &q_ref[h0 * head_dim..(h0 + kv_group) * head_dim],
+                                pages_ref,
+                                kv_h,
+                                kv_group,
+                                head_dim,
+                                n_kv_embd,
+                                p0,
+                                p1,
+                                scale,
+                                acc_sl,
+                                m_sl,
+                                l_sl,
+                            );
                         }
-                        let mut sum_e = 0.0f32;
-                        for s in scores.iter_mut() {
-                            let e = (*s - mx).exp();
-                            *s = e;
-                            sum_e += e;
-                        }
-                        let inv_sum = 1.0f32 / sum_e;
-                        let out_h = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                attn_ptr.ptr().add(h * c.head_dim),
-                                c.head_dim,
-                            )
-                        };
-                        for p in 0..total_t {
-                            let w = scores[p] * inv_sum;
-                            let vb = p * c.n_kv_embd + kv_h * c.head_dim;
-                            axpy_f32_slice(w, &v_flat[vb..vb + c.head_dim], out_h);
-                        }
+                        task += nt_live;
                     }
                 });
+                merge_gqa_stripes(
+                    &sc.gqa_stripe_acc,
+                    &sc.gqa_stripe_m,
+                    &sc.gqa_stripe_l,
+                    n_stripes,
+                    c.n_head,
+                    c.head_dim,
+                    &mut sc.attn_out,
+                );
             } else {
-                for h in 0..c.n_head {
-                    let kv_h = h / kv_group;
-                    let qh = &sc.q[h * c.head_dim..(h + 1) * c.head_dim];
-                    let mut mx = f32::NEG_INFINITY;
-                    for p in 0..total_t {
-                        let kb = p * c.n_kv_embd + kv_h * c.head_dim;
-                        let s = dot_f32_slice(qh, &sc.k_flat[kb..kb + c.head_dim]) * scale;
-                        sc.scores[p] = s;
-                        if s > mx {
-                            mx = s;
+                let mut m_buf = [f32::NEG_INFINITY; 32];
+                let mut l_buf = [0.0f32; 32];
+                let mut m_heap = Vec::new();
+                let mut l_heap = Vec::new();
+                let (m_sl, l_sl) = if kv_group <= 32 {
+                    (&mut m_buf[..kv_group], &mut l_buf[..kv_group])
+                } else {
+                    m_heap.resize(kv_group, f32::NEG_INFINITY);
+                    l_heap.resize(kv_group, 0.0);
+                    (&mut m_heap[..], &mut l_heap[..])
+                };
+                for kv_h in 0..c.n_head_kv {
+                    let h0 = kv_h * kv_group;
+                    let out_sl = &mut sc.attn_out[h0 * c.head_dim..(h0 + kv_group) * c.head_dim];
+                    gqa_group_paged_range(
+                        &sc.q[h0 * c.head_dim..(h0 + kv_group) * c.head_dim],
+                        &sc.kv_pages,
+                        kv_h,
+                        kv_group,
+                        c.head_dim,
+                        c.n_kv_embd,
+                        0,
+                        total_t,
+                        scale,
+                        out_sl,
+                        m_sl,
+                        l_sl,
+                    );
+                    for g in 0..kv_group {
+                        let inv_l = if l_sl[g] > 0.0 { 1.0 / l_sl[g] } else { 0.0 };
+                        let row = &mut out_sl[g * c.head_dim..(g + 1) * c.head_dim];
+                        for v in row.iter_mut() {
+                            *v *= inv_l;
                         }
-                    }
-                    let mut sum_e = 0.0f32;
-                    for s in &mut sc.scores[..total_t] {
-                        let e = (*s - mx).exp();
-                        *s = e;
-                        sum_e += e;
-                    }
-                    let inv_sum = 1.0f32 / sum_e;
-                    let out_h = &mut sc.attn_out[h * c.head_dim..(h + 1) * c.head_dim];
-                    for p in 0..total_t {
-                        let w = sc.scores[p] * inv_sum;
-                        let vb = p * c.n_kv_embd + kv_h * c.head_dim;
-                        axpy_f32_slice(w, &sc.v_flat[vb..vb + c.head_dim], out_h);
                     }
                 }
             }
@@ -1375,10 +1550,7 @@ impl QwenModel {
             if lw.wo.needs_q8_0() {
                 quantize_row_q8_0(&sc.attn_out, &mut sc.q8_0_q);
             }
-            self.matvec_vnni(raw, &lw.wo, &sc.attn_out, &sc.q8k_q, &sc.q8_0_q, &mut sc.proj);
-            for i in 0..c.n_embd {
-                sc.x[i] += sc.proj[i];
-            }
+            self.matvec_vnni_add(raw, &lw.wo, &sc.attn_out, &sc.q8k_q, &sc.q8_0_q, &mut sc.x);
 
             // Fused SwiGLU FFN: quantize xn ONCE, run wgate + wup + silu in a single barrier!
             rms_norm(&sc.x, &lw.ffn_norm, c.rms_eps, &mut sc.xn);
@@ -1396,29 +1568,43 @@ impl QwenModel {
                 let (r0, r1) = row_range_aligned(c.n_ff, tid, nt);
                 let p = ffn_ptr.ptr();
                 let mut r = r0;
-                if let (Some(rg), Some(ru)) = (&lw.wgate.repacked, &lw.wup.repacked) {
-                    let max_aligned = (rg.n_panels().min(ru.n_panels()) * 16).min(r1);
-                    if r % 16 == 0 {
-                        let mut g16 = [0.0f32; 16];
-                        let mut u16 = [0.0f32; 16];
-                        while r + 16 <= max_aligned {
-                            rg.dot_panel16_single(r / 16, q8k_ref, q8_0_ref, &mut g16);
-                            ru.dot_panel16_single(r / 16, q8k_ref, q8_0_ref, &mut u16);
-                            for i in 0..16 {
-                                let g = g16[i];
-                                unsafe { *p.add(r + i) = (g / (1.0 + (-g).exp())) * u16[i] };
+                if lw.wgate.ggml_type == GgmlType::Q4K && lw.wup.ggml_type == GgmlType::Q4K {
+                    while r < r1 {
+                        let (g, u) = dot_2rows_q4_k_q8_k(
+                            lw.wgate.row_slice(raw, r),
+                            lw.wup.row_slice(raw, r),
+                            q8k_ref,
+                        );
+                        unsafe {
+                            *p.add(r) = (g / (1.0 + (-g).exp())) * u;
+                        }
+                        r += 1;
+                    }
+                } else {
+                    if let (Some(rg), Some(ru)) = (&lw.wgate.repacked, &lw.wup.repacked) {
+                        let max_aligned = (rg.n_panels().min(ru.n_panels()) * 16).min(r1);
+                        if r % 16 == 0 {
+                            let mut g16 = [0.0f32; 16];
+                            let mut u16 = [0.0f32; 16];
+                            while r + 16 <= max_aligned {
+                                rg.dot_panel16_single(r / 16, q8k_ref, q8_0_ref, &mut g16);
+                                ru.dot_panel16_single(r / 16, q8k_ref, q8_0_ref, &mut u16);
+                                for i in 0..16 {
+                                    let g = g16[i];
+                                    unsafe { *p.add(r + i) = (g / (1.0 + (-g).exp())) * u16[i] };
+                                }
+                                r += 16;
                             }
-                            r += 16;
                         }
                     }
-                }
-                while r < r1 {
-                    let g = lw.wgate.dot_row_vnni(raw, r, xn_ref, q8k_ref, q8_0_ref);
-                    let u = lw.wup.dot_row_vnni(raw, r, xn_ref, q8k_ref, q8_0_ref);
-                    unsafe {
-                        *p.add(r) = (g / (1.0 + (-g).exp())) * u;
+                    while r < r1 {
+                        let g = lw.wgate.dot_row_vnni(raw, r, xn_ref, q8k_ref, q8_0_ref);
+                        let u = lw.wup.dot_row_vnni(raw, r, xn_ref, q8k_ref, q8_0_ref);
+                        unsafe {
+                            *p.add(r) = (g / (1.0 + (-g).exp())) * u;
+                        }
+                        r += 1;
                     }
-                    r += 1;
                 }
             });
 
@@ -1428,10 +1614,7 @@ impl QwenModel {
             if lw.wdown.needs_q8_0() {
                 quantize_row_q8_0(&sc.ffn_hidden, &mut sc.q8_0_ff);
             }
-            self.matvec_vnni(raw, &lw.wdown, &sc.ffn_hidden, &sc.q8k_ff, &sc.q8_0_ff, &mut sc.proj);
-            for i in 0..c.n_embd {
-                sc.x[i] += sc.proj[i];
-            }
+            self.matvec_vnni_add(raw, &lw.wdown, &sc.ffn_hidden, &sc.q8k_ff, &sc.q8_0_ff, &mut sc.x);
         }
 
         kv.tokens_committed += 1;
@@ -2214,6 +2397,44 @@ impl NeuralKvBranch {
         self.pages.iter().map(|p| p.len()).sum()
     }
 
+    /// Resolve all committed KV slabs + active tail for `layer` into zero-copy read-only
+    /// `KvPageView` pointers under a single `SlabStore` lock (0 bytes copied).
+    fn resolve_layer_kv_pages(
+        &self,
+        layer: usize,
+        raw_ptrs: &mut Vec<(*const u8, usize, usize)>,
+        out_pages: &mut Vec<KvPageView>,
+    ) -> Result<usize, String> {
+        let n_kv_embd = self.n_kv_embd;
+        out_pages.clear();
+        self.slabs.resolve_live_slab_ptrs(&self.pages[layer], raw_ptrs)?;
+        let mut cursor = 0usize;
+        for &(base, byte_len, p_toks) in raw_ptrs.iter() {
+            let n_floats = p_toks * n_kv_embd;
+            debug_assert!(byte_len >= 8 + n_floats * 8);
+            let k_ptr = unsafe { base.add(8) as *const f32 };
+            let v_ptr = unsafe { base.add(8 + n_floats * 4) as *const f32 };
+            out_pages.push(KvPageView {
+                k_ptr,
+                v_ptr,
+                n_toks: p_toks,
+                start_pos: cursor,
+            });
+            cursor += p_toks;
+        }
+        let tail_n = self.tail_tokens[layer];
+        if tail_n > 0 {
+            out_pages.push(KvPageView {
+                k_ptr: self.tail_k[layer].as_ptr(),
+                v_ptr: self.tail_v[layer].as_ptr(),
+                n_toks: tail_n,
+                start_pos: cursor,
+            });
+            cursor += tail_n;
+        }
+        Ok(cursor)
+    }
+
     /// Copy all K and V vectors for `layer` (committed slabs + active tail) into flat contiguous
     /// buffers so batched causal GQA can run lock-free across all CPU threads.
     fn copy_layer_kv_flat(
@@ -2582,6 +2803,230 @@ pub fn wake_or_rebuild_app(
         },
         Some(logits),
     ))
+}
+
+/// GQA group-fused single-pass online-softmax over zero-copy `SlabStore` KV pages for one
+/// `(kv_h, [p_start, p_end))` stripe. Processes all `kv_group` query heads sharing `kv_h` in a
+/// single pass over each cached `(K[p], V[p])` vector with software prefetching (`_mm_prefetch`).
+#[allow(clippy::too_many_arguments)]
+fn gqa_group_paged_range(
+    q_group: &[f32],
+    pages: &[KvPageView],
+    kv_h: usize,
+    kv_group: usize,
+    head_dim: usize,
+    n_kv_embd: usize,
+    p_start: usize,
+    p_end: usize,
+    scale: f32,
+    acc_out: &mut [f32],
+    m_out: &mut [f32],
+    l_out: &mut [f32],
+) {
+    acc_out.fill(0.0);
+    m_out.fill(f32::NEG_INFINITY);
+    l_out.fill(0.0);
+    if p_start >= p_end {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_quant() && head_dim % 16 == 0 && kv_group <= 8 {
+        unsafe {
+            gqa_group_paged_range_avx512(
+                q_group, pages, kv_h, kv_group, head_dim, n_kv_embd, p_start, p_end, scale,
+                acc_out, m_out, l_out,
+            );
+        }
+        return;
+    }
+
+    let kv_off = kv_h * head_dim;
+    for page in pages {
+        let pg_end = page.start_pos + page.n_toks;
+        if pg_end <= p_start {
+            continue;
+        }
+        if page.start_pos >= p_end {
+            break;
+        }
+        let lo = p_start.saturating_sub(page.start_pos);
+        let hi = (p_end - page.start_pos).min(page.n_toks);
+        for local_p in lo..hi {
+            let off = local_p * n_kv_embd + kv_off;
+            let k_row = unsafe { std::slice::from_raw_parts(page.k_ptr.add(off), head_dim) };
+            let v_row = unsafe { std::slice::from_raw_parts(page.v_ptr.add(off), head_dim) };
+            for g in 0..kv_group {
+                let qh = &q_group[g * head_dim..(g + 1) * head_dim];
+                let s = dot_f32_slice(qh, k_row) * scale;
+                let m_old = m_out[g];
+                let out_g = &mut acc_out[g * head_dim..(g + 1) * head_dim];
+                if s > m_old {
+                    let alpha = if m_old.is_finite() { (m_old - s).exp() } else { 0.0 };
+                    m_out[g] = s;
+                    l_out[g] = l_out[g] * alpha + 1.0;
+                    for d in 0..head_dim {
+                        out_g[d] = out_g[d] * alpha + v_row[d];
+                    }
+                } else {
+                    let w = (s - m_old).exp();
+                    l_out[g] += w;
+                    axpy_f32_slice(w, v_row, out_g);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gqa_group_paged_range_avx512(
+    q_group: &[f32],
+    pages: &[KvPageView],
+    kv_h: usize,
+    kv_group: usize,
+    head_dim: usize,
+    n_kv_embd: usize,
+    p_start: usize,
+    p_end: usize,
+    scale: f32,
+    acc_out: &mut [f32],
+    m_out: &mut [f32],
+    l_out: &mut [f32],
+) {
+    use core::arch::x86_64::*;
+    let kv_off = kv_h * head_dim;
+    let q_ptr = q_group.as_ptr();
+    let acc_ptr = acc_out.as_mut_ptr();
+    let mut scores = [0.0f32; 8];
+    let mut alphas = [1.0f32; 8];
+    let mut ws = [0.0f32; 8];
+
+    for (pg_idx, page) in pages.iter().enumerate() {
+        let pg_end = page.start_pos + page.n_toks;
+        if pg_end <= p_start {
+            continue;
+        }
+        if page.start_pos >= p_end {
+            break;
+        }
+        let lo = p_start.saturating_sub(page.start_pos);
+        let hi = (p_end - page.start_pos).min(page.n_toks);
+        for local_p in lo..hi {
+            // Software prefetch 2 tokens ahead into L1d (hides DDR5/L3 latency)
+            if local_p + 2 < hi {
+                let pf_off = (local_p + 2) * n_kv_embd + kv_off;
+                unsafe {
+                    let kp = page.k_ptr.add(pf_off) as *const i8;
+                    let vp = page.v_ptr.add(pf_off) as *const i8;
+                    _mm_prefetch::<_MM_HINT_T0>(kp);
+                    _mm_prefetch::<_MM_HINT_T0>(kp.add(256));
+                    _mm_prefetch::<_MM_HINT_T0>(vp);
+                    _mm_prefetch::<_MM_HINT_T0>(vp.add(256));
+                }
+            } else if pg_idx + 1 < pages.len() && pages[pg_idx + 1].start_pos < p_end {
+                let next_pg = &pages[pg_idx + 1];
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(next_pg.k_ptr.add(kv_off) as *const i8);
+                    _mm_prefetch::<_MM_HINT_T0>(next_pg.v_ptr.add(kv_off) as *const i8);
+                }
+            }
+
+            let off = local_p * n_kv_embd + kv_off;
+            let k_p = unsafe { page.k_ptr.add(off) };
+            let v_p = unsafe { page.v_ptr.add(off) };
+
+            // Single pass over K[p]: compute all `kv_group` dot products against ONE K load!
+            let mut dot_acc = [_mm512_setzero_ps(); 8];
+            let mut d = 0usize;
+            while d < head_dim {
+                let kv = unsafe { _mm512_loadu_ps(k_p.add(d)) };
+                for g in 0..kv_group {
+                    let qv = unsafe { _mm512_loadu_ps(q_ptr.add(g * head_dim + d)) };
+                    dot_acc[g] = _mm512_fmadd_ps(qv, kv, dot_acc[g]);
+                }
+                d += 16;
+            }
+            for g in 0..kv_group {
+                scores[g] = _mm512_reduce_add_ps(dot_acc[g]) * scale;
+                let s = scores[g];
+                let m_old = m_out[g];
+                if s > m_old {
+                    let a = if m_old.is_finite() { (m_old - s).exp() } else { 0.0 };
+                    m_out[g] = s;
+                    l_out[g] = l_out[g] * a + 1.0;
+                    alphas[g] = a;
+                    ws[g] = 1.0;
+                } else {
+                    let w = (s - m_old).exp();
+                    l_out[g] += w;
+                    alphas[g] = 1.0;
+                    ws[g] = w;
+                }
+            }
+
+            // Single pass over V[p]: update all `kv_group` accumulators against ONE V load!
+            let mut va = [_mm512_setzero_ps(); 8];
+            let mut vw = [_mm512_setzero_ps(); 8];
+            for g in 0..kv_group {
+                va[g] = _mm512_set1_ps(alphas[g]);
+                vw[g] = _mm512_set1_ps(ws[g]);
+            }
+            let mut d = 0usize;
+            while d < head_dim {
+                let vv = unsafe { _mm512_loadu_ps(v_p.add(d)) };
+                for g in 0..kv_group {
+                    let ap = unsafe { acc_ptr.add(g * head_dim + d) };
+                    let cur = unsafe { _mm512_loadu_ps(ap) };
+                    let scaled = _mm512_mul_ps(cur, va[g]);
+                    unsafe { _mm512_storeu_ps(ap, _mm512_fmadd_ps(vw[g], vv, scaled)) };
+                }
+                d += 16;
+            }
+        }
+    }
+}
+
+/// Exact online-softmax merge across `n_stripes` partial `(m, l, acc)` attention stripes.
+fn merge_gqa_stripes(
+    stripe_acc: &[f32],
+    stripe_m: &[f32],
+    stripe_l: &[f32],
+    n_stripes: usize,
+    n_head: usize,
+    head_dim: usize,
+    attn_out: &mut [f32],
+) {
+    for h in 0..n_head {
+        let mut m_max = f32::NEG_INFINITY;
+        for s in 0..n_stripes {
+            let ms = stripe_m[s * n_head + h];
+            if ms > m_max {
+                m_max = ms;
+            }
+        }
+        let mut l_tot = 0.0f32;
+        let mut scales = [0.0f32; MAX_GQA_STRIPES];
+        for s in 0..n_stripes {
+            let ls = stripe_l[s * n_head + h];
+            if ls > 0.0 {
+                let w = (stripe_m[s * n_head + h] - m_max).exp();
+                scales[s] = w;
+                l_tot += ls * w;
+            }
+        }
+        let inv_l = if l_tot > 0.0 { 1.0 / l_tot } else { 0.0 };
+        let out_h = &mut attn_out[h * head_dim..(h + 1) * head_dim];
+        out_h.fill(0.0);
+        for s in 0..n_stripes {
+            let w = scales[s] * inv_l;
+            if w != 0.0 {
+                let base = (s * n_head + h) * head_dim;
+                axpy_f32_slice(w, &stripe_acc[base..base + head_dim], out_h);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3001,5 +3446,105 @@ mod tests {
         assert_eq!(toks_rep, toks_raw);
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cpu_gqa_group_fused_striped_matches_scalar_reference() {
+        let n_head = 12usize;
+        let n_head_kv = 2usize;
+        let kv_group = n_head / n_head_kv;
+        let head_dim = 128usize;
+        let n_kv_embd = n_head_kv * head_dim;
+        let total_t = 97usize;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let mut s = 0xCAFE_BABE_1234_5678u64;
+        let mut next_f = || -> f32 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (((s % 2001) as f32) - 1000.0) * 0.002
+        };
+
+        let q: Vec<f32> = (0..n_head * head_dim).map(|_| next_f()).collect();
+        let k_all: Vec<f32> = (0..total_t * n_kv_embd).map(|_| next_f()).collect();
+        let v_all: Vec<f32> = (0..total_t * n_kv_embd).map(|_| next_f()).collect();
+
+        // Store into real NeuralKvBranch (multiple 16-tok slabs + partial tail)
+        let slabs = Arc::new(SlabStore::new(4 * 1024 * 1024, None).unwrap());
+        let mut kv = NeuralKvBranch::new(slabs, 1, n_kv_embd);
+        for p in 0..total_t {
+            kv.append_layer_kv(
+                0,
+                &k_all[p * n_kv_embd..(p + 1) * n_kv_embd],
+                &v_all[p * n_kv_embd..(p + 1) * n_kv_embd],
+            )
+            .unwrap();
+        }
+        let mut raw_ptrs = Vec::new();
+        let mut pages = Vec::new();
+        let got_t = kv.resolve_layer_kv_pages(0, &mut raw_ptrs, &mut pages).unwrap();
+        assert_eq!(got_t, total_t);
+        assert_eq!(pages.len(), 7); // 6 committed 16-tok slabs + 1 tail token
+
+        // Scalar 2-pass reference
+        let mut ref_out = vec![0.0f32; n_head * head_dim];
+        for h in 0..n_head {
+            let kv_h = h / kv_group;
+            let qh = &q[h * head_dim..(h + 1) * head_dim];
+            let mut scores = vec![0.0f32; total_t];
+            let mut mx = f32::NEG_INFINITY;
+            for p in 0..total_t {
+                let kb = p * n_kv_embd + kv_h * head_dim;
+                let sc: f32 = qh.iter().zip(&k_all[kb..kb + head_dim]).map(|(a, b)| a * b).sum::<f32>() * scale;
+                scores[p] = sc;
+                if sc > mx {
+                    mx = sc;
+                }
+            }
+            let sum_e: f32 = scores.iter_mut().map(|v| { *v = (*v - mx).exp(); *v }).sum();
+            let out_h = &mut ref_out[h * head_dim..(h + 1) * head_dim];
+            for p in 0..total_t {
+                let w = scores[p] / sum_e;
+                let vb = p * n_kv_embd + kv_h * head_dim;
+                for d in 0..head_dim {
+                    out_h[d] += w * v_all[vb + d];
+                }
+            }
+        }
+
+        // Striped 8-stripe group-fused zero-copy paged GQA
+        let n_stripes = 8usize;
+        let mut stripe_acc = vec![0.0f32; n_stripes * n_head * head_dim];
+        let mut stripe_m = vec![f32::NEG_INFINITY; n_stripes * n_head];
+        let mut stripe_l = vec![0.0f32; n_stripes * n_head];
+        for kv_h in 0..n_head_kv {
+            let h0 = kv_h * kv_group;
+            for st in 0..n_stripes {
+                let p0 = (st * total_t) / n_stripes;
+                let p1 = ((st + 1) * total_t) / n_stripes;
+                let acc_b = (st * n_head + h0) * head_dim;
+                let m_b = st * n_head + h0;
+                gqa_group_paged_range(
+                    &q[h0 * head_dim..(h0 + kv_group) * head_dim],
+                    &pages,
+                    kv_h,
+                    kv_group,
+                    head_dim,
+                    n_kv_embd,
+                    p0,
+                    p1,
+                    scale,
+                    &mut stripe_acc[acc_b..acc_b + kv_group * head_dim],
+                    &mut stripe_m[m_b..m_b + kv_group],
+                    &mut stripe_l[m_b..m_b + kv_group],
+                );
+            }
+        }
+        let mut fast_out = vec![0.0f32; n_head * head_dim];
+        merge_gqa_stripes(&stripe_acc, &stripe_m, &stripe_l, n_stripes, n_head, head_dim, &mut fast_out);
+
+        let max_diff = ref_out.iter().zip(&fast_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "striped GQA max_diff={max_diff:.3e}");
     }
 }

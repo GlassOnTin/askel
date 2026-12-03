@@ -10,9 +10,9 @@ use crucible_runtime::qwen4_block::{current_vm_rss_mib, max_abs_diff_f32};
 
 use crate::cuda_driver::CUdeviceptr;
 use crate::engine::{
-    Blk47CapturedStep, Blk47LoraWeights, FullAttnRefs, GpuMixer, GpuSsmWeights,
-    HybridQwen4V17Engine, K2StepTelemetry, MtpDraftResult, StepTelemetry, IQ4_NL_BLOCK_BYTES,
-    IQ4_NL_BLOCK_ELEMS,
+    Blk47CapturedStep, Blk47LoraWeights, FullAttnRefs, GpuDenseFfn, GpuMixer, GpuSsmWeights,
+    HybridFfn, HybridQwen4V17Engine, K2StepTelemetry, MtpDraftResult, StepTelemetry,
+    IQ4_NL_BLOCK_BYTES, IQ4_NL_BLOCK_ELEMS,
 };
 use crate::moe_pool::K2ExpertEntry;
 use crate::paged_kv::{
@@ -805,6 +805,97 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.launch_gemv2_raw(w.attn_output.0, w.attn_output.1, &self.sc.attn_out, &self.sc.layer_out, n_embd, q_dim)
     }
 
+    pub(crate) fn launch_indirect_cached_moe_k2_concurrent(
+        &self,
+        cache_layer: usize,
+        g_type: GgmlType,
+        d_type: GgmlType,
+        up_off_in_slot: u64,
+        down_off_in_slot: u64,
+    ) -> Result<(), String> {
+        if !self.use_mmvq {
+            self.launch_indirect_cached_moe_slot(cache_layer, g_type, d_type, up_off_in_slot, down_off_in_slot, 0)?;
+            return self.launch_indirect_cached_moe_slot(cache_layer, g_type, d_type, up_off_in_slot, down_off_in_slot, 1);
+        }
+        let n_embd = self.cfg.n_embd;
+        let n_ff = self.cfg.n_ff_exp;
+        let top_k = self.cfg.expert_used_count;
+        let st = self.stream.stream;
+
+        let f_gu = match g_type {
+            GgmlType::Q4K => self.k.moe_ind_gu_q4k_2slot,
+            GgmlType::Q5K => self.k.moe_ind_gu_q5k_2slot,
+            other => return Err(format!("unsupported indirect 2-slot gate/up type {other:?}")),
+        };
+        let f_dn = match d_type {
+            GgmlType::Q5_1 => self.k.moe_ind_dn_q51_2slot,
+            GgmlType::Q8_0 => self.k.moe_ind_dn_q80_2slot,
+            other => return Err(format!("unsupported indirect 2-slot down type {other:?}")),
+        };
+        {
+            let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+            let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
+            let mut uo = up_off_in_slot;
+            let mut psl0 = self.sc.hit_slots.ptr(0);
+            let mut psl1 = self.sc.hit_slots.ptr(1);
+            let mut px0 = self.sc.cur_q8.ptr(0);
+            let mut px1 = self.sc.cur_q8.ptr(1);
+            let mut pi0 = self.sc.ind_inter.ptr(0);
+            let mut pi1 = self.sc.ind_inter.ptr(1);
+            let mut nf = n_ff as i32;
+            let mut nc = n_embd as i32;
+            let mut a: [*mut c_void; 11] = [
+                &mut pa as *mut _ as *mut c_void,
+                &mut ss as *mut _ as *mut c_void,
+                &mut uo as *mut _ as *mut c_void,
+                &mut psl0 as *mut _ as *mut c_void,
+                &mut psl1 as *mut _ as *mut c_void,
+                &mut px0 as *mut _ as *mut c_void,
+                &mut px1 as *mut _ as *mut c_void,
+                &mut pi0 as *mut _ as *mut c_void,
+                &mut pi1 as *mut _ as *mut c_void,
+                &mut nf as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, f_gu, [n_ff.div_ceil(4) as u32, top_k as u32, 2], [128, 1, 1], 0, &mut a)?;
+        }
+        self.launch_quantize_q8_1(self.sc.ind_inter.ptr(0), self.sc.ind_inter_q8.ptr(0), top_k, n_ff)?;
+        self.launch_quantize_q8_1(self.sc.ind_inter.ptr(1), self.sc.ind_inter_q8.ptr(1), top_k, n_ff)?;
+        {
+            let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+            let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
+            let mut doff = down_off_in_slot;
+            let mut psl0 = self.sc.hit_slots.ptr(0);
+            let mut psl1 = self.sc.hit_slots.ptr(1);
+            let mut pwt0 = self.sc.top_wts.ptr(0);
+            let mut pwt1 = self.sc.top_wts.ptr(1);
+            let mut pi0 = self.sc.ind_inter_q8.ptr(0);
+            let mut pi1 = self.sc.ind_inter_q8.ptr(1);
+            let mut po0 = self.sc.moe_gpu_acc.ptr(0);
+            let mut po1 = self.sc.moe_gpu_acc.ptr(1);
+            let mut tk = top_k as i32;
+            let mut nr = n_embd as i32;
+            let mut nc = n_ff as i32;
+            let mut a: [*mut c_void; 14] = [
+                &mut pa as *mut _ as *mut c_void,
+                &mut ss as *mut _ as *mut c_void,
+                &mut doff as *mut _ as *mut c_void,
+                &mut psl0 as *mut _ as *mut c_void,
+                &mut psl1 as *mut _ as *mut c_void,
+                &mut pwt0 as *mut _ as *mut c_void,
+                &mut pwt1 as *mut _ as *mut c_void,
+                &mut pi0 as *mut _ as *mut c_void,
+                &mut pi1 as *mut _ as *mut c_void,
+                &mut po0 as *mut _ as *mut c_void,
+                &mut po1 as *mut _ as *mut c_void,
+                &mut tk as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, f_dn, [n_embd.div_ceil(4) as u32, 1, 2], [128, 1, 1], 0, &mut a)
+        }
+    }
+
     pub(crate) fn launch_indirect_cached_moe_slot(
         &self,
         cache_layer: usize,
@@ -957,11 +1048,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         let fully_resident = self.hot_cache.is_layer_fully_resident(cache_layer);
         let (g_view, u_view, d_view, shexp_gi_ptr, up_off, down_off) = {
-            let moe = if is_mtp {
-                &self.mtp.as_ref().unwrap().block.moe
+            let ffn = if is_mtp {
+                &self.mtp.as_ref().unwrap().block.ffn
             } else {
-                &self.layers[layer_idx].moe
+                &self.layers[layer_idx].ffn
             };
+            if let HybridFfn::Dense(d) = ffn {
+                self.run_dense_ffn_k1(d)?;
+                return Ok(());
+            }
+            let moe = ffn.as_moe()?;
             // 1. Router + Top-10 + GPU-resident slot lookup (`98 KiB` VRAM table)
             self.launch_gemv(&moe.gate_inp, self.sc.cur.ptr(0), self.sc.router_logits.ptr(0), n_exp, n_embd)?;
             {
@@ -1167,14 +1263,55 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
     }
 
     /// Zero-Per-Layer-Sync Speculative Fast-Path MoE (`K=1`):
+    pub(crate) fn run_dense_ffn_k1(&self, d: &GpuDenseFfn<'ctx>) -> Result<(), String> {
+        let n_embd = self.cfg.n_embd;
+        let st = self.stream.stream;
+        self.launch_gemv(&d.gate, self.sc.cur.ptr(0), self.sc.shexp_g.ptr(0), d.n_ff, n_embd)?;
+        self.launch_gemv(&d.up, self.sc.cur.ptr(0), self.sc.shexp_u.ptr(0), d.n_ff, n_embd)?;
+        {
+            let mut pg = self.sc.shexp_g.ptr(0);
+            let mut pu = self.sc.shexp_u.ptr(0);
+            let mut n = d.n_ff as i32;
+            let mut a: [*mut c_void; 3] = [
+                &mut pg as *mut _ as *mut c_void,
+                &mut pu as *mut _ as *mut c_void,
+                &mut n as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.swiglu, [d.n_ff.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        self.launch_gemv(&d.down, self.sc.shexp_g.ptr(0), self.sc.layer_out.ptr(0), n_embd, d.n_ff)
+    }
+
+    pub(crate) fn run_dense_ffn_k2(&self, d: &GpuDenseFfn<'ctx>) -> Result<(), String> {
+        let n_embd = self.cfg.n_embd;
+        let st = self.stream.stream;
+        self.launch_gemv2(&d.gate, &self.sc.cur, &self.sc.shexp_g, d.n_ff, n_embd)?;
+        self.launch_gemv2(&d.up, &self.sc.cur, &self.sc.shexp_u, d.n_ff, n_embd)?;
+        for slot in 0..2 {
+            let mut pg = self.sc.shexp_g.ptr(slot);
+            let mut pu = self.sc.shexp_u.ptr(slot);
+            let mut n = d.n_ff as i32;
+            let mut a: [*mut c_void; 3] = [
+                &mut pg as *mut _ as *mut c_void,
+                &mut pu as *mut _ as *mut c_void,
+                &mut n as *mut _ as *mut c_void,
+            ];
+            self.ctx.launch_on(st, self.k.swiglu, [d.n_ff.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+        }
+        self.launch_gemv2(&d.down, &self.sc.shexp_g, &self.sc.layer_out, n_embd, d.n_ff)
+    }
+
     /// Atomically increments `d_total_misses` on any miss — ZERO host synchronization!
     pub(crate) fn run_moe_zero_sync_k1(&self, layer_idx: usize) -> Result<(), String> {
+        if let HybridFfn::Dense(ref d) = self.layers[layer_idx].ffn {
+            return self.run_dense_ffn_k1(d);
+        }
         let n_embd = self.cfg.n_embd;
         let n_exp = self.cfg.expert_count;
         let n_sh = self.cfg.n_ff_shexp;
         let top_k = self.cfg.expert_used_count;
         let st = self.stream.stream;
-        let moe = &self.layers[layer_idx].moe;
+        let moe = self.layers[layer_idx].ffn.as_moe()?;
 
         self.launch_gemv(&moe.gate_inp, self.sc.cur.ptr(0), self.sc.router_logits.ptr(0), n_exp, n_embd)?;
         {
@@ -1258,12 +1395,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
     /// Zero-Per-Layer-Sync Speculative Fast-Path MoE (`K=2`):
     /// Atomically increments `d_total_misses` for BOTH tokens — ZERO host synchronization!
     pub(crate) fn run_moe_zero_sync_k2(&self, layer_idx: usize) -> Result<(), String> {
+        if let HybridFfn::Dense(ref d) = self.layers[layer_idx].ffn {
+            return self.run_dense_ffn_k2(d);
+        }
         let n_embd = self.cfg.n_embd;
         let n_exp = self.cfg.expert_count;
         let n_sh = self.cfg.n_ff_shexp;
         let top_k = self.cfg.expert_used_count;
         let st = self.stream.stream;
-        let moe = &self.layers[layer_idx].moe;
+        let moe = self.layers[layer_idx].ffn.as_moe()?;
 
         self.launch_gemv2(&moe.gate_inp, &self.sc.cur, &self.sc.router_logits, n_exp, n_embd)?;
         for slot in 0..2 {
@@ -1309,21 +1449,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         }
         self.launch_gemv2(&moe.shexp_down, &self.sc.shexp_g, &self.sc.shexp_d, n_embd, n_sh)?;
 
-        self.launch_indirect_cached_moe_slot(
+        self.launch_indirect_cached_moe_k2_concurrent(
             layer_idx,
             moe.gate_exps.ggml_type,
             moe.down_exps.ggml_type,
             moe.up_off_in_slot,
             moe.down_off_in_slot,
-            0,
-        )?;
-        self.launch_indirect_cached_moe_slot(
-            layer_idx,
-            moe.gate_exps.ggml_type,
-            moe.down_exps.ggml_type,
-            moe.up_off_in_slot,
-            moe.down_off_in_slot,
-            1,
         )?;
 
         for slot in 0..2 {
@@ -1353,6 +1484,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
     }
 
     pub(crate) fn run_hybrid_moe_k2(&mut self, layer_idx: usize) -> Result<(), String> {
+        if let HybridFfn::Dense(ref d) = self.layers[layer_idx].ffn {
+            self.last_k2_misses = 0;
+            return self.run_dense_ffn_k2(d);
+        }
         let n_embd = self.cfg.n_embd;
         let n_exp = self.cfg.expert_count;
         let n_ff = self.cfg.n_ff_exp;
@@ -1362,7 +1497,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         let fully_resident = self.hot_cache.is_layer_fully_resident(layer_idx);
         let (g_view, u_view, d_view, shexp_gi_ptr, up_off, down_off) = {
-            let moe = &self.layers[layer_idx].moe;
+            let moe = self.layers[layer_idx].ffn.as_moe()?;
             // Single GDDR7 read for 512-expert router across K=2!
             self.launch_gemv2(&moe.gate_inp, &self.sc.cur, &self.sc.router_logits, n_exp, n_embd)?;
             for slot in 0..2 {
@@ -1420,9 +1555,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             (moe.gate_exps, moe.up_exps, moe.down_exps, moe.shexp_gate_inp.ptr, moe.up_off_in_slot, moe.down_off_in_slot)
         };
 
-        // Launch 2D-grid indirect cached MoE for BOTH tokens asynchronously behind `ev_lookup`!
-        self.launch_indirect_cached_moe_slot(layer_idx, g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
-        self.launch_indirect_cached_moe_slot(layer_idx, g_view.ggml_type, d_view.ggml_type, up_off, down_off, 1)?;
+        // Launch 2D-grid indirect cached MoE for BOTH tokens concurrently (`grid.z = 2`) behind `ev_lookup`!
+        self.launch_indirect_cached_moe_k2_concurrent(layer_idx, g_view.ggml_type, d_view.ggml_type, up_off, down_off)?;
 
         let misses = if fully_resident {
             [0usize, 0usize]
@@ -1610,7 +1744,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let n_embd = self.cfg.n_embd;
         let n_ff = self.cfg.n_ff_exp;
         let st = self.stream.stream;
-        let moe = &self.layers[layer_idx].moe;
+        let moe = self.layers[layer_idx].ffn.as_moe()?;
         let g_view = moe.gate_exps;
         let u_view = moe.up_exps;
         let d_view = moe.down_exps;
@@ -2676,7 +2810,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     lora.rank,
                     lora.scale,
                 )?;
-                let shexp_gi_ptr = self.layers[il].moe.shexp_gate_inp.ptr;
+                let shexp_gi_ptr = self.layers[il].ffn.as_moe()?.shexp_gate_inp.ptr;
                 let mut pgi = shexp_gi_ptr;
                 let mut pcur = self.sc.cur.ptr(0);
                 let mut psh = self.sc.shexp_d.ptr(0);
@@ -2771,9 +2905,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             }
             let layer_idx = layer_u16 as usize;
             let moe = if layer_idx < self.layers.len() {
-                &self.layers[layer_idx].moe
+                let Ok(m) = self.layers[layer_idx].ffn.as_moe() else {
+                    continue;
+                };
+                m
             } else if let Some(ref mtp) = self.mtp {
-                &mtp.block.moe
+                let Ok(m) = mtp.block.ffn.as_moe() else {
+                    continue;
+                };
+                m
             } else {
                 continue;
             };

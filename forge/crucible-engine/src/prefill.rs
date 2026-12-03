@@ -11,7 +11,7 @@ use crucible_runtime::qwen4_block::current_vm_rss_mib;
 use crucible_runtime::qwen_engine::f16_to_f32;
 
 use crate::engine::{
-    GpuHcMixer, GpuMixer, HybridQwen4V17Engine, StepTelemetry, IQ4_NL_BLOCK_BYTES,
+    GpuHcMixer, GpuMixer, HybridFfn, HybridQwen4V17Engine, StepTelemetry, IQ4_NL_BLOCK_BYTES,
     IQ4_NL_BLOCK_ELEMS, MAX_PREFILL_BATCH, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS,
 };
 use crate::moe_pool::ExpertTokenGroup;
@@ -517,7 +517,27 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         let fully_resident = self.hot_cache.is_layer_fully_resident(layer_idx);
         let (g_view, u_view, d_view, shexp_gi_ptr, up_off, down_off) = {
-            let moe = &self.layers[layer_idx].moe;
+            if let HybridFfn::Dense(ref d) = self.layers[layer_idx].ffn {
+                self.launch_gemm_batch(&d.gate, self.sc.batch.cur.ptr, self.sc.batch.shexp_g.ptr, d.n_ff, n_embd, batch)?;
+                self.launch_gemm_batch(&d.up, self.sc.batch.cur.ptr, self.sc.batch.shexp_u.ptr, d.n_ff, n_embd, batch)?;
+                {
+                    let mut pg = self.sc.batch.shexp_g.ptr;
+                    let mut pu = self.sc.batch.shexp_u.ptr;
+                    let mut n = d.n_ff as i32;
+                    let mut b = batch as i32;
+                    let mut a: [*mut c_void; 4] = [
+                        &mut pg as *mut _ as *mut c_void,
+                        &mut pu as *mut _ as *mut c_void,
+                        &mut n as *mut _ as *mut c_void,
+                        &mut b as *mut _ as *mut c_void,
+                    ];
+                    let total = batch * d.n_ff;
+                    self.ctx.launch_on(st, self.k.swiglu_b, [total.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+                }
+                self.launch_gemm_batch(&d.down, self.sc.batch.shexp_g.ptr, self.sc.batch.layer_out.ptr, n_embd, d.n_ff, batch)?;
+                return Ok(());
+            }
+            let moe = self.layers[layer_idx].ffn.as_moe()?;
             // 1. Batched Router GEMM + Top-10 + GPU-resident slot lookup across all `batch` tokens
             self.launch_gemm_batch(
                 &moe.gate_inp,
@@ -1099,31 +1119,60 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     if hyd > 0 {
                         self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
                     }
-                    let mut pqg = self.sc.batch.q_and_gate.ptr;
-                    let mut pk_kept = 0u64;
-                    let mut tb = top_blocks as i32;
-                    let mut itk = self.indexer_top_k as i32;
-                    let mut kp = kpool as i32;
-                    let mut pout = self.sc.batch.attn_out.ptr;
-                    let mut nh = n_head as i32;
-                    let mut nhkv = n_head_kv as i32;
-                    let mut hd = head_dim as i32;
-                    let mut ps = pos_start as i32;
-                    let mut a: [*mut c_void; 12] = [
-                        &mut pqg as *mut _ as *mut c_void,
-                        &mut p_k_tbl as *mut _ as *mut c_void,
-                        &mut p_v_tbl as *mut _ as *mut c_void,
-                        &mut pk_kept as *mut _ as *mut c_void,
-                        &mut tb as *mut _ as *mut c_void,
-                        &mut itk as *mut _ as *mut c_void,
-                        &mut kp as *mut _ as *mut c_void,
-                        &mut pout as *mut _ as *mut c_void,
-                        &mut nh as *mut _ as *mut c_void,
-                        &mut nhkv as *mut _ as *mut c_void,
-                        &mut hd as *mut _ as *mut c_void,
-                        &mut ps as *mut _ as *mut c_void,
-                    ];
-                    self.ctx.launch_on(st, self.k.qsa_gqa_pf16_b, [n_head as u32, batch as u32, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
+                    if self.use_flash_attn && head_dim == 256 {
+                        let mut pqg = self.sc.batch.q_and_gate.ptr;
+                        let mut pout = self.sc.batch.attn_out.ptr;
+                        let mut b_i = batch as i32;
+                        let mut nh = n_head as i32;
+                        let mut nhkv = n_head_kv as i32;
+                        let mut hd = head_dim as i32;
+                        let mut ps = pos_start as i32;
+                        let mut a: [*mut c_void; 9] = [
+                            &mut pqg as *mut _ as *mut c_void,
+                            &mut p_k_tbl as *mut _ as *mut c_void,
+                            &mut p_v_tbl as *mut _ as *mut c_void,
+                            &mut pout as *mut _ as *mut c_void,
+                            &mut b_i as *mut _ as *mut c_void,
+                            &mut nh as *mut _ as *mut c_void,
+                            &mut nhkv as *mut _ as *mut c_void,
+                            &mut hd as *mut _ as *mut c_void,
+                            &mut ps as *mut _ as *mut c_void,
+                        ];
+                        self.ctx.launch_on(
+                            st,
+                            self.k.qsa_flash_attn_b,
+                            [n_head as u32, batch.div_ceil(16) as u32, 1],
+                            [128, 1, 1],
+                            0,
+                            &mut a,
+                        )?;
+                    } else {
+                        let mut pqg = self.sc.batch.q_and_gate.ptr;
+                        let mut pk_kept = 0u64;
+                        let mut tb = top_blocks as i32;
+                        let mut itk = self.indexer_top_k as i32;
+                        let mut kp = kpool as i32;
+                        let mut pout = self.sc.batch.attn_out.ptr;
+                        let mut nh = n_head as i32;
+                        let mut nhkv = n_head_kv as i32;
+                        let mut hd = head_dim as i32;
+                        let mut ps = pos_start as i32;
+                        let mut a: [*mut c_void; 12] = [
+                            &mut pqg as *mut _ as *mut c_void,
+                            &mut p_k_tbl as *mut _ as *mut c_void,
+                            &mut p_v_tbl as *mut _ as *mut c_void,
+                            &mut pk_kept as *mut _ as *mut c_void,
+                            &mut tb as *mut _ as *mut c_void,
+                            &mut itk as *mut _ as *mut c_void,
+                            &mut kp as *mut _ as *mut c_void,
+                            &mut pout as *mut _ as *mut c_void,
+                            &mut nh as *mut _ as *mut c_void,
+                            &mut nhkv as *mut _ as *mut c_void,
+                            &mut hd as *mut _ as *mut c_void,
+                            &mut ps as *mut _ as *mut c_void,
+                        ];
+                        self.ctx.launch_on(st, self.k.qsa_gqa_pf16_b, [n_head as u32, batch as u32, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
+                    }
                 } else {
                     // Sparse QSA Top-2048 batched scoring + live DDR5 hydration & LRU spill!
                     self.launch_gemm_batch_raw(

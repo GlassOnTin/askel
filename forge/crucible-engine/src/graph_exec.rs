@@ -485,6 +485,63 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.ctx.launch_on(st, self.k.kv_append_pf16_ind, [kv_dim.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
         }
         if w.compress_ratio > 0 {
+            if self.use_split_kv {
+                let mut pq = self.sc.q.ptr;
+                let mut pkb = self.sc.kept_blocks.ptr;
+                let mut pnk = self.sc.qsa_n_kept.ptr;
+                let mut kp = w.compress_ratio as i32;
+                let mut pso = self.sc.split_kv_out.ptr;
+                let mut pml = self.sc.split_kv_ml.ptr;
+                let mut nh = c.n_head as i32;
+                let mut nkv = c.n_head_kv as i32;
+                let mut hd = c.head_dim as i32;
+                let mut ns = crate::engine::SPLIT_KV_STRIPES as i32;
+                let mut pmeta = self.sc.step_meta.ptr;
+                let mut midx = meta_idx as i32;
+                let mut a: [*mut c_void; 14] = [
+                    &mut pq as *mut _ as *mut c_void,
+                    &mut p_k_tbl as *mut _ as *mut c_void,
+                    &mut p_v_tbl as *mut _ as *mut c_void,
+                    &mut pkb as *mut _ as *mut c_void,
+                    &mut pnk as *mut _ as *mut c_void,
+                    &mut kp as *mut _ as *mut c_void,
+                    &mut pso as *mut _ as *mut c_void,
+                    &mut pml as *mut _ as *mut c_void,
+                    &mut nh as *mut _ as *mut c_void,
+                    &mut nkv as *mut _ as *mut c_void,
+                    &mut hd as *mut _ as *mut c_void,
+                    &mut ns as *mut _ as *mut c_void,
+                    &mut pmeta as *mut _ as *mut c_void,
+                    &mut midx as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(
+                    st,
+                    self.k.qsa_split_kv_ind,
+                    [c.n_head as u32, crate::engine::SPLIT_KV_STRIPES as u32, 1],
+                    [128, 1, 1],
+                    0,
+                    &mut a,
+                )?;
+                let mut pgate = self.sc.attn_gate.ptr;
+                let mut po = self.sc.attn_out.ptr(slot);
+                let mut am: [*mut c_void; 7] = [
+                    &mut pso as *mut _ as *mut c_void,
+                    &mut pml as *mut _ as *mut c_void,
+                    &mut pgate as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut nh as *mut _ as *mut c_void,
+                    &mut hd as *mut _ as *mut c_void,
+                    &mut ns as *mut _ as *mut c_void,
+                ];
+                return self.ctx.launch_on(
+                    st,
+                    self.k.qsa_split_kv_merge_gate,
+                    [c.n_head as u32, 1, 1],
+                    [c.head_dim as u32, 1, 1],
+                    0,
+                    &mut am,
+                );
+            }
             let mut pq = self.sc.q.ptr;
             let mut pkb = self.sc.kept_blocks.ptr;
             let mut pnk = self.sc.qsa_n_kept.ptr;

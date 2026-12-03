@@ -15,7 +15,10 @@ use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::qwen4_block::current_vm_rss_mib;
 
 use crate::cuda_driver::{CudaContext, CudaModule, PinnedBuf};
-use crate::engine::{GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine, MtpDraftResult, MAX_PREFILL_BATCH};
+use crate::engine::{
+    gguf_trunk_layer_count, partition_layers, GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine,
+    MtpDraftResult, MAX_PREFILL_BATCH,
+};
 
 /// `5,632` × `4 MiB` = `22.0 GiB` per RTX 5090 (`44.0 GiB` / `11,264` slots combined),
 /// leaving `> 6 GiB` headroom per GPU for `MAX_SEQ_LEN = 4096` + `8` LRU CoW prefix cache branches.
@@ -106,6 +109,11 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         cpu_threads: usize,
         slots_per_gpu: usize,
     ) -> Result<Self, String> {
+        let n_trunk = gguf_trunk_layer_count(&gguf)?;
+        let parts = partition_layers(n_trunk, 2);
+        let (s0_start, s0_end) = parts[0];
+        let (s1_start, s1_end) = parts[1];
+
         ctx0.set_current()?;
         let stage0 = HybridQwen4V17Engine::load_stage(
             ctx0,
@@ -113,8 +121,8 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
             Arc::clone(&gguf),
             cpu_threads,
             slots_per_gpu,
-            0,
-            SPLIT_LAYER,
+            s0_start,
+            s0_end,
             false,
         )?;
         let hc_dim = stage0.hc_mult * stage0.cfg.n_embd;
@@ -129,8 +137,8 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
             gguf,
             cpu_threads,
             slots_per_gpu,
-            SPLIT_LAYER,
-            48,
+            s1_start,
+            s1_end,
             true,
         )?;
         // V21 USB4/TB5 cold-decode stall fix: on GPU 1 (`0000:19:00.0`), evaluate misses via
