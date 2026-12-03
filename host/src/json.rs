@@ -39,10 +39,12 @@ impl JsonValue {
                 let _ = write!(out, "{n}");
             }
             JsonValue::Float(f) => {
-                if f.is_finite() {
-                    let _ = write!(out, "{f:.2}");
-                } else {
+                if !f.is_finite() {
                     out.push_str("null");
+                } else if *f != 0.0 && f.abs() < 1e-2 {
+                    let _ = write!(out, "{f:.4e}");
+                } else {
+                    let _ = write!(out, "{f:.2}");
                 }
             }
             JsonValue::Str(s) => write_escaped_str(out, s),

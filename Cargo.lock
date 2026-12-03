@@ -348,6 +348,7 @@ name = "crucible-verify"
 version = "0.1.0"
 dependencies = [
  "crucible-engine",
+ "crucible-gb202",
  "crucible-runtime",
  "crucible-serve",
  "crucible-trajectories",

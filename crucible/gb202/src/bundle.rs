@@ -6,7 +6,7 @@
 //! `open-gpu-kernel-modules` bindata archives by `crucible-bindgen pack-fw`.
 
 pub const FW_BUNDLE_MAGIC: [u8; 8] = *b"CRUCFW01";
-pub const FW_BUNDLE_VERSION: u32 = 3;
+pub const FW_BUNDLE_VERSION: u32 = 4;
 pub const STAGE_C_KERNEL_COUNT: usize = 8;
 
 /// Index of each Horizon 2 Stage C (`V7`) `sm_120` primitive kernel inside
@@ -101,10 +101,14 @@ pub struct FwBundleHeader {
     pub kernel_fault: SassKernelDesc,
     /// Stage C (`V7`) model-agnostic `sm_120` primitive suite (8 kernels).
     pub stage_c_kernels: [SassKernelDesc; STAGE_C_KERNEL_COUNT],
+    /// Stage D (`V31`) unmodified production `qwen4_sm120.cubin` ELF image
+    /// (4 KiB-aligned inside the bundle; `0` when omitted).
+    pub qwen4_cubin_off: u64,
+    pub qwen4_cubin_len: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<SassKernelDesc>() == 32);
-const _: () = assert!(core::mem::size_of::<FwBundleHeader>() == 248 + STAGE_C_KERNEL_COUNT * 32);
+const _: () = assert!(core::mem::size_of::<FwBundleHeader>() == 248 + STAGE_C_KERNEL_COUNT * 32 + 16);
 
 /// Validated view over a firmware bundle residing at guest physical address `base_phys`.
 #[derive(Debug, Clone, Copy)]
@@ -168,6 +172,18 @@ impl<'a> FwBundleView<'a> {
             }
             if (base_phys + k.code_off) & 0xFFF != 0 {
                 return Err("stage C kernel not 4 KiB aligned");
+            }
+        }
+        if header.qwen4_cubin_len > 0 {
+            let end = header
+                .qwen4_cubin_off
+                .checked_add(header.qwen4_cubin_len)
+                .ok_or("qwen4_cubin offset overflow")?;
+            if (end as usize) > bytes.len() {
+                return Err("qwen4_cubin out of bounds");
+            }
+            if (base_phys + header.qwen4_cubin_off) & 0xFFF != 0 {
+                return Err("qwen4_cubin not 4 KiB aligned");
             }
         }
         Ok(Self {
@@ -241,5 +257,16 @@ impl<'a> FwBundleView<'a> {
 
     pub fn has_stage_c_kernels(&self) -> bool {
         self.header.stage_c_kernels[0].code_len > 0
+    }
+
+    pub fn has_qwen4_cubin(&self) -> bool {
+        self.header.qwen4_cubin_len > 0
+    }
+
+    pub fn qwen4_cubin(&self) -> Option<&'a [u8]> {
+        if self.header.qwen4_cubin_len == 0 {
+            return None;
+        }
+        Some(self.slice(self.header.qwen4_cubin_off, self.header.qwen4_cubin_len))
     }
 }

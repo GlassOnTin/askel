@@ -77,12 +77,13 @@ export CRUCIBLE_CUBIN=target/qwen4_sm120.cubin
 ./target/release/crucible-serve --bind 127.0.0.1:18790
 ```
 
-## Measured Numbers (`V23`-`V30`)
+## Measured Numbers (`V23`-`V31`)
 
 Single-run canonical measurements on Ryzen 9 9950X (`16` threads, `MemoryMax=16G`) and dual RTX 5090 (`01:00.0` PCIe Gen 5 x16 + `19:00.0` USB4/TB5 eGPU; third GPU `49:00.0` at `0 MiB`).
 
 | Capability | Measured Result | Notes |
 | :--- | :--- | :--- |
+| Bare-metal `vfio-pci` `QMDV05_00` (`0000:49:00.0`, `V31`) | `7/7` production `qwen4_sm120.cubin` outputs bit-exact vs `CUDA 13.3` (`0000:01:00.0`) | Zero `libcuda` in PVH guest; `3/3` boots identical (`0/0/0` AER); `256 KiB` VRAM-to-VRAM `0xCAB5` CoW SSM fork `41.5 us` / rollback `42.0 us` (`0.000e0`); `P8` boot clocks |
 | CPU-only `1.5B` `Q4_K_M` (`16` threads, `0 MiB` VRAM, `V29`/`V30`) | `1,192.1`-`1,227.2 tok/s` prefill, `43.5`-`43.8 tok/s` decode (`N=3` median) | Warm-prefill lead (`+0.6%` to `+7.4%`) and decode deficit (`-16.6%` to `-17.3%`) vs `llama.cpp` (`~8%`-`12%` higher combined `512p+32d` latency before `183 ms` cold repack); standalone peak RSS `1,002.2 MiB` raw vs `1,972.5 MiB` repacked; `B=128` vs seq `0.000e0` |
 | CPU-only 256-step repack quality (`Q4_K_M`, `4x64` tok, `V30`) | `5/256` top-1 flips (`1.95%`), `95.08%` top-5 overlap, `mean_KL = 6.43e-3` | `2/4` exact `64/64` vs `llama-completion` (`code`, `math`); `p99_KL = 5.51e-2` |
 | CPU-only 3-project switch (`1.5B` `Q4_K_M`, `0 MiB` VRAM) | `79.7 ms` vs `454.9 ms` prefill (`5.7x`); `0.000e0` logit diff | Streaming `ask` + `rollback` `0.000e0`; NVMe cold wake `157.2 ms` (`0.000e0`) |
@@ -124,5 +125,5 @@ cargo run --release -p crucible-serve --bin crucible-serve -- --help
 
 - [SECURITY.md](SECURITY.md): trust boundaries, containment guarantees, and scope limits.
 - [VISION.md](VISION.md): axioms, two-layer microkernel boundary, and capability horizons.
-- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V30`).
+- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V31`).
 - [LICENSE](LICENSE): GNU Affero General Public License v3.0 or later.

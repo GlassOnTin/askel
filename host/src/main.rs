@@ -35,7 +35,7 @@ USAGE:
   crucible-host crucible-bind [--bdf <0000:49:00.0>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
   crucible-host crucible-release [--bdf <0000:49:00.0>] [--dry-run] [--json]
   crucible-host flr-gate [--bdf <0000:49:00.0>] [--cycles <20>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
-  crucible-host kvm-run [--kernel <ELF>] [--initrd <BUNDLE>] [--mem-mb <MB>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--require-gsp] [--require-v6] [--require-v7] [--json]
+  crucible-host kvm-run [--kernel <ELF>] [--initrd <BUNDLE>] [--mem-mb <MB>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--require-gsp] [--require-v6] [--require-v7] [--require-v31] [--json]
 
 SAFETY:
   crucible-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
@@ -545,6 +545,7 @@ fn print_kvm_report(report: &KvmRunReport, as_json: bool) {
     for raw in &report.raw_json_events {
         if raw.contains("\"event\":\"gb202_regs\"")
             || raw.contains("\"event\":\"gb202_gsp_boot\"")
+            || raw.contains("\"event\":\"gb202_stage_d_v31\"")
             || raw.contains("\"event\":\"fw_bundle\"")
         {
             println!("  Telemetry: {raw}");
@@ -585,6 +586,7 @@ fn run() -> Result<i32, String> {
     let mut require_gsp = false;
     let mut require_v6 = false;
     let mut require_v7 = false;
+    let mut require_v31 = false;
 
     let mut i = 0;
     while i < rest.len() {
@@ -599,6 +601,12 @@ fn run() -> Result<i32, String> {
                 require_gsp = true;
             }
             "--require-v7" => {
+                require_v7 = true;
+                require_v6 = true;
+                require_gsp = true;
+            }
+            "--require-v31" => {
+                require_v31 = true;
                 require_v7 = true;
                 require_v6 = true;
                 require_gsp = true;
@@ -683,6 +691,7 @@ fn run() -> Result<i32, String> {
                 require_gsp,
                 require_v6,
                 require_v7,
+                require_v31,
                 mem_mb: mem_mb.unwrap_or(default_mem),
             })?;
             print_kvm_report(&report, as_json);

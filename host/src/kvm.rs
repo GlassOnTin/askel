@@ -19,6 +19,7 @@ pub struct KvmRunOptions {
     pub require_gsp: bool,
     pub require_v6: bool,
     pub require_v7: bool,
+    pub require_v31: bool,
     pub mem_mb: u32,
 }
 
@@ -286,6 +287,133 @@ impl ParsedStageC {
 }
 
 #[derive(Debug, Clone)]
+pub struct ParsedStageD {
+    pub all_passed: bool,
+    pub last_stage: String,
+    pub error: String,
+    pub cubin_bytes: u64,
+    pub kernels_parsed: u64,
+    pub rmsnorm_fnv1a64: String,
+    pub rmsnorm_max_abs_err: f64,
+    pub rmsnorm_rel_l2_err: f64,
+    pub rmsnorm_gpu_ns: u64,
+    pub rmsnorm_regs: u64,
+    pub rmsnorm_bars: u64,
+    pub rmsnorm_smem: u64,
+    pub gemv_q4_k_fnv1a64: String,
+    pub gemv_q4_k_max_abs_err: f64,
+    pub gemv_q4_k_rel_l2_err: f64,
+    pub gemv_q4_k_gpu_ns: u64,
+    pub gemv_q4_k_regs: u64,
+    pub gemv_q6_k_fnv1a64: String,
+    pub gemv_q6_k_max_abs_err: f64,
+    pub gemv_q6_k_rel_l2_err: f64,
+    pub gemv_q6_k_gpu_ns: u64,
+    pub gemv_q6_k_regs: u64,
+    pub gemv_q8_0_fnv1a64: String,
+    pub gemv_q8_0_max_abs_err: f64,
+    pub gemv_q8_0_rel_l2_err: f64,
+    pub gemv_q8_0_gpu_ns: u64,
+    pub gemv_q8_0_regs: u64,
+    pub swiglu_mul_fnv1a64: String,
+    pub swiglu_mul_max_abs_err: f64,
+    pub swiglu_mul_rel_l2_err: f64,
+    pub swiglu_mul_gpu_ns: u64,
+    pub swiglu_mul_regs: u64,
+    pub gdn_step1_fnv1a64: String,
+    pub gdn_step1_max_abs_err: f64,
+    pub gdn_step1_rel_l2_err: f64,
+    pub gdn_step1_gpu_ns: u64,
+    pub gdn_step1_regs: u64,
+    pub gdn_step1_bars: u64,
+    pub gdn_step1_smem: u64,
+    pub gdn_step2_fnv1a64: String,
+    pub gdn_step2_max_abs_err: f64,
+    pub gdn_step2_rel_l2_err: f64,
+    pub gdn_step2_gpu_ns: u64,
+    pub cow_ssm_bytes: u64,
+    pub cow_fork_v2v_ns: u64,
+    pub cow_rollback_v2v_ns: u64,
+    pub cow_parent_fnv_before: String,
+    pub cow_parent_fnv_after: String,
+    pub cow_branch_fnv_after: String,
+    pub cow_branch_fnv_restored: String,
+    pub cow_parent_max_abs_err: f64,
+    pub cow_rollback_max_abs_err: f64,
+    pub cow_parent_bit_exact: bool,
+    pub cow_branch_diverged: bool,
+    pub cow_rollback_bit_exact: bool,
+    pub total_us: u64,
+    pub diag_rc_except: u64,
+    pub diag_rc_addr: String,
+}
+
+impl ParsedStageD {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::obj(vec![
+            ("all_passed", self.all_passed.into()),
+            ("last_stage", self.last_stage.clone().into()),
+            ("error", self.error.clone().into()),
+            ("cubin_bytes", self.cubin_bytes.into()),
+            ("kernels_parsed", self.kernels_parsed.into()),
+            ("rmsnorm_fnv1a64", self.rmsnorm_fnv1a64.clone().into()),
+            ("rmsnorm_max_abs_err", self.rmsnorm_max_abs_err.into()),
+            ("rmsnorm_rel_l2_err", self.rmsnorm_rel_l2_err.into()),
+            ("rmsnorm_gpu_ns", self.rmsnorm_gpu_ns.into()),
+            ("rmsnorm_regs", self.rmsnorm_regs.into()),
+            ("rmsnorm_bars", self.rmsnorm_bars.into()),
+            ("rmsnorm_smem", self.rmsnorm_smem.into()),
+            ("gemv_q4_k_fnv1a64", self.gemv_q4_k_fnv1a64.clone().into()),
+            ("gemv_q4_k_max_abs_err", self.gemv_q4_k_max_abs_err.into()),
+            ("gemv_q4_k_rel_l2_err", self.gemv_q4_k_rel_l2_err.into()),
+            ("gemv_q4_k_gpu_ns", self.gemv_q4_k_gpu_ns.into()),
+            ("gemv_q4_k_regs", self.gemv_q4_k_regs.into()),
+            ("gemv_q6_k_fnv1a64", self.gemv_q6_k_fnv1a64.clone().into()),
+            ("gemv_q6_k_max_abs_err", self.gemv_q6_k_max_abs_err.into()),
+            ("gemv_q6_k_rel_l2_err", self.gemv_q6_k_rel_l2_err.into()),
+            ("gemv_q6_k_gpu_ns", self.gemv_q6_k_gpu_ns.into()),
+            ("gemv_q6_k_regs", self.gemv_q6_k_regs.into()),
+            ("gemv_q8_0_fnv1a64", self.gemv_q8_0_fnv1a64.clone().into()),
+            ("gemv_q8_0_max_abs_err", self.gemv_q8_0_max_abs_err.into()),
+            ("gemv_q8_0_rel_l2_err", self.gemv_q8_0_rel_l2_err.into()),
+            ("gemv_q8_0_gpu_ns", self.gemv_q8_0_gpu_ns.into()),
+            ("gemv_q8_0_regs", self.gemv_q8_0_regs.into()),
+            ("swiglu_mul_fnv1a64", self.swiglu_mul_fnv1a64.clone().into()),
+            ("swiglu_mul_max_abs_err", self.swiglu_mul_max_abs_err.into()),
+            ("swiglu_mul_rel_l2_err", self.swiglu_mul_rel_l2_err.into()),
+            ("swiglu_mul_gpu_ns", self.swiglu_mul_gpu_ns.into()),
+            ("swiglu_mul_regs", self.swiglu_mul_regs.into()),
+            ("gdn_step1_fnv1a64", self.gdn_step1_fnv1a64.clone().into()),
+            ("gdn_step1_max_abs_err", self.gdn_step1_max_abs_err.into()),
+            ("gdn_step1_rel_l2_err", self.gdn_step1_rel_l2_err.into()),
+            ("gdn_step1_gpu_ns", self.gdn_step1_gpu_ns.into()),
+            ("gdn_step1_regs", self.gdn_step1_regs.into()),
+            ("gdn_step1_bars", self.gdn_step1_bars.into()),
+            ("gdn_step1_smem", self.gdn_step1_smem.into()),
+            ("gdn_step2_fnv1a64", self.gdn_step2_fnv1a64.clone().into()),
+            ("gdn_step2_max_abs_err", self.gdn_step2_max_abs_err.into()),
+            ("gdn_step2_rel_l2_err", self.gdn_step2_rel_l2_err.into()),
+            ("gdn_step2_gpu_ns", self.gdn_step2_gpu_ns.into()),
+            ("cow_ssm_bytes", self.cow_ssm_bytes.into()),
+            ("cow_fork_v2v_ns", self.cow_fork_v2v_ns.into()),
+            ("cow_rollback_v2v_ns", self.cow_rollback_v2v_ns.into()),
+            ("cow_parent_fnv_before", self.cow_parent_fnv_before.clone().into()),
+            ("cow_parent_fnv_after", self.cow_parent_fnv_after.clone().into()),
+            ("cow_branch_fnv_after", self.cow_branch_fnv_after.clone().into()),
+            ("cow_branch_fnv_restored", self.cow_branch_fnv_restored.clone().into()),
+            ("cow_parent_max_abs_err", self.cow_parent_max_abs_err.into()),
+            ("cow_rollback_max_abs_err", self.cow_rollback_max_abs_err.into()),
+            ("cow_parent_bit_exact", self.cow_parent_bit_exact.into()),
+            ("cow_branch_diverged", self.cow_branch_diverged.into()),
+            ("cow_rollback_bit_exact", self.cow_rollback_bit_exact.into()),
+            ("total_us", self.total_us.into()),
+            ("diag_rc_except", self.diag_rc_except.into()),
+            ("diag_rc_addr", self.diag_rc_addr.clone().into()),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct KvmRunReport {
     pub kernel: String,
     pub machine: String,
@@ -300,6 +428,7 @@ pub struct KvmRunReport {
     pub gsp_boot: Option<ParsedGspBoot>,
     pub stage_b: Option<ParsedStageB>,
     pub stage_c: Option<ParsedStageC>,
+    pub stage_d: Option<ParsedStageD>,
     pub kernel_status: Option<String>,
     pub raw_json_events: Vec<String>,
     pub gate_passed: bool,
@@ -347,6 +476,13 @@ impl KvmRunReport {
                 self.stage_c
                     .as_ref()
                     .map(ParsedStageC::to_json)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "stage_d",
+                self.stage_d
+                    .as_ref()
+                    .map(ParsedStageD::to_json)
                     .unwrap_or(JsonValue::Null),
             ),
             ("kernel_status", self.kernel_status.clone().into()),
@@ -410,6 +546,7 @@ pub fn parse_kernel_events(
     Option<ParsedGspBoot>,
     Option<ParsedStageB>,
     Option<ParsedStageC>,
+    Option<ParsedStageD>,
     Option<String>,
 ) {
     let mut idt_loaded = false;
@@ -418,6 +555,7 @@ pub fn parse_kernel_events(
     let mut gsp_boot = None;
     let mut stage_b = None;
     let mut stage_c = None;
+    let mut stage_d = None;
     let mut status = None;
 
     for line in lines {
@@ -601,6 +739,80 @@ pub fn parse_kernel_events(
                     kv_num_pages: u("kv_num_pages"),
                 });
             }
+            "gb202_stage_d_v31" => {
+                let u = |k: &str| {
+                    extract_json_bare(obj, k)
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                };
+                let f = |k: &str| {
+                    extract_json_bare(obj, k)
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .unwrap_or(1.0)
+                };
+                let b = |k: &str| extract_json_bare(obj, k).as_deref() == Some("true");
+                let s = |k: &str| extract_json_str(obj, k).unwrap_or_default();
+                stage_d = Some(ParsedStageD {
+                    all_passed: b("all_passed"),
+                    last_stage: s("last_stage"),
+                    error: s("error"),
+                    cubin_bytes: u("cubin_bytes"),
+                    kernels_parsed: u("kernels_parsed"),
+                    rmsnorm_fnv1a64: s("rmsnorm_fnv1a64"),
+                    rmsnorm_max_abs_err: f("rmsnorm_max_abs_err"),
+                    rmsnorm_rel_l2_err: f("rmsnorm_rel_l2_err"),
+                    rmsnorm_gpu_ns: u("rmsnorm_gpu_ns"),
+                    rmsnorm_regs: u("rmsnorm_regs"),
+                    rmsnorm_bars: u("rmsnorm_bars"),
+                    rmsnorm_smem: u("rmsnorm_smem"),
+                    gemv_q4_k_fnv1a64: s("gemv_q4_k_fnv1a64"),
+                    gemv_q4_k_max_abs_err: f("gemv_q4_k_max_abs_err"),
+                    gemv_q4_k_rel_l2_err: f("gemv_q4_k_rel_l2_err"),
+                    gemv_q4_k_gpu_ns: u("gemv_q4_k_gpu_ns"),
+                    gemv_q4_k_regs: u("gemv_q4_k_regs"),
+                    gemv_q6_k_fnv1a64: s("gemv_q6_k_fnv1a64"),
+                    gemv_q6_k_max_abs_err: f("gemv_q6_k_max_abs_err"),
+                    gemv_q6_k_rel_l2_err: f("gemv_q6_k_rel_l2_err"),
+                    gemv_q6_k_gpu_ns: u("gemv_q6_k_gpu_ns"),
+                    gemv_q6_k_regs: u("gemv_q6_k_regs"),
+                    gemv_q8_0_fnv1a64: s("gemv_q8_0_fnv1a64"),
+                    gemv_q8_0_max_abs_err: f("gemv_q8_0_max_abs_err"),
+                    gemv_q8_0_rel_l2_err: f("gemv_q8_0_rel_l2_err"),
+                    gemv_q8_0_gpu_ns: u("gemv_q8_0_gpu_ns"),
+                    gemv_q8_0_regs: u("gemv_q8_0_regs"),
+                    swiglu_mul_fnv1a64: s("swiglu_mul_fnv1a64"),
+                    swiglu_mul_max_abs_err: f("swiglu_mul_max_abs_err"),
+                    swiglu_mul_rel_l2_err: f("swiglu_mul_rel_l2_err"),
+                    swiglu_mul_gpu_ns: u("swiglu_mul_gpu_ns"),
+                    swiglu_mul_regs: u("swiglu_mul_regs"),
+                    gdn_step1_fnv1a64: s("gdn_step1_fnv1a64"),
+                    gdn_step1_max_abs_err: f("gdn_step1_max_abs_err"),
+                    gdn_step1_rel_l2_err: f("gdn_step1_rel_l2_err"),
+                    gdn_step1_gpu_ns: u("gdn_step1_gpu_ns"),
+                    gdn_step1_regs: u("gdn_step1_regs"),
+                    gdn_step1_bars: u("gdn_step1_bars"),
+                    gdn_step1_smem: u("gdn_step1_smem"),
+                    gdn_step2_fnv1a64: s("gdn_step2_fnv1a64"),
+                    gdn_step2_max_abs_err: f("gdn_step2_max_abs_err"),
+                    gdn_step2_rel_l2_err: f("gdn_step2_rel_l2_err"),
+                    gdn_step2_gpu_ns: u("gdn_step2_gpu_ns"),
+                    cow_ssm_bytes: u("cow_ssm_bytes"),
+                    cow_fork_v2v_ns: u("cow_fork_v2v_ns"),
+                    cow_rollback_v2v_ns: u("cow_rollback_v2v_ns"),
+                    cow_parent_fnv_before: s("cow_parent_fnv_before"),
+                    cow_parent_fnv_after: s("cow_parent_fnv_after"),
+                    cow_branch_fnv_after: s("cow_branch_fnv_after"),
+                    cow_branch_fnv_restored: s("cow_branch_fnv_restored"),
+                    cow_parent_max_abs_err: f("cow_parent_max_abs_err"),
+                    cow_rollback_max_abs_err: f("cow_rollback_max_abs_err"),
+                    cow_parent_bit_exact: b("cow_parent_bit_exact"),
+                    cow_branch_diverged: b("cow_branch_diverged"),
+                    cow_rollback_bit_exact: b("cow_rollback_bit_exact"),
+                    total_us: u("total_us"),
+                    diag_rc_except: u("diag_rc_except"),
+                    diag_rc_addr: s("diag_rc_addr"),
+                });
+            }
             "done" => {
                 status = extract_json_str(obj, "status");
             }
@@ -608,7 +820,7 @@ pub fn parse_kernel_events(
         }
     }
 
-    (idt_loaded, traps, gb202, gsp_boot, stage_b, stage_c, status)
+    (idt_loaded, traps, gb202, gsp_boot, stage_b, stage_c, stage_d, status)
 }
 
 pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
@@ -729,7 +941,7 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         ));
     }
 
-    let (idt_loaded, traps, gb202, gsp_boot, stage_b, stage_c, kernel_status) =
+    let (idt_loaded, traps, gb202, gsp_boot, stage_b, stage_c, stage_d, kernel_status) =
         parse_kernel_events(&all_lines);
 
     // Evaluate Horizon 1 exit gate checks
@@ -940,6 +1152,58 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         ));
     }
 
+    if opts.require_v31 {
+        let v31_ok = stage_d
+            .as_ref()
+            .map(|s| {
+                s.all_passed
+                    && s.error == "none"
+                    && s.last_stage == "stage_d_complete"
+                    && s.cubin_bytes > 0
+                    && s.kernels_parsed == 6
+                    && s.rmsnorm_rel_l2_err < 1e-4
+                    && s.gemv_q4_k_rel_l2_err < 1e-4
+                    && s.gemv_q6_k_rel_l2_err < 1e-4
+                    && s.gemv_q8_0_rel_l2_err < 1e-4
+                    && s.swiglu_mul_rel_l2_err < 1e-4
+                    && s.gdn_step1_rel_l2_err < 1e-4
+                    && s.gdn_step2_rel_l2_err < 1e-4
+                    && s.cow_parent_bit_exact
+                    && s.cow_branch_diverged
+                    && s.cow_rollback_bit_exact
+                    && s.cow_fork_v2v_ns > 0
+                    && s.cow_rollback_v2v_ns > 0
+                    && s.diag_rc_except == 0
+            })
+            .unwrap_or(false);
+        gate_checks.push((
+            "gb202_stage_d_v31".into(),
+            v31_ok,
+            match &stage_d {
+                Some(s) => format!(
+                    "stage={} err={} cubin={}B kernels={}/6 rms={} q4k={} q6k={} q80={} swiglu={} gdn1={} gdn2={} cow_v2v=(fork={}ns rollback={}ns parent_exact={} diverged={} rollback_exact={})",
+                    s.last_stage,
+                    s.error,
+                    s.cubin_bytes,
+                    s.kernels_parsed,
+                    s.rmsnorm_fnv1a64,
+                    s.gemv_q4_k_fnv1a64,
+                    s.gemv_q6_k_fnv1a64,
+                    s.gemv_q8_0_fnv1a64,
+                    s.swiglu_mul_fnv1a64,
+                    s.gdn_step1_fnv1a64,
+                    s.gdn_step2_fnv1a64,
+                    s.cow_fork_v2v_ns,
+                    s.cow_rollback_v2v_ns,
+                    s.cow_parent_bit_exact,
+                    s.cow_branch_diverged,
+                    s.cow_rollback_bit_exact
+                ),
+                None => "no gb202_stage_d_v31 telemetry observed".into(),
+            },
+        ));
+    }
+
     let gate_passed = gate_checks.iter().all(|(_, ok, _)| *ok)
         && kernel_status.as_deref() == Some("ok");
 
@@ -957,6 +1221,7 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
         gsp_boot,
         stage_b,
         stage_c,
+        stage_d,
         kernel_status,
         raw_json_events,
         gate_passed,
@@ -981,7 +1246,7 @@ mod tests {
             r#"{"event":"done","traps_caught":3,"gb202_found":true,"status":"ok"}"#.to_string(),
         ];
 
-        let (idt, traps, gb202, _gsp_boot, _stage_b, _stage_c, status) =
+        let (idt, traps, gb202, _gsp_boot, _stage_b, _stage_c, _stage_d, status) =
             parse_kernel_events(&lines);
         assert!(idt);
         assert_eq!(traps.len(), 3);

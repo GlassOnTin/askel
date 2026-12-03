@@ -13,6 +13,7 @@ pub mod qwen4_dispatch;
 pub mod rm;
 pub mod stage_b;
 pub mod stage_c;
+pub mod stage_d;
 
 #[cfg(test)]
 mod tests {

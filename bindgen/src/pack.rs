@@ -41,6 +41,8 @@ pub struct PackSummary {
     pub kernel_gemm: SassKernelDesc,
     pub kernel_fault: SassKernelDesc,
     pub stage_c_kernels: [SassKernelDesc; STAGE_C_KERNEL_COUNT],
+    pub qwen4_cubin_len: u64,
+    pub qwen4_cubin_sha256: Option<String>,
 }
 
 fn read_u16_le(b: &[u8], off: usize) -> u16 {
@@ -365,6 +367,7 @@ pub fn pack_gb202_firmware_bundle(
     open_gpu_src: &Path,
     gsp_bin_path: &Path,
     out_bundle_path: &Path,
+    qwen4_cubin_path: Option<&Path>,
 ) -> Result<PackSummary, String> {
     // 1. Verify pinned gsp_ga10x.bin SHA-256 before packing.
     let (fw_len, fw_sha) = sha256::sha256_file(gsp_bin_path)
@@ -486,6 +489,19 @@ pub fn pack_gb202_firmware_bundle(
     for i in 0..STAGE_C_KERNEL_COUNT {
         stage_c_kernels[i] = pack_kernel(&mut buf, &stage_c_compiled[i]);
     }
+    let (qwen4_cubin_off, qwen4_cubin_len, qwen4_cubin_sha256) = if let Some(cubin_p) = qwen4_cubin_path {
+        let cubin_bytes = fs::read(cubin_p)
+            .map_err(|e| format!("failed to read --qwen4-cubin {}: {e}", cubin_p.display()))?;
+        if cubin_bytes.len() < 64 || cubin_bytes[0..4] != [0x7F, b'E', b'L', b'F'] || cubin_bytes[4] != 2 {
+            return Err(format!("{} is not a valid 64-bit CUBIN ELF", cubin_p.display()));
+        }
+        let (_, sha) = sha256::sha256_file(cubin_p)
+            .map_err(|e| format!("failed to hash {}: {e}", cubin_p.display()))?;
+        let (off, len) = append_aligned(&mut buf, &cubin_bytes);
+        (off, len, Some(sha))
+    } else {
+        (0u64, 0u64, None)
+    };
     let final_len = align_up_4k(buf.len());
     buf.resize(final_len, 0);
 
@@ -514,6 +530,8 @@ pub fn pack_gb202_firmware_bundle(
         kernel_gemm,
         kernel_fault,
         stage_c_kernels,
+        qwen4_cubin_off,
+        qwen4_cubin_len,
     };
 
     let hdr_bytes = unsafe {
@@ -546,5 +564,7 @@ pub fn pack_gb202_firmware_bundle(
         kernel_gemm,
         kernel_fault,
         stage_c_kernels,
+        qwen4_cubin_len,
+        qwen4_cubin_sha256,
     })
 }

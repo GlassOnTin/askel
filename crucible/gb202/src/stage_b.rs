@@ -284,7 +284,7 @@ pub fn run_stage_b<M: MmioBus>(
     arena: &mut DmaArena,
 ) -> StageBReport {
     let mut rep = StageBReport::empty();
-    let res = run_stage_b_inner(limb, bundle, arena, &mut rep, None);
+    let res = run_stage_b_inner(limb, bundle, arena, &mut rep, None, None);
     if let Err(e) = res {
         rep.error = Some(e);
     }
@@ -301,7 +301,7 @@ pub fn run_stage_b_and_c<M: MmioBus>(
 ) -> (StageBReport, crate::stage_c::StageCReport) {
     let mut rep_b = StageBReport::empty();
     let mut rep_c = crate::stage_c::StageCReport::empty();
-    let res = run_stage_b_inner(limb, bundle, arena, &mut rep_b, Some(&mut rep_c));
+    let res = run_stage_b_inner(limb, bundle, arena, &mut rep_b, Some(&mut rep_c), None);
     if let Err(e) = res {
         if rep_b.last_stage == "recovery_dispatch_ok" {
             rep_c.error = Some(e);
@@ -312,6 +312,42 @@ pub fn run_stage_b_and_c<M: MmioBus>(
     rep_b.arena_bytes_used = arena.bytes_used();
     rep_c.arena_bytes_used = arena.bytes_used();
     (rep_b, rep_c)
+}
+
+/// Execute Stage B (`V6`), Stage C (`V7`), and Stage D (`V31` production
+/// `qwen4_sm120.cubin` `QMDV05_00` + hardware VRAM-to-VRAM CoW SSM fork/rollback).
+pub fn run_stage_b_c_d<M: MmioBus>(
+    limb: &mut Gb202Limb<M>,
+    bundle: &FwBundleView<'_>,
+    arena: &mut DmaArena,
+) -> (
+    StageBReport,
+    crate::stage_c::StageCReport,
+    crate::stage_d::StageDReport,
+) {
+    let mut rep_b = StageBReport::empty();
+    let mut rep_c = crate::stage_c::StageCReport::empty();
+    let mut rep_d = crate::stage_d::StageDReport::empty();
+    let res = run_stage_b_inner(
+        limb,
+        bundle,
+        arena,
+        &mut rep_b,
+        Some(&mut rep_c),
+        Some(&mut rep_d),
+    );
+    if let Err(e) = res {
+        if rep_b.last_stage != "recovery_dispatch_ok" {
+            rep_b.error = Some(e);
+        } else if rep_c.last_stage != "stage_c_complete" {
+            rep_c.error = Some(e);
+        } else {
+            rep_d.error = Some(e);
+        }
+    }
+    rep_b.arena_bytes_used = arena.bytes_used();
+    rep_c.arena_bytes_used = arena.bytes_used();
+    (rep_b, rep_c, rep_d)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,6 +800,7 @@ fn run_stage_b_inner<M: MmioBus>(
     arena: &mut DmaArena,
     rep: &mut StageBReport,
     rep_c: Option<&mut crate::stage_c::StageCReport>,
+    rep_d: Option<&mut crate::stage_d::StageDReport>,
 ) -> Result<(), LimbError> {
     // 0. Calibrate guest TSC against hardware NV_PTIMER (1 tick = 1 ns)
     let (tsc_khz, pt_delta) = calibrate_tsc_against_ptimer(&limb.bus);
@@ -775,7 +812,7 @@ fn run_stage_b_inner<M: MmioBus>(
     let bus = &limb.bus;
     let res = {
         let mut rm = RmClient::new(&mut msgq);
-        let r = execute_rm_and_gpu(bus, &mut rm, bundle, arena, tsc_khz, rep, rep_c);
+        let r = execute_rm_and_gpu(bus, &mut rm, bundle, arena, tsc_khz, rep, rep_c, rep_d);
         if r.is_err() && rep.fault_event.is_none() {
             rm.drain_async_events();
             rep.fault_event = rm.last_rc_fault;
@@ -793,6 +830,7 @@ fn run_stage_b_inner<M: MmioBus>(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_rm_and_gpu<M: MmioBus>(
     bus: &M,
     rm: &mut RmClient<'_>,
@@ -801,6 +839,7 @@ fn execute_rm_and_gpu<M: MmioBus>(
     tsc_khz: u64,
     rep: &mut StageBReport,
     rep_c: Option<&mut crate::stage_c::StageCReport>,
+    rep_d: Option<&mut crate::stage_d::StageDReport>,
 ) -> Result<(), LimbError> {
     // -----------------------------------------------------------------------
     // 1. Cold-Path RM Core Objects (`ROOT_CLIENT`, `DEVICE`, `SUBDEVICE`, `VASPACE`, `USERMODE`)
@@ -1470,6 +1509,30 @@ fn execute_rm_and_gpu<M: MmioBus>(
                 sc.diag_rc_addr = ev.mmu_fault_addr;
             }
             sc_res?;
+        }
+    }
+
+    if let Some(sd) = rep_d {
+        if bundle.has_qwen4_cubin() {
+            rm.drain_async_events();
+            rm.last_rc_fault = None;
+            let sd_res = crate::stage_d::run_stage_d(
+                bus,
+                rm,
+                &mut gmmu,
+                arena,
+                &mut ce_chan,
+                &mut recov_chan,
+                bundle,
+                rep.vram_alloc_phys,
+                sd,
+            );
+            rm.drain_async_events();
+            if let Some(ev) = rm.last_rc_fault {
+                sd.diag_rc_except = ev.except_type;
+                sd.diag_rc_addr = ev.mmu_fault_addr;
+            }
+            sd_res?;
         }
     }
     Ok(())

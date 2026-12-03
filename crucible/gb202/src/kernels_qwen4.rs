@@ -304,6 +304,7 @@ const EIATTR_PARAM_CBANK: u8 = 0x0A;
 const EIATTR_KPARAM_INFO: u8 = 0x17;
 const EIATTR_CBANK_PARAM_SIZE: u8 = 0x19;
 const EIATTR_REGCOUNT: u8 = 0x2F;
+const EIATTR_NUM_BARRIERS: u8 = 0x4C;
 
 #[inline]
 fn rd_u16(b: &[u8], off: usize) -> Result<u16, &'static str> {
@@ -426,7 +427,7 @@ pub fn parse_cubin_kernel_spec(
 
     let sym_idx = text.sh_info & 0x00FF_FFFF;
     let mut reg_count = text.sh_info >> 24;
-    let barrier_count = ((text.sh_flags >> 20) & 0x1F) as u32;
+    let mut barrier_count = ((text.sh_flags >> 20) & 0x1F) as u32;
     let shared_mem_bytes = smem_hdr.map(|h| h.sh_size as u32).unwrap_or(0);
 
     // Parse global `.nv.info` for `EIATTR_REGCOUNT` matching `sym_idx` (CUDA 12/13 sm_120 puts
@@ -476,7 +477,13 @@ pub fn parse_cubin_kernel_spec(
             let fmt = cubin[cur];
             let attr = cubin[cur + 1];
             match fmt {
-                EIFMT_NVAL | EIFMT_BVAL => {
+                EIFMT_NVAL => {
+                    cur += 4;
+                }
+                EIFMT_BVAL => {
+                    if attr == EIATTR_NUM_BARRIERS {
+                        barrier_count = cubin[cur + 2] as u32;
+                    }
                     cur += 4;
                 }
                 EIFMT_HVAL => {

@@ -15,7 +15,7 @@ fn usage() {
 USAGE:
   crucible-bindgen verify-pin [--open-gpu-src <DIR>]
   crucible-bindgen extract --open-gpu-src <DIR> --out <FILE>
-  crucible-bindgen pack-fw --open-gpu-src <DIR> [--gsp-bin <FILE>] --out <BUNDLE>
+  crucible-bindgen pack-fw --open-gpu-src <DIR> [--gsp-bin <FILE>] [--qwen4-cubin <CUBIN>] --out <BUNDLE>
   crucible-bindgen verify-layout --open-gpu-src <DIR>"
     );
 }
@@ -110,13 +110,14 @@ fn main() {
             };
             let gsp_bin = parse_flag(&args[2..], "--gsp-bin")
                 .unwrap_or_else(|| PathBuf::from(PINNED_GSP_FIRMWARE_PATH));
+            let qwen4_cubin = parse_flag(&args[2..], "--qwen4-cubin");
             let Some(out) = parse_flag(&args[2..], "--out") else {
                 eprintln!("error: --out <BUNDLE> is required");
                 process::exit(1);
             };
-            match pack::pack_gb202_firmware_bundle(&src, &gsp_bin, &out) {
+            match pack::pack_gb202_firmware_bundle(&src, &gsp_bin, &out, qwen4_cubin.as_deref()) {
                 Ok(s) => {
-                    println!("PASS: packed GB202 {PINNED_DRIVER_VERSION} firmware bundle -> {}", s.out_path);
+                    println!("PASS: packed GB202 {PINNED_DRIVER_VERSION} firmware bundle (V4) -> {}", s.out_path);
                     println!("  total:        {} bytes", s.total_bytes);
                     println!("  .fwimage:     {} bytes", s.gsp_fw_elf_len);
                     println!("  .fwsig_gb20x: {} bytes", s.gsp_fw_sig_len);
@@ -134,6 +135,12 @@ fn main() {
                         "  sm_120 fault: {} bytes (regs={}, bars={}, smem={} B, cb0_param=0x{:x})",
                         s.kernel_fault.code_len, s.kernel_fault.reg_count, s.kernel_fault.barrier_count, s.kernel_fault.shared_mem_bytes, s.kernel_fault.param_cb_offset
                     );
+                    if let Some(sha) = &s.qwen4_cubin_sha256 {
+                        println!(
+                            "  qwen4_cubin:  {} bytes (sha256={sha})",
+                            s.qwen4_cubin_len
+                        );
+                    }
                 }
                 Err(e) => {
                     eprintln!("FAIL: {e}");

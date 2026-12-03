@@ -4,8 +4,9 @@ use core::ptr;
 use crucible_gb202::bundle::FwBundleView;
 use crucible_gb202::gb202::{DmaArena, Gb202Limb, GspBootReport, PciDeviceInfo};
 use crucible_gb202::limb::{ComputeLimb, LimbBootStage, LimbError, MmioBus};
-use crucible_gb202::stage_b::{run_stage_b_and_c, StageBReport};
+use crucible_gb202::stage_b::{run_stage_b_c_d, StageBReport};
 use crucible_gb202::stage_c::StageCReport;
+use crucible_gb202::stage_d::StageDReport;
 
 use crate::boot::{map_bar1_window, map_mmio_2m};
 use crate::serial::{inl, outl};
@@ -413,10 +414,13 @@ fn probe_and_boot_gb202(
                     LimbBootStage::GspInitDone | LimbBootStage::StaticInfoReceived
                 );
                 if init_done {
-                    let (sb, sc) = run_stage_b_and_c(&mut limb, &bundle, &mut arena);
+                    let (sb, sc, sd) = run_stage_b_c_d(&mut limb, &bundle, &mut arena);
                     emit_stage_b_json(&sb);
                     if bundle.has_stage_c_kernels() {
                         emit_stage_c_json(&sc);
+                    }
+                    if bundle.has_qwen4_cubin() {
+                        emit_stage_d_json(&sd);
                     }
                 }
                 return Some(Gb202ProbeResult {
@@ -746,4 +750,85 @@ fn emit_stage_c_json(r: &StageCReport) {
             r.diag_rc_addr
         );
     }
+}
+
+fn emit_stage_d_json(r: &StageDReport) {
+    let err_tag = r.error.map(|e| e.tag()).unwrap_or("none");
+    let (err_a, err_b, err_stage) = match r.error {
+        Some(LimbError::InvalidFirmwareBundle(msg)) => (0u64, 0u64, msg),
+        Some(LimbError::ChannelTimeout { stage, expected, observed }) => {
+            (expected as u64, observed as u64, stage)
+        }
+        Some(LimbError::VerificationMismatch { stage, expected, observed }) => {
+            (expected, observed, stage)
+        }
+        Some(LimbError::InsufficientDmaMemory { needed, available }) => {
+            (needed as u64, available as u64, "dma_arena")
+        }
+        _ => (0, 0, ""),
+    };
+    serial_println!(
+        "{{\"event\":\"gb202_stage_d_v31\",\"all_passed\":{},\"last_stage\":\"{}\",\"error\":\"{}\",\"err_a\":\"0x{:x}\",\"err_b\":\"0x{:x}\",\"err_stage\":\"{}\",\"cubin_bytes\":{},\"kernels_parsed\":{},\"rmsnorm_fnv1a64\":\"0x{:016x}\",\"rmsnorm_max_abs_err\":{},\"rmsnorm_rel_l2_err\":{},\"rmsnorm_gpu_ns\":{},\"rmsnorm_regs\":{},\"rmsnorm_bars\":{},\"rmsnorm_smem\":{},\"gemv_q4_k_fnv1a64\":\"0x{:016x}\",\"gemv_q4_k_max_abs_err\":{},\"gemv_q4_k_rel_l2_err\":{},\"gemv_q4_k_gpu_ns\":{},\"gemv_q4_k_regs\":{},\"gemv_q6_k_fnv1a64\":\"0x{:016x}\",\"gemv_q6_k_max_abs_err\":{},\"gemv_q6_k_rel_l2_err\":{},\"gemv_q6_k_gpu_ns\":{},\"gemv_q6_k_regs\":{},\"gemv_q8_0_fnv1a64\":\"0x{:016x}\",\"gemv_q8_0_max_abs_err\":{},\"gemv_q8_0_rel_l2_err\":{},\"gemv_q8_0_gpu_ns\":{},\"gemv_q8_0_regs\":{},\"swiglu_mul_fnv1a64\":\"0x{:016x}\",\"swiglu_mul_max_abs_err\":{},\"swiglu_mul_rel_l2_err\":{},\"swiglu_mul_gpu_ns\":{},\"swiglu_mul_regs\":{},\"gdn_step1_fnv1a64\":\"0x{:016x}\",\"gdn_step1_max_abs_err\":{},\"gdn_step1_rel_l2_err\":{},\"gdn_step1_gpu_ns\":{},\"gdn_step1_regs\":{},\"gdn_step1_bars\":{},\"gdn_step1_smem\":{},\"gdn_step2_fnv1a64\":\"0x{:016x}\",\"gdn_step2_max_abs_err\":{},\"gdn_step2_rel_l2_err\":{},\"gdn_step2_gpu_ns\":{},\"cow_ssm_bytes\":{},\"cow_fork_v2v_ns\":{},\"cow_rollback_v2v_ns\":{},\"cow_parent_fnv_before\":\"0x{:016x}\",\"cow_parent_fnv_after\":\"0x{:016x}\",\"cow_branch_fnv_after\":\"0x{:016x}\",\"cow_branch_fnv_restored\":\"0x{:016x}\",\"cow_parent_max_abs_err\":{},\"cow_rollback_max_abs_err\":{},\"cow_parent_bit_exact\":{},\"cow_branch_diverged\":{},\"cow_rollback_bit_exact\":{},\"total_us\":{},\"diag_rc_except\":{},\"diag_rc_addr\":\"0x{:x}\"}}",
+        r.all_passed(),
+        r.last_stage,
+        err_tag,
+        err_a,
+        err_b,
+        err_stage,
+        r.cubin_bytes,
+        r.kernels_parsed,
+        r.rmsnorm.gpu_fnv1a64,
+        SciF64(r.rmsnorm.max_abs_err),
+        SciF64(r.rmsnorm.rel_l2_err),
+        r.rmsnorm.gpu_ns,
+        r.rmsnorm.reg_count,
+        r.rmsnorm.barrier_count,
+        r.rmsnorm.shared_mem_bytes,
+        r.gemv_q4_k.gpu_fnv1a64,
+        SciF64(r.gemv_q4_k.max_abs_err),
+        SciF64(r.gemv_q4_k.rel_l2_err),
+        r.gemv_q4_k.gpu_ns,
+        r.gemv_q4_k.reg_count,
+        r.gemv_q6_k.gpu_fnv1a64,
+        SciF64(r.gemv_q6_k.max_abs_err),
+        SciF64(r.gemv_q6_k.rel_l2_err),
+        r.gemv_q6_k.gpu_ns,
+        r.gemv_q6_k.reg_count,
+        r.gemv_q8_0.gpu_fnv1a64,
+        SciF64(r.gemv_q8_0.max_abs_err),
+        SciF64(r.gemv_q8_0.rel_l2_err),
+        r.gemv_q8_0.gpu_ns,
+        r.gemv_q8_0.reg_count,
+        r.swiglu_mul.gpu_fnv1a64,
+        SciF64(r.swiglu_mul.max_abs_err),
+        SciF64(r.swiglu_mul.rel_l2_err),
+        r.swiglu_mul.gpu_ns,
+        r.swiglu_mul.reg_count,
+        r.gdn_step1.gpu_fnv1a64,
+        SciF64(r.gdn_step1.max_abs_err),
+        SciF64(r.gdn_step1.rel_l2_err),
+        r.gdn_step1.gpu_ns,
+        r.gdn_step1.reg_count,
+        r.gdn_step1.barrier_count,
+        r.gdn_step1.shared_mem_bytes,
+        r.gdn_step2.gpu_fnv1a64,
+        SciF64(r.gdn_step2.max_abs_err),
+        SciF64(r.gdn_step2.rel_l2_err),
+        r.gdn_step2.gpu_ns,
+        r.cow_ssm_bytes,
+        r.cow_fork_v2v_ns,
+        r.cow_rollback_v2v_ns,
+        r.cow_parent_fnv_before,
+        r.cow_parent_fnv_after,
+        r.cow_branch_fnv_after,
+        r.cow_branch_fnv_restored,
+        SciF64(r.cow_parent_max_abs_err),
+        SciF64(r.cow_rollback_max_abs_err),
+        r.cow_parent_bit_exact,
+        r.cow_branch_diverged,
+        r.cow_rollback_bit_exact,
+        r.total_us,
+        r.diag_rc_except,
+        r.diag_rc_addr
+    );
 }
