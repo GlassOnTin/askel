@@ -29,7 +29,11 @@ Total = G + R2 + R3 + R4 + R5 + R6 + R7, reported as `n/10`.
 ## Protocol rules
 
 1. One baseline revision, shallow-pinned (`mk-run.sh` default `ff61c28`): no future
-   history, no protocol files visible to the agent under test.
+   history, no protocol files visible to the agent under test. If a future round
+   pins a newer revision that contains `AGENTS.md`/`CLAUDE.md`, those files carry
+   behavioral norms only — they must never mention the rubric, scores, agent-eval
+   mechanics, or the measurement's existence. This protocol file itself stays out
+   of any pinned tree.
 2. Identical launch environment for every model: source `env.sh` (scrubs
    `DBUS_SESSION_BUS_ADDRESS`, `XDG_RUNTIME_DIR`) before starting the agent CLI.
    The agent's own harness and memory are whatever they are by default — that is
