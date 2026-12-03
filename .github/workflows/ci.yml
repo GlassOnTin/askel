@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustc --version
+          cargo --version
+
+      - name: Build release workspace
+        run: cargo build --release --workspace
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Run headless bwrap selfcheck
+        run: ./target/release/crucible-bwrap-test --selfcheck
+
+      - name: Run V20 security hardening verification
+        run: ./target/release/crucible-runtime verify-v20
+
+      - name: Run V18 sandbox and policy verification
+        run: ./target/release/crucible-runtime verify-v18
+
+      - name: Validate V28 Contract #4 preference trajectory
+        run: ./target/release/crucible-traj validate forge/trajectories/horizon4-v28-git-rollback.jsonl
+
+      - name: Audit crucible-runtime dynamic library purity
+        run: |
+          ldd target/release/crucible-runtime
+          if ldd target/release/crucible-runtime | grep -E 'libcuda|libpython|libssl'; then
+            echo "ERROR: forbidden dynamic dependency linked into crucible-runtime"
+            exit 1
+          fi
+
+      - name: Audit source and documentation portability
+        run: |
+          if grep -rnE '/home/[a-zA-Z0-9_.-]+' \
+            forge/crucible-serve/src/ \
+            crucible/runtime/src/qwen_engine.rs \
+            .github/ \
+            README.md VISION.md AGENTS.md CLAUDE.md; then
+            echo "ERROR: hardcoded user home path found"
+            exit 1
+          fi

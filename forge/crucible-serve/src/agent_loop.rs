@@ -17,6 +17,7 @@ use crucible_runtime::gguf::QwenBpeTokenizer;
 use crucible_runtime::sandbox::Wasip2Sandbox;
 use serde_json::{json, Value};
 
+use crate::git_worktree::{git_worktree_rollback, is_git_repo};
 use crate::protocol::ParsedToolCall;
 use crate::sandbox_exec::{
     is_immutable_rel_path, read_workspace_file_nofollow, resolve_workspace_path_no_symlinks,
@@ -439,6 +440,8 @@ struct LoopRunResult {
     wasm_check_output: Option<String>,
     final_assistant_text: String,
     transcript_messages: Vec<Value>,
+    rejected_transcripts: Vec<Vec<Value>>,
+    rollback_retry_count: usize,
     total_mtp_drafts: u64,
     total_mtp_accepted: u64,
     delta_prefill_tokens: usize,
@@ -463,6 +466,8 @@ fn run_wasip2_turn_loop<'c0, 'c1>(
     stop_before_first_edit: bool,
 ) -> Result<LoopRunResult, String> {
     let mut transcript = initial_transcript;
+    let mut rejected_transcripts: Vec<Vec<Value>> = Vec::new();
+    let mut rollback_retry_count = 0usize;
     let mut turns_metrics = Vec::new();
     let mut edited_files: Vec<String> = Vec::new();
     let mut final_test: Option<CargoTestResult> = None;
@@ -490,6 +495,7 @@ fn run_wasip2_turn_loop<'c0, 'c1>(
     let mut best_failed_count: Option<usize> = None;
     let mut last_good_snap: Option<WorkspaceSnapshot> = None;
     let mut last_good_branch: Option<ServerBranch> = None;
+    let mut last_good_transcript_len: Option<usize> = None;
 
     for turn_idx in 1..=max_turns {
         if stop_before_first_edit
@@ -574,6 +580,7 @@ fn run_wasip2_turn_loop<'c0, 'c1>(
                     }
                     last_good_snap = WorkspaceSnapshot::capture(ctx.workspace_root).ok();
                     last_good_branch = Some(engine.cow_fork(branch, pools));
+                    last_good_transcript_len = Some(transcript.len());
                 }
 
                 let tc_names: Vec<String> = tool_calls.iter().map(|c| c.name.clone()).collect();
@@ -653,14 +660,28 @@ fn run_wasip2_turn_loop<'c0, 'c1>(
                 pending_ids = append_turn_tail_tokens(tok, &out_toks, &committed_toks, &fmt.chatml_turn);
             }
             OrchestratorDecision::RequestRollbackAndRetry { reason, feedback_prompt, .. } => {
-                if let (Some(snap), Some(good_br)) = (last_good_snap.as_ref(), last_good_branch.take()) {
+                rollback_retry_count += 1;
+                let mut rej = transcript.clone();
+                rej.push(json!({"role": "assistant", "content": format!("Speculative edit regressed tests ({reason}); rolled back via WASIp2 RequestRollbackAndRetry.")}));
+                rejected_transcripts.push(rej);
+                if is_git_repo(ctx.workspace_root) {
+                    let _ = git_worktree_rollback(ctx.workspace_root);
+                } else if let Some(ref snap) = last_good_snap {
                     let _ = snap.restore_to(ctx.workspace_root);
+                }
+                if let Some(good_br) = last_good_branch.take() {
                     engine.cow_rollback(branch, pools);
                     *branch = good_br;
                 }
+                if let Some(tlen) = last_good_transcript_len.take() {
+                    transcript.truncate(tlen);
+                }
+                edited_files.clear();
                 edit_error_streak = 0;
-                transcript.push(json!({"role": "assistant", "content": format!("Rolled back speculative edit ({reason}) and retrying.")}));
-                pending_ids = tok.encode(&feedback_prompt, true);
+                transcript.push(json!({"role": "user", "content": format!("Rollback applied ({reason}): workspace and CoW branch restored. Re-read target lines and apply a minimal fix.")}));
+                let mut rb_ids = vec![EOS_IM_END];
+                rb_ids.extend(tok.encode(&format!("\n{feedback_prompt}"), true));
+                pending_ids = rb_ids;
             }
             OrchestratorDecision::DenyPolicy { reason, detail } => {
                 let msg = format!("POLICY_DENIED ({reason}): {detail}");
@@ -703,6 +724,8 @@ fn run_wasip2_turn_loop<'c0, 'c1>(
         wasm_check_output,
         final_assistant_text,
         transcript_messages: transcript,
+        rejected_transcripts,
+        rollback_retry_count,
         total_mtp_drafts,
         total_mtp_accepted,
         delta_prefill_tokens,
@@ -720,19 +743,24 @@ fn default_greedy_strategy(strategies: &[CandidateStrategy]) -> CandidateStrateg
     })
 }
 
+fn finish_agent_outcome(res: LoopRunResult, post_test: Option<CargoTestResult>, t_total: Instant) -> AgentRunOutcome {
+    let solved = post_test.as_ref().map(|t| t.exit_code == 0 && t.failed == 0).unwrap_or(res.solved);
+    AgentRunOutcome {
+        solved, final_test: post_test.or(res.final_test), turns: res.turns,
+        final_assistant_text: res.final_assistant_text, transcript_messages: res.transcript_messages,
+        wasm_check_output: res.wasm_check_output, edited_files: res.edited_files,
+        total_wall_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+        total_mtp_drafts: res.total_mtp_drafts, total_mtp_accepted: res.total_mtp_accepted,
+    }
+}
+
 /// Execute Crucible's single-branch `WASIp2`-orchestrated native Rust engineering loop.
 #[allow(clippy::too_many_arguments)]
 pub fn run_native_agent_task<'c0, 'c1>(
-    engine: &mut ServerEngine<'c0, 'c1>,
-    pools: &mut ServerPools<'c0, 'c1>,
-    _prefix_cache: &mut CowPrefixCache,
-    tok: &QwenBpeTokenizer,
-    workspace_root: &Path,
-    task_prompt: &str,
-    wasm_tool_path: Option<&Path>,
-    max_turns: usize,
-    max_tokens_per_turn: usize,
-    _max_seq_len: usize,
+    engine: &mut ServerEngine<'c0, 'c1>, pools: &mut ServerPools<'c0, 'c1>,
+    _prefix_cache: &mut CowPrefixCache, tok: &QwenBpeTokenizer, workspace_root: &Path,
+    task_prompt: &str, wasm_tool_path: Option<&Path>, max_turns: usize,
+    max_tokens_per_turn: usize, _max_seq_len: usize,
 ) -> Result<AgentRunOutcome, String> {
     let t_total = Instant::now();
     let orchestrator = WasmTurnOrchestrator::load_default()?;
@@ -743,7 +771,6 @@ pub fn run_native_agent_task<'c0, 'c1>(
     } else {
         None
     };
-
     let (init, _) = orchestrator.init_session(task_prompt, "")?;
     let init_ids = tok.encode(&init.initial_prompt, true);
     let init_transcript = vec![
@@ -751,37 +778,29 @@ pub fn run_native_agent_task<'c0, 'c1>(
         json!({"role": "user", "content": task_prompt.trim()}),
     ];
     let imm: Vec<String> = DEFAULT_IMMUTABLE_PATHS.iter().map(|s| s.to_string()).collect();
-    let ctx = ToolExecCtx {
-        workspace_root,
-        immutable_paths: &imm,
-        extra_cargo_args: &[],
-        wasm_tool: wasm_sandbox.as_ref(),
-        cargo_timeout_secs: 120,
-    };
+    let ctx = ToolExecCtx { workspace_root, immutable_paths: &imm, extra_cargo_args: &[], wasm_tool: wasm_sandbox.as_ref(), cargo_timeout_secs: 120 };
     let strat = default_greedy_strategy(&init.strategies);
-
     let mut branch = engine.cow_new_branch(pools)?;
-    let res = run_wasip2_turn_loop(
-        engine, pools, tok, &orchestrator, &mut branch, &init_ids, init_transcript,
-        &ctx, &strat, max_turns, max_tokens_per_turn, false,
-    )?;
+    let res = run_wasip2_turn_loop(engine, pools, tok, &orchestrator, &mut branch, &init_ids, init_transcript, &ctx, &strat, max_turns, max_tokens_per_turn, false)?;
     engine.cow_rollback(&mut branch, pools);
+    Ok(finish_agent_outcome(res, run_workspace_cargo_test(workspace_root).ok(), t_total))
+}
 
-    let post_test = run_workspace_cargo_test(workspace_root).ok();
-    let solved = post_test.as_ref().map(|t| t.exit_code == 0 && t.failed == 0).unwrap_or(res.solved);
-
-    Ok(AgentRunOutcome {
-        solved,
-        final_test: post_test.or(res.final_test),
-        turns: res.turns,
-        final_assistant_text: res.final_assistant_text,
-        transcript_messages: res.transcript_messages,
-        wasm_check_output: res.wasm_check_output,
-        edited_files: res.edited_files,
-        total_wall_ms: t_total.elapsed().as_secs_f64() * 1000.0,
-        total_mtp_drafts: res.total_mtp_drafts,
-        total_mtp_accepted: res.total_mtp_accepted,
-    })
+/// Continue an existing restored `ServerBranch` inside the `WASIp2` turn loop (used after live
+/// `RequestRollbackAndRetry` CoW + `git worktree` rollback recovery).
+#[allow(clippy::too_many_arguments)]
+pub fn continue_branch_wasip2_recovery<'c0, 'c1>(
+    engine: &mut ServerEngine<'c0, 'c1>, pools: &mut ServerPools<'c0, 'c1>, tok: &QwenBpeTokenizer,
+    orchestrator: &WasmTurnOrchestrator, branch: &mut ServerBranch, delta_ids: &[u32],
+    initial_transcript: Vec<Value>, workspace_root: &Path, immutable_rel_paths: &[String],
+    extra_cargo_args: &[&str], max_turns: usize, max_tokens_per_turn: usize,
+) -> Result<AgentRunOutcome, String> {
+    let t_total = Instant::now();
+    let ctx = ToolExecCtx { workspace_root, immutable_paths: immutable_rel_paths, extra_cargo_args, wasm_tool: None, cargo_timeout_secs: 120 };
+    let strat = default_greedy_strategy(&[]);
+    let res = run_wasip2_turn_loop(engine, pools, tok, orchestrator, branch, delta_ids, initial_transcript, &ctx, &strat, max_turns, max_tokens_per_turn, false)?;
+    let post = run_workspace_cargo_test_with_opts(workspace_root, immutable_rel_paths, extra_cargo_args, 120).ok();
+    Ok(finish_agent_outcome(res, post, t_total))
 }
 
 /// Unified `WASIp2`-orchestrated Seeded `K = 3` `O(1)` CoW Branch Racing.

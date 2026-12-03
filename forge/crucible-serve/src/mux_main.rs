@@ -37,7 +37,7 @@ enum BackendMode {
 
 fn print_help() {
     println!(
-        "crucible-mux (V26) - Resident Multi-Project Context Switcher\n\
+        "crucible-mux (V28) - Resident Multi-Project Context Switcher\n\
          \n\
          Usage:\n\
            crucible-mux --model <GGUF> [OPTIONS] [COMMAND ...]\n\
@@ -59,12 +59,12 @@ fn print_help() {
            status                            Show backend, model, active workspace, tokens, taint, and live slabs\n\
            open <name> <workspace_dir> [--taint clean|untrusted|financial] [--context <text>]\n\
            switch <name>                     Park outgoing workspace to DDR5 & wake <name>\n\
-           fork <parent> <branch_label>      O(1) CoW sub-branch <parent>@<branch_label>\n\
-           drop <name>                       Release workspace state cleanly\n\
+           fork <parent> <branch_label>      O(1) CoW sub-branch (real git worktree crucible/<branch_label> for git repos)\n\
+           drop <name>                       Release workspace state and prune forked git worktree cleanly\n\
            list                              Aligned table: WORKSPACE | STATE | TOKENS | MEM | TAINT | DIRTY | PATH\n\
-           diff [name]                       Unified diff of modified/added/deleted files vs baseline snapshot\n\
-           promote [name]                    Promote verified edits to parent workspace (blocks UntrustedExternal)\n\
-           rollback [name]                   Restore BOTH baseline files and CoW branch state (0 leaked slabs)\n\
+           diff [name]                       Real git diff (or baseline snapshot diff for non-git dirs)\n\
+           promote [name] [--commit <msg>]   Commit verified edits to reviewable git branch or parent dir (blocks UntrustedExternal)\n\
+           rollback [name]                   Reset BOTH git worktree/files and CoW branch state (0 leaked slabs)\n\
            save <name> <snap_dir>            Persist workspace + Canonical Replay Ledger to NVMe\n\
            wake <name> <ws_dir> <snap_dir>   Cold-wake workspace from NVMe (verifies SHA-256 + ledger)\n\
            ask <prompt...>                   Stream a greedy turn on the active workspace (records ledger)\n\
@@ -182,6 +182,26 @@ fn format_tty_prompt_gpu(mgr: &WorkspaceManager) -> String {
     "[no-ws · 0 tok · GPU · CLEAN]> ".to_string()
 }
 
+fn parse_promote_args<'a>(args: &[&'a str]) -> (Option<&'a str>, Option<String>) {
+    let mut name: Option<&'a str> = None;
+    let mut commit_msg: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--commit" || args[i] == "-m" {
+            let joined = args[i + 1..].join(" ");
+            let trimmed = joined.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !trimmed.is_empty() {
+                commit_msg = Some(trimmed);
+            }
+            break;
+        } else if name.is_none() {
+            name = Some(args[i]);
+        }
+        i += 1;
+    }
+    (name, commit_msg)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_gpu_line<'c0, 'c1>(
     line: &str,
@@ -273,8 +293,13 @@ fn dispatch_gpu_line<'c0, 'c1>(
                 return Err("usage: fork <parent> <branch_label>".into());
             }
             let m = mgr.fork_sub_branch(parts[1], parts[2], engine, pools)?;
+            let branch_info = m
+                .git_branch
+                .as_deref()
+                .map(|b| format!(" branch={b}"))
+                .unwrap_or_default();
             println!(
-                "FORK {} -> {}: cow_fork={:.1} us parent_park={:.1} ms live_slabs={:?}",
+                "FORK {} -> {}{branch_info}: cow_fork={:.1} us parent_park={:.1} ms live_slabs={:?}",
                 m.parent, m.child, m.cow_fork_us, m.parent_park_ms, m.active_slabs_after
             );
         }
@@ -292,14 +317,26 @@ fn dispatch_gpu_line<'c0, 'c1>(
             }
         }
         "promote" => {
-            let p = mgr.promote_workspace(parts.get(1).copied())?;
-            println!(
-                "PROMOTE {} -> {}: files={:?} diff_sha256={}..",
-                p.workspace,
-                p.target_root.display(),
-                p.files_promoted,
-                &p.diff_sha256[..16]
-            );
+            let (name_opt, msg_opt) = parse_promote_args(&parts[1..]);
+            let p = mgr.promote_workspace_with_message(name_opt, msg_opt.as_deref())?;
+            if let (Some(br), Some(sha)) = (&p.git_branch, &p.commit_sha) {
+                println!(
+                    "PROMOTE {} -> branch={} commit={} files={:?} diff_sha256={}..",
+                    p.workspace,
+                    br,
+                    &sha[..sha.len().min(12)],
+                    p.files_promoted,
+                    &p.diff_sha256[..16]
+                );
+            } else {
+                println!(
+                    "PROMOTE {} -> {}: files={:?} diff_sha256={}..",
+                    p.workspace,
+                    p.target_root.display(),
+                    p.files_promoted,
+                    &p.diff_sha256[..16]
+                );
+            }
         }
         "rollback" => {
             let msg = mgr.rollback_workspace(parts.get(1).copied(), engine, pools)?;
@@ -500,8 +537,13 @@ fn dispatch_cpu_line(
                 return Err("usage: fork <parent> <branch_label>".into());
             }
             let m = mgr.fork_sub_branch(parts[1], parts[2])?;
+            let branch_info = m
+                .git_branch
+                .as_deref()
+                .map(|b| format!(" branch={b}"))
+                .unwrap_or_default();
             println!(
-                "FORK {} -> {} [cpu]: cow_fork={:.1} us parent_park={:.2} ms",
+                "FORK {} -> {}{branch_info} [cpu]: cow_fork={:.1} us parent_park={:.2} ms",
                 m.parent, m.child, m.cow_fork_us, m.parent_park_ms
             );
         }
@@ -519,14 +561,26 @@ fn dispatch_cpu_line(
             }
         }
         "promote" => {
-            let p = mgr.promote_workspace(parts.get(1).copied())?;
-            println!(
-                "PROMOTE {} -> {}: files={:?} diff_sha256={}..",
-                p.workspace,
-                p.target_root.display(),
-                p.files_promoted,
-                &p.diff_sha256[..16]
-            );
+            let (name_opt, msg_opt) = parse_promote_args(&parts[1..]);
+            let p = mgr.promote_workspace_with_message(name_opt, msg_opt.as_deref())?;
+            if let (Some(br), Some(sha)) = (&p.git_branch, &p.commit_sha) {
+                println!(
+                    "PROMOTE {} -> branch={} commit={} files={:?} diff_sha256={}..",
+                    p.workspace,
+                    br,
+                    &sha[..sha.len().min(12)],
+                    p.files_promoted,
+                    &p.diff_sha256[..16]
+                );
+            } else {
+                println!(
+                    "PROMOTE {} -> {}: files={:?} diff_sha256={}..",
+                    p.workspace,
+                    p.target_root.display(),
+                    p.files_promoted,
+                    &p.diff_sha256[..16]
+                );
+            }
         }
         "rollback" => {
             let msg = mgr.rollback_workspace(parts.get(1).copied())?;

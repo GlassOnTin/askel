@@ -18,6 +18,10 @@ use crucible_runtime::qwen_engine::{argmax_f32, NeuralKvBranch, QwenModel};
 use crucible_runtime::sha256::{sha256_bytes, Sha256Digest};
 use crucible_runtime::slab::{SlabKind, SlabStore};
 
+use crate::git_worktree::{
+    create_worktree_fork, format_worktree_branch_name, git_worktree_diff, git_worktree_rollback,
+    is_git_repo, promote_to_git_branch, remove_worktree, GitWorktreeMeta,
+};
 use crate::sandbox_exec::{run_contained_cargo_test, WorkspaceSnapshot};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use crate::workspace_mux::{
@@ -250,6 +254,7 @@ pub struct CpuWorkspaceEntry {
     pub name: String,
     pub workspace_root: PathBuf,
     pub parent_root: Option<PathBuf>,
+    pub git_worktree: Option<GitWorktreeMeta>,
     pub immutable_rel_paths: Vec<String>,
     pub taint: WorkspaceTaint,
     pub ledger_path: PathBuf,
@@ -278,6 +283,7 @@ pub struct CpuForkMetrics {
     pub child: String,
     pub cow_fork_us: f64,
     pub parent_park_ms: f64,
+    pub git_branch: Option<String>,
 }
 
 /// Zero-GPU Pure-Rust CPU Multi-Project Workspace Switcher.
@@ -409,6 +415,7 @@ impl CpuWorkspaceManager {
                 name: name.to_string(),
                 workspace_root,
                 parent_root: None,
+                git_worktree: None,
                 immutable_rel_paths,
                 taint,
                 ledger_path,
@@ -520,19 +527,28 @@ impl CpuWorkspaceManager {
             .map_err(|e| format!("write {}: {e}", ledger_path.display()))?;
 
         let parent_snap = capture_snapshot_or_empty(&parent.workspace_root);
-        let (child_root, parent_root_opt) = if parent.workspace_root.exists() {
+        let (child_root, parent_root_opt, git_wt_opt) = if parent.workspace_root.exists() {
             let isolated = ws_dir.join("worktree");
-            parent_snap.materialize_into(&isolated)?;
-            (isolated, Some(parent.workspace_root.clone()))
+            if is_git_repo(&parent.workspace_root) {
+                let branch = format_worktree_branch_name(branch_label);
+                let wt_meta = create_worktree_fork(&parent.workspace_root, &branch, &isolated)?;
+                let pr = wt_meta.parent_repo.clone();
+                (wt_meta.worktree_dir.clone(), Some(pr), Some(wt_meta))
+            } else {
+                parent_snap.materialize_into(&isolated)?;
+                (isolated, Some(parent.workspace_root.clone()), None)
+            }
         } else {
-            (parent.workspace_root.clone(), None)
+            (parent.workspace_root.clone(), None, None)
         };
+        let git_branch_out = git_wt_opt.as_ref().map(|w| w.branch_name.clone());
 
         let ckpt_ledger_len = Some(ledger_entries.len());
         let entry = CpuWorkspaceEntry {
             name: child_name.clone(),
             workspace_root: child_root,
             parent_root: parent_root_opt,
+            git_worktree: git_wt_opt,
             immutable_rel_paths: parent.immutable_rel_paths.clone(),
             taint: parent.taint,
             ledger_path,
@@ -552,6 +568,7 @@ impl CpuWorkspaceManager {
             child: child_name,
             cow_fork_us,
             parent_park_ms,
+            git_branch: git_branch_out,
         })
     }
 
@@ -563,10 +580,22 @@ impl CpuWorkspaceManager {
             .workspaces
             .get(name)
             .ok_or_else(|| format!("workspace '{name}' not found"))?;
-        compute_workspace_diff(&entry.baseline_snapshot, &entry.workspace_root)
+        if entry.git_worktree.is_some() || is_git_repo(&entry.workspace_root) {
+            git_worktree_diff(&entry.workspace_root)
+        } else {
+            compute_workspace_diff(&entry.baseline_snapshot, &entry.workspace_root)
+        }
     }
 
     pub fn promote_workspace(&mut self, name_opt: Option<&str>) -> Result<PromoteResult, String> {
+        self.promote_workspace_with_message(name_opt, None)
+    }
+
+    pub fn promote_workspace_with_message(
+        &mut self,
+        name_opt: Option<&str>,
+        commit_msg: Option<&str>,
+    ) -> Result<PromoteResult, String> {
         let name = name_opt
             .map(|s| s.to_string())
             .or_else(|| self.active_name.clone())
@@ -575,27 +604,50 @@ impl CpuWorkspaceManager {
             .workspaces
             .get_mut(&name)
             .ok_or_else(|| format!("workspace '{name}' not found"))?;
-        let dst_root = entry
-            .parent_root
-            .clone()
-            .unwrap_or_else(|| entry.workspace_root.clone());
-        let res = apply_promoted_changes(
-            &entry.name,
-            entry.taint,
-            &entry.baseline_snapshot,
-            &entry.workspace_root,
-            &dst_root,
-            &entry.immutable_rel_paths,
-        )?;
+        let res = if let Some(ref mut wt) = entry.git_worktree {
+            let msg = commit_msg.unwrap_or("");
+            let gp = promote_to_git_branch(
+                &entry.name,
+                entry.taint,
+                &entry.workspace_root,
+                &wt.branch_name,
+                &entry.immutable_rel_paths,
+                msg,
+            )?;
+            wt.promoted_commit_sha = Some(gp.commit_sha.clone());
+            PromoteResult {
+                workspace: entry.name.clone(),
+                target_root: wt.parent_repo.clone(),
+                files_promoted: gp.files_promoted,
+                diff_sha256: gp.diff_sha256,
+                git_branch: Some(gp.branch_name),
+                commit_sha: Some(gp.commit_sha),
+            }
+        } else {
+            let dst_root = entry
+                .parent_root
+                .clone()
+                .unwrap_or_else(|| entry.workspace_root.clone());
+            apply_promoted_changes(
+                &entry.name,
+                entry.taint,
+                &entry.baseline_snapshot,
+                &entry.workspace_root,
+                &dst_root,
+                &entry.immutable_rel_paths,
+            )?
+        };
         entry.baseline_snapshot = capture_snapshot_or_empty(&entry.workspace_root);
         let seq = entry.ledger_entries.len();
         entry.ledger_entries.push(LedgerEntry {
             seq,
             role: "system".into(),
             content: format!(
-                "PROMOTED workspace={} target={} files={:?} diff_sha256={}",
+                "PROMOTED workspace={} target={} branch={:?} commit={:?} files={:?} diff_sha256={}",
                 entry.name,
-                dst_root.display(),
+                res.target_root.display(),
+                res.git_branch,
+                res.commit_sha,
                 res.files_promoted,
                 res.diff_sha256
             ),
@@ -616,7 +668,11 @@ impl CpuWorkspaceManager {
             .get_mut(&name)
             .ok_or_else(|| format!("workspace '{name}' not found"))?;
         if entry.workspace_root.exists() {
-            entry.baseline_snapshot.restore_to(&entry.workspace_root)?;
+            if entry.git_worktree.is_some() || is_git_repo(&entry.workspace_root) {
+                git_worktree_rollback(&entry.workspace_root)?;
+            } else {
+                entry.baseline_snapshot.restore_to(&entry.workspace_root)?;
+            }
         }
         let mut kv_reverted = false;
         if let Some(ref ckpt) = entry.checkpoint_parked {
@@ -654,6 +710,15 @@ impl CpuWorkspaceManager {
             .ok_or_else(|| format!("workspace '{name}' not found"))?;
         if let CpuBranchSlot::Active(ref mut br) = entry.slot {
             let _ = br.release_all()?;
+        }
+        if let Some(ref wt) = entry.git_worktree {
+            let delete_unpromoted_branch = wt.promoted_commit_sha.is_none();
+            let _ = remove_worktree(
+                &wt.parent_repo,
+                &wt.worktree_dir,
+                Some(&wt.branch_name),
+                delete_unpromoted_branch,
+            );
         }
         if self.active_name.as_deref() == Some(name) {
             self.active_name = None;
@@ -924,6 +989,7 @@ impl CpuWorkspaceManager {
                 name: name.to_string(),
                 workspace_root,
                 parent_root: None,
+                git_worktree: None,
                 immutable_rel_paths,
                 taint,
                 ledger_path: local_ledger,
@@ -1020,9 +1086,15 @@ impl CpuWorkspaceManager {
                         (p.approx_bytes() as f64) / (1024.0 * 1024.0),
                     ),
                 };
-                let dirty_files = compute_workspace_diff(&w.baseline_snapshot, &w.workspace_root)
-                    .map(|d| d.total_dirty())
-                    .unwrap_or(0);
+                let dirty_files = if w.git_worktree.is_some() || is_git_repo(&w.workspace_root) {
+                    git_worktree_diff(&w.workspace_root)
+                        .map(|d| d.total_dirty())
+                        .unwrap_or(0)
+                } else {
+                    compute_workspace_diff(&w.baseline_snapshot, &w.workspace_root)
+                        .map(|d| d.total_dirty())
+                        .unwrap_or(0)
+                };
                 WorkspaceStatusRow {
                     name: w.name.clone(),
                     location: loc,
