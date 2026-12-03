@@ -14,7 +14,6 @@ use crate::engine::{
     GpuHcMixer, GpuMixer, HybridQwen4V17Engine, StepTelemetry, IQ4_NL_BLOCK_BYTES,
     IQ4_NL_BLOCK_ELEMS, MAX_PREFILL_BATCH, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS,
 };
-use crate::hot_cache::EXPERT_SLOT_STRIDE;
 use crate::moe_pool::ExpertTokenGroup;
 use crate::paged_kv::{
     select_top_qsa_blocks, KV_PAGE_TOKENS, NATIVE_MAX_PAGES, QSA_BLOCKS_PER_PAGE,
@@ -271,6 +270,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
     fn launch_indirect_cached_moe_batch(
         &self,
+        cache_layer: usize,
         gu_type: GgmlType,
         dn_type: GgmlType,
         up_off: u64,
@@ -293,8 +293,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             other => return Err(format!("unsupported batched indirect MoE down type {other:?}")),
         };
         {
-            let mut pa = self.hot_cache.arena_ptr();
-            let mut ss = EXPERT_SLOT_STRIDE as u64;
+            let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+            let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
             let mut uo = up_off;
             let mut psl = self.sc.batch.hit_slots.ptr;
             let mut px = self.sc.batch.cur.ptr;
@@ -323,8 +323,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             )?;
         }
         {
-            let mut pa = self.hot_cache.arena_ptr();
-            let mut ss = EXPERT_SLOT_STRIDE as u64;
+            let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+            let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
             let mut dno = down_off;
             let mut psl = self.sc.batch.hit_slots.ptr;
             let mut ptw = self.sc.batch.top_wts.ptr;
@@ -370,6 +370,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let top_k = self.cfg.expert_used_count;
         let st = self.stream.stream;
 
+        let fully_resident = self.hot_cache.is_layer_fully_resident(layer_idx);
         let (g_view, u_view, d_view, shexp_gi_ptr, up_off, down_off) = {
             let moe = &self.layers[layer_idx].moe;
             // 1. Batched Router GEMM + Top-10 + GPU-resident slot lookup across all `batch` tokens
@@ -411,12 +412,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 ];
                 self.ctx.launch_on(st, self.k.moe_lookup_b, [batch as u32, 1, 1], [32, 1, 1], 0, &mut a)?;
             }
-            self.ctx.copy_dtoh_async(
-                &mut self.pin.b_miss_cnts.as_mut_slice()[..batch],
-                self.sc.batch.miss_cnts.ptr,
-                st,
-            )?;
-            self.ctx.record_event(&self.ev_lookup, st)?;
+            if !fully_resident {
+                self.ctx.copy_dtoh_async(
+                    &mut self.pin.b_miss_cnts.as_mut_slice()[..batch],
+                    self.sc.batch.miss_cnts.ptr,
+                    st,
+                )?;
+                self.ctx.record_event(&self.ev_lookup, st)?;
+            }
 
             // 2. Launch batched shared expert + batched GPU indirect cached MoE asynchronously!
             self.launch_gemm_batch(&moe.shexp_gate, self.sc.batch.cur.ptr, self.sc.batch.shexp_g.ptr, n_sh, n_embd, batch)?;
@@ -451,6 +454,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         };
 
         self.launch_indirect_cached_moe_batch(
+            layer_idx,
             g_view.ggml_type,
             d_view.ggml_type,
             up_off,
@@ -458,14 +462,17 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             batch,
         )?;
 
-        let t_sw = Instant::now();
-        self.ctx.sync_event(&self.ev_lookup)?;
-        *sync_wait_ms += t_sw.elapsed().as_secs_f64() * 1000.0;
-
-        let total_misses: usize = self.pin.b_miss_cnts.as_slice()[..batch]
-            .iter()
-            .map(|&m| m as usize)
-            .sum();
+        let total_misses: usize = if fully_resident {
+            0usize
+        } else {
+            let t_sw = Instant::now();
+            self.ctx.sync_event(&self.ev_lookup)?;
+            *sync_wait_ms += t_sw.elapsed().as_secs_f64() * 1000.0;
+            self.pin.b_miss_cnts.as_slice()[..batch]
+                .iter()
+                .map(|&m| m as usize)
+                .sum()
+        };
         let total_slots = batch * top_k;
         self.hot_cache.hits += (total_slots - total_misses) as u64;
         self.hot_cache.misses += total_misses as u64;

@@ -1506,8 +1506,10 @@ impl WorkspaceManager {
     }
 
     /// Run a greedy streaming `ask` turn on the active GPU workspace: checkpoints the pre-ask
-    /// CoW branch + ledger so `rollback` restores pre-turn state cleanly, streams each decoded
-    /// UTF-8 piece via `on_piece`, and records the exchange into `ledger.jsonl`.
+    /// CoW branch + ledger so `rollback` restores pre-turn state cleanly, uses lossless `K=2`
+    /// `MTP` speculative decoding when the model has an MTP head (unless `CRUCIBLE_DISABLE_MTP`
+    /// is set), streams each decoded UTF-8 piece via `on_piece`, and records the exchange into
+    /// `ledger.jsonl`.
     #[allow(clippy::too_many_arguments)]
     pub fn ask_streaming<'c0, 'c1, F: FnMut(&str)>(
         &mut self,
@@ -1516,6 +1518,23 @@ impl WorkspaceManager {
         pools: &mut ServerPools<'c0, 'c1>,
         tok: &QwenBpeTokenizer,
         max_tokens: usize,
+        on_piece: F,
+    ) -> Result<AskMetrics, String> {
+        let use_mtp = engine.has_mtp() && std::env::var_os("CRUCIBLE_DISABLE_MTP").is_none();
+        self.ask_streaming_opts(prompt, engine, pools, tok, max_tokens, use_mtp, on_piece)
+    }
+
+    /// Explicit `K=1` (`use_mtp = false`) or lossless `K=2` `MTP` (`use_mtp = true`) variant of
+    /// [`Self::ask_streaming`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_streaming_opts<'c0, 'c1, F: FnMut(&str)>(
+        &mut self,
+        prompt: &str,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        tok: &QwenBpeTokenizer,
+        max_tokens: usize,
+        use_mtp: bool,
         mut on_piece: F,
     ) -> Result<AskMetrics, String> {
         let active = self
@@ -1545,12 +1564,17 @@ impl WorkspaceManager {
 
         let im_end_id = tok.encode("<|im_end|>", true).first().copied();
         let eot_id = tok.encode("<|endoftext|>", true).first().copied();
+        let is_stop = |t: u32| t == tok.eos_token_id || im_end_id == Some(t) || eot_id == Some(t);
+        let mtp_enabled = use_mtp && engine.has_mtp();
+
         let t_dec = Instant::now();
         let mut out = Vec::with_capacity(max_tokens);
         let mut cur = st.next_token;
         let mut emitted_bytes = 0usize;
-        for step in 0..max_tokens {
-            if cur == tok.eos_token_id || im_end_id == Some(cur) || eot_id == Some(cur) {
+        let mut res_slot = 0usize;
+
+        while out.len() < max_tokens {
+            if is_stop(cur) {
                 break;
             }
             out.push(cur);
@@ -1559,11 +1583,51 @@ impl WorkspaceManager {
                 on_piece(&decoded[emitted_bytes..]);
                 emitted_bytes = decoded.len();
             }
-            if step + 1 == max_tokens {
+            if out.len() >= max_tokens {
                 break;
             }
-            let s = engine.forward_token(cur, true, pools, br)?;
-            cur = s.next_token;
+
+            if mtp_enabled && out.len() + 1 < max_tokens {
+                let trunk_pos = br.tokens_committed().saturating_sub(1);
+                let draft = engine.run_mtp_draft(cur, res_slot, trunk_pos, pools, br)?;
+                let (k2, mut br_mid) =
+                    engine.forward_k2_with_mid(cur, draft.draft_token, pools, br)?;
+
+                if k2.target_1 == draft.draft_token {
+                    if is_stop(k2.target_1) {
+                        // Stop token matched draft: roll back to exact post-`cur` branch so the
+                        // stop token is NOT committed before `<|im_end|>\n` (100% parity with K=1).
+                        br_mid.sync_mtp_kv_len_from(br);
+                        br.release(pools);
+                        *br = br_mid;
+                        break;
+                    }
+                    // Draft ACCEPTED: keep post-`[cur, target_1]` branch, emit `target_1`,
+                    // and advance `cur` to exact `bonus_2` (`res_slot = 1`).
+                    br_mid.release(pools);
+                    out.push(k2.target_1);
+                    let decoded = tok.decode(&out);
+                    if decoded.len() > emitted_bytes
+                        && !decoded[emitted_bytes..].contains('\u{FFFD}')
+                    {
+                        on_piece(&decoded[emitted_bytes..]);
+                        emitted_bytes = decoded.len();
+                    }
+                    cur = k2.bonus_2;
+                    res_slot = 1;
+                } else {
+                    // Draft REJECTED: O(1) zero-penalty commit of post-`cur` `br_mid`.
+                    br_mid.sync_mtp_kv_len_from(br);
+                    br.release(pools);
+                    *br = br_mid;
+                    cur = k2.target_1;
+                    res_slot = 0;
+                }
+            } else {
+                let s = engine.forward_token(cur, true, pools, br)?;
+                cur = s.next_token;
+                res_slot = 0;
+            }
         }
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
         let full = tok.decode(&out);

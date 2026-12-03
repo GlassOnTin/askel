@@ -633,6 +633,105 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Resolved GPU pipeline topology (`Single`, `Dual`, or `Tri` RTX 5090).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuTopology {
+    Single { cuda_visible: String },
+    Dual { cuda_visible: String },
+    Tri { cuda_visible: String },
+}
+
+impl GpuTopology {
+    pub fn cuda_visible_devices(&self) -> &str {
+        match self {
+            GpuTopology::Single { cuda_visible }
+            | GpuTopology::Dual { cuda_visible }
+            | GpuTopology::Tri { cuda_visible } => cuda_visible,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            GpuTopology::Single { .. } => "single-GPU",
+            GpuTopology::Dual { .. } => "dual-GPU",
+            GpuTopology::Tri { .. } => "tri-GPU",
+        }
+    }
+}
+
+/// Count online NVIDIA device nodes (`/dev/nvidia0`..`/dev/nvidia2`) without loading `libcuda.so.1`.
+pub fn count_nvidia_dev_nodes() -> usize {
+    let mut n = 0usize;
+    for idx in 0..3 {
+        if Path::new(&format!("/dev/nvidia{idx}")).exists() {
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    n
+}
+
+/// Pure topology resolver (`explicit --gpus` > `CUDA_VISIBLE_DEVICES` > `/dev/nvidia*` count).
+pub fn resolve_gpu_topology(
+    explicit_gpus: Option<&str>,
+    env_cuda_visible: Option<&str>,
+    dev_nvidia_count: usize,
+) -> GpuTopology {
+    let parse_list = |raw: &str| -> Option<GpuTopology> {
+        let trimmed = raw.trim();
+        let items: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        match items.len() {
+            0 => None,
+            1 => Some(GpuTopology::Single {
+                cuda_visible: items.join(","),
+            }),
+            2 => Some(GpuTopology::Dual {
+                cuda_visible: items.join(","),
+            }),
+            _ => Some(GpuTopology::Tri {
+                cuda_visible: items[..3].join(","),
+            }),
+        }
+    };
+
+    if let Some(s) = explicit_gpus.and_then(parse_list) {
+        return s;
+    }
+    if let Some(s) = env_cuda_visible.and_then(parse_list) {
+        return s;
+    }
+    match dev_nvidia_count {
+        3.. => GpuTopology::Tri {
+            cuda_visible: "0,1,2".into(),
+        },
+        2 => GpuTopology::Dual {
+            cuda_visible: "0,1".into(),
+        },
+        _ => GpuTopology::Single {
+            cuda_visible: "0".into(),
+        },
+    }
+}
+
+/// Detect GPU pipeline topology and apply `CUDA_VISIBLE_DEVICES` BEFORE `dlopen("libcuda.so.1")`.
+pub fn detect_and_pin_gpu_topology(explicit_gpus: Option<&str>) -> GpuTopology {
+    let env_cvd = env::var("CUDA_VISIBLE_DEVICES").ok();
+    let topo = resolve_gpu_topology(
+        explicit_gpus,
+        env_cvd.as_deref(),
+        count_nvidia_dev_nodes(),
+    );
+    if explicit_gpus.is_some() || env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
+        env::set_var("CUDA_VISIBLE_DEVICES", topo.cuda_visible_devices());
+    }
+    topo
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +905,45 @@ mod tests {
             Some(SlashCommand::Fix("repair failing unit test".into()))
         );
         assert_eq!(parse_interactive_line("/quit"), Some(SlashCommand::Quit));
+    }
+
+    #[test]
+    fn gpu_topology_auto_detects_tri_and_falls_back_to_dual_and_honors_override() {
+        assert_eq!(
+            resolve_gpu_topology(None, None, 3),
+            GpuTopology::Tri {
+                cuda_visible: "0,1,2".into()
+            }
+        );
+        assert_eq!(
+            resolve_gpu_topology(None, None, 2),
+            GpuTopology::Dual {
+                cuda_visible: "0,1".into()
+            }
+        );
+        assert_eq!(
+            resolve_gpu_topology(None, None, 1),
+            GpuTopology::Single {
+                cuda_visible: "0".into()
+            }
+        );
+        assert_eq!(
+            resolve_gpu_topology(Some("0,1"), Some("0,1,2"), 3),
+            GpuTopology::Dual {
+                cuda_visible: "0,1".into()
+            }
+        );
+        assert_eq!(
+            resolve_gpu_topology(None, Some("0,1"), 3),
+            GpuTopology::Dual {
+                cuda_visible: "0,1".into()
+            }
+        );
+        assert_eq!(
+            resolve_gpu_topology(Some("0,1,2"), None, 2),
+            GpuTopology::Tri {
+                cuda_visible: "0,1,2".into()
+            }
+        );
     }
 }

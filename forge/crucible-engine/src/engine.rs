@@ -17,7 +17,10 @@ use crate::cuda_driver::{
     CUdeviceptr, CUfunction, CudaContext, CudaEvent, CudaGraphExec, CudaModule, CudaStream,
     DevBuf, PinnedBuf,
 };
-use crate::hot_cache::GpuHotExpertCache;
+use crate::hot_cache::{
+    compute_dynamic_cache_slots, compute_stage_slot_stride, plan_prewarm_layers,
+    GpuHotExpertCache, EXPERTS_PER_LAYER, HOT_CACHE_VRAM_MARGIN_BYTES, MAX_CACHE_LAYERS,
+};
 use crate::moe_pool::MoeThreadPool;
 use crate::paged_kv::{NATIVE_MAX_CTX, NATIVE_MAX_PAGES, QSA_POOL_RATIO, QSA_TOP_K_BLOCKS};
 pub use crate::state_tree::{
@@ -1058,8 +1061,6 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             None
         };
 
-        let hot_cache = GpuHotExpertCache::new(ctx, hot_cache_slots)?;
-
         let hc_dim = hc_mult * n_embd;
         let qkv_dim = 2 * ssm_group_count * ssm_state_size + ssm_inner_size;
         let q_dim = n_head * head_dim;
@@ -1235,6 +1236,50 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             b_kept_blocks: ctx.alloc_pinned(128 * QSA_TOP_K_BLOCKS)?,
         };
 
+        // Compute tight per-stage 256-byte-aligned slot_stride and dynamic GDDR7 HotExpertCache size
+        // AFTER all trunk/LM/MTP/scratch allocations so we pack maximum experts with 2.2 GiB headroom.
+        let mut expert_triples: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(layers.len() + usize::from(mtp.is_some()));
+        for l in &layers {
+            expert_triples.push((
+                n_ff_exp * l.moe.gate_exps.row_bytes,
+                n_ff_exp * l.moe.up_exps.row_bytes,
+                n_embd * l.moe.down_exps.row_bytes,
+            ));
+        }
+        if let Some(ref m) = mtp {
+            expert_triples.push((
+                n_ff_exp * m.block.moe.gate_exps.row_bytes,
+                n_ff_exp * m.block.moe.up_exps.row_bytes,
+                n_embd * m.block.moe.down_exps.row_bytes,
+            ));
+        }
+        let layer_strides: Vec<usize> = expert_triples
+            .iter()
+            .map(|&(g, u, d)| align256(g) + align256(u) + align256(d))
+            .collect();
+        let stage_slot_stride = compute_stage_slot_stride(&expert_triples);
+        let max_stage_experts =
+            (layers.len() + usize::from(mtp.is_some())) * EXPERTS_PER_LAYER;
+        let (free_vram_bytes, _) = ctx.mem_info_bytes()?;
+        let hot_cache = if hot_cache_slots == 0 {
+            GpuHotExpertCache::new_dynamic_exact(
+                ctx,
+                &layer_strides,
+                free_vram_bytes,
+                HOT_CACHE_VRAM_MARGIN_BYTES,
+            )?
+        } else {
+            let dynamic_max = compute_dynamic_cache_slots(
+                free_vram_bytes,
+                HOT_CACHE_VRAM_MARGIN_BYTES,
+                stage_slot_stride,
+                max_stage_experts,
+            );
+            let resolved_slots = hot_cache_slots.min(dynamic_max).max(1);
+            GpuHotExpertCache::new_with_stride(ctx, resolved_slots, stage_slot_stride)?
+        };
+
         let cfg = Qwen4Config {
             name,
             block_count,
@@ -1336,6 +1381,240 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.fast_path_rollbacks = 0;
         self.graph_replays = 0;
         self.graph_rollbacks = 0;
+    }
+
+    /// Startup bulk pre-warming (`V34`): populates `HotExpertCache` up to capacity using
+    /// double-buffered pinned H2D transfers, packing complete `512/512` layers first so
+    /// fully-resident layers bypass per-layer `ev_lookup` synchronization completely.
+    ///
+    /// Returns `(experts_loaded, full_512_layers, elapsed_ms)`.
+    pub fn prewarm_hot_cache(&mut self) -> Result<(usize, usize, f64), String> {
+        self.ctx.set_current()?;
+        let t0 = std::time::Instant::now();
+        let n_trunk = self.layers.len();
+        let has_mtp = self.mtp.is_some();
+        let total_layers = n_trunk + usize::from(has_mtp);
+        let max_stride = (0..total_layers)
+            .map(|l| self.hot_cache.slot_stride_for_layer(l))
+            .max()
+            .unwrap_or(self.hot_cache.slot_stride())
+            .max(self.hot_cache.slot_stride());
+        if self.hot_cache.total_capacity_slots() == 0 {
+            return Ok((0, 0, 0.0));
+        }
+
+        const PREWARM_BATCH: usize = 16;
+        let mut stage_a = self.ctx.alloc_pinned::<u8>(PREWARM_BATCH * max_stride)?;
+        let mut stage_b = self.ctx.alloc_pinned::<u8>(PREWARM_BATCH * max_stride)?;
+        let ev_a = self.ctx.create_event()?;
+        let ev_b = self.ctx.create_event()?;
+        let mut ev_a_armed = false;
+        let mut ev_b_armed = false;
+        let mut host_slot_table = vec![-1i32; MAX_CACHE_LAYERS * EXPERTS_PER_LAYER];
+        let raw = self.gguf.raw_bytes();
+        let n_ff = self.cfg.n_ff_exp;
+        let n_embd = self.cfg.n_embd;
+        let st = self.stream.stream;
+
+        let mut loaded = 0usize;
+        let mut use_b = false;
+
+        // Phase 1: Bulk-upload all per-layer exact-stride pinned 512/512 arenas (`2.930 MiB`/expert!)
+        let mut unpinned_layers = Vec::new();
+        for local_layer in 0..total_layers {
+            let Some((base_va, exact_stride)) = self.hot_cache.pinned_layer_arena(local_layer)
+            else {
+                unpinned_layers.push(local_layer);
+                continue;
+            };
+            let (g_view, u_view, d_view) = if local_layer < n_trunk {
+                let m = &self.layers[local_layer].moe;
+                (m.gate_exps, m.up_exps, m.down_exps)
+            } else if let Some(ref mtp) = self.mtp {
+                let m = &mtp.block.moe;
+                (m.gate_exps, m.up_exps, m.down_exps)
+            } else {
+                continue;
+            };
+            let g_eb = n_ff * g_view.row_bytes;
+            let u_eb = n_ff * u_view.row_bytes;
+            let d_eb = n_embd * d_view.row_bytes;
+            let g_al = align256(g_eb);
+            let u_al = align256(u_eb);
+            let mut eid = 0usize;
+            while eid < EXPERTS_PER_LAYER {
+                let b_len = (EXPERTS_PER_LAYER - eid).min(PREWARM_BATCH);
+                let total_bytes = b_len * exact_stride;
+                let dst_va = base_va + (eid * exact_stride) as u64;
+                if use_b {
+                    if ev_b_armed {
+                        self.ctx.sync_event(&ev_b)?;
+                    }
+                    let dst = &mut stage_b.as_mut_slice()[..total_bytes];
+                    for i in 0..b_len {
+                        let e = eid + i;
+                        let off = i * exact_stride;
+                        let g_off = g_view.off + e * g_eb;
+                        let u_off = u_view.off + e * u_eb;
+                        let d_off = d_view.off + e * d_eb;
+                        dst[off..off + g_eb].copy_from_slice(&raw[g_off..g_off + g_eb]);
+                        dst[off + g_al..off + g_al + u_eb]
+                            .copy_from_slice(&raw[u_off..u_off + u_eb]);
+                        dst[off + g_al + u_al..off + g_al + u_al + d_eb]
+                            .copy_from_slice(&raw[d_off..d_off + d_eb]);
+                    }
+                    self.ctx.copy_htod_async(dst_va, dst, st)?;
+                    self.ctx.record_event(&ev_b, st)?;
+                    ev_b_armed = true;
+                } else {
+                    if ev_a_armed {
+                        self.ctx.sync_event(&ev_a)?;
+                    }
+                    let dst = &mut stage_a.as_mut_slice()[..total_bytes];
+                    for i in 0..b_len {
+                        let e = eid + i;
+                        let off = i * exact_stride;
+                        let g_off = g_view.off + e * g_eb;
+                        let u_off = u_view.off + e * u_eb;
+                        let d_off = d_view.off + e * d_eb;
+                        dst[off..off + g_eb].copy_from_slice(&raw[g_off..g_off + g_eb]);
+                        dst[off + g_al..off + g_al + u_eb]
+                            .copy_from_slice(&raw[u_off..u_off + u_eb]);
+                        dst[off + g_al + u_al..off + g_al + u_al + d_eb]
+                            .copy_from_slice(&raw[d_off..d_off + d_eb]);
+                    }
+                    self.ctx.copy_htod_async(dst_va, dst, st)?;
+                    self.ctx.record_event(&ev_a, st)?;
+                    ev_a_armed = true;
+                }
+                use_b = !use_b;
+                eid += b_len;
+                loaded += b_len;
+            }
+            self.hot_cache
+                .mark_pinned_layer_loaded(local_layer, &mut host_slot_table);
+            // Evict host page-cache backing for experts now permanently resident in GDDR7
+            self.gguf.evict_range(g_view.off, EXPERTS_PER_LAYER * g_eb);
+            self.gguf.evict_range(u_view.off, EXPERTS_PER_LAYER * u_eb);
+            self.gguf.evict_range(d_view.off, EXPERTS_PER_LAYER * d_eb);
+        }
+
+        // Phase 2: Pre-warm any remaining unpinned partial layers into the shared LRU arena
+        let shared_cap = self.hot_cache.capacity;
+        if shared_cap > 0 && !unpinned_layers.is_empty() {
+            let sub_plan = plan_prewarm_layers(unpinned_layers.len(), false, shared_cap);
+            for (rel_idx, count) in sub_plan {
+                let local_layer = unpinned_layers[rel_idx];
+                let (g_view, u_view, d_view) = if local_layer < n_trunk {
+                    let m = &self.layers[local_layer].moe;
+                    (m.gate_exps, m.up_exps, m.down_exps)
+                } else if let Some(ref mtp) = self.mtp {
+                    let m = &mtp.block.moe;
+                    (m.gate_exps, m.up_exps, m.down_exps)
+                } else {
+                    continue;
+                };
+                let g_eb = n_ff * g_view.row_bytes;
+                let u_eb = n_ff * u_view.row_bytes;
+                let d_eb = n_embd * d_view.row_bytes;
+                let mut eid = 0usize;
+                while eid < count {
+                    let b_len = (count - eid).min(PREWARM_BATCH);
+                    if use_b {
+                        if ev_b_armed {
+                            self.ctx.sync_event(&ev_b)?;
+                        }
+                        self.hot_cache.prewarm_batch_pinned(
+                            self.ctx,
+                            st,
+                            &mut stage_b,
+                            &mut host_slot_table,
+                            local_layer as u16,
+                            eid,
+                            b_len,
+                            raw,
+                            g_view.off,
+                            g_eb,
+                            u_view.off,
+                            u_eb,
+                            d_view.off,
+                            d_eb,
+                        )?;
+                        self.ctx.record_event(&ev_b, st)?;
+                        ev_b_armed = true;
+                    } else {
+                        if ev_a_armed {
+                            self.ctx.sync_event(&ev_a)?;
+                        }
+                        self.hot_cache.prewarm_batch_pinned(
+                            self.ctx,
+                            st,
+                            &mut stage_a,
+                            &mut host_slot_table,
+                            local_layer as u16,
+                            eid,
+                            b_len,
+                            raw,
+                            g_view.off,
+                            g_eb,
+                            u_view.off,
+                            u_eb,
+                            d_view.off,
+                            d_eb,
+                        )?;
+                        self.ctx.record_event(&ev_a, st)?;
+                        ev_a_armed = true;
+                    }
+                    use_b = !use_b;
+                    eid += b_len;
+                    loaded += b_len;
+                }
+                if count > 0 {
+                    self.gguf.evict_range(g_view.off, count * g_eb);
+                    self.gguf.evict_range(u_view.off, count * u_eb);
+                    self.gguf.evict_range(d_view.off, count * d_eb);
+                }
+            }
+        }
+
+        self.ctx.stream_sync(st)?;
+        self.hot_cache.upload_slot_table(self.ctx, &host_slot_table)?;
+        self.hot_cache.pin_full_layers();
+
+        // On Stage 0 (`layer_start == 0`), sequentially pre-fault host-indexed `token_embd` and
+        // `PLE` tables into DDR5 page cache while USB4 stages finish DMA (`0.0 s` added wall time),
+        // eliminating `25–70 ms` random 4 KiB NVMe page-fault stalls during interactive decode!
+        if self.layer_start == 0 {
+            let embd_row_b = (n_embd / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES;
+            let embd_len = self.cfg.vocab_size.saturating_mul(embd_row_b);
+            let mut acc: u8 = 0;
+            if self.token_embd_off + embd_len <= raw.len() {
+                let mut p = self.token_embd_off;
+                let end = self.token_embd_off + embd_len;
+                while p < end {
+                    acc = acc.wrapping_add(raw[p]);
+                    p += 4096;
+                }
+            }
+            if let Some(ref ple) = self.ple {
+                if ple.table_off + ple.table_len <= raw.len() {
+                    let mut p = ple.table_off;
+                    let end = ple.table_off + ple.table_len;
+                    while p < end {
+                        acc = acc.wrapping_add(raw[p]);
+                        p += 4096;
+                    }
+                }
+            }
+            std::hint::black_box(acc);
+        }
+
+        let full_layers = self.hot_cache.full_layer_count();
+        if full_layers >= n_trunk {
+            self.last_k2_misses = 0;
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok((loaded, full_layers, elapsed_ms))
     }
 
     pub fn copy_res_hc_dtoh_sync(&self, dst: &mut [f32]) -> Result<(), String> {

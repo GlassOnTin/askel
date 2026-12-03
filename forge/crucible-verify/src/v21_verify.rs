@@ -565,6 +565,7 @@ fn main() -> Result<(), String> {
         ServerBranch::Dual(db) => {
             db.b0.total_allocated_kv_pages() + db.b1.total_allocated_kv_pages()
         }
+        ServerBranch::Tri(tb) => tb.total_allocated_kv_pages(),
         ServerBranch::Single(sb) => sb.total_allocated_kv_pages(),
     };
     b_long.release(&mut pools);

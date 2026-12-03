@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crucible_engine::cuda_driver::CudaContext;
-use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools, DUAL_SLOTS_PER_GPU};
+use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools};
 use crucible_engine::engine::{GpuSlabPool, HybridQwen4V17Engine, MAX_SEQ_LEN};
 use crucible_engine::prefix_cache::{CowPrefixCache, ServerEngine, ServerPools, MAX_CACHED_PREFIXES};
+use crucible_engine::tri_engine::{TriQwen4Engine, TriSlabPools};
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_serve::agent_loop::run_native_agent_task;
+use crucible_serve::cli_ux::{detect_and_pin_gpu_topology, GpuTopology};
 
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
 const DEFAULT_WASM_PATH: &str = "artifacts/statement-parse.wasm";
@@ -20,7 +22,7 @@ const DEFAULT_WASM_PATH: &str = "artifacts/statement-parse.wasm";
 struct AgentCli {
     workspace: PathBuf,
     task: String,
-    gpus: String,
+    gpus: Option<String>,
     max_turns: usize,
     max_tokens: usize,
     max_ctx: usize,
@@ -32,7 +34,7 @@ struct AgentCli {
 fn parse_cli() -> Result<AgentCli, String> {
     let mut workspace: Option<PathBuf> = None;
     let mut task: Option<String> = None;
-    let mut gpus = "0,1".to_string();
+    let mut gpus: Option<String> = None;
     let mut max_turns = 12usize;
     let mut max_tokens = 512usize;
     let mut max_ctx = MAX_SEQ_LEN;
@@ -57,7 +59,7 @@ fn parse_cli() -> Result<AgentCli, String> {
             }
             "--gpus" => {
                 i += 1;
-                gpus = args.get(i).ok_or("--gpus requires a list (e.g. 0,1)")?.clone();
+                gpus = Some(args.get(i).ok_or("--gpus requires a list (e.g. 0,1 or 0,1,2)")?.clone());
             }
             "--max-turns" => {
                 i += 1;
@@ -129,19 +131,13 @@ fn parse_cli() -> Result<AgentCli, String> {
 fn main() -> Result<(), String> {
     let cli = parse_cli()?;
 
-    // Enforce GPU isolation BEFORE any `dlopen("libcuda.so.1")` / `cuInit(0)` so `0000:49:00.0`
-    // remains untouched at `0 MiB` VRAM even when invoked with bare `env -u CUDA_VISIBLE_DEVICES`.
-    if std::env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
-        unsafe {
-            std::env::set_var("CUDA_VISIBLE_DEVICES", &cli.gpus);
-        }
-    }
+    // Enforce GPU topology BEFORE any `dlopen("libcuda.so.1")` / `cuInit(0)`:
+    // auto-detects 3×GPU (0,1,2) when /dev/nvidia2 is online, falls back to 2×GPU (0,1) otherwise.
+    let topo = detect_and_pin_gpu_topology(cli.gpus.as_deref());
 
     let cubin = fs::read(&cli.cubin_path).map_err(|e| format!("read {}: {e}", cli.cubin_path))?;
     let gguf = Arc::new(GgufFile::open(Path::new(&cli.model_path))?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
-    let gpu_ids: Vec<&str> = cli.gpus.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    let use_dual = gpu_ids.len() >= 2;
     let cpu_threads = crucible_engine::moe_pool::default_moe_threads();
 
     let wasm_opt = if cli.wasm_path.exists() {
@@ -150,93 +146,109 @@ fn main() -> Result<(), String> {
         None
     };
 
-    if use_dual {
-        let ctx0 = CudaContext::init_device(0, "01:00.0")?;
-        let mod0 = ctx0.load_cubin(&cubin)?;
-        let ctx1 = CudaContext::init_device(1, "19:00.0")?;
-        let mod1 = ctx1.load_cubin(&cubin)?;
-        let dual = DualQwen4V17Engine::load(
-            &ctx0,
-            &mod0,
-            &ctx1,
-            &mod1,
-            Arc::clone(&gguf),
-            cpu_threads,
-            DUAL_SLOTS_PER_GPU,
-        )?;
-        let mut engine = ServerEngine::Dual(dual);
-        let mut pools = ServerPools::Dual(DualSlabPools::new());
-        let mut prefix_cache = CowPrefixCache::new(MAX_CACHED_PREFIXES);
+    let (ctx0, ctx1_opt, ctx2_opt) = match topo {
+        GpuTopology::Tri { .. } => (
+            CudaContext::init_device_allow_all(0, "")?,
+            Some(CudaContext::init_device_allow_all(1, "")?),
+            Some(CudaContext::init_device_allow_all(2, "")?),
+        ),
+        GpuTopology::Dual { .. } => (
+            CudaContext::init_device(0, "01:00.0")?,
+            Some(CudaContext::init_device(1, "19:00.0")?),
+            None,
+        ),
+        GpuTopology::Single { .. } => (CudaContext::init_device(0, "01:00.0")?, None, None),
+    };
+    let mod0 = ctx0.load_cubin(&cubin)?;
+    let mod1_opt = match ctx1_opt.as_ref() {
+        Some(c1) => Some(c1.load_cubin(&cubin)?),
+        None => None,
+    };
+    let mod2_opt = match ctx2_opt.as_ref() {
+        Some(c2) => Some(c2.load_cubin(&cubin)?),
+        None => None,
+    };
+    let (mut engine, mut pools) = match (
+        ctx1_opt.as_ref(),
+        mod1_opt.as_ref(),
+        ctx2_opt.as_ref(),
+        mod2_opt.as_ref(),
+    ) {
+        (Some(c1), Some(m1), Some(c2), Some(m2)) => {
+            let tri = TriQwen4Engine::load(
+                &ctx0,
+                &mod0,
+                c1,
+                m1,
+                c2,
+                m2,
+                Arc::clone(&gguf),
+                cpu_threads,
+                0,
+            )?;
+            (ServerEngine::Tri(tri), ServerPools::Tri(TriSlabPools::new()))
+        }
+        (Some(c1), Some(m1), None, None) => {
+            let mut dual = DualQwen4V17Engine::load(
+                &ctx0,
+                &mod0,
+                c1,
+                m1,
+                Arc::clone(&gguf),
+                cpu_threads,
+                0,
+            )?;
+            let _ = dual.prewarm_hot_cache()?;
+            (
+                ServerEngine::Dual(dual),
+                ServerPools::Dual(DualSlabPools::new()),
+            )
+        }
+        _ => {
+            let mut single =
+                HybridQwen4V17Engine::load(&ctx0, &mod0, Arc::clone(&gguf), cpu_threads, 0)?;
+            let _ = single.prewarm_hot_cache()?;
+            (
+                ServerEngine::Single(single),
+                ServerPools::Single(GpuSlabPool::new()),
+            )
+        }
+    };
 
-        let outcome = run_native_agent_task(
-            &mut engine,
-            &mut pools,
-            &mut prefix_cache,
-            &tok,
-            &cli.workspace,
-            &cli.task,
-            wasm_opt,
-            cli.max_turns,
-            cli.max_tokens,
-            cli.max_ctx,
-        )?;
+    let mut prefix_cache = CowPrefixCache::new(MAX_CACHED_PREFIXES);
+    let outcome = run_native_agent_task(
+        &mut engine,
+        &mut pools,
+        &mut prefix_cache,
+        &tok,
+        &cli.workspace,
+        &cli.task,
+        wasm_opt,
+        cli.max_turns,
+        cli.max_tokens,
+        cli.max_ctx,
+    )?;
 
-        prefix_cache.clear(&mut pools);
-        let leaked = pools.live_slabs();
-        println!(
-            "crucible-agent finished: solved={} turns={} wall={:.1}ms mtp={}/{} leaked_slabs={:?}",
-            outcome.solved,
-            outcome.turns.len(),
-            outcome.total_wall_ms,
-            outcome.total_mtp_accepted,
-            outcome.total_mtp_drafts,
-            leaked
-        );
-        if !outcome.final_assistant_text.is_empty() {
-            println!("{}", outcome.final_assistant_text);
-        }
-        if leaked != (0, 0) {
-            return Err(format!("leaked GPU slabs on exit: {leaked:?}"));
-        }
-        if !outcome.solved {
-            return Err("agent did not achieve passing cargo test".into());
-        }
-    } else {
-        let ctx0 = CudaContext::init_device(0, "01:00.0")?;
-        let mod0 = ctx0.load_cubin(&cubin)?;
-        let single = HybridQwen4V17Engine::load(&ctx0, &mod0, Arc::clone(&gguf), cpu_threads, 4608)?;
-        let mut engine = ServerEngine::Single(single);
-        let mut pools = ServerPools::Single(GpuSlabPool::new());
-        let mut prefix_cache = CowPrefixCache::new(MAX_CACHED_PREFIXES);
-
-        let outcome = run_native_agent_task(
-            &mut engine,
-            &mut pools,
-            &mut prefix_cache,
-            &tok,
-            &cli.workspace,
-            &cli.task,
-            wasm_opt,
-            cli.max_turns,
-            cli.max_tokens,
-            cli.max_ctx,
-        )?;
-
-        prefix_cache.clear(&mut pools);
-        let leaked = pools.live_slabs();
-        println!(
-            "crucible-agent finished: solved={} turns={} wall={:.1}ms leaked_slabs={:?}",
-            outcome.solved,
-            outcome.turns.len(),
-            outcome.total_wall_ms,
-            leaked
-        );
-        if leaked != (0, 0) {
-            return Err(format!("leaked GPU slabs on exit: {leaked:?}"));
-        }
-        if !outcome.solved {
-            return Err("agent did not achieve passing cargo test".into());
-        }
+    prefix_cache.clear(&mut pools);
+    let leaked = pools.live_slabs_all();
+    println!(
+        "crucible-agent finished ({}): solved={} turns={} wall={:.1}ms mtp={}/{} leaked_slabs={:?}",
+        topo.label(),
+        outcome.solved,
+        outcome.turns.len(),
+        outcome.total_wall_ms,
+        outcome.total_mtp_accepted,
+        outcome.total_mtp_drafts,
+        leaked
+    );
+    if !outcome.final_assistant_text.is_empty() {
+        println!("{}", outcome.final_assistant_text);
+    }
+    if leaked.iter().any(|&n| n != 0) {
+        return Err(format!("leaked GPU slabs on exit: {leaked:?}"));
+    }
+    if !outcome.solved {
+        return Err("agent did not achieve passing cargo test".into());
     }
 
     Ok(())

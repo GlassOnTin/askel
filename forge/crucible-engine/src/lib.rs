@@ -34,3 +34,5 @@ pub mod prefill;
 pub mod prefix_cache;
 #[allow(dead_code)]
 pub mod state_tree;
+#[allow(dead_code)]
+pub mod tri_engine;

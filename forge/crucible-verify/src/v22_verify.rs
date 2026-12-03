@@ -719,6 +719,7 @@ fn main() -> Result<(), String> {
                     db.b0.resident_kv_page_pairs() + db.b1.resident_kv_page_pairs(),
                     db.b0.spilled_kv_page_pairs() + db.b1.spilled_kv_page_pairs(),
                 ),
+                ServerBranch::Tri(tb) => (tb.resident_kv_page_pairs(), tb.spilled_kv_page_pairs()),
                 ServerBranch::Single(sb) => (sb.resident_kv_page_pairs(), sb.spilled_kv_page_pairs()),
             };
             b_long.release(&mut pools);

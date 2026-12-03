@@ -154,6 +154,12 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         self.stage1.set_use_vnni(enabled);
     }
 
+    pub fn prewarm_hot_cache(&mut self) -> Result<[(usize, usize, f64); 2], String> {
+        let p0 = self.stage0.prewarm_hot_cache()?;
+        let p1 = self.stage1.prewarm_hot_cache()?;
+        Ok([p0, p1])
+    }
+
     pub fn use_vnni(&self) -> bool {
         self.stage0.use_vnni() && self.stage1.use_vnni()
     }

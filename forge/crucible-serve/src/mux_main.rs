@@ -14,13 +14,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crucible_engine::cuda_driver::CudaContext;
-use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools, DUAL_SLOTS_PER_GPU};
+use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools};
+use crucible_engine::engine::{GpuSlabPool, HybridQwen4V17Engine};
 use crucible_engine::moe_pool::default_moe_threads;
 use crucible_engine::prefix_cache::{CowPrefixCache, ServerEngine, ServerPools};
+use crucible_engine::tri_engine::{TriQwen4Engine, TriSlabPools};
 use crucible_runtime::gguf::{GgufFile, GgufValue, QwenBpeTokenizer};
 use crucible_runtime::qwen_engine::QwenModel;
 use crucible_runtime::sha256::sha256_bytes;
 use crucible_serve::agent_loop::run_native_agent_task;
+use crucible_serve::cli_ux::{detect_and_pin_gpu_topology, GpuTopology};
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::sandbox_exec::default_immutable_rel_paths;
 use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
@@ -662,6 +665,7 @@ fn main() -> Result<(), String> {
             .unwrap_or_else(|| DEFAULT_CUBIN_PATH.to_string()),
     );
     let mut cpu_threads = default_moe_threads().min(16);
+    let mut explicit_gpus: Option<String> = None;
     let mut state_dir = PathBuf::from("/tmp/crucible-mux-state");
     let mut auto_save_dir: Option<PathBuf> = None;
     let mut wasm_path = WasmTurnOrchestrator::default_wasm_path();
@@ -690,6 +694,10 @@ fn main() -> Result<(), String> {
             }
             "--cubin" if i + 1 < args.len() => {
                 cubin_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--gpus" if i + 1 < args.len() => {
+                explicit_gpus = Some(args[i + 1].clone());
                 i += 2;
             }
             "--threads" if i + 1 < args.len() => {
@@ -796,26 +804,77 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
 
-    // GPU backend: keep 0000:49:00.0 strictly untouched BEFORE loading libcuda.so.1!
-    if std::env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
-        std::env::set_var("CUDA_VISIBLE_DEVICES", "0,1");
-    }
+    // GPU backend: auto-detect 3-GPU (0,1,2) vs 2-GPU fallback (0,1) BEFORE loading libcuda.so.1!
+    let topo = detect_and_pin_gpu_topology(explicit_gpus.as_deref());
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read {}: {e}", cubin_path.display()))?;
-    let ctx0 = CudaContext::init_device(0, "01:00.0")?;
+    let (ctx0, ctx1_opt, ctx2_opt) = match topo {
+        GpuTopology::Tri { .. } => (
+            CudaContext::init_device_allow_all(0, "")?,
+            Some(CudaContext::init_device_allow_all(1, "")?),
+            Some(CudaContext::init_device_allow_all(2, "")?),
+        ),
+        GpuTopology::Dual { .. } => (
+            CudaContext::init_device(0, "01:00.0")?,
+            Some(CudaContext::init_device(1, "19:00.0")?),
+            None,
+        ),
+        GpuTopology::Single { .. } => (CudaContext::init_device(0, "01:00.0")?, None, None),
+    };
     let mod0 = ctx0.load_cubin(&cubin)?;
-    let ctx1 = CudaContext::init_device(1, "19:00.0")?;
-    let mod1 = ctx1.load_cubin(&cubin)?;
-    let dual = DualQwen4V17Engine::load(
-        &ctx0,
-        &mod0,
-        &ctx1,
-        &mod1,
-        Arc::clone(&gguf),
-        cpu_threads,
-        DUAL_SLOTS_PER_GPU,
-    )?;
-    let mut engine = ServerEngine::Dual(dual);
-    let mut pools = ServerPools::Dual(DualSlabPools::new());
+    let mod1_opt = match ctx1_opt.as_ref() {
+        Some(c1) => Some(c1.load_cubin(&cubin)?),
+        None => None,
+    };
+    let mod2_opt = match ctx2_opt.as_ref() {
+        Some(c2) => Some(c2.load_cubin(&cubin)?),
+        None => None,
+    };
+    let (mut engine, mut pools) = match (
+        ctx1_opt.as_ref(),
+        mod1_opt.as_ref(),
+        ctx2_opt.as_ref(),
+        mod2_opt.as_ref(),
+    ) {
+        (Some(c1), Some(m1), Some(c2), Some(m2)) => {
+            let tri = TriQwen4Engine::load(
+                &ctx0,
+                &mod0,
+                c1,
+                m1,
+                c2,
+                m2,
+                Arc::clone(&gguf),
+                cpu_threads,
+                0,
+            )?;
+            (ServerEngine::Tri(tri), ServerPools::Tri(TriSlabPools::new()))
+        }
+        (Some(c1), Some(m1), None, None) => {
+            let mut dual = DualQwen4V17Engine::load(
+                &ctx0,
+                &mod0,
+                c1,
+                m1,
+                Arc::clone(&gguf),
+                cpu_threads,
+                0,
+            )?;
+            let _ = dual.prewarm_hot_cache()?;
+            (
+                ServerEngine::Dual(dual),
+                ServerPools::Dual(DualSlabPools::new()),
+            )
+        }
+        _ => {
+            let mut single =
+                HybridQwen4V17Engine::load(&ctx0, &mod0, Arc::clone(&gguf), cpu_threads, 0)?;
+            let _ = single.prewarm_hot_cache()?;
+            (
+                ServerEngine::Single(single),
+                ServerPools::Single(GpuSlabPool::new()),
+            )
+        }
+    };
     let mut mgr = WorkspaceManager::new(state_dir)?;
 
     if let Some(ref adir) = auto_save_dir {

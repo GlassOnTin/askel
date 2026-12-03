@@ -14,7 +14,6 @@ use crate::engine::{
     HybridQwen4V17Engine, K2StepTelemetry, MtpDraftResult, StepTelemetry, IQ4_NL_BLOCK_BYTES,
     IQ4_NL_BLOCK_ELEMS,
 };
-use crate::hot_cache::EXPERT_SLOT_STRIDE;
 use crate::moe_pool::K2ExpertEntry;
 use crate::paged_kv::{
     select_top_qsa_blocks, KV_PAGE_TOKENS, NATIVE_MAX_CTX, NATIVE_MAX_PAGES, QSA_BLOCKS_PER_PAGE,
@@ -542,46 +541,49 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.qsa_evicted_blocks_total += evicted as u64;
                 self.qsa_sparse_steps += 1;
 
-                // V22 Live GDDR7 <-> DDR5 on-demand hydration of winning QSA Top-2048 pages!
-                self.kv_access_clock += 1;
-                let clock = self.kv_access_clock;
-                let n_pages_cur = branch.kv_k_pages[kv_slot].len();
-                let mut prot = vec![false; n_pages_cur];
-                let mut win_pages: Vec<usize> = Vec::with_capacity(kept.len() / 2 + 2);
-                if page_idx < n_pages_cur {
-                    prot[page_idx] = true;
-                    win_pages.push(page_idx);
-                }
-                for &b in &kept {
-                    let p = (b as usize) / QSA_BLOCKS_PER_PAGE;
-                    if p < n_pages_cur && !prot[p] {
-                        prot[p] = true;
-                        win_pages.push(p);
+                // V22 Live GDDR7 <-> DDR5 on-demand hydration of winning QSA Top-2048 pages
+                // (skip scan/alloc completely when KV paging is unbounded and 0 pages are spilled).
+                if self.kv_vram_page_budget < usize::MAX || branch.spilled_kv_page_pairs() > 0 {
+                    self.kv_access_clock += 1;
+                    let clock = self.kv_access_clock;
+                    let n_pages_cur = branch.kv_k_pages[kv_slot].len();
+                    let mut prot = vec![false; n_pages_cur];
+                    let mut win_pages: Vec<usize> = Vec::with_capacity(kept.len() / 2 + 2);
+                    if page_idx < n_pages_cur {
+                        prot[page_idx] = true;
+                        win_pages.push(page_idx);
                     }
-                }
-                let hyd = branch.hydrate_kv_pages(
-                    self.ctx,
-                    st,
-                    pool,
-                    kv_slot,
-                    &win_pages,
-                    kv_dim,
-                    clock,
-                )?;
-                let sp = branch.spill_lru_to_budget(
-                    self.ctx,
-                    st,
-                    pool,
-                    kv_dim,
-                    self.kv_vram_page_budget,
-                    kv_slot,
-                    &prot,
-                    2,
-                )?;
-                self.kv_pages_hydrated_from_ddr5 += hyd as u64;
-                self.kv_pages_spilled_to_ddr5 += sp as u64;
-                if hyd > 0 || sp > 0 {
-                    self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
+                    for &b in &kept {
+                        let p = (b as usize) / QSA_BLOCKS_PER_PAGE;
+                        if p < n_pages_cur && !prot[p] {
+                            prot[p] = true;
+                            win_pages.push(p);
+                        }
+                    }
+                    let hyd = branch.hydrate_kv_pages(
+                        self.ctx,
+                        st,
+                        pool,
+                        kv_slot,
+                        &win_pages,
+                        kv_dim,
+                        clock,
+                    )?;
+                    let sp = branch.spill_lru_to_budget(
+                        self.ctx,
+                        st,
+                        pool,
+                        kv_dim,
+                        self.kv_vram_page_budget,
+                        kv_slot,
+                        &prot,
+                        2,
+                    )?;
+                    self.kv_pages_hydrated_from_ddr5 += hyd as u64;
+                    self.kv_pages_spilled_to_ddr5 += sp as u64;
+                    if hyd > 0 || sp > 0 {
+                        self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
+                    }
                 }
 
                 let nk = kept.len();
@@ -596,7 +598,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             }
         }
         // Dense attention fallback (`seq_len <= indexer_top_k`): ensure pages `0..=page_idx` are hydrated!
-        if p_kept == 0 {
+        if p_kept == 0 && (self.kv_vram_page_budget < usize::MAX || branch.spilled_kv_page_pairs() > 0) {
             self.kv_access_clock += 1;
             let clock = self.kv_access_clock;
             let all_p: Vec<usize> = (0..=page_idx).collect();
@@ -805,6 +807,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
     pub(crate) fn launch_indirect_cached_moe_slot(
         &self,
+        cache_layer: usize,
         g_type: GgmlType,
         d_type: GgmlType,
         up_off_in_slot: u64,
@@ -829,8 +832,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         // 1. Single 2D-grid launch (`160 × 10 = 1,600` CTAs across all 170 RTX 5090 SMs!)
         {
-            let mut pa = self.hot_cache.arena_ptr();
-            let mut ss = EXPERT_SLOT_STRIDE as u64;
+            let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+            let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
             let mut uo = up_off_in_slot;
             let mut psl = self.sc.hit_slots.ptr(slot);
             let mut px = self.sc.cur.ptr(slot);
@@ -851,8 +854,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         }
         // 2. Single fused down + weighted reduction launch (`640` CTAs!)
         {
-            let mut pa = self.hot_cache.arena_ptr();
-            let mut ss = EXPERT_SLOT_STRIDE as u64;
+            let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
+            let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
             let mut doff = down_off_in_slot;
             let mut psl = self.sc.hit_slots.ptr(slot);
             let mut pwt = self.sc.top_wts.ptr(slot);
@@ -892,6 +895,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let st = self.stream.stream;
         let cache_layer = if is_mtp { self.layers.len() } else { layer_idx };
 
+        let fully_resident = self.hot_cache.is_layer_fully_resident(cache_layer);
         let (g_view, u_view, d_view, shexp_gi_ptr, up_off, down_off) = {
             let moe = if is_mtp {
                 &self.mtp.as_ref().unwrap().block.moe
@@ -930,9 +934,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 ];
                 self.ctx.launch_on(st, self.k.moe_lookup_slots, [1, 1, 1], [32, 1, 1], 0, &mut a)?;
             }
-            // Copy ONLY 4-byte `miss_cnt` and record `ev_lookup` BEFORE launching shexp + indirect MoE!
-            self.ctx.copy_dtoh_async(self.pin.miss_cnt[0].as_mut_slice(), self.sc.miss_cnt.ptr(0), st)?;
-            self.ctx.record_event(&self.ev_lookup, st)?;
+            if !fully_resident {
+                // Copy ONLY 4-byte `miss_cnt` and record `ev_lookup` BEFORE launching shexp + indirect MoE!
+                self.ctx.copy_dtoh_async(self.pin.miss_cnt[0].as_mut_slice(), self.sc.miss_cnt.ptr(0), st)?;
+                self.ctx.record_event(&self.ev_lookup, st)?;
+            }
 
             // Launch GPU shared expert asynchronously BEHIND `ev_lookup`!
             self.launch_gemv(&moe.shexp_gate, self.sc.cur.ptr(0), self.sc.shexp_g.ptr(0), n_sh, n_embd)?;
@@ -952,12 +958,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             (moe.gate_exps, moe.up_exps, moe.down_exps, moe.shexp_gate_inp.ptr, moe.up_off_in_slot, moe.down_off_in_slot)
         };
 
-        // Wait ONLY for the 4-byte `miss_cnt` event (while GPU is ALREADY running shexp!)
-        let t_sw = Instant::now();
-        self.ctx.sync_event(&self.ev_lookup)?;
-        *sync_wait_ms += t_sw.elapsed().as_secs_f64() * 1000.0;
-
-        let n_misses = self.pin.miss_cnt[0].as_slice()[0] as usize;
+        let n_misses = if fully_resident {
+            0usize
+        } else {
+            // Wait ONLY for the 4-byte `miss_cnt` event (while GPU is ALREADY running shexp!)
+            let t_sw = Instant::now();
+            self.ctx.sync_event(&self.ev_lookup)?;
+            *sync_wait_ms += t_sw.elapsed().as_secs_f64() * 1000.0;
+            self.pin.miss_cnt[0].as_slice()[0] as usize
+        };
         self.hot_cache.hits += (top_k - n_misses) as u64;
         self.hot_cache.misses += n_misses as u64;
 
@@ -1014,11 +1023,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     &mut tk as *mut _ as *mut c_void,
                 ];
                 self.ctx.launch_on(st, self.k.moe_lookup_slots, [1, 1, 1], [32, 1, 1], 0, &mut a)?;
-                self.launch_indirect_cached_moe_slot(g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
+                self.launch_indirect_cached_moe_slot(cache_layer, g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
             } else {
                 // USB4/TB5 stall-free path: run cached hits on GPU + evaluate misses on 24-thread
                 // AVX-512 CPU (`< 0.5 ms` + `10 KiB` H2D instead of `5.5 ms/expert` USB4 promotion!).
-                self.launch_indirect_cached_moe_slot(g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
+                self.launch_indirect_cached_moe_slot(cache_layer, g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
                 self.ctx.copy_dtoh_async(self.pin.top_ids[0].as_mut_slice(), self.sc.top_ids.ptr(0), st)?;
                 self.ctx.copy_dtoh_async(self.pin.top_wts[0].as_mut_slice(), self.sc.top_wts.ptr(0), st)?;
                 self.ctx.copy_dtoh_async(self.pin.cur_ffn[0].as_mut_slice(), self.sc.cur.ptr(0), st)?;
@@ -1070,7 +1079,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 *cpu_miss_ms += t_p0.elapsed().as_secs_f64() * 1000.0;
             }
         } else {
-            self.launch_indirect_cached_moe_slot(g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
+            self.launch_indirect_cached_moe_slot(cache_layer, g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
         }
 
         // Fused merge (`has_gpu = 1, has_cpu = has_cpu_flag`)
@@ -1155,6 +1164,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.launch_gemv(&moe.shexp_down, self.sc.shexp_g.ptr(0), self.sc.shexp_d.ptr(0), n_embd, n_sh)?;
 
         self.launch_indirect_cached_moe_slot(
+            layer_idx,
             moe.gate_exps.ggml_type,
             moe.down_exps.ggml_type,
             moe.up_off_in_slot,
@@ -1240,6 +1250,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.launch_gemv2(&moe.shexp_down, &self.sc.shexp_g, &self.sc.shexp_d, n_embd, n_sh)?;
 
         self.launch_indirect_cached_moe_slot(
+            layer_idx,
             moe.gate_exps.ggml_type,
             moe.down_exps.ggml_type,
             moe.up_off_in_slot,
@@ -1247,6 +1258,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             0,
         )?;
         self.launch_indirect_cached_moe_slot(
+            layer_idx,
             moe.gate_exps.ggml_type,
             moe.down_exps.ggml_type,
             moe.up_off_in_slot,
@@ -1288,6 +1300,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let top_k = self.cfg.expert_used_count;
         let st = self.stream.stream;
 
+        let fully_resident = self.hot_cache.is_layer_fully_resident(layer_idx);
         let (g_view, u_view, d_view, shexp_gi_ptr, up_off, down_off) = {
             let moe = &self.layers[layer_idx].moe;
             // Single GDDR7 read for 512-expert router across K=2!
@@ -1318,12 +1331,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     &mut tk as *mut _ as *mut c_void,
                 ];
                 self.ctx.launch_on(st, self.k.moe_lookup_slots, [1, 1, 1], [32, 1, 1], 0, &mut al)?;
-                self.ctx.copy_dtoh_async(self.pin.miss_cnt[slot].as_mut_slice(), self.sc.miss_cnt.ptr(slot), st)?;
-                self.ctx.copy_dtoh_async(self.pin.top_ids[slot].as_mut_slice(), self.sc.top_ids.ptr(slot), st)?;
-                self.ctx.copy_dtoh_async(self.pin.top_wts[slot].as_mut_slice(), self.sc.top_wts.ptr(slot), st)?;
-                self.ctx.copy_dtoh_async(self.pin.cur_ffn[slot].as_mut_slice(), self.sc.cur.ptr(slot), st)?;
+                if !fully_resident {
+                    self.ctx.copy_dtoh_async(self.pin.miss_cnt[slot].as_mut_slice(), self.sc.miss_cnt.ptr(slot), st)?;
+                    self.ctx.copy_dtoh_async(self.pin.top_ids[slot].as_mut_slice(), self.sc.top_ids.ptr(slot), st)?;
+                    self.ctx.copy_dtoh_async(self.pin.top_wts[slot].as_mut_slice(), self.sc.top_wts.ptr(slot), st)?;
+                    self.ctx.copy_dtoh_async(self.pin.cur_ffn[slot].as_mut_slice(), self.sc.cur.ptr(slot), st)?;
+                }
             }
-            self.ctx.record_event(&self.ev_lookup, st)?;
+            if !fully_resident {
+                self.ctx.record_event(&self.ev_lookup, st)?;
+            }
 
             // Single GDDR7 read for shared expert across K=2!
             self.launch_gemv2(&moe.shexp_gate, &self.sc.cur, &self.sc.shexp_g, n_sh, n_embd)?;
@@ -1344,14 +1361,18 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         };
 
         // Launch 2D-grid indirect cached MoE for BOTH tokens asynchronously behind `ev_lookup`!
-        self.launch_indirect_cached_moe_slot(g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
-        self.launch_indirect_cached_moe_slot(g_view.ggml_type, d_view.ggml_type, up_off, down_off, 1)?;
+        self.launch_indirect_cached_moe_slot(layer_idx, g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
+        self.launch_indirect_cached_moe_slot(layer_idx, g_view.ggml_type, d_view.ggml_type, up_off, down_off, 1)?;
 
-        self.ctx.sync_event(&self.ev_lookup)?;
-        let misses = [
-            self.pin.miss_cnt[0].as_slice()[0] as usize,
-            self.pin.miss_cnt[1].as_slice()[0] as usize,
-        ];
+        let misses = if fully_resident {
+            [0usize, 0usize]
+        } else {
+            self.ctx.sync_event(&self.ev_lookup)?;
+            [
+                self.pin.miss_cnt[0].as_slice()[0] as usize,
+                self.pin.miss_cnt[1].as_slice()[0] as usize,
+            ]
+        };
         self.hot_cache.hits += (2 * top_k - misses[0] - misses[1]) as u64;
         self.hot_cache.misses += (misses[0] + misses[1]) as u64;
 
@@ -1584,7 +1605,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.pin.top_wts[0].as_mut_slice().copy_from_slice(&test_wts);
         self.ctx.copy_htod_async(self.sc.hit_slots.ptr(0), self.pin.top_ids[0].as_slice(), st)?;
         self.ctx.copy_htod_async(self.sc.top_wts.ptr(0), self.pin.top_wts[0].as_slice(), st)?;
-        self.launch_indirect_cached_moe_slot(g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
+        self.launch_indirect_cached_moe_slot(layer_idx, g_view.ggml_type, d_view.ggml_type, up_off, down_off, 0)?;
         self.ctx.copy_dtoh_async(self.pin.moe_out[0].as_mut_slice(), self.sc.moe_gpu_acc.ptr(0), st)?;
         self.ctx.stream_sync(st)?;
 

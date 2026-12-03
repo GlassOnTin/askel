@@ -16,18 +16,20 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crucible_engine::cuda_driver::CudaContext;
-use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools, DUAL_SLOTS_PER_GPU};
+use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools};
+use crucible_engine::engine::{GpuSlabPool, HybridQwen4V17Engine};
 use crucible_engine::moe_pool::default_moe_threads;
 use crucible_engine::prefix_cache::{CowPrefixCache, ServerEngine, ServerPools};
+use crucible_engine::tri_engine::{TriQwen4Engine, TriSlabPools};
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::qwen_engine::QwenModel;
 use crucible_runtime::sha256::sha256_bytes;
 use crucible_serve::agent_loop::run_native_agent_task;
 use crucible_serve::cli_ux::{
-    build_compact_repo_context, default_state_dir, detect_git_branch, discover_all_models,
-    discover_artifact, discover_model, discover_repo_root, format_size, parse_interactive_line,
-    select_best_model, workspace_name_from_dir, DiscoveredModel, SlashCommand,
-    INTERACTIVE_CHAT_SYSTEM_PROMPT,
+    build_compact_repo_context, default_state_dir, detect_and_pin_gpu_topology, detect_git_branch,
+    discover_all_models, discover_artifact, discover_model, discover_repo_root, format_size,
+    parse_interactive_line, select_best_model, workspace_name_from_dir, DiscoveredModel,
+    GpuTopology, SlashCommand, INTERACTIVE_CHAT_SYSTEM_PROMPT,
 };
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
@@ -40,6 +42,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone)]
 struct CliConfig {
     prefer_gpu: bool,
+    explicit_gpus: Option<String>,
     explicit_model: Option<PathBuf>,
     explicit_cubin: Option<PathBuf>,
     explicit_wasm: Option<PathBuf>,
@@ -52,6 +55,7 @@ impl Default for CliConfig {
     fn default() -> Self {
         Self {
             prefer_gpu: false,
+            explicit_gpus: None,
             explicit_model: None,
             explicit_cubin: None,
             explicit_wasm: None,
@@ -74,7 +78,8 @@ fn print_main_help() {
          \x20 crucible doctor             check bwrap, rustc, containment, wasm, models, and GPUs\n\
          \n\
          Options:\n\
-         \x20 --gpu                       use dual-GPU qwen4exp backend instead of 0 MiB VRAM CPU\n\
+         \x20 --gpu                       use GPU qwen4exp backend (auto 3-GPU/2-GPU) instead of 0 MiB VRAM CPU\n\
+         \x20 --gpus <list>               explicit GPU ordinals (e.g. 0,1 or 0,1,2; implies --gpu)\n\
          \x20 --model <path>              explicit GGUF model path (overrides CRUCIBLE_MODEL)\n\
          \x20 --threads <n>               CPU worker threads (default: physical cores / 2, max 16)\n\
          \x20 --state-dir <dir>           session directory (default: ~/.local/state/crucible/sessions)\n\
@@ -680,29 +685,81 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
     })?;
     let _orch = WasmTurnOrchestrator::load(&wasm_path)?;
 
-    if env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
-        env::set_var("CUDA_VISIBLE_DEVICES", "0,1");
-    }
+    let topo = detect_and_pin_gpu_topology(cfg.explicit_gpus.as_deref());
     let model_sha = sha256_file_head4m(&discovered.path)?;
     let gguf = Arc::new(GgufFile::open(&discovered.path)?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let cubin = fs::read(&cubin_path)
         .map_err(|e| format!("read cubin {}: {e}", cubin_path.display()))?;
-    let ctx0 = CudaContext::init_device(0, "01:00.0")?;
+
+    let (ctx0, ctx1_opt, ctx2_opt) = match topo {
+        GpuTopology::Tri { .. } => (
+            CudaContext::init_device_allow_all(0, "")?,
+            Some(CudaContext::init_device_allow_all(1, "")?),
+            Some(CudaContext::init_device_allow_all(2, "")?),
+        ),
+        GpuTopology::Dual { .. } => (
+            CudaContext::init_device(0, "01:00.0")?,
+            Some(CudaContext::init_device(1, "19:00.0")?),
+            None,
+        ),
+        GpuTopology::Single { .. } => (CudaContext::init_device(0, "01:00.0")?, None, None),
+    };
     let mod0 = ctx0.load_cubin(&cubin)?;
-    let ctx1 = CudaContext::init_device(1, "19:00.0")?;
-    let mod1 = ctx1.load_cubin(&cubin)?;
-    let dual = DualQwen4V17Engine::load(
-        &ctx0,
-        &mod0,
-        &ctx1,
-        &mod1,
-        Arc::clone(&gguf),
-        cfg.threads,
-        DUAL_SLOTS_PER_GPU,
-    )?;
-    let mut engine = ServerEngine::Dual(dual);
-    let mut pools = ServerPools::Dual(DualSlabPools::new());
+    let mod1_opt = match ctx1_opt.as_ref() {
+        Some(c1) => Some(c1.load_cubin(&cubin)?),
+        None => None,
+    };
+    let mod2_opt = match ctx2_opt.as_ref() {
+        Some(c2) => Some(c2.load_cubin(&cubin)?),
+        None => None,
+    };
+    let (mut engine, mut pools) = match (
+        ctx1_opt.as_ref(),
+        mod1_opt.as_ref(),
+        ctx2_opt.as_ref(),
+        mod2_opt.as_ref(),
+    ) {
+        (Some(c1), Some(m1), Some(c2), Some(m2)) => {
+            let tri = TriQwen4Engine::load(
+                &ctx0,
+                &mod0,
+                c1,
+                m1,
+                c2,
+                m2,
+                Arc::clone(&gguf),
+                cfg.threads,
+                0,
+            )?;
+            (ServerEngine::Tri(tri), ServerPools::Tri(TriSlabPools::new()))
+        }
+        (Some(c1), Some(m1), None, None) => {
+            let mut dual = DualQwen4V17Engine::load(
+                &ctx0,
+                &mod0,
+                c1,
+                m1,
+                Arc::clone(&gguf),
+                cfg.threads,
+                0,
+            )?;
+            let _ = dual.prewarm_hot_cache()?;
+            (
+                ServerEngine::Dual(dual),
+                ServerPools::Dual(DualSlabPools::new()),
+            )
+        }
+        _ => {
+            let mut single =
+                HybridQwen4V17Engine::load(&ctx0, &mod0, Arc::clone(&gguf), cfg.threads, 0)?;
+            let _ = single.prewarm_hot_cache()?;
+            (
+                ServerEngine::Single(single),
+                ServerPools::Single(GpuSlabPool::new()),
+            )
+        }
+    };
 
     let state_dir = resolve_state_dir(cfg);
     let mut mgr = WorkspaceManager::new(state_dir.clone())?;
@@ -739,8 +796,11 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
         .unwrap_or_default();
     let wake_tag = if woke { " · restored" } else { "" };
     println!(
-        "crucible {VERSION} · gpu · {} · dual-GPU",
-        discovered.display_name
+        "crucible {VERSION} · gpu · {} · {} · {} hot slots{}",
+        discovered.display_name,
+        topo.label(),
+        engine.hot_cache_occupied(),
+        if engine.has_mtp() { " · K=2 MTP" } else { "" }
     );
     println!(
         "workspace: {ws_name}{branch} · {toks} tok · {:.2} s{wake_tag} · type a prompt or /help",
@@ -1233,6 +1293,11 @@ fn run() -> Result<(), String> {
             "--gpu" => {
                 cfg.prefer_gpu = true;
                 i += 1;
+            }
+            "--gpus" if i + 1 < raw_args.len() => {
+                cfg.prefer_gpu = true;
+                cfg.explicit_gpus = Some(raw_args[i + 1].clone());
+                i += 2;
             }
             "--no-save" => {
                 cfg.no_save = true;

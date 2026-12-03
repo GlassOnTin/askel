@@ -100,6 +100,11 @@ pub enum ParkedHybridState {
         stage0: ParkedStageState,
         stage1: ParkedStageState,
     },
+    Tri {
+        stage0: ParkedStageState,
+        stage1: ParkedStageState,
+        stage2: ParkedStageState,
+    },
 }
 
 impl ParkedHybridState {
@@ -107,6 +112,7 @@ impl ParkedHybridState {
         match self {
             ParkedHybridState::Single(s) => s.tokens_committed,
             ParkedHybridState::Dual { stage1, .. } => stage1.tokens_committed,
+            ParkedHybridState::Tri { stage2, .. } => stage2.tokens_committed,
         }
     }
 
@@ -114,6 +120,7 @@ impl ParkedHybridState {
         match self {
             ParkedHybridState::Single(s) => &s.token_history,
             ParkedHybridState::Dual { stage1, .. } => &stage1.token_history,
+            ParkedHybridState::Tri { stage2, .. } => &stage2.token_history,
         }
     }
 
@@ -123,6 +130,32 @@ impl ParkedHybridState {
             ParkedHybridState::Dual { stage0, stage1 } => {
                 (stage0.gpu_slabs_released, stage1.gpu_slabs_released)
             }
+            ParkedHybridState::Tri {
+                stage0,
+                stage1,
+                stage2,
+            } => (
+                stage0.gpu_slabs_released,
+                stage1.gpu_slabs_released + stage2.gpu_slabs_released,
+            ),
+        }
+    }
+
+    pub fn gpu_slabs_released_all(&self) -> Vec<usize> {
+        match self {
+            ParkedHybridState::Single(s) => vec![s.gpu_slabs_released],
+            ParkedHybridState::Dual { stage0, stage1 } => {
+                vec![stage0.gpu_slabs_released, stage1.gpu_slabs_released]
+            }
+            ParkedHybridState::Tri {
+                stage0,
+                stage1,
+                stage2,
+            } => vec![
+                stage0.gpu_slabs_released,
+                stage1.gpu_slabs_released,
+                stage2.gpu_slabs_released,
+            ],
         }
     }
 
@@ -131,6 +164,15 @@ impl ParkedHybridState {
             ParkedHybridState::Single(s) => s.approx_ddr5_bytes(),
             ParkedHybridState::Dual { stage0, stage1 } => {
                 stage0.approx_ddr5_bytes() + stage1.approx_ddr5_bytes()
+            }
+            ParkedHybridState::Tri {
+                stage0,
+                stage1,
+                stage2,
+            } => {
+                stage0.approx_ddr5_bytes()
+                    + stage1.approx_ddr5_bytes()
+                    + stage2.approx_ddr5_bytes()
             }
         }
     }
@@ -1232,6 +1274,16 @@ pub fn save_parked_to_nvme(
             encode_stage(&mut payload, stage0);
             encode_stage(&mut payload, stage1);
         }
+        ParkedHybridState::Tri {
+            stage0,
+            stage1,
+            stage2,
+        } => {
+            payload.push(3u8);
+            encode_stage(&mut payload, stage0);
+            encode_stage(&mut payload, stage1);
+            encode_stage(&mut payload, stage2);
+        }
     }
     let payload_sha256 = sha256_bytes(&payload);
     let mut file_bytes = Vec::with_capacity(116 + payload.len());
@@ -1329,6 +1381,16 @@ pub fn load_parked_from_nvme(
             let stage0 = decode_stage(&mut r)?;
             let stage1 = decode_stage(&mut r)?;
             ParkedHybridState::Dual { stage0, stage1 }
+        }
+        3 => {
+            let stage0 = decode_stage(&mut r)?;
+            let stage1 = decode_stage(&mut r)?;
+            let stage2 = decode_stage(&mut r)?;
+            ParkedHybridState::Tri {
+                stage0,
+                stage1,
+                stage2,
+            }
         }
         other => {
             return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
@@ -1459,6 +1521,48 @@ mod tests {
             Err(SnapshotError::SnapshotStaleOrCorrupt(_))
         ));
 
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn nvme_snapshot_roundtrip_tri_stage() {
+        let tmp = std::env::temp_dir().join(format!(
+            "crucible-v34-tri-snap-test-{}.snap",
+            std::process::id()
+        ));
+        let ParkedHybridState::Dual { stage0, stage1 } = sample_parked_dual() else {
+            unreachable!()
+        };
+        let mut stage2 = stage1.clone();
+        stage2.ssm_state_slabs = vec![vec![0x33u8; 64]];
+        stage2.tokens_committed = 42;
+        let orig = ParkedHybridState::Tri {
+            stage0,
+            stage1,
+            stage2,
+        };
+        let model_sha = sha256_bytes(b"qwen3.8-tri-head-4m");
+        let ledger_sha = sha256_bytes(b"canonical-replay-ledger-v34");
+
+        let meta = save_parked_to_nvme(&orig, &tmp, model_sha, ledger_sha).unwrap();
+        assert!(meta.bytes_written > 116);
+
+        let loaded = load_parked_from_nvme(&tmp, model_sha, ledger_sha).unwrap();
+        assert_eq!(loaded.tokens_committed(), 42);
+        assert_eq!(loaded.token_history(), &[10, 20, 30, 40]);
+        assert_eq!(loaded.gpu_slabs_released_all(), vec![0, 0, 0]);
+        if let ParkedHybridState::Tri {
+            stage0,
+            stage1,
+            stage2,
+        } = loaded
+        {
+            assert_eq!(stage0.ssm_state_slabs[0], vec![0x11u8; 64]);
+            assert_eq!(stage1.ssm_state_slabs[0], vec![0x22u8; 64]);
+            assert_eq!(stage2.ssm_state_slabs[0], vec![0x33u8; 64]);
+        } else {
+            panic!("expected Tri parked state");
+        }
         let _ = fs::remove_file(&tmp);
     }
 }

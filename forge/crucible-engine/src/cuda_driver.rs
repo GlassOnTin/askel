@@ -225,6 +225,20 @@ pub struct CudaContext {
 impl CudaContext {
     /// Open a CUDA context on `ordinal`, refusing to touch `0000:49:00.0` (bare-metal VFIO slot).
     pub fn init_device(ordinal: i32, expected_bdf_substr: &str) -> Result<Self, String> {
+        Self::init_device_inner(ordinal, expected_bdf_substr, false)
+    }
+
+    /// Open a CUDA context on `ordinal` for explicit multi-GPU topologies (including `0000:49:00.0`
+    /// when released back to the `nvidia` driver for `3×` RTX 5090 `TriQwen4Engine` mode).
+    pub fn init_device_allow_all(ordinal: i32, expected_bdf_substr: &str) -> Result<Self, String> {
+        Self::init_device_inner(ordinal, expected_bdf_substr, true)
+    }
+
+    fn init_device_inner(
+        ordinal: i32,
+        expected_bdf_substr: &str,
+        allow_49: bool,
+    ) -> Result<Self, String> {
         let api = CudaApi::load()?;
         cu_check(unsafe { (api.cu_init)(0) }, "cuInit")?;
         let mut count: c_int = 0;
@@ -253,7 +267,7 @@ impl CudaContext {
             .to_string_lossy()
             .into_owned();
         let low = pci_bus_id.to_ascii_lowercase();
-        if low.contains("49:00.0") {
+        if !allow_49 && low.contains("49:00.0") {
             return Err(format!("Safety abort: refusing to touch reserved GPU {pci_bus_id}"));
         }
         if !expected_bdf_substr.is_empty() && !low.contains(&expected_bdf_substr.to_ascii_lowercase()) {
@@ -270,6 +284,16 @@ impl CudaContext {
             device_name,
             pci_bus_id,
         })
+    }
+
+    pub fn mem_info_bytes(&self) -> Result<(usize, usize), String> {
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        cu_check(
+            unsafe { (self.api.cu_mem_get_info)(&mut free_b, &mut total_b) },
+            "cuMemGetInfo_v2",
+        )?;
+        Ok((free_b, total_b))
     }
 
     pub fn set_current(&self) -> Result<(), String> {
@@ -362,6 +386,7 @@ impl CudaContext {
     }
 
     pub fn load_cubin<'a>(&'a self, cubin: &[u8]) -> Result<CudaModule<'a>, String> {
+        self.set_current()?;
         let mut module: CUmodule = ptr::null_mut();
         cu_check(
             unsafe { (self.api.cu_module_load_data)(&mut module, cubin.as_ptr() as *const c_void) },

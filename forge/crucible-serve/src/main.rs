@@ -24,11 +24,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crucible_engine::cuda_driver::CudaContext;
-use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools, DUAL_SLOTS_PER_GPU};
+use crucible_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools};
 use crucible_engine::engine::{GpuSlabPool, HybridQwen4V17Engine, MAX_SEQ_LEN};
 use crucible_engine::prefix_cache::{
     CowPrefixCache, ServerEngine, ServerPools, MAX_CACHED_PREFIXES,
 };
+use crucible_engine::tri_engine::{TriQwen4Engine, TriSlabPools};
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::mcp_server::{
     check_bearer_auth, validate_bind_policy, validate_host_header, validate_origin_header,
@@ -663,9 +664,9 @@ fn main() -> Result<(), String> {
                 .map_err(|e| format!("invalid GPU index '{s}': {e}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if gpu_ids.is_empty() || gpu_ids.len() > 2 {
+    if gpu_ids.is_empty() || gpu_ids.len() > 3 {
         return Err(format!(
-            "crucible-serve supports 1 or 2 GPUs (e.g. --gpus 0 or --gpus 0,1), got {:?}",
+            "crucible-serve supports 1, 2, or 3 GPUs (e.g. --gpus 0, --gpus 0,1, or --gpus 0,1,2), got {:?}",
             gpu_ids
         ));
     }
@@ -685,39 +686,80 @@ fn main() -> Result<(), String> {
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
 
     // Initialize CUDA contexts & engine inside a scoped block so RAII destroys every context cleanly
-    let ctx0 = CudaContext::init_device(0, "01:00.0")?;
-    let mod0 = ctx0.load_cubin(&cubin)?;
-    let ctx1_opt = if gpu_ids.len() == 2 {
-        Some(CudaContext::init_device(1, "19:00.0")?)
-    } else {
-        None
+    let (ctx0, ctx1_opt, ctx2_opt) = match gpu_ids.len() {
+        3 => (
+            CudaContext::init_device_allow_all(0, "")?,
+            Some(CudaContext::init_device_allow_all(1, "")?),
+            Some(CudaContext::init_device_allow_all(2, "")?),
+        ),
+        2 => (
+            CudaContext::init_device(0, "01:00.0")?,
+            Some(CudaContext::init_device(1, "19:00.0")?),
+            None,
+        ),
+        _ => (CudaContext::init_device(0, "01:00.0")?, None, None),
     };
+    let mod0 = ctx0.load_cubin(&cubin)?;
     let mod1_opt = match ctx1_opt.as_ref() {
         Some(c1) => Some(c1.load_cubin(&cubin)?),
         None => None,
     };
+    let mod2_opt = match ctx2_opt.as_ref() {
+        Some(c2) => Some(c2.load_cubin(&cubin)?),
+        None => None,
+    };
 
     let cpu_threads = crucible_engine::moe_pool::default_moe_threads();
-    let (mut engine, mut pools) = if let (Some(c1), Some(m1)) = (ctx1_opt.as_ref(), mod1_opt.as_ref()) {
-        let dual = DualQwen4V17Engine::load(
-            &ctx0,
-            &mod0,
-            c1,
-            m1,
-            Arc::clone(&gguf),
-            cpu_threads,
-            DUAL_SLOTS_PER_GPU,
-        )?;
-        (ServerEngine::Dual(dual), ServerPools::Dual(DualSlabPools::new()))
-    } else {
-        let single = HybridQwen4V17Engine::load(
-            &ctx0,
-            &mod0,
-            Arc::clone(&gguf),
-            cpu_threads,
-            SINGLE_GPU_SLOTS,
-        )?;
-        (ServerEngine::Single(single), ServerPools::Single(GpuSlabPool::new()))
+    let (mut engine, mut pools) = match (
+        ctx1_opt.as_ref(),
+        mod1_opt.as_ref(),
+        ctx2_opt.as_ref(),
+        mod2_opt.as_ref(),
+    ) {
+        (Some(c1), Some(m1), Some(c2), Some(m2)) => {
+            let tri = TriQwen4Engine::load(
+                &ctx0,
+                &mod0,
+                c1,
+                m1,
+                c2,
+                m2,
+                Arc::clone(&gguf),
+                cpu_threads,
+                0,
+            )?;
+            (ServerEngine::Tri(tri), ServerPools::Tri(TriSlabPools::new()))
+        }
+        (Some(c1), Some(m1), None, None) => {
+            let mut dual = DualQwen4V17Engine::load(
+                &ctx0,
+                &mod0,
+                c1,
+                m1,
+                Arc::clone(&gguf),
+                cpu_threads,
+                0,
+            )?;
+            let _ = dual.prewarm_hot_cache()?;
+            (
+                ServerEngine::Dual(dual),
+                ServerPools::Dual(DualSlabPools::new()),
+            )
+        }
+        _ => {
+            let mut single = HybridQwen4V17Engine::load(
+                &ctx0,
+                &mod0,
+                Arc::clone(&gguf),
+                cpu_threads,
+                SINGLE_GPU_SLOTS,
+            )?;
+            let _ = single.prewarm_hot_cache()?;
+            (
+                ServerEngine::Single(single),
+                ServerPools::Single(GpuSlabPool::new()),
+            )
+        }
     };
 
     let mut prefix_cache = CowPrefixCache::new(MAX_CACHED_PREFIXES);

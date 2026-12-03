@@ -9,12 +9,14 @@ use std::time::Instant;
 
 use crate::dual_engine::{DualCowBranch, DualQwen4V17Engine, DualSlabPools};
 use crate::engine::{GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine, MtpDraftResult, MAX_PREFILL_BATCH};
+use crate::tri_engine::{TriCowBranch, TriQwen4Engine, TriSlabPools};
 
 pub const MAX_CACHED_PREFIXES: usize = 8;
 
 pub enum ServerPools<'c0, 'c1> {
     Single(GpuSlabPool<'c0>),
     Dual(DualSlabPools<'c0, 'c1>),
+    Tri(TriSlabPools<'c0, 'c1, 'c1>),
 }
 
 impl<'c0, 'c1> ServerPools<'c0, 'c1> {
@@ -22,6 +24,15 @@ impl<'c0, 'c1> ServerPools<'c0, 'c1> {
         match self {
             ServerPools::Single(p) => (p.live_slabs, 0),
             ServerPools::Dual(p) => (p.p0.live_slabs, p.p1.live_slabs),
+            ServerPools::Tri(p) => (p.p0.live_slabs, p.p1.live_slabs + p.p2.live_slabs),
+        }
+    }
+
+    pub fn live_slabs_all(&self) -> Vec<usize> {
+        match self {
+            ServerPools::Single(p) => vec![p.live_slabs],
+            ServerPools::Dual(p) => vec![p.p0.live_slabs, p.p1.live_slabs],
+            ServerPools::Tri(p) => vec![p.p0.live_slabs, p.p1.live_slabs, p.p2.live_slabs],
         }
     }
 }
@@ -29,6 +40,7 @@ impl<'c0, 'c1> ServerPools<'c0, 'c1> {
 pub enum ServerBranch {
     Single(HybridCowBranch),
     Dual(DualCowBranch),
+    Tri(TriCowBranch),
 }
 
 impl ServerBranch {
@@ -36,6 +48,7 @@ impl ServerBranch {
         match (self, pools) {
             (ServerBranch::Single(b), ServerPools::Single(p)) => ServerBranch::Single(b.fork(p)),
             (ServerBranch::Dual(b), ServerPools::Dual(p)) => ServerBranch::Dual(b.fork(p)),
+            (ServerBranch::Tri(b), ServerPools::Tri(p)) => ServerBranch::Tri(b.fork(p)),
             _ => unreachable!("mismatched ServerBranch / ServerPools mode"),
         }
     }
@@ -44,6 +57,7 @@ impl ServerBranch {
         match (self, pools) {
             (ServerBranch::Single(b), ServerPools::Single(p)) => b.release(p),
             (ServerBranch::Dual(b), ServerPools::Dual(p)) => b.release(p),
+            (ServerBranch::Tri(b), ServerPools::Tri(p)) => b.release(p),
             _ => unreachable!("mismatched ServerBranch / ServerPools mode"),
         }
     }
@@ -52,6 +66,16 @@ impl ServerBranch {
         match self {
             ServerBranch::Single(b) => b.tokens_committed,
             ServerBranch::Dual(b) => b.b1.tokens_committed,
+            ServerBranch::Tri(b) => b.b2.tokens_committed,
+        }
+    }
+
+    pub fn sync_mtp_kv_len_from(&mut self, other: &Self) {
+        match (self, other) {
+            (ServerBranch::Single(a), ServerBranch::Single(b)) => a.mtp_kv_len = b.mtp_kv_len,
+            (ServerBranch::Dual(a), ServerBranch::Dual(b)) => a.b1.mtp_kv_len = b.b1.mtp_kv_len,
+            (ServerBranch::Tri(a), ServerBranch::Tri(b)) => a.b2.mtp_kv_len = b.b2.mtp_kv_len,
+            _ => {}
         }
     }
 }
@@ -59,6 +83,7 @@ impl ServerBranch {
 pub enum ServerEngine<'c0, 'c1> {
     Single(HybridQwen4V17Engine<'c0>),
     Dual(DualQwen4V17Engine<'c0, 'c1>),
+    Tri(TriQwen4Engine<'c0, 'c1, 'c1>),
 }
 
 pub struct StepOut {
@@ -79,7 +104,18 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
             (ServerEngine::Dual(e), ServerPools::Dual(p)) => {
                 Ok(ServerBranch::Dual(e.new_branch(p)?))
             }
+            (ServerEngine::Tri(e), ServerPools::Tri(p)) => {
+                Ok(ServerBranch::Tri(e.new_branch(p)?))
+            }
             _ => Err("mismatched ServerEngine / ServerPools mode".into()),
+        }
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        match self {
+            ServerEngine::Single(e) => e.mtp.is_some(),
+            ServerEngine::Dual(e) => e.stage1.mtp.is_some(),
+            ServerEngine::Tri(e) => e.stage2.mtp.is_some(),
         }
     }
 
@@ -121,6 +157,21 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
                 ))
             }
             (ServerEngine::Dual(e), ServerPools::Dual(p), ServerBranch::Dual(b)) => {
+                let (st, logits) = e.forward_token_serve_opts(
+                    token_id,
+                    compute_lm_head,
+                    download_full_logits,
+                    p,
+                    b,
+                )?;
+                Ok((
+                    StepOut {
+                        next_token: st.next_token,
+                    },
+                    logits,
+                ))
+            }
+            (ServerEngine::Tri(e), ServerPools::Tri(p), ServerBranch::Tri(b)) => {
                 let (st, logits) = e.forward_token_serve_opts(
                     token_id,
                     compute_lm_head,
@@ -186,6 +237,16 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
                 )?;
                 Ok((StepOut { next_token: res.next_token }, res.logits))
             }
+            (ServerEngine::Tri(e), ServerPools::Tri(p), ServerBranch::Tri(b)) => {
+                let res = e.prefill_tokens_batched(
+                    tokens,
+                    compute_last_lm_head,
+                    download_last_logits,
+                    p,
+                    b,
+                )?;
+                Ok((StepOut { next_token: res.next_token }, res.logits))
+            }
             _ => Err("mismatched ServerEngine / ServerPools / ServerBranch mode".into()),
         }
     }
@@ -219,6 +280,16 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
                     ServerBranch::Dual(mid),
                 ))
             }
+            (ServerEngine::Tri(e), ServerPools::Tri(p), ServerBranch::Tri(b)) => {
+                let (st, mid) = e.forward_k2_serve_with_mid(tok0, tok1, p, b)?;
+                Ok((
+                    K2Out {
+                        target_1: st.target_1,
+                        bonus_2: st.bonus_2,
+                    },
+                    ServerBranch::Tri(mid),
+                ))
+            }
             _ => Err("mismatched ServerEngine / ServerPools / ServerBranch mode".into()),
         }
     }
@@ -238,6 +309,9 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
             (ServerEngine::Dual(e), ServerPools::Dual(p), ServerBranch::Dual(b)) => {
                 e.run_mtp_draft(next_tok, res_slot, trunk_pos, p, b)
             }
+            (ServerEngine::Tri(e), ServerPools::Tri(p), ServerBranch::Tri(b)) => {
+                e.run_mtp_draft(next_tok, res_slot, trunk_pos, p, b)
+            }
             _ => Err("mismatched ServerEngine / ServerPools / ServerBranch mode".into()),
         }
     }
@@ -246,6 +320,7 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         match self {
             ServerEngine::Single(e) => e.flush_pending_usb4_promotions(max_per_turn),
             ServerEngine::Dual(e) => e.flush_usb4_promotions(max_per_turn),
+            ServerEngine::Tri(e) => e.flush_usb4_promotions(max_per_turn),
         }
     }
 
@@ -253,6 +328,7 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         match self {
             ServerEngine::Single(e) => (e.qsa_evicted_blocks_total, e.qsa_sparse_steps),
             ServerEngine::Dual(e) => e.qsa_eviction_stats(),
+            ServerEngine::Tri(e) => e.qsa_eviction_stats(),
         }
     }
 
@@ -260,6 +336,7 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         match self {
             ServerEngine::Single(e) => e.kv_vram_page_budget = page_pairs_per_gpu,
             ServerEngine::Dual(e) => e.set_kv_vram_page_budget(page_pairs_per_gpu),
+            ServerEngine::Tri(e) => e.set_kv_vram_page_budget(page_pairs_per_gpu),
         }
     }
 
@@ -270,6 +347,7 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
                 e.kv_pages_hydrated_from_ddr5 = 0;
             }
             ServerEngine::Dual(e) => e.reset_kv_tier_stats(),
+            ServerEngine::Tri(e) => e.reset_kv_tier_stats(),
         }
     }
 
@@ -277,6 +355,7 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         match self {
             ServerEngine::Single(e) => (e.kv_pages_spilled_to_ddr5, e.kv_pages_hydrated_from_ddr5),
             ServerEngine::Dual(e) => e.kv_tier_stats(),
+            ServerEngine::Tri(e) => e.kv_tier_stats(),
         }
     }
 
@@ -284,6 +363,7 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         match self {
             ServerEngine::Single(e) => e.set_use_vnni(enabled),
             ServerEngine::Dual(e) => e.set_use_vnni(enabled),
+            ServerEngine::Tri(e) => e.set_use_vnni(enabled),
         }
     }
 
@@ -291,12 +371,15 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         match self {
             ServerEngine::Single(e) => e.use_vnni(),
             ServerEngine::Dual(e) => e.use_vnni(),
+            ServerEngine::Tri(e) => e.use_vnni(),
         }
     }
 
     pub fn set_prefill_batch_cap(&mut self, cap: usize) {
-        if let ServerEngine::Dual(e) = self {
-            e.prefill_batch_cap = cap.clamp(1, MAX_PREFILL_BATCH);
+        match self {
+            ServerEngine::Dual(e) => e.prefill_batch_cap = cap.clamp(1, MAX_PREFILL_BATCH),
+            ServerEngine::Tri(e) => e.prefill_batch_cap = cap.clamp(1, MAX_PREFILL_BATCH),
+            ServerEngine::Single(_) => {}
         }
     }
 
@@ -304,13 +387,22 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         match self {
             ServerEngine::Single(e) => e.promote_on_miss = !freeze,
             ServerEngine::Dual(e) => e.freeze_promotions = freeze,
+            ServerEngine::Tri(e) => e.freeze_promotions = freeze,
         }
     }
 
     pub fn hot_cache_slots(&self) -> usize {
         match self {
-            ServerEngine::Single(e) => e.hot_cache.capacity,
-            ServerEngine::Dual(e) => e.stage0.hot_cache.capacity + e.stage1.hot_cache.capacity,
+            ServerEngine::Single(e) => e.hot_cache.total_capacity_slots(),
+            ServerEngine::Dual(e) => {
+                e.stage0.hot_cache.total_capacity_slots()
+                    + e.stage1.hot_cache.total_capacity_slots()
+            }
+            ServerEngine::Tri(e) => {
+                e.stage0.hot_cache.total_capacity_slots()
+                    + e.stage1.hot_cache.total_capacity_slots()
+                    + e.stage2.hot_cache.total_capacity_slots()
+            }
         }
     }
 
@@ -318,6 +410,11 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
         match self {
             ServerEngine::Single(e) => e.hot_cache.occupied(),
             ServerEngine::Dual(e) => e.stage0.hot_cache.occupied() + e.stage1.hot_cache.occupied(),
+            ServerEngine::Tri(e) => {
+                e.stage0.hot_cache.occupied()
+                    + e.stage1.hot_cache.occupied()
+                    + e.stage2.hot_cache.occupied()
+            }
         }
     }
 
@@ -327,6 +424,11 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
             ServerEngine::Dual(e) => {
                 vec![e.stage0.ctx.pci_bus_id.clone(), e.stage1.ctx.pci_bus_id.clone()]
             }
+            ServerEngine::Tri(e) => vec![
+                e.stage0.ctx.pci_bus_id.clone(),
+                e.stage1.ctx.pci_bus_id.clone(),
+                e.stage2.ctx.pci_bus_id.clone(),
+            ],
         }
     }
 
@@ -345,6 +447,19 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
                 Ok(vec![
                     (e.stage0.ctx.pci_bus_id.clone(), u0, t0),
                     (e.stage1.ctx.pci_bus_id.clone(), u1, t1),
+                ])
+            }
+            ServerEngine::Tri(e) => {
+                e.stage0.ctx.set_current()?;
+                let (u0, t0) = e.stage0.ctx.mem_info_mib()?;
+                e.stage1.ctx.set_current()?;
+                let (u1, t1) = e.stage1.ctx.mem_info_mib()?;
+                e.stage2.ctx.set_current()?;
+                let (u2, t2) = e.stage2.ctx.mem_info_mib()?;
+                Ok(vec![
+                    (e.stage0.ctx.pci_bus_id.clone(), u0, t0),
+                    (e.stage1.ctx.pci_bus_id.clone(), u1, t1),
+                    (e.stage2.ctx.pci_bus_id.clone(), u2, t2),
                 ])
             }
         }
@@ -393,6 +508,9 @@ impl<'c0, 'c1> crate::state_tree::CowStateApi for ServerEngine<'c0, 'c1> {
             (ServerEngine::Dual(e), ServerBranch::Dual(b), ServerPools::Dual(p)) => {
                 e.park_branch_to_ddr5(b, p)
             }
+            (ServerEngine::Tri(e), ServerBranch::Tri(b), ServerPools::Tri(p)) => {
+                e.park_branch_to_ddr5(b, p)
+            }
             _ => Err("mismatched ServerEngine / ServerBranch / ServerPools mode".into()),
         }
     }
@@ -410,6 +528,9 @@ impl<'c0, 'c1> crate::state_tree::CowStateApi for ServerEngine<'c0, 'c1> {
             ) => Ok(ServerBranch::Single(e.wake_stage_from_ddr5(st, p)?)),
             (ServerEngine::Dual(e), parked_dual, ServerPools::Dual(p)) => Ok(ServerBranch::Dual(
                 e.wake_branch_from_ddr5(parked_dual, p)?,
+            )),
+            (ServerEngine::Tri(e), parked_tri, ServerPools::Tri(p)) => Ok(ServerBranch::Tri(
+                e.wake_branch_from_ddr5(parked_tri, p)?,
             )),
             _ => Err("mismatched ServerEngine / ParkedHybridState / ServerPools mode".into()),
         }
