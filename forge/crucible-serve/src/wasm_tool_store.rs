@@ -39,6 +39,24 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_FORGE_SOURCE_BYTES: usize = 64 * 1024;
 const FORGE_WALL_TIMEOUT_SECS: u64 = 15;
+const MAX_TOOL_TEST_CASES: usize = 32;
+const MAX_INSPECT_SOURCE_LINES: usize = 160;
+const MAX_INSPECT_SOURCE_BYTES: usize = 6_144;
+
+/// Deterministic `stdin -> expected stdout substring` regression test case for a `WASIp2` tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmToolTestCase {
+    pub input: String,
+    pub expected_output_substr: String,
+}
+
+/// Full meta-inspection snapshot of a registered `WASIp2` tool (`V42`).
+#[derive(Debug, Clone)]
+pub struct WasmToolInspection {
+    pub entry: WasmToolEntry,
+    pub static_inspection: WasmStaticInspection,
+    pub rust_source: Option<String>,
+}
 
 /// Signed metadata entry stored in `<tools_dir>/index.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +67,12 @@ pub struct WasmToolEntry {
     pub byte_len: usize,
     pub author_pubkey_hex: String,
     pub signature_hex: String,
+    pub sig_version: u8,
+    pub version: u32,
+    pub source_sha256: Option<String>,
+    pub prev_sha256: Option<String>,
+    pub max_selftest_fuel: u64,
+    pub test_cases: Vec<WasmToolTestCase>,
 }
 
 /// Telemetry and output from a verified `invoke_wasm_tool` execution.
@@ -65,6 +89,7 @@ pub struct WasmToolExecOutcome {
     pub instantiate_us: f64,
     pub run_us: f64,
     pub exec_us: f64,
+    pub fuel_used: u64,
     pub cache_hit: bool,
 }
 
@@ -77,6 +102,10 @@ pub struct ForgeOutcome {
     pub aot_ms: f64,
     pub selftest_us: f64,
     pub selftest_stdout: String,
+    pub max_selftest_fuel: u64,
+    pub prior_test_cases: usize,
+    pub total_test_cases: usize,
+    pub upgraded_from: Option<String>,
     pub containment: String,
 }
 
@@ -134,9 +163,43 @@ pub fn validate_tool_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Canonical signing payload for a shared `WASIp2` tool entry.
+/// Canonical `v1` signing payload for legacy binary-only shared `WASIp2` tool entries.
 pub fn canonical_tool_sign_message(name: &str, sha256: &str, description: &str) -> Vec<u8> {
     format!("crucible-wasm-tool-v1\n{name}\n{sha256}\n{description}").into_bytes()
+}
+
+/// Deterministic SHA-256 hex digest over an ordered slice of `WasmToolTestCase` items.
+pub fn canonical_test_cases_sha256(cases: &[WasmToolTestCase]) -> String {
+    let arr: Vec<Value> = cases
+        .iter()
+        .map(|c| {
+            json!({
+                "expected_output_substr": c.expected_output_substr,
+                "input": c.input,
+            })
+        })
+        .collect();
+    digest_to_hex(&sha256_bytes(arr.iter().map(Value::to_string).collect::<Vec<_>>().join("\n").as_bytes()))
+}
+
+/// Canonical `v2` signing payload binding `.wasm` digest, `.rs` source digest, rollback lineage,
+/// version counter, and cumulative regression test suite under Ed25519 (`V42`).
+pub fn canonical_tool_sign_message_v2(
+    name: &str,
+    sha256: &str,
+    description: &str,
+    version: u32,
+    source_sha256: Option<&str>,
+    prev_sha256: Option<&str>,
+    test_cases: &[WasmToolTestCase],
+) -> Vec<u8> {
+    let tests_sha = canonical_test_cases_sha256(test_cases);
+    format!(
+        "crucible-wasm-tool-v2\n{name}\n{sha256}\n{description}\nv={version}\nsrc={}\nprev={}\ntests={tests_sha}",
+        source_sha256.unwrap_or("-"),
+        prev_sha256.unwrap_or("-"),
+    )
+    .into_bytes()
 }
 
 fn check_rustc_has_wasip2(rustc: &Path) -> Option<WasmToolchain> {
@@ -458,10 +521,101 @@ pub fn compile_rust_to_wasip2_contained(rust_source: &str) -> Result<(Vec<u8>, f
     Ok((wasm_bytes, compile_ms, containment))
 }
 
+#[derive(Clone)]
+struct SeededBuiltinCache {
+    name: &'static str,
+    description: &'static str,
+    wasm_bytes: Vec<u8>,
+    rust_source: Option<String>,
+    test_cases: Vec<WasmToolTestCase>,
+    max_selftest_fuel: u64,
+}
+
+fn builtin_seed_specs() -> &'static [SeededBuiltinCache] {
+    static CACHE: OnceLock<Vec<SeededBuiltinCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let specs: [(&'static str, &'static str, &'static str, &'static str, &[(&str, &str)]); 2] = [
+            (
+                "code_outline",
+                "artifacts/code-outline.wasm",
+                "crucible/wasm-tools/code-outline/src/main.rs",
+                "Extract exact 1-indexed start..end symbol ranges (Rust/TS/JS/C/CUDA/Python/Markdown); optional input substring filter",
+                &[
+                    (
+                        "pub fn alpha(x: i32) -> i32 {\n    x + 1\n}\n",
+                        "pub fn alpha",
+                    ),
+                    (
+                        "{\"input\":\"beta\",\"path\":\"src/lib.rs\",\"content\":\"fn alpha() {}\\npub fn beta() {\\n    1;\\n}\\n\"}",
+                        "pub fn beta",
+                    ),
+                ],
+            ),
+            (
+                "statement-parse",
+                "artifacts/statement-parse.wasm",
+                "crucible/wasm-statement/src/main.rs",
+                "Parse CSV or OFX financial statements on stdin into JSON totals",
+                &[(
+                    "date,description,amount\n2026-01-01,Deposit,100.50\n2026-01-02,Fee,-20.25\n",
+                    "\"net_cents\":8025",
+                )],
+            ),
+        ];
+
+        let sb = Wasip2Sandbox::new().ok();
+        let mut out = Vec::new();
+        for (name, wasm_rel, src_rel, desc, raw_cases) in specs {
+            let Some(wasm_path) = discover_artifact("", wasm_rel) else {
+                continue;
+            };
+            let Ok(wasm_bytes) = fs::read(&wasm_path) else {
+                continue;
+            };
+            let rust_source = discover_artifact("", src_rel).and_then(|p| fs::read_to_string(p).ok());
+            let test_cases: Vec<WasmToolTestCase> = raw_cases
+                .iter()
+                .map(|(inp, exp)| WasmToolTestCase {
+                    input: (*inp).to_string(),
+                    expected_output_substr: (*exp).to_string(),
+                })
+                .collect();
+            let mut max_fuel = 0u64;
+            if let Some(ref sandbox) = sb {
+                if sandbox.load_component_bytes(name, &wasm_bytes).is_ok() {
+                    for tc in &test_cases {
+                        if let Ok(r) = sandbox.run_tool_with_limits(
+                            name,
+                            &[],
+                            tc.input.as_bytes(),
+                            WasmResourceLimits::default(),
+                        ) {
+                            if r.ok {
+                                max_fuel = max_fuel.max(r.fuel_used);
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(SeededBuiltinCache {
+                name,
+                description: desc,
+                wasm_bytes,
+                rust_source,
+                test_cases,
+                max_selftest_fuel: max_fuel,
+            });
+        }
+        out
+    })
+}
+
 /// Shared content-addressed, Ed25519-signed `W^X` `WASIp2` tool store.
 pub struct WasmToolStore {
     root_dir: PathBuf,
     blobs_dir: PathBuf,
+    sources_dir: PathBuf,
+    meta_dir: PathBuf,
     index_path: PathBuf,
     keypair: AuthorKeypair,
     trusted_keys: TrustedKeyStore,
@@ -476,8 +630,11 @@ impl WasmToolStore {
     /// keys (`owner.key` `0600` + `owner.pub`) and seeding built-in artifacts when present.
     pub fn open(root_dir: PathBuf) -> Result<Self, String> {
         let blobs_dir = root_dir.join("blobs");
-        fs::create_dir_all(&blobs_dir)
-            .map_err(|e| format!("mkdir {}: {e}", blobs_dir.display()))?;
+        let sources_dir = root_dir.join("sources");
+        let meta_dir = root_dir.join("meta");
+        for dir in [&blobs_dir, &sources_dir, &meta_dir] {
+            fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        }
 
         let key_path = root_dir.join("owner.key");
         let pub_path = root_dir.join("owner.pub");
@@ -522,6 +679,8 @@ impl WasmToolStore {
         let store = Self {
             root_dir,
             blobs_dir,
+            sources_dir,
+            meta_dir,
             index_path,
             keypair,
             trusted_keys,
@@ -554,34 +713,64 @@ impl WasmToolStore {
     }
 
     fn seed_builtin_artifacts(&self) {
-        let builtins = [
-            (
-                "code_outline",
-                "artifacts/code-outline.wasm",
-                "Extract exact 1-indexed start..end symbol ranges (Rust/TS/JS/C/CUDA/Python/Markdown); optional input substring filter",
-            ),
-            (
-                "statement-parse",
-                "artifacts/statement-parse.wasm",
-                "Parse CSV or OFX financial statements on stdin into JSON totals",
-            ),
-            (
-                "kv-stats",
-                "artifacts/kv-stats.wasm",
-                "Compute summary statistics over JSON KV metrics on stdin",
-            ),
-        ];
         let existing = self.read_index_map().unwrap_or_default();
-        for (name, rel, desc) in builtins {
-            if existing.contains_key(name) {
-                continue;
-            }
-            if let Some(p) = discover_artifact("", rel) {
-                if let Ok(bytes) = fs::read(&p) {
-                    let _ = self.register_signed_bytes(name, desc, &bytes);
+        for spec in builtin_seed_specs() {
+            let builtin_sha = digest_to_hex(&sha256_bytes(&spec.wasm_bytes));
+            if let Some(cur) = existing.get(spec.name) {
+                // Keep any custom/upgraded tool untouched; only backfill v2 source+tests when
+                // the entry still points at the exact built-in binary without provenance.
+                if cur.sha256 != builtin_sha || cur.source_sha256.is_some() {
+                    continue;
                 }
             }
+            let _ = self.register_signed_version(
+                spec.name,
+                spec.description,
+                &spec.wasm_bytes,
+                spec.rust_source.as_deref(),
+                None,
+                1,
+                spec.max_selftest_fuel,
+                &spec.test_cases,
+                false,
+            );
         }
+    }
+
+    fn parse_test_cases_json(val: Option<&Value>) -> Vec<WasmToolTestCase> {
+        let Some(arr) = val.and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for tc in arr {
+            let input = tc
+                .get("input")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let expected_output_substr = tc
+                .get("expected_output_substr")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            out.push(WasmToolTestCase {
+                input,
+                expected_output_substr,
+            });
+        }
+        out
+    }
+
+    fn test_cases_to_json(cases: &[WasmToolTestCase]) -> Vec<Value> {
+        cases
+            .iter()
+            .map(|c| {
+                json!({
+                    "input": c.input,
+                    "expected_output_substr": c.expected_output_substr,
+                })
+            })
+            .collect()
     }
 
     fn read_index_map(&self) -> Result<BTreeMap<String, WasmToolEntry>, String> {
@@ -621,6 +810,30 @@ impl WasmToolStore {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string(),
+                    sig_version: item
+                        .get("sig_version")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1) as u8,
+                    version: item
+                        .get("version")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1) as u32,
+                    source_sha256: item
+                        .get("source_sha256")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    prev_sha256: item
+                        .get("prev_sha256")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    max_selftest_fuel: item
+                        .get("max_selftest_fuel")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    test_cases: Self::parse_test_cases_json(item.get("test_cases")),
                 };
                 if !entry.name.is_empty() {
                     map.insert(entry.name.clone(), entry);
@@ -641,11 +854,17 @@ impl WasmToolStore {
                     "byte_len": e.byte_len,
                     "author_pubkey_hex": e.author_pubkey_hex,
                     "signature_hex": e.signature_hex,
+                    "sig_version": e.sig_version,
+                    "version": e.version,
+                    "source_sha256": e.source_sha256,
+                    "prev_sha256": e.prev_sha256,
+                    "max_selftest_fuel": e.max_selftest_fuel,
+                    "test_cases": Self::test_cases_to_json(&e.test_cases),
                 })
             })
             .collect();
         let doc = json!({
-            "schema_version": "crucible.wasm-tools.v1",
+            "schema_version": "crucible.wasm-tools.v2",
             "tools": arr,
         });
         let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
@@ -656,6 +875,82 @@ impl WasmToolStore {
             .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
         fs::rename(&tmp_path, &self.index_path)
             .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), self.index_path.display()))
+    }
+
+    fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+        let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let fname = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("blob");
+        let tmp_path = parent.join(format!("{fname}.tmp.{}.{tmp_id}", std::process::id()));
+        fs::write(&tmp_path, bytes).map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, target)
+            .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), target.display()))
+    }
+
+    fn verify_entry_signature(&self, entry: &WasmToolEntry) -> Result<(), String> {
+        if !self.trusted_keys.is_trusted(&entry.author_pubkey_hex) {
+            return Err(format!(
+                "UntrustedAuthor: key '{}' for tool '{}' is not in TrustedKeyStore",
+                entry.author_pubkey_hex, entry.name
+            ));
+        }
+        let msg = if entry.sig_version <= 1 {
+            canonical_tool_sign_message(&entry.name, &entry.sha256, &entry.description)
+        } else {
+            canonical_tool_sign_message_v2(
+                &entry.name,
+                &entry.sha256,
+                &entry.description,
+                entry.version,
+                entry.source_sha256.as_deref(),
+                entry.prev_sha256.as_deref(),
+                &entry.test_cases,
+            )
+        };
+        verify_ed25519_signature(&entry.author_pubkey_hex, &msg, &entry.signature_hex)
+    }
+
+    fn verify_and_read_blob(&self, name: &str, sha256: &str) -> Result<Vec<u8>, String> {
+        let blob_path = self.blobs_dir.join(format!("{sha256}.wasm"));
+        let wasm_bytes = fs::read(&blob_path)
+            .map_err(|e| format!("DigestMismatch: missing blob {}: {e}", blob_path.display()))?;
+        let actual_sha = digest_to_hex(&sha256_bytes(&wasm_bytes));
+        if actual_sha != sha256 {
+            return Err(format!(
+                "DigestMismatch: tool '{name}' blob sha256 {actual_sha} != signed {sha256}"
+            ));
+        }
+        Ok(wasm_bytes)
+    }
+
+    fn verify_and_read_source(
+        &self,
+        name: &str,
+        wasm_sha256: &str,
+        expected_source_sha: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let Some(exp_sha) = expected_source_sha else {
+            return Ok(None);
+        };
+        let src_path = self.sources_dir.join(format!("{wasm_sha256}.rs"));
+        let src_bytes = fs::read(&src_path).map_err(|e| {
+            format!(
+                "SourceDigestMismatch: missing source {} for tool '{name}': {e}",
+                src_path.display()
+            )
+        })?;
+        let actual_sha = digest_to_hex(&sha256_bytes(&src_bytes));
+        if actual_sha != exp_sha {
+            return Err(format!(
+                "SourceDigestMismatch: tool '{name}' source sha256 {actual_sha} != signed {exp_sha}"
+            ));
+        }
+        let src_text = String::from_utf8(src_bytes)
+            .map_err(|e| format!("SourceDigestMismatch: non-UTF8 source for '{name}': {e}"))?;
+        Ok(Some(src_text))
     }
 
     /// Audit a `.wasm` binary strictly: must be a `wasip2_component` with `0` network and `0` FS imports.
@@ -682,16 +977,58 @@ impl WasmToolStore {
         Ok(insp)
     }
 
-    fn register_signed_bytes(
+    #[allow(clippy::too_many_arguments)]
+    fn register_signed_version(
         &self,
         name: &str,
         description: &str,
         wasm_bytes: &[u8],
+        rust_source: Option<&str>,
+        prev_sha256: Option<String>,
+        version: u32,
+        max_selftest_fuel: u64,
+        test_cases: &[WasmToolTestCase],
+        precompile_now: bool,
     ) -> Result<(WasmToolEntry, WasmStaticInspection, f64), String> {
         validate_tool_name(name)?;
         let insp = self.audit_wasm_bytes(wasm_bytes)?;
         let sha256 = digest_to_hex(&sha256_bytes(wasm_bytes));
-        let sign_msg = canonical_tool_sign_message(name, &sha256, description);
+        let source_sha256 = rust_source.map(|s| digest_to_hex(&sha256_bytes(s.as_bytes())));
+
+        let blob_path = self.blobs_dir.join(format!("{sha256}.wasm"));
+        if !blob_path.exists() {
+            Self::write_file_atomic(&blob_path, wasm_bytes)?;
+        }
+        if let Some(src) = rust_source {
+            let src_path = self.sources_dir.join(format!("{sha256}.rs"));
+            Self::write_file_atomic(&src_path, src.as_bytes())?;
+        }
+
+        let meta_doc = json!({
+            "description": description,
+            "version": version,
+            "source_sha256": source_sha256,
+            "prev_sha256": prev_sha256,
+            "max_selftest_fuel": max_selftest_fuel,
+            "test_cases": Self::test_cases_to_json(test_cases),
+        });
+        let meta_path = self.meta_dir.join(format!("{sha256}.json"));
+        Self::write_file_atomic(
+            &meta_path,
+            serde_json::to_string_pretty(&meta_doc)
+                .unwrap_or_else(|_| meta_doc.to_string())
+                .as_bytes(),
+        )?;
+
+        let sign_msg = canonical_tool_sign_message_v2(
+            name,
+            &sha256,
+            description,
+            version,
+            source_sha256.as_deref(),
+            prev_sha256.as_deref(),
+            test_cases,
+        );
         let signature_hex = self.keypair.sign_bytes(&sign_msg);
         let entry = WasmToolEntry {
             name: name.to_string(),
@@ -700,24 +1037,23 @@ impl WasmToolStore {
             byte_len: wasm_bytes.len(),
             author_pubkey_hex: self.keypair.public_key_hex(),
             signature_hex,
+            sig_version: 2,
+            version,
+            source_sha256,
+            prev_sha256,
+            max_selftest_fuel,
+            test_cases: test_cases.to_vec(),
         };
 
-        let blob_path = self.blobs_dir.join(format!("{sha256}.wasm"));
-        if !blob_path.exists() {
-            let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-            let tmp_blob = self
-                .blobs_dir
-                .join(format!("{sha256}.wasm.tmp.{}.{tmp_id}", std::process::id()));
-            fs::write(&tmp_blob, wasm_bytes)
-                .map_err(|e| format!("write {}: {e}", tmp_blob.display()))?;
-            fs::rename(&tmp_blob, &blob_path)
-                .map_err(|e| format!("rename blob {}: {e}", blob_path.display()))?;
-        }
-
-        let (_, _, aot_ms) = self.sandbox.load_component_bytes(name, wasm_bytes)?;
-        if let Ok(mut g) = self.loaded_sha.lock() {
-            g.insert(name.to_string(), sha256);
-        }
+        let aot_ms = if precompile_now {
+            let (_, _, ms) = self.sandbox.load_component_bytes(name, wasm_bytes)?;
+            if let Ok(mut g) = self.loaded_sha.lock() {
+                g.insert(name.to_string(), sha256);
+            }
+            ms
+        } else {
+            0.0
+        };
 
         let mut map = self.read_index_map()?;
         map.insert(name.to_string(), entry.clone());
@@ -768,26 +1104,8 @@ impl WasmToolStore {
             .get(name)
             .ok_or_else(|| format!("ToolNotFound: shared WASIp2 tool '{name}' is not registered"))?;
 
-        if !self.trusted_keys.is_trusted(&entry.author_pubkey_hex) {
-            return Err(format!(
-                "UntrustedAuthor: key '{}' for tool '{name}' is not in TrustedKeyStore",
-                entry.author_pubkey_hex
-            ));
-        }
-
-        let sign_msg = canonical_tool_sign_message(&entry.name, &entry.sha256, &entry.description);
-        verify_ed25519_signature(&entry.author_pubkey_hex, &sign_msg, &entry.signature_hex)?;
-
-        let blob_path = self.blobs_dir.join(format!("{}.wasm", entry.sha256));
-        let wasm_bytes = fs::read(&blob_path)
-            .map_err(|e| format!("DigestMismatch: missing blob {}: {e}", blob_path.display()))?;
-        let actual_sha = digest_to_hex(&sha256_bytes(&wasm_bytes));
-        if actual_sha != entry.sha256 {
-            return Err(format!(
-                "DigestMismatch: tool '{name}' blob sha256 {actual_sha} != signed {}",
-                entry.sha256
-            ));
-        }
+        self.verify_entry_signature(entry)?;
+        let wasm_bytes = self.verify_and_read_blob(name, &entry.sha256)?;
 
         let already_loaded = self
             .loaded_sha
@@ -832,14 +1150,131 @@ impl WasmToolStore {
             instantiate_us: res.instantiate_us,
             run_us: res.run_us,
             exec_us: res.instantiate_us + res.run_us,
+            fuel_used: res.fuel_used,
             cache_hit: already_loaded,
         })
     }
 
-    /// Compile pure-Rust `rust_source` in offline `bwrap`, audit `0` net/FS imports, self-test
-    /// in `Wasip2Sandbox` with `test_input` verifying `expected_output_substr`, Ed25519-sign,
-    /// store content-addressed in `blobs/<sha256>.wasm` + atomic `index.json`, and precompile
-    /// into the resident `W^X` sandbox.
+    /// Fail-closed meta-inspection of a registered `WASIp2` tool: verifies Ed25519 signature,
+    /// `.wasm` SHA-256, `0`-net/`0`-FS WASI imports/exports, and `.rs` source SHA-256 (`V42`).
+    pub fn inspect_tool(&self, name: &str) -> Result<WasmToolInspection, String> {
+        validate_tool_name(name)?;
+        let map = self.read_index_map()?;
+        let entry = map
+            .get(name)
+            .ok_or_else(|| format!("ToolNotFound: shared WASIp2 tool '{name}' is not registered"))?
+            .clone();
+        self.verify_entry_signature(&entry)?;
+        let wasm_bytes = self.verify_and_read_blob(name, &entry.sha256)?;
+        let static_inspection = self.audit_wasm_bytes(&wasm_bytes)?;
+        let rust_source =
+            self.verify_and_read_source(name, &entry.sha256, entry.source_sha256.as_deref())?;
+        Ok(WasmToolInspection {
+            entry,
+            static_inspection,
+            rust_source,
+        })
+    }
+
+    /// Format a bounded, line-numbered inspection report for `list_wasm_tools(name=...)` and `/tools <name>`.
+    pub fn format_tool_inspection(
+        &self,
+        name: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+    ) -> Result<String, String> {
+        let info = self.inspect_tool(name)?;
+        let e = &info.entry;
+        let si = &info.static_inspection;
+        let mut out = String::with_capacity(2048);
+        out.push_str(&format!(
+            "WASIp2 tool: {} (v{}, sig_v{})\n",
+            e.name, e.version, e.sig_version
+        ));
+        out.push_str(&format!("description: {}\n", e.description));
+        out.push_str(&format!("wasm_sha256: {} ({} B)\n", e.sha256, e.byte_len));
+        out.push_str(&format!(
+            "source_sha256: {}\n",
+            e.source_sha256.as_deref().unwrap_or("(binary-only)")
+        ));
+        out.push_str(&format!(
+            "prev_sha256: {}\n",
+            e.prev_sha256.as_deref().unwrap_or("(none)")
+        ));
+        out.push_str(&format!(
+            "wasi_audit: kind={}, net_imports=0, fs_imports=0, imports={}, exports=[{}]\n",
+            si.kind,
+            si.imports.len(),
+            si.exports.join(", ")
+        ));
+        out.push_str(&format!(
+            "selftest: {} regression case(s), max_fuel_used={} / 10000000\n",
+            e.test_cases.len(),
+            e.max_selftest_fuel
+        ));
+        for (idx, tc) in e.test_cases.iter().enumerate() {
+            let inp_preview: String = tc.input.chars().take(160).collect();
+            out.push_str(&format!(
+                "  case[{idx}]: input={inp_preview:?} -> expects {:?}\n",
+                tc.expected_output_substr
+            ));
+        }
+
+        match info.rust_source {
+            None => {
+                out.push_str("rust_source: (not recorded for legacy v1 binary)\n");
+            }
+            Some(src) => {
+                let lines: Vec<&str> = src.lines().collect();
+                let total = lines.len();
+                if total == 0 {
+                    out.push_str("rust_source: (empty)\n");
+                } else {
+                    let s = start_line.unwrap_or(1).max(1);
+                    if s > total {
+                        out.push_str(&format!(
+                            "rust_source: [requested start_line={s} > {total} total lines]\n"
+                        ));
+                    } else {
+                        let req_e = end_line
+                            .unwrap_or(s + MAX_INSPECT_SOURCE_LINES - 1)
+                            .max(s)
+                            .min(s + MAX_INSPECT_SOURCE_LINES - 1)
+                            .min(total);
+                        let mut body = String::new();
+                        let mut actual_e = s - 1;
+                        let mut truncated = false;
+                        for (off, line) in lines[(s - 1)..req_e].iter().enumerate() {
+                            let numbered = format!("{:>4} | {line}\n", s + off);
+                            if off > 0 && body.len() + numbered.len() > MAX_INSPECT_SOURCE_BYTES {
+                                truncated = true;
+                                break;
+                            }
+                            body.push_str(&numbered);
+                            actual_e = s + off;
+                        }
+                        out.push_str(&format!(
+                            "rust_source [lines {s}..{actual_e} of {total}]:\n{body}"
+                        ));
+                        if truncated || actual_e < total {
+                            out.push_str(&format!(
+                                "[source truncated; pass name={:?} start_line={} end_line={} to list_wasm_tools to read further]\n",
+                                e.name,
+                                actual_e + 1,
+                                (actual_e + MAX_INSPECT_SOURCE_LINES).min(total)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compile pure-Rust `rust_source` in offline `bwrap`, audit `0` net/FS imports, enforce
+    /// monotonic regression ratcheting across all prior `test_cases` plus the new case(s),
+    /// Ed25519-sign `v2`, persist `blobs/<sha>.wasm` + `sources/<sha>.rs` + `meta/<sha>.json`,
+    /// and precompile into the resident `W^X` sandbox.
     pub fn forge_tool(
         &self,
         name: &str,
@@ -848,10 +1283,70 @@ impl WasmToolStore {
         test_input: &str,
         expected_output_substr: &str,
     ) -> Result<ForgeOutcome, String> {
+        self.forge_tool_with_cases(
+            name,
+            description,
+            rust_source,
+            test_input,
+            expected_output_substr,
+            &[],
+        )
+    }
+
+    /// Extended `forge_tool` accepting additional `extra_cases` alongside `(test_input, expected_output_substr)`.
+    pub fn forge_tool_with_cases(
+        &self,
+        name: &str,
+        description: &str,
+        rust_source: &str,
+        test_input: &str,
+        expected_output_substr: &str,
+        extra_cases: &[WasmToolTestCase],
+    ) -> Result<ForgeOutcome, String> {
         validate_tool_name(name)?;
         let desc = description.trim();
         if desc.is_empty() {
             return Err("forge_wasm_tool requires non-empty description".into());
+        }
+
+        let map = self.read_index_map()?;
+        let prev_entry = if let Some(prev) = map.get(name) {
+            // Fail-closed: verify existing entry signature + blob BEFORE trusting its test_cases
+            // so tampering with `index.json` cannot strip prior regression tests!
+            self.verify_entry_signature(prev)?;
+            let _ = self.verify_and_read_blob(name, &prev.sha256)?;
+            Some(prev.clone())
+        } else {
+            None
+        };
+
+        let prior_cases: Vec<WasmToolTestCase> = prev_entry
+            .as_ref()
+            .map(|p| p.test_cases.clone())
+            .unwrap_or_default();
+        let prior_count = prior_cases.len();
+
+        let mut cumulative = prior_cases;
+        let push_dedup = |vec: &mut Vec<WasmToolTestCase>, tc: WasmToolTestCase| {
+            if !vec.iter().any(|x| {
+                x.input == tc.input && x.expected_output_substr == tc.expected_output_substr
+            }) && vec.len() < MAX_TOOL_TEST_CASES
+            {
+                vec.push(tc);
+            }
+        };
+
+        if !test_input.is_empty() || !expected_output_substr.is_empty() || cumulative.is_empty() {
+            push_dedup(
+                &mut cumulative,
+                WasmToolTestCase {
+                    input: test_input.to_string(),
+                    expected_output_substr: expected_output_substr.to_string(),
+                },
+            );
+        }
+        for tc in extra_cases {
+            push_dedup(&mut cumulative, tc.clone());
         }
 
         let (wasm_bytes, compile_ms, containment) = compile_rust_to_wasip2_contained(rust_source)?;
@@ -859,37 +1354,195 @@ impl WasmToolStore {
 
         let selftest_key = format!("__selftest_{name}");
         let _ = self.sandbox.load_component_bytes(&selftest_key, &wasm_bytes)?;
-        let st_res = self.sandbox.run_tool_with_limits(
-            &selftest_key,
-            &[],
-            test_input.as_bytes(),
-            WasmResourceLimits::default(),
-        )?;
-        if !st_res.ok {
-            return Err(format!(
-                "SelfTestTrapped: trap={:?} stderr={}",
-                st_res.trap,
-                st_res.stderr.trim()
-            ));
-        }
-        if !expected_output_substr.is_empty() && !st_res.stdout.contains(expected_output_substr) {
-            return Err(format!(
-                "SelfTestMismatch: stdout {:?} does not contain expected {:?}",
-                st_res.stdout, expected_output_substr
-            ));
+
+        let mut total_selftest_us = 0.0f64;
+        let mut max_selftest_fuel = 0u64;
+        let mut last_stdout = String::new();
+
+        for (idx, tc) in cumulative.iter().enumerate() {
+            let st_res = self.sandbox.run_tool_with_limits(
+                &selftest_key,
+                &[],
+                tc.input.as_bytes(),
+                WasmResourceLimits::default(),
+            )?;
+            total_selftest_us += st_res.instantiate_us + st_res.run_us;
+            max_selftest_fuel = max_selftest_fuel.max(st_res.fuel_used);
+            if !st_res.ok {
+                if idx < prior_count {
+                    return Err(format!(
+                        "RegressionRatchetFailed: prior test_case[{idx}] trapped: trap={:?} stderr={}",
+                        st_res.trap,
+                        st_res.stderr.trim()
+                    ));
+                }
+                return Err(format!(
+                    "SelfTestTrapped: case[{idx}] trap={:?} stderr={}",
+                    st_res.trap,
+                    st_res.stderr.trim()
+                ));
+            }
+            if !tc.expected_output_substr.is_empty()
+                && !st_res.stdout.contains(&tc.expected_output_substr)
+            {
+                if idx < prior_count {
+                    return Err(format!(
+                        "RegressionRatchetFailed: prior test_case[{idx}] stdout {:?} missing expected {:?}",
+                        st_res.stdout, tc.expected_output_substr
+                    ));
+                }
+                return Err(format!(
+                    "SelfTestMismatch: stdout {:?} does not contain expected {:?}",
+                    st_res.stdout, tc.expected_output_substr
+                ));
+            }
+            last_stdout = st_res.stdout;
         }
 
-        let (entry, _, aot_ms) = self.register_signed_bytes(name, desc, &wasm_bytes)?;
+        let new_sha = digest_to_hex(&sha256_bytes(&wasm_bytes));
+        let (next_version, prev_sha_link, upgraded_from) = match prev_entry {
+            Some(ref p) if p.sha256 != new_sha => (
+                p.version.saturating_add(1),
+                Some(p.sha256.clone()),
+                Some(p.sha256.clone()),
+            ),
+            Some(ref p) => (p.version, p.prev_sha256.clone(), None),
+            None => (1, None, None),
+        };
+
+        // Do not store empty no-op `("", "")` synthetic test cases if `expected_output_substr` was empty
+        // unless it was the sole case and `test_input` was non-empty.
+        let persisted_cases: Vec<WasmToolTestCase> = cumulative
+            .into_iter()
+            .filter(|c| !c.input.is_empty() || !c.expected_output_substr.is_empty())
+            .collect();
+        let total_test_cases = persisted_cases.len();
+
+        let (entry, _, aot_ms) = self.register_signed_version(
+            name,
+            desc,
+            &wasm_bytes,
+            Some(rust_source),
+            prev_sha_link,
+            next_version,
+            max_selftest_fuel,
+            &persisted_cases,
+            true,
+        )?;
         self.forge_count.fetch_add(1, Ordering::Relaxed);
         Ok(ForgeOutcome {
             entry,
             inspection: insp,
             compile_ms,
             aot_ms,
-            selftest_us: st_res.instantiate_us + st_res.run_us,
-            selftest_stdout: st_res.stdout,
+            selftest_us: total_selftest_us,
+            selftest_stdout: last_stdout,
+            max_selftest_fuel,
+            prior_test_cases: prior_count,
+            total_test_cases,
+            upgraded_from,
             containment,
         })
+    }
+
+    /// Atomically roll a registered tool back to its signed `prev_sha256` snapshot without
+    /// recompilation, re-verifying `.wasm` + `.rs` digests, `0` net/FS imports, and restored self-tests.
+    pub fn rollback_tool(&self, name: &str) -> Result<WasmToolEntry, String> {
+        validate_tool_name(name)?;
+        let map = self.read_index_map()?;
+        let cur = map
+            .get(name)
+            .ok_or_else(|| format!("ToolNotFound: shared WASIp2 tool '{name}' is not registered"))?
+            .clone();
+        self.verify_entry_signature(&cur)?;
+        let prev_sha = cur.prev_sha256.clone().ok_or_else(|| {
+            format!(
+                "RollbackUnavailable: tool '{name}' (v{}, sha256={}) has no previous version",
+                cur.version,
+                &cur.sha256[..cur.sha256.len().min(12)]
+            )
+        })?;
+
+        let wasm_bytes = self.verify_and_read_blob(name, &prev_sha)?;
+        let _ = self.audit_wasm_bytes(&wasm_bytes)?;
+
+        let meta_path = self.meta_dir.join(format!("{prev_sha}.json"));
+        let (desc, version, src_sha, older_prev, max_fuel, cases) = if meta_path.is_file() {
+            let raw = fs::read_to_string(&meta_path)
+                .map_err(|e| format!("read {}: {e}", meta_path.display()))?;
+            let doc: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("parse {}: {e}", meta_path.display()))?;
+            let d = doc
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(&cur.description)
+                .to_string();
+            let v = doc
+                .get("version")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| cur.version.saturating_sub(1).max(1) as u64) as u32;
+            let s_sha = doc
+                .get("source_sha256")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let p_sha = doc
+                .get("prev_sha256")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mf = doc
+                .get("max_selftest_fuel")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tc = Self::parse_test_cases_json(doc.get("test_cases"));
+            (d, v, s_sha, p_sha, mf, tc)
+        } else {
+            (
+                cur.description.clone(),
+                cur.version.saturating_sub(1).max(1),
+                None,
+                None,
+                0,
+                Vec::new(),
+            )
+        };
+
+        let rust_src = self.verify_and_read_source(name, &prev_sha, src_sha.as_deref())?;
+
+        // Re-verify restored self-tests fail-closed before activating
+        let selftest_key = format!("__rollback_{name}");
+        let _ = self.sandbox.load_component_bytes(&selftest_key, &wasm_bytes)?;
+        for (idx, tc) in cases.iter().enumerate() {
+            let r = self.sandbox.run_tool_with_limits(
+                &selftest_key,
+                &[],
+                tc.input.as_bytes(),
+                WasmResourceLimits::default(),
+            )?;
+            if !r.ok
+                || (!tc.expected_output_substr.is_empty()
+                    && !r.stdout.contains(&tc.expected_output_substr))
+            {
+                return Err(format!(
+                    "RollbackSelfTestFailed: restored case[{idx}] failed (ok={}, trap={:?})",
+                    r.ok, r.trap
+                ));
+            }
+        }
+
+        let (restored, _, _) = self.register_signed_version(
+            name,
+            &desc,
+            &wasm_bytes,
+            rust_src.as_deref(),
+            older_prev,
+            version,
+            max_fuel,
+            &cases,
+            true,
+        )?;
+        Ok(restored)
     }
 }
 
@@ -989,8 +1642,138 @@ fn main() {
         let run2 = store.invoke_tool("line_stats", b"one\n").unwrap();
         assert!(run2.ok);
         assert_eq!(run2.stdout.trim(), "lines=1 bytes=4");
+        assert!(run2.fuel_used > 0);
         let maps = WasmToolStore::proc_maps_audit().unwrap();
         assert_eq!(maps.rwxp_mappings, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_inspect_monotonic_ratchet_source_tamper_and_rollback() {
+        let dir = temp_store_dir("v42-ratchet");
+        let store = WasmToolStore::open(dir.clone()).expect("open WasmToolStore");
+
+        // 1. Built-in `code_outline` has inspectable source, WASI audit, fuel, and test cases
+        let co_report = store
+            .format_tool_inspection("code_outline", Some(1), Some(30))
+            .expect("inspect built-in code_outline");
+        assert!(co_report.contains("WASIp2 tool: code_outline (v1, sig_v2)"));
+        assert!(co_report.contains("net_imports=0, fs_imports=0"));
+        assert!(co_report.contains("rust_source [lines 1..30 of"));
+
+        // 2. Forge v1 of `fn_counter`
+        let src_v1 = r#"
+use std::io::{self, Read};
+fn main() {
+    let mut s = String::new();
+    let _ = io::stdin().read_to_string(&mut s);
+    let fns = s.matches("fn ").count();
+    println!("fn={fns}");
+}
+"#;
+        let f1 = store
+            .forge_tool(
+                "fn_counter",
+                "Count Rust fn items on stdin",
+                src_v1,
+                "fn a() {}\npub fn b() {}\n",
+                "fn=2",
+            )
+            .expect("forge fn_counter v1");
+        assert_eq!(f1.entry.version, 1);
+        assert_eq!(f1.entry.prev_sha256, None);
+        assert_eq!(f1.total_test_cases, 1);
+        assert!(f1.max_selftest_fuel > 0);
+
+        // 3. Regression attempt: v2_bad changes output key `fn=` -> `funcs=`, breaking v1's test case!
+        let src_v2_bad = r#"
+use std::io::{self, Read};
+fn main() {
+    let mut s = String::new();
+    let _ = io::stdin().read_to_string(&mut s);
+    let fns = s.matches("fn ").count();
+    println!("funcs={fns}");
+}
+"#;
+        let bad_err = store
+            .forge_tool(
+                "fn_counter",
+                "Broken rename of fn key",
+                src_v2_bad,
+                "fn x() {}\n",
+                "funcs=1",
+            )
+            .unwrap_err();
+        assert!(
+            bad_err.contains("RegressionRatchetFailed"),
+            "expected RegressionRatchetFailed, got: {bad_err}"
+        );
+        // Active entry must still be v1!
+        let still_v1 = store.inspect_tool("fn_counter").unwrap();
+        assert_eq!(still_v1.entry.version, 1);
+        assert_eq!(still_v1.entry.sha256, f1.entry.sha256);
+
+        // 4. Valid additive upgrade: v2 keeps `fn=<N>` AND adds `struct=<M>`, passing prior + new test!
+        let src_v2_ok = r#"
+use std::io::{self, Read};
+fn main() {
+    let mut s = String::new();
+    let _ = io::stdin().read_to_string(&mut s);
+    let fns = s.matches("fn ").count();
+    let structs = s.matches("struct ").count();
+    println!("fn={fns} struct={structs}");
+}
+"#;
+        let f2 = store
+            .forge_tool(
+                "fn_counter",
+                "Count Rust fn and struct items on stdin",
+                src_v2_ok,
+                "struct Foo;\nfn bar() {}\n",
+                "fn=1 struct=1",
+            )
+            .expect("forge fn_counter v2");
+        assert_eq!(f2.entry.version, 2);
+        assert_eq!(f2.entry.prev_sha256.as_deref(), Some(f1.entry.sha256.as_str()));
+        assert_eq!(f2.prior_test_cases, 1);
+        assert_eq!(f2.total_test_cases, 2);
+
+        // 5. 1-byte tamper of `sources/<sha256>.rs` -> SourceDigestMismatch!
+        let src_path = dir.join("sources").join(format!("{}.rs", f2.entry.sha256));
+        let orig_src = fs::read(&src_path).unwrap();
+        let mut bad_src = orig_src.clone();
+        bad_src[0] ^= 0x01;
+        fs::write(&src_path, &bad_src).unwrap();
+        let src_err = store.inspect_tool("fn_counter").unwrap_err();
+        assert!(
+            src_err.contains("SourceDigestMismatch"),
+            "expected SourceDigestMismatch, got: {src_err}"
+        );
+        fs::write(&src_path, &orig_src).unwrap();
+
+        // 6. 1-byte tamper of `test_cases` in `index.json` -> InvalidSignature (blocks ratchet bypass)!
+        let idx_path = dir.join("index.json");
+        let idx_orig = fs::read_to_string(&idx_path).unwrap();
+        let idx_bad = idx_orig.replace("\"fn=2\"", "\"fn=999\"");
+        assert_ne!(idx_orig, idx_bad);
+        fs::write(&idx_path, &idx_bad).unwrap();
+        let bypass_err = store
+            .forge_tool("fn_counter", "bypass attempt", src_v2_ok, "", "")
+            .unwrap_err();
+        assert!(
+            bypass_err.contains("InvalidSignature"),
+            "expected InvalidSignature on tampered test_cases, got: {bypass_err}"
+        );
+        fs::write(&idx_path, &idx_orig).unwrap();
+
+        // 7. Atomic rollback restores v1 without recompiling!
+        let rolled = store.rollback_tool("fn_counter").expect("rollback fn_counter");
+        assert_eq!(rolled.version, 1);
+        assert_eq!(rolled.sha256, f1.entry.sha256);
+        assert_eq!(rolled.test_cases.len(), 1);
+        let run_v1 = store.invoke_tool("fn_counter", b"struct Foo;\nfn bar() {}\n").unwrap();
+        assert_eq!(run_v1.stdout.trim(), "fn=1");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -75,6 +75,7 @@ pub struct WasmExecResult {
     pub trap: Option<String>,
     pub instantiate_us: f64,
     pub run_us: f64,
+    pub fuel_used: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -400,6 +401,9 @@ impl Wasip2Sandbox {
         let t_run = Instant::now();
         let call_res = command.wasi_cli_run().call_run(&mut store);
         let run_us = t_run.elapsed().as_secs_f64() * 1_000_000.0;
+        let fuel_used = limits_cfg
+            .max_fuel
+            .saturating_sub(store.get_fuel().unwrap_or(0));
         drop(store);
 
         let out_s = String::from_utf8_lossy(&stdout.contents()).trim().to_string();
@@ -414,6 +418,7 @@ impl Wasip2Sandbox {
                 trap: None,
                 instantiate_us,
                 run_us,
+                fuel_used,
             }),
             Ok(Err(())) => Ok(WasmExecResult {
                 tool_name: name.to_string(),
@@ -423,6 +428,7 @@ impl Wasip2Sandbox {
                 trap: Some("exit_nonzero".into()),
                 instantiate_us,
                 run_us,
+                fuel_used,
             }),
             Err(e) => {
                 let trap_name = match e.downcast_ref::<Trap>() {
@@ -439,6 +445,7 @@ impl Wasip2Sandbox {
                     trap: Some(trap_name),
                     instantiate_us,
                     run_us,
+                    fuel_used,
                 })
             }
         }
@@ -486,6 +493,7 @@ impl Wasip2Sandbox {
                     trap: Some("ResourceLimitExceeded::MemoryLimitExceeded".into()),
                     instantiate_us,
                     run_us: 0.0,
+                    fuel_used: 0,
                 });
             }
         };
@@ -498,6 +506,9 @@ impl Wasip2Sandbox {
         let t_run = Instant::now();
         let res = func.call(&mut store, ());
         let run_us = t_run.elapsed().as_secs_f64() * 1_000_000.0;
+        let fuel_used = limits_cfg
+            .max_fuel
+            .saturating_sub(store.get_fuel().unwrap_or(0));
 
         match res {
             Ok(ret) => {
@@ -510,6 +521,7 @@ impl Wasip2Sandbox {
                         trap: Some("ResourceLimitExceeded::MemoryLimitExceeded".into()),
                         instantiate_us,
                         run_us,
+                        fuel_used,
                     })
                 } else {
                     Ok(WasmExecResult {
@@ -520,6 +532,7 @@ impl Wasip2Sandbox {
                         trap: None,
                         instantiate_us,
                         run_us,
+                        fuel_used,
                     })
                 }
             }
@@ -538,6 +551,7 @@ impl Wasip2Sandbox {
                     trap: Some(trap_name),
                     instantiate_us,
                     run_us,
+                    fuel_used,
                 })
             }
         }

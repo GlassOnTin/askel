@@ -165,12 +165,27 @@ pub fn select_best_model(
             .filter(|m| m.is_gpu_compatible())
             .collect();
         gpu.sort_by_key(|m| {
-            let merged_rank: u8 = if m.display_name.to_ascii_lowercase().contains("merged") {
-                0
-            } else {
-                1
-            };
-            (merged_rank, Reverse(m.file_bytes), m.display_name.clone())
+            let name_low = m.display_name.to_ascii_lowercase();
+            // Tier 0: single-5090 native Qwen4 (<= 26 GiB, e.g. Qwen4-35B-A3B-UD-Q4_K_XL)
+            // Tier 1: larger Qwen4 checkpoints (e.g. Qwen4-35B-A3B-UD-Q8_K_XL)
+            // Tier 2: merged 125B checkpoints (e.g. Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged)
+            // Tier 3: unmerged / legacy qwen4exp checkpoints
+            let gen_tier: u8 =
+                if name_low.starts_with("qwen4") && m.file_bytes <= SINGLE_5090_MODEL_CAP_BYTES {
+                    0
+                } else if name_low.starts_with("qwen4") {
+                    1
+                } else if name_low.contains("merged") {
+                    2
+                } else {
+                    3
+                };
+            (
+                gen_tier,
+                quant_rank(&m.quant_hint),
+                Reverse(m.file_bytes),
+                m.display_name.clone(),
+            )
         });
         gpu.first().copied().cloned()
     } else {
@@ -626,6 +641,14 @@ pub fn build_compact_repo_context(ws_dir: &Path) -> String {
     out
 }
 
+/// Subcommand action for interactive `/tools`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolsSubcommand {
+    List,
+    Inspect(String),
+    Rollback(String),
+}
+
 /// Parsed minimalist interactive input line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
@@ -639,7 +662,7 @@ pub enum SlashCommand {
     Promote(Option<String>),
     List,
     Status,
-    Tools,
+    Tools(ToolsSubcommand),
     Reset,
     Compact(Option<usize>),
     Drop(Option<String>),
@@ -669,7 +692,19 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
         "/rollback" => Some(SlashCommand::Rollback),
         "/list" => Some(SlashCommand::List),
         "/status" => Some(SlashCommand::Status),
-        "/tools" => Some(SlashCommand::Tools),
+        "/tools" => match rest.as_slice() {
+            [] => Some(SlashCommand::Tools(ToolsSubcommand::List)),
+            ["rollback", name] => Some(SlashCommand::Tools(ToolsSubcommand::Rollback(
+                (*name).to_string(),
+            ))),
+            ["rollback"] => Some(SlashCommand::Unknown(
+                "usage: /tools [name | rollback <name>]".into(),
+            )),
+            [name] => Some(SlashCommand::Tools(ToolsSubcommand::Inspect((*name).to_string()))),
+            _ => Some(SlashCommand::Unknown(
+                "usage: /tools [name | rollback <name>]".into(),
+            )),
+        },
         "/reset" | "/clear" => Some(SlashCommand::Reset),
         "/compact" => match rest.as_slice() {
             [] => Some(SlashCommand::Compact(None)),
@@ -982,10 +1017,16 @@ mod tests {
         let best_cpu = select_best_model(&candidates, false).unwrap();
         assert_eq!(best_cpu.display_name, "qwen2.5-1.5b-q4_k_m");
 
-        // GPU mode selects qwen4exp
+        // GPU mode selects qwen4exp (and prefers single-GPU Qwen4 Q4_K over Q8_K and 125B)
         let best_gpu = select_best_model(&candidates, true).unwrap();
         assert_eq!(best_gpu.arch, "qwen4exp");
         assert!(best_gpu.display_name.contains("merged"));
+
+        let mut with_qwen4 = candidates.clone();
+        with_qwen4.push(mk("Qwen4-35B-A3B-UD-Q8_K_XL", "qwen4exp", 38 * GIB));
+        with_qwen4.push(mk("Qwen4-35B-A3B-UD-Q4_K_XL", "qwen4exp", 23 * GIB));
+        let best_qwen4 = select_best_model(&with_qwen4, true).unwrap();
+        assert_eq!(best_qwen4.display_name, "Qwen4-35B-A3B-UD-Q4_K_XL");
 
         // Auxiliary files are rejected; primary shard-1 (`-00001-of-`) is accepted
         assert!(is_auxiliary_gguf(Path::new("mmproj-BF16.gguf")));
@@ -1011,6 +1052,22 @@ mod tests {
         );
         assert_eq!(parse_interactive_line("/test"), Some(SlashCommand::Test));
         assert_eq!(parse_interactive_line("/diff"), Some(SlashCommand::Diff));
+        assert_eq!(
+            parse_interactive_line("/tools"),
+            Some(SlashCommand::Tools(ToolsSubcommand::List))
+        );
+        assert_eq!(
+            parse_interactive_line("/tools code_outline"),
+            Some(SlashCommand::Tools(ToolsSubcommand::Inspect(
+                "code_outline".into()
+            )))
+        );
+        assert_eq!(
+            parse_interactive_line("/tools rollback code_outline"),
+            Some(SlashCommand::Tools(ToolsSubcommand::Rollback(
+                "code_outline".into()
+            )))
+        );
         assert_eq!(parse_interactive_line("/clear"), Some(SlashCommand::Reset));
         assert_eq!(parse_interactive_line("/reset"), Some(SlashCommand::Reset));
         assert_eq!(

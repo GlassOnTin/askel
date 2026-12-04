@@ -631,9 +631,9 @@ Native workspace tools:\n\
 - run_cargo_test(package?, filter?): run offline `cargo test` inside isolated bwrap (optional package crate name and test name filter)\n\
 \n\
 Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces, directly callable by name or via invoke_wasm_tool):\n\
-- list_wasm_tools(): list registered shared WASIp2 tools\n\
+- list_wasm_tools(name?, start_line?, end_line?): list registered shared WASIp2 tools, or pass `name` to inspect a tool's Rust source, WASI imports/exports, fuel, and regression test cases\n\
 - invoke_wasm_tool(name, input?, path?, filter?): run shared WASIp2 tool `name`. If `path` is given, host reads that workspace file and passes JSON {\"input\":\"...\",\"path\":\"...\",\"content\":\"...\"} on stdin; if `path` is omitted, host passes raw `input` on stdin.\n\
-- forge_wasm_tool(name, description, rust_source, test_input, expected_output_substr): compile zero-dependency Rust `fn main()` (stdin -> stdout) to wasm32-wasip2 in offline bwrap, audit 0 net/FS imports, self-test with test_input, Ed25519-sign, and share across all workspaces.\n",
+- forge_wasm_tool(name, description, rust_source, test_input, expected_output_substr): create or upgrade a zero-dependency Rust `fn main()` (stdin -> stdout) wasm32-wasip2 tool in offline bwrap; upgrading an existing `name` re-runs all prior regression tests plus the new test before replacing it (keeping prev_sha256 for rollback).\n",
     );
 
     if let Some(tools) = root.get("shared_wasm_tools").and_then(JsonVal::as_arr) {

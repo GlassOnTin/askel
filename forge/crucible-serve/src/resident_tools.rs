@@ -21,7 +21,7 @@ use crate::sandbox_exec::{
     write_workspace_file_nofollow, TURN_CANCELLED_ERR,
 };
 use crate::wasm_orchestrator::WasmTurnOrchestrator;
-use crate::wasm_tool_store::WasmToolStore;
+use crate::wasm_tool_store::{WasmToolStore, WasmToolTestCase};
 use crate::workspace_mux::WorkspaceTaint;
 
 const IGNORED_WORKSPACE_DIRS: &[&str] = &[
@@ -581,6 +581,23 @@ pub fn format_tool_trace(calls: &[ParsedToolCall]) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            "list_wasm_tools" => {
+                let tn = c
+                    .input
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let s = parse_opt_usize(c.input.get("start_line"));
+                let e = parse_opt_usize(c.input.get("end_line"));
+                match (tn, s, e) {
+                    (Some(n), Some(sv), Some(ev)) => format!("{n}:{sv}..{ev}"),
+                    (Some(n), Some(sv), None) => format!("{n}:{sv}.."),
+                    (Some(n), None, Some(ev)) => format!("{n}:1..{ev}"),
+                    (Some(n), None, None) => n.to_string(),
+                    (None, _, _) => String::new(),
+                }
+            }
             "invoke_wasm_tool" => {
                 let tn = c.input.get("name").and_then(Value::as_str).unwrap_or("");
                 match c.input.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
@@ -727,10 +744,11 @@ fn invoke_shared_wasm_tool(
         Ok(res) if res.ok => SingleToolOutcome {
             tool_name: call_label.to_string(),
             output: format!(
-                "{}\n[wasm:{tool_name} sha256={} exec={:.1}us]",
+                "{}\n[wasm:{tool_name} sha256={} exec={:.1}us fuel={}]",
                 res.stdout.trim_end(),
                 &res.sha256[..res.sha256.len().min(12)],
-                res.exec_us
+                res.exec_us,
+                res.fuel_used
             ),
             wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
             ..SingleToolOutcome::default()
@@ -929,26 +947,53 @@ pub fn execute_resident_tool_call_cancellable(
             }
         }
         "list_wasm_tools" => {
+            let inspect_name = call
+                .input
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let start = parse_opt_usize(call.input.get("start_line"));
+            let end = parse_opt_usize(call.input.get("end_line"));
             let output = match tool_store {
                 None => "Shared WASIp2 tool store is not initialized.".to_string(),
-                Some(store) => match store.list_tools() {
-                    Ok(tools) if tools.is_empty() => {
-                        "No shared WASIp2 tools registered yet. Use forge_wasm_tool to create one."
-                            .to_string()
+                Some(store) => {
+                    if let Some(target_name) = inspect_name {
+                        match store.format_tool_inspection(target_name, start, end) {
+                            Ok(report) => report,
+                            Err(e) => format!("ERROR: {e}"),
+                        }
+                    } else {
+                        match store.list_tools() {
+                            Ok(tools) if tools.is_empty() => {
+                                "No shared WASIp2 tools registered yet. Use forge_wasm_tool to create one."
+                                    .to_string()
+                            }
+                            Ok(tools) => tools
+                                .into_iter()
+                                .map(|t| {
+                                    let short = &t.sha256[..t.sha256.len().min(12)];
+                                    let src_tag = if t.source_sha256.is_some() {
+                                        "src=yes"
+                                    } else {
+                                        "src=no"
+                                    };
+                                    format!(
+                                        "- {} (v{}, {short}, {} B, {} test(s), fuel={}, {src_tag}): {}",
+                                        t.name,
+                                        t.version,
+                                        t.byte_len,
+                                        t.test_cases.len(),
+                                        t.max_selftest_fuel,
+                                        t.description
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            Err(e) => format!("ERROR: {e}"),
+                        }
                     }
-                    Ok(tools) => tools
-                        .into_iter()
-                        .map(|t| {
-                            let short = &t.sha256[..t.sha256.len().min(12)];
-                            format!(
-                                "- {} ({short}, {} B): {}",
-                                t.name, t.byte_len, t.description
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    Err(e) => format!("ERROR: {e}"),
-                },
+                }
             };
             SingleToolOutcome::msg(call.name.clone(), output)
         }
@@ -1001,24 +1046,76 @@ pub fn execute_resident_tool_call_cancellable(
                 .get("expected_output_substr")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let extra_cases: Vec<WasmToolTestCase> = match call.input.get("test_cases") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| {
+                        let inp = v.get("input")?.as_str()?;
+                        let exp = v
+                            .get("expected_output_substr")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        Some(WasmToolTestCase {
+                            input: inp.to_string(),
+                            expected_output_substr: exp.to_string(),
+                        })
+                    })
+                    .collect(),
+                Some(Value::String(s)) if !s.trim().is_empty() => {
+                    serde_json::from_str::<Vec<Value>>(s)
+                        .ok()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|v| {
+                            let inp = v.get("input")?.as_str()?;
+                            let exp = v
+                                .get("expected_output_substr")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            Some(WasmToolTestCase {
+                                input: inp.to_string(),
+                                expected_output_substr: exp.to_string(),
+                            })
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
 
-            match store.forge_tool(name, description, rust_source, test_input, expected) {
-                Ok(f) => SingleToolOutcome {
-                    tool_name: call.name.clone(),
-                    output: format!(
-                        "OK: forged and signed shared WASIp2 tool '{}' (sha256={}, {} B, 0 net/FS imports, compile={:.1}ms, selftest={:.1}us, selftest_stdout={:?}). It is now available directly as <function={}> or via invoke_wasm_tool across all workspaces.",
-                        f.entry.name,
-                        &f.entry.sha256[..f.entry.sha256.len().min(12)],
-                        f.entry.byte_len,
-                        f.compile_ms,
-                        f.selftest_us,
-                        f.selftest_stdout.trim(),
-                        f.entry.name
-                    ),
-                    wasm_exec_us: Some((f.entry.name.clone(), f.selftest_us)),
-                    forged_tool: Some(f.entry.name),
-                    ..SingleToolOutcome::default()
-                },
+            match store.forge_tool_with_cases(
+                name,
+                description,
+                rust_source,
+                test_input,
+                expected,
+                &extra_cases,
+            ) {
+                Ok(f) => {
+                    let prev_note = match f.upgraded_from.as_deref() {
+                        Some(p) => format!(", upgraded_from={}", &p[..p.len().min(12)]),
+                        None => String::new(),
+                    };
+                    SingleToolOutcome {
+                        tool_name: call.name.clone(),
+                        output: format!(
+                            "OK: forged and signed shared WASIp2 tool '{}' (v{}, sha256={}, {} B, 0 net/FS imports, tests={} [prior={}], max_fuel={}, compile={:.1}ms, selftest={:.1}us{prev_note}, selftest_stdout={:?}). It is now available directly as <function={}> or via invoke_wasm_tool across all workspaces.",
+                            f.entry.name,
+                            f.entry.version,
+                            &f.entry.sha256[..f.entry.sha256.len().min(12)],
+                            f.entry.byte_len,
+                            f.total_test_cases,
+                            f.prior_test_cases,
+                            f.max_selftest_fuel,
+                            f.compile_ms,
+                            f.selftest_us,
+                            f.selftest_stdout.trim(),
+                            f.entry.name
+                        ),
+                        wasm_exec_us: Some((f.entry.name.clone(), f.selftest_us)),
+                        forged_tool: Some(f.entry.name),
+                        ..SingleToolOutcome::default()
+                    }
+                }
                 Err(e) => SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
             }
         }

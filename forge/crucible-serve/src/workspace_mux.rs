@@ -2392,6 +2392,26 @@ impl WorkspaceManager {
         })
     }
 
+    /// Update `seq=0` (`role: "raw"`) in the active workspace's persisted `ledger.jsonl` after an
+    /// out-of-turn tool store change such as `/tools rollback <name>`.
+    pub fn refresh_active_system_prompt(&mut self, refreshed_sys: &str, tok: &QwenBpeTokenizer) {
+        let Some(active) = self.active_name.clone() else {
+            return;
+        };
+        if let Some(entry) = self.workspaces.get_mut(&active) {
+            if let Some(first) = entry.ledger_entries.first_mut() {
+                if first.role == "raw" {
+                    first.token_count = tok.encode(refreshed_sys, true).len();
+                    first.content = refreshed_sys.to_string();
+                    let _ = fs::write(
+                        &entry.ledger_path,
+                        serialize_ledger_jsonl(&entry.ledger_entries),
+                    );
+                }
+            }
+        }
+    }
+
     /// In-place `/clear` & `/reset`: releases old GPU KV+SSM slabs (`0` leaks) and rebuilds
     /// `[seq=0 (fresh_sys_prompt), seq=1 (fresh_repo_context)]` WITHOUT dropping `/fork` git
     /// worktrees, `parent_root`, `baseline_snapshot`, `immutable_rel_paths`, or `taint`.

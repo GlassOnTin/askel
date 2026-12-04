@@ -1429,6 +1429,26 @@ impl CpuWorkspaceManager {
         })
     }
 
+    /// Update `seq=0` (`role: "raw"`) in the active workspace's persisted `ledger.jsonl` after an
+    /// out-of-turn tool store change such as `/tools rollback <name>`.
+    pub fn refresh_active_system_prompt(&mut self, refreshed_sys: &str, tok: &QwenBpeTokenizer) {
+        let Some(active) = self.active_name.clone() else {
+            return;
+        };
+        if let Some(entry) = self.workspaces.get_mut(&active) {
+            if let Some(first) = entry.ledger_entries.first_mut() {
+                if first.role == "raw" {
+                    first.token_count = tok.encode(refreshed_sys, true).len();
+                    first.content = refreshed_sys.to_string();
+                    let _ = fs::write(
+                        &entry.ledger_path,
+                        serialize_ledger_jsonl(&entry.ledger_entries),
+                    );
+                }
+            }
+        }
+    }
+
     /// Append one prefilled turn (`role = "raw" | "user" | "assistant"`) to the active CPU
     /// workspace's live KV branch and Canonical Replay Ledger (mirroring `WorkspaceManager::append_turn_text`).
     pub fn append_turn_text(

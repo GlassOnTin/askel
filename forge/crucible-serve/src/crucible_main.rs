@@ -30,7 +30,7 @@ use crucible_serve::cli_ux::{
     build_compact_repo_context, default_state_dir, detect_and_pin_gpu_topology_for_model,
     detect_git_branch, discover_all_models, discover_artifact, discover_model, discover_repo_root,
     format_size, parse_interactive_line, select_best_model, workspace_name_from_dir,
-    DiscoveredModel, GpuTopology, SlashCommand,
+    DiscoveredModel, GpuTopology, SlashCommand, ToolsSubcommand,
 };
 use crucible_serve::context_mgmt::resolve_auto_compact_threshold;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
@@ -109,7 +109,7 @@ fn print_slash_help() {
          \x20 /rollback                   revert files/worktree and CoW model state\n\
          \x20 /promote [commit message]   commit edits to crucible/<label> (blocks untrusted)\n\
          \x20 /list | /status             list workspaces or show active status\n\
-         \x20 /tools                      list shared Ed25519-signed WASIp2 tools\n\
+         \x20 /tools [name|rollback <n>]  list, inspect source/tests/fuel, or roll back WASIp2 tools\n\
          \x20 /compact [keep_steps]       fold older tool dumps while keeping turns & WASIp2 tools\n\
          \x20 /clear | /reset             reset KV+SSM context in place (keeps /fork worktree & WASIp2 tools)\n\
          \x20 /drop [name]                release workspace and prune unpromoted worktree\n\
@@ -141,27 +141,54 @@ fn format_auto_compact_label(is_gpu: bool) -> String {
     }
 }
 
-fn print_shared_tools(store: Option<&WasmToolStore>) {
+fn handle_tools_subcommand(store: Option<&WasmToolStore>, sub: &ToolsSubcommand) {
     let Some(store) = store else {
         println!("shared WASIp2 tool store unavailable");
         return;
     };
-    match store.list_tools() {
-        Ok(tools) if tools.is_empty() => {
-            println!("0 shared WASIp2 tools in {}", store.root_dir().display());
-        }
-        Ok(tools) => {
-            println!(
-                "shared WASIp2 tools ({} in {}):",
-                tools.len(),
-                store.root_dir().display()
-            );
-            for t in tools {
-                let short = &t.sha256[..t.sha256.len().min(12)];
-                println!("  {:<20} {short}  {:>7} B  {}", t.name, t.byte_len, t.description);
+    match sub {
+        ToolsSubcommand::List => match store.list_tools() {
+            Ok(tools) if tools.is_empty() => {
+                println!("0 shared WASIp2 tools in {}", store.root_dir().display());
             }
-        }
-        Err(e) => eprintln!("error reading tool store: {e}"),
+            Ok(tools) => {
+                println!(
+                    "shared WASIp2 tools ({} in {}):",
+                    tools.len(),
+                    store.root_dir().display()
+                );
+                for t in tools {
+                    let short = &t.sha256[..t.sha256.len().min(12)];
+                    println!(
+                        "  {:<20} v{:<2} {short}  {:>7} B  {:>2} test(s)  fuel={:<8}  {}",
+                        t.name,
+                        t.version,
+                        t.byte_len,
+                        t.test_cases.len(),
+                        t.max_selftest_fuel,
+                        t.description
+                    );
+                }
+            }
+            Err(e) => eprintln!("error reading tool store: {e}"),
+        },
+        ToolsSubcommand::Inspect(name) => match store.format_tool_inspection(name, None, None) {
+            Ok(report) => print!("{report}"),
+            Err(e) => eprintln!("error inspecting '{name}': {e}"),
+        },
+        ToolsSubcommand::Rollback(name) => match store.rollback_tool(name) {
+            Ok(restored) => {
+                let short = &restored.sha256[..restored.sha256.len().min(12)];
+                println!(
+                    "rolled back {} -> v{} ({short}, {} B, {} test(s))",
+                    restored.name,
+                    restored.version,
+                    restored.byte_len,
+                    restored.test_cases.len()
+                );
+            }
+            Err(e) => eprintln!("error rolling back '{name}': {e}"),
+        },
     }
 }
 
@@ -737,7 +764,13 @@ impl CpuSession {
                     format_auto_compact_label(false)
                 );
             }
-            SlashCommand::Tools => print_shared_tools(self.tool_store.as_ref()),
+            SlashCommand::Tools(sub) => {
+                handle_tools_subcommand(self.tool_store.as_ref(), &sub);
+                if matches!(sub, ToolsSubcommand::Rollback(_)) {
+                    let sys = self.interactive_system_prompt();
+                    self.mgr.refresh_active_system_prompt(&sys, &self.tok);
+                }
+            }
             SlashCommand::Reset => {
                 let active = self
                     .mgr
@@ -1204,8 +1237,12 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                 }
                 Ok(true)
             }
-            SlashCommand::Tools => {
-                print_shared_tools(Some(&tool_store));
+            SlashCommand::Tools(sub) => {
+                handle_tools_subcommand(Some(&tool_store), &sub);
+                if matches!(sub, ToolsSubcommand::Rollback(_)) {
+                    let sys = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
+                    mgr.refresh_active_system_prompt(&sys, &tok);
+                }
                 Ok(true)
             }
             SlashCommand::Reset => {
