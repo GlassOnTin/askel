@@ -34,7 +34,7 @@ use crucible_serve::cli_ux::{
 };
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
-use crucible_serve::resident_tools::build_interactive_system_prompt;
+use crucible_serve::resident_tools::{build_interactive_system_prompt, SigintTurnGuard};
 use crucible_serve::sandbox_exec::{default_immutable_rel_paths, run_contained_cargo_test};
 use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
 use crucible_serve::wasm_tool_store::WasmToolStore;
@@ -471,7 +471,14 @@ impl CpuSession {
         let tool_store = WasmToolStore::open_default().ok();
         let mut mgr = CpuWorkspaceManager::new(state_dir.clone())?;
         let save_dir = if auto_save && !cfg.no_save {
-            let _ = mgr.auto_load_dir_with_heal(&state_dir, model_sha, &model, &tok);
+            let sys_prompt = build_interactive_system_prompt(orch.as_ref(), tool_store.as_ref());
+            let _ = mgr.auto_load_dir_with_heal_and_prompt(
+                &state_dir,
+                model_sha,
+                &model,
+                &tok,
+                Some(&sys_prompt),
+            );
             Some(state_dir)
         } else {
             None
@@ -729,22 +736,26 @@ impl CpuSession {
             }
             SlashCommand::Ask(prompt) => {
                 let mut stdout = io::stdout();
+                let sigint = SigintTurnGuard::install();
                 if let Some(ref orch) = self.orch {
-                    let m = self.mgr.ask_streaming_with_tools(
+                    let m = self.mgr.ask_streaming_with_tools_cancellable(
                         &prompt,
                         &self.model,
                         &self.tok,
                         orch,
                         self.tool_store.as_ref(),
-                        256,
-                        12,
+                        2048,
+                        24,
+                        Some(sigint.flag()),
                         |piece| {
                             let _ = stdout.write_all(piece.as_bytes());
                             let _ = stdout.flush();
                         },
                         |trace| print_tool_event(trace),
                     )?;
-                    if m.tool_steps > 0 {
+                    if m.cancelled {
+                        println!("\n^C (turn cancelled; workspace state preserved)");
+                    } else if m.tool_steps > 0 {
                         println!(
                             "\n({} tok · {:.1} tok/s · {} tool step(s))",
                             m.out_tokens, m.decode_tok_s, m.tool_steps
@@ -755,7 +766,7 @@ impl CpuSession {
                 } else {
                     let m = self
                         .mgr
-                        .ask_streaming(&prompt, &self.model, &self.tok, 128, |piece| {
+                        .ask_streaming(&prompt, &self.model, &self.tok, 2048, |piece| {
                             let _ = stdout.write_all(piece.as_bytes());
                             let _ = stdout.flush();
                         })?;
@@ -863,8 +874,16 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
 
     let state_dir = resolve_state_dir(cfg);
     let mut mgr = WorkspaceManager::new(state_dir.clone())?;
+    let current_sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
     if !cfg.no_save {
-        let _ = mgr.auto_load_dir(&state_dir, model_sha, &mut engine, &mut pools, &tok);
+        let _ = mgr.auto_load_dir_with_prompt(
+            &state_dir,
+            model_sha,
+            &mut engine,
+            &mut pools,
+            &tok,
+            Some(&current_sys_prompt),
+        );
     }
 
     let canon = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
@@ -1103,22 +1122,26 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
             }
             SlashCommand::Ask(prompt) => {
                 let mut stdout = io::stdout();
-                let m = mgr.ask_streaming_with_tools(
+                let sigint = SigintTurnGuard::install();
+                let m = mgr.ask_streaming_with_tools_cancellable(
                     &prompt,
                     &mut engine,
                     &mut pools,
                     &tok,
                     &orch,
                     Some(&tool_store),
-                    512,
-                    12,
+                    2048,
+                    24,
+                    Some(sigint.flag()),
                     |piece| {
                         let _ = stdout.write_all(piece.as_bytes());
                         let _ = stdout.flush();
                     },
                     |trace| print_tool_event(trace),
                 )?;
-                if m.tool_steps > 0 {
+                if m.cancelled {
+                    println!("\n^C (turn cancelled; workspace state preserved)");
+                } else if m.tool_steps > 0 {
                     println!(
                         "\n({} tok · {:.1} tok/s · {} tool step(s))",
                         m.out_tokens, m.decode_tok_s, m.tool_steps
@@ -1396,22 +1419,26 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
     let mut session = CpuSession::boot(cfg, state_dir, true)?;
     let _ = session.open_or_wake_dir(ws_dir, WorkspaceTaint::Clean)?;
     let mut stdout = io::stdout();
+    let sigint = SigintTurnGuard::install();
     if let Some(ref orch) = session.orch {
-        let m = session.mgr.ask_streaming_with_tools(
+        let m = session.mgr.ask_streaming_with_tools_cancellable(
             prompt,
             &session.model,
             &session.tok,
             orch,
             session.tool_store.as_ref(),
-            256,
-            12,
+            2048,
+            24,
+            Some(sigint.flag()),
             |piece| {
                 let _ = stdout.write_all(piece.as_bytes());
                 let _ = stdout.flush();
             },
             |trace| print_tool_event(trace),
         )?;
-        if m.tool_steps > 0 {
+        if m.cancelled {
+            println!("\n^C (turn cancelled; workspace state preserved)");
+        } else if m.tool_steps > 0 {
             println!(
                 "\n({} tok · {:.1} tok/s · {} tool step(s) · 0 MiB VRAM)",
                 m.out_tokens, m.decode_tok_s, m.tool_steps
@@ -1425,7 +1452,7 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
     } else {
         let m = session
             .mgr
-            .ask_streaming(prompt, &session.model, &session.tok, 128, |piece| {
+            .ask_streaming(prompt, &session.model, &session.tok, 2048, |piece| {
                 let _ = stdout.write_all(piece.as_bytes());
                 let _ = stdout.flush();
             })?;

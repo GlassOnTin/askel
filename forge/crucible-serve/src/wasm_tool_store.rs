@@ -556,6 +556,11 @@ impl WasmToolStore {
     fn seed_builtin_artifacts(&self) {
         let builtins = [
             (
+                "code_outline",
+                "artifacts/code-outline.wasm",
+                "Extract exact 1-indexed start..end symbol ranges (Rust/TS/JS/C/CUDA/Python/Markdown); optional input substring filter",
+            ),
+            (
                 "statement-parse",
                 "artifacts/statement-parse.wasm",
                 "Parse CSV or OFX financial statements on stdin into JSON totals",

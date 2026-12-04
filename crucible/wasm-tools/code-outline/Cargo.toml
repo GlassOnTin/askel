@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "code-outline"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "W^X WASIp2 structural code outline extractor (Rust/TS/JS/C/CUDA/Python/Markdown) with zero network or filesystem imports"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

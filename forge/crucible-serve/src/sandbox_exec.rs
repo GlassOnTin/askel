@@ -18,8 +18,11 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Sentinel error returned when a contained `bwrap` test run is interrupted via `cancel_flag`.
+pub const TURN_CANCELLED_ERR: &str = "TurnCancelled";
 
 /// Linux x86_64/aarch64 `O_NOFOLLOW` flag (`0o400000` = `0x20000`).
 const O_NOFOLLOW_LINUX: i32 = 0x20000;
@@ -473,6 +476,25 @@ pub fn run_contained_cargo_test(
     extra_cargo_args: &[&str],
     timeout_secs: u64,
 ) -> Result<ContainedCargoTestOutcome, String> {
+    run_contained_cargo_test_cancellable(
+        workspace_root,
+        immutable_rel_paths,
+        extra_cargo_args,
+        timeout_secs,
+        None,
+    )
+}
+
+/// Execute `run_contained_cargo_test` with optional cooperative `cancel_flag` (`SIGINT` turn cancel).
+/// If `cancel_flag` becomes `true`, immediately kills the `bwrap` child + transient systemd scope
+/// and returns `Err(TURN_CANCELLED_ERR)`.
+pub fn run_contained_cargo_test_cancellable(
+    workspace_root: &Path,
+    immutable_rel_paths: &[String],
+    extra_cargo_args: &[&str],
+    timeout_secs: u64,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<ContainedCargoTestOutcome, String> {
     let allow_systemd = std::env::var("CRUCIBLE_DISABLE_SYSTEMD_SCOPE")
         .map(|v| v != "1")
         .unwrap_or(true);
@@ -482,6 +504,7 @@ pub fn run_contained_cargo_test(
         extra_cargo_args,
         timeout_secs,
         allow_systemd,
+        cancel_flag,
     )
 }
 
@@ -499,6 +522,7 @@ pub fn run_contained_cargo_test_rlimit_fallback(
         extra_cargo_args,
         timeout_secs,
         false,
+        None,
     )
 }
 
@@ -508,6 +532,7 @@ fn run_contained_cargo_test_inner(
     extra_cargo_args: &[&str],
     timeout_secs: u64,
     allow_systemd: bool,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<ContainedCargoTestOutcome, String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -662,7 +687,7 @@ fn run_contained_cargo_test_inner(
         "--setenv".into(), "RUSTUP_HOME".into(), "/rustup".into(),
         "--setenv".into(), "CARGO_HOME".into(), "/cargo".into(),
         "--setenv".into(), "CARGO_TARGET_DIR".into(), "/work/target".into(),
-        "--setenv".into(), "CARGO_BUILD_JOBS".into(), "4".into(),
+        "--setenv".into(), "CARGO_BUILD_JOBS".into(), "8".into(),
         "--setenv".into(), "HOME".into(), "/tmp".into(),
         "--setenv".into(), "PATH".into(), "/cargo/bin:/usr/bin:/bin".into(),
         "--".into(),
@@ -733,10 +758,25 @@ fn run_contained_cargo_test_inner(
 
     let deadline = Duration::from_secs(timeout_secs.max(1));
     let mut timed_out = false;
+    let mut cancelled = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
+                if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    cancelled = true;
+                    let _ = child.kill();
+                    if let Some(bus) = use_systemd.as_ref() {
+                        let mut stop = Command::new("systemctl");
+                        bus.apply_inherited(&mut stop);
+                        let _ = stop
+                            .args(["--user", "stop", &format!("{unit_name}.scope")])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    break child.wait().map_err(|e| format!("wait after cancel: {e}"))?;
+                }
                 if t0.elapsed() >= deadline {
                     timed_out = true;
                     let _ = child.kill();
@@ -759,6 +799,12 @@ fn run_contained_cargo_test_inner(
     };
 
     drop(mount_guard);
+
+    if cancelled {
+        let _ = t_out.join();
+        let _ = t_err.join();
+        return Err(TURN_CANCELLED_ERR.to_string());
+    }
 
     let (out_bytes, out_trunc) = t_out.join().unwrap_or_default();
     let (err_bytes, err_trunc) = t_err.join().unwrap_or_default();

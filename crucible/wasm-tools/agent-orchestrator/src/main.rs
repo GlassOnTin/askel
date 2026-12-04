@@ -21,7 +21,7 @@ const SYSTEM_PROMPT: &str = "\
 You are Crucible's native resident Rust engineering agent. You have access to these workspace-scoped tools:
 
 <tools>
-{\"type\":\"function\",\"function\":{\"name\":\"run_cargo_test\",\"description\":\"Run cargo test in the workspace under bwrap + MemoryMax=16G\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}}
+{\"type\":\"function\",\"function\":{\"name\":\"run_cargo_test\",\"description\":\"Run cargo test in the workspace under bwrap + MemoryMax=16G (optional package crate name and test name filter)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"package\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"}},\"required\":[]}}}
 {\"type\":\"function\",\"function\":{\"name\":\"grep_files\",\"description\":\"Search workspace files for a substring pattern and return path:line: snippet matches\",\"parameters\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}}}
 {\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"description\":\"Read a 1-indexed line range of a workspace file (defaults to lines 1..=200 and reports [path: lines X..Y of TOTAL])\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"end_line\":{\"type\":\"integer\"}},\"required\":[\"path\"]}}}
 {\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"description\":\"List relative file paths in the workspace (ignoring target/ and .git/)\",\"parameters\":{\"type\":\"object\",\"properties\":{},\"required\":[]}}}
@@ -555,6 +555,26 @@ fn is_safe_rel_path(target: &str) -> bool {
     !norm.is_empty() && !norm.starts_with('/') && !norm.split('/').any(|seg| seg == "..")
 }
 
+fn is_valid_cargo_package(pkg: &str) -> bool {
+    let bytes = pkg.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || bytes[0] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+fn is_valid_cargo_filter(filter: &str) -> bool {
+    let bytes = filter.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || bytes[0] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b':' || *b == b'-')
+}
+
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
     if s.len() <= max_bytes {
         return (s, false);
@@ -601,7 +621,7 @@ Native workspace tools:\n\
 - list_files(): list relative files in the workspace\n\
 - grep_files(pattern): search workspace files for a substring\n\
 - edit_file(path, old_text, new_text): replace exact old_text with new_text (tests/Cargo.toml/Cargo.lock/build.rs/.git/.cargo are immutable)\n\
-- run_cargo_test(): run offline `cargo test` inside isolated bwrap\n\
+- run_cargo_test(package?, filter?): run offline `cargo test` inside isolated bwrap (optional package crate name and test name filter)\n\
 \n\
 Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces):\n\
 - list_wasm_tools(): list registered shared WASIp2 tools\n\
@@ -634,6 +654,7 @@ Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces):
     prompt.push_str(
         "\nRules:\n\
 - Answer directly in plain text when current context already answers the question.\n\
+- For unfamiliar files > 200 lines, call invoke_wasm_tool(name=\"code_outline\", path=\"...\") first to get exact symbol line ranges instead of paging sequentially; pass package/filter to run_cargo_test for fast targeted verification.\n\
 - When reading, searching, editing files, running tests, or invoking/forging a WASIp2 tool, emit:\n\
 <tool_call>\n\
 <function=TOOL_NAME>\n\
@@ -837,6 +858,25 @@ fn handle_decide_turn(root: &JsonVal) {
                     println!(
                         "{{\"decision\":\"DenyPolicy\",\"reason\":\"PathTraversalDenied\",\"detail\":{}}}",
                         json_escape(&format!("invalid invoke_wasm_tool path '{target}'"))
+                    );
+                    return;
+                }
+            }
+        } else if c.name == "run_cargo_test" {
+            if let Some(pkg) = c.params.get("package").map(|s| s.trim()) {
+                if !pkg.is_empty() && !is_valid_cargo_package(pkg) {
+                    println!(
+                        "{{\"decision\":\"DenyPolicy\",\"reason\":\"FlagInjectionDenied\",\"detail\":{}}}",
+                        json_escape(&format!("invalid run_cargo_test package '{pkg}'"))
+                    );
+                    return;
+                }
+            }
+            if let Some(flt) = c.params.get("filter").map(|s| s.trim()) {
+                if !flt.is_empty() && !is_valid_cargo_filter(flt) {
+                    println!(
+                        "{{\"decision\":\"DenyPolicy\",\"reason\":\"FlagInjectionDenied\",\"detail\":{}}}",
+                        json_escape(&format!("invalid run_cargo_test filter '{flt}'"))
                     );
                     return;
                 }

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -24,18 +25,20 @@ use crate::git_worktree::{
     is_git_repo, promote_to_git_branch_verified, remove_worktree, GitWorktreeMeta,
 };
 use crate::resident_tools::{
-    execute_resident_tool_call, format_tool_trace, inject_step_limit_note, ToolAskMetrics,
-    ToolCallStreamFilter,
+    execute_resident_tool_call_cancellable, format_tool_trace, inject_step_limit_note,
+    ToolAskMetrics, ToolCallStreamFilter,
 };
-use crate::sandbox_exec::{run_contained_cargo_test, WorkspaceSnapshot};
+use crate::sandbox_exec::{
+    run_contained_cargo_test, write_workspace_file_nofollow, WorkspaceSnapshot,
+};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use crate::wasm_tool_store::WasmToolStore;
 use crate::workspace_mux::{
     apply_promoted_changes, capture_snapshot_or_empty, compute_workspace_diff,
     heal_dangling_tool_call_ledger, parse_ledger_jsonl, read_auto_save_manifest,
-    render_ledger_prompt, sanitize_name, serialize_ledger_jsonl, write_auto_save_manifest,
-    AskMetrics, AutoSaveWorkspaceMeta, LedgerEntry, PromoteResult, WorkspaceDiff,
-    WorkspaceStatusRow, WorkspaceTaint,
+    refresh_ledger_system_prompt, render_ledger_prompt, sanitize_name, serialize_ledger_jsonl,
+    write_auto_save_manifest, AskMetrics, AutoSaveWorkspaceMeta, LedgerEntry, PromoteResult,
+    WorkspaceDiff, WorkspaceStatusRow, WorkspaceTaint,
 };
 
 pub const CPU_SNAPSHOT_MAGIC: [u8; 8] = *b"CRUCCPU\0";
@@ -939,6 +942,41 @@ impl CpuWorkspaceManager {
         tool_store: Option<&WasmToolStore>,
         max_tokens_per_step: usize,
         max_tool_steps: usize,
+        on_piece: FP,
+        on_tool_event: FT,
+    ) -> Result<ToolAskMetrics, String>
+    where
+        FP: FnMut(&str),
+        FT: FnMut(&str),
+    {
+        self.ask_streaming_with_tools_cancellable(
+            prompt,
+            model,
+            tok,
+            orchestrator,
+            tool_store,
+            max_tokens_per_step,
+            max_tool_steps,
+            None,
+            on_piece,
+            on_tool_event,
+        )
+    }
+
+    /// Resident multi-step `WASIp2`-gated CPU tool loop with cooperative `cancel_flag` (`SIGINT`).
+    /// On cancellation, restores pre-turn CoW KV state and any workspace files edited during this
+    /// turn so zero partial edits or half-turns pollute `ledger.jsonl`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_streaming_with_tools_cancellable<FP, FT>(
+        &mut self,
+        prompt: &str,
+        model: &QwenModel,
+        tok: &QwenBpeTokenizer,
+        orchestrator: &WasmTurnOrchestrator,
+        tool_store: Option<&WasmToolStore>,
+        max_tokens_per_step: usize,
+        max_tool_steps: usize,
+        cancel_flag: Option<&AtomicBool>,
         mut on_piece: FP,
         mut on_tool_event: FT,
     ) -> Result<ToolAskMetrics, String>
@@ -946,6 +984,7 @@ impl CpuWorkspaceManager {
         FP: FnMut(&str),
         FT: FnMut(&str),
     {
+        let is_cancelled = || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed));
         let active = self
             .active_name
             .clone()
@@ -993,11 +1032,17 @@ impl CpuWorkspaceManager {
         let mut tool_steps = 0usize;
         let mut tool_calls_executed = Vec::new();
         let mut edited_files = Vec::new();
+        let mut pre_turn_file_backups: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut wasm_tool_exec_us = Vec::new();
         let mut orchestrator_latencies_us = Vec::new();
         let mut policy_denied = None;
+        let mut turn_cancelled = false;
 
         for step_idx in 1..=(max_tool_steps + 1) {
+            if is_cancelled() {
+                turn_cancelled = true;
+                break;
+            }
             let t_pf = Instant::now();
             let mut logits = {
                 let entry = self
@@ -1011,6 +1056,11 @@ impl CpuWorkspaceManager {
                 model.prefill(&next_prefill_ids, br)?
             };
             total_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+
+            if is_cancelled() {
+                turn_cancelled = true;
+                break;
+            }
 
             let mut filter = ToolCallStreamFilter::new();
             let mut emit_visible = |piece: &str| {
@@ -1031,6 +1081,10 @@ impl CpuWorkspaceManager {
                     CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
                 };
                 for step in 0..max_tokens_per_step {
+                    if is_cancelled() {
+                        turn_cancelled = true;
+                        break;
+                    }
                     let next = argmax_f32(&logits);
                     if next == tok.eos_token_id || im_end_id == Some(next) || eot_id == Some(next) {
                         break;
@@ -1043,13 +1097,19 @@ impl CpuWorkspaceManager {
                         filter.push(&decoded[emitted_bytes..], &mut emit_visible);
                         emitted_bytes = decoded.len();
                     }
-                    if step + 1 == max_tokens_per_step {
+                    if step + 1 == max_tokens_per_step || is_cancelled() {
+                        if is_cancelled() {
+                            turn_cancelled = true;
+                        }
                         break;
                     }
                     logits = model.forward_token(next, br)?;
                 }
             }
             total_decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
+            if turn_cancelled {
+                break;
+            }
 
             let step_raw = tok.decode(&step_out);
             if step_raw.len() > emitted_bytes {
@@ -1084,6 +1144,10 @@ impl CpuWorkspaceManager {
                     break;
                 }
                 OrchestratorDecision::AbortBudget { .. } => {
+                    if is_cancelled() {
+                        turn_cancelled = true;
+                        break;
+                    }
                     let synth_prefix = "Based on the workspace files, ";
                     let synth_user = "<tool_response>\n[tool limit reached; answer in plain text now]\n</tool_response>";
                     let synth_chunk = format!(
@@ -1134,6 +1198,10 @@ impl CpuWorkspaceManager {
                             CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
                         };
                         for sstep in 0..max_tokens_per_step {
+                            if is_cancelled() {
+                                turn_cancelled = true;
+                                break;
+                            }
                             let next = argmax_f32(&synth_logits);
                             if next == tok.eos_token_id
                                 || im_end_id == Some(next)
@@ -1159,6 +1227,9 @@ impl CpuWorkspaceManager {
                         }
                     }
                     total_decode_ms += t_sdec.elapsed().as_secs_f64() * 1000.0;
+                    if turn_cancelled {
+                        break;
+                    }
                     let s_raw = tok.decode(&synth_out);
                     if s_raw.len() > s_emitted {
                         sfilter.push(&s_raw[s_emitted..], &mut emit_synth);
@@ -1189,14 +1260,26 @@ impl CpuWorkspaceManager {
 
                     let mut raw_outputs: Vec<(String, String)> = Vec::with_capacity(tool_calls.len());
                     for tc in &tool_calls {
+                        if is_cancelled() {
+                            turn_cancelled = true;
+                            break;
+                        }
                         tool_calls_executed.push(tc.name.clone());
-                        let res = execute_resident_tool_call(
+                        let res = execute_resident_tool_call_cancellable(
                             tc,
                             &ws_root,
                             &imm_paths,
                             taint,
                             tool_store,
+                            cancel_flag,
                         );
+                        if let Some((rel, orig_bytes)) = res.pre_edit_bytes {
+                            pre_turn_file_backups.entry(rel).or_insert(orig_bytes);
+                        }
+                        if res.cancelled || is_cancelled() {
+                            turn_cancelled = true;
+                            break;
+                        }
                         if let Some(ef) = res.edited_file {
                             if !edited_files.contains(&ef) {
                                 edited_files.push(ef);
@@ -1206,6 +1289,9 @@ impl CpuWorkspaceManager {
                             wasm_tool_exec_us.push(we);
                         }
                         raw_outputs.push((res.tool_name, res.output));
+                    }
+                    if turn_cancelled {
+                        break;
                     }
 
                     let refs: Vec<(&str, &str)> = raw_outputs
@@ -1235,6 +1321,36 @@ impl CpuWorkspaceManager {
                     next_seq += 1;
                 }
             }
+        }
+
+        if turn_cancelled {
+            for (rel, orig_bytes) in &pre_turn_file_backups {
+                let _ = write_workspace_file_nofollow(&ws_root, rel, orig_bytes, &imm_paths);
+            }
+            let restored = wake_cpu_branch(&pre_parked, Arc::clone(&self.slabs))?;
+            if let Some(entry) = self.workspaces.get_mut(&active) {
+                entry.slot = CpuBranchSlot::Active(restored);
+            }
+            let decode_tok_s = if total_out_tokens == 0 {
+                0.0
+            } else {
+                (total_out_tokens as f64) / (total_decode_ms / 1000.0).max(1e-9)
+            };
+            return Ok(ToolAskMetrics {
+                workspace: active,
+                answer: visible_answer,
+                out_tokens: total_out_tokens,
+                prefill_ms: total_prefill_ms,
+                decode_ms: total_decode_ms,
+                decode_tok_s,
+                tool_steps,
+                tool_calls_executed,
+                edited_files: Vec::new(),
+                wasm_tool_exec_us,
+                orchestrator_latencies_us,
+                policy_denied,
+                cancelled: true,
+            });
         }
 
         let end_ids = tok.encode("<|im_end|>\n", true);
@@ -1275,6 +1391,7 @@ impl CpuWorkspaceManager {
             wasm_tool_exec_us,
             orchestrator_latencies_us,
             policy_denied,
+            cancelled: false,
         })
     }
 
@@ -1542,7 +1659,7 @@ impl CpuWorkspaceManager {
         auto_dir: &Path,
         expected_model_sha: Sha256Digest,
     ) -> Result<usize, String> {
-        self.auto_load_dir_inner(auto_dir, expected_model_sha, None)
+        self.auto_load_dir_inner(auto_dir, expected_model_sha, None, None)
     }
 
     /// Reload saved CPU workspaces, automatically self-healing any dangling `<tool_call>` ledger
@@ -1554,7 +1671,25 @@ impl CpuWorkspaceManager {
         model: &QwenModel,
         tok: &QwenBpeTokenizer,
     ) -> Result<usize, String> {
-        self.auto_load_dir_inner(auto_dir, expected_model_sha, Some((model, tok)))
+        self.auto_load_dir_inner(auto_dir, expected_model_sha, Some((model, tok)), None)
+    }
+
+    /// Reload saved CPU workspaces, self-healing dangling `<tool_call>` ledgers and refreshing
+    /// `ledger_entries[0]` (`role == "raw"`) whenever `current_system_prompt` has updated tools.
+    pub fn auto_load_dir_with_heal_and_prompt(
+        &mut self,
+        auto_dir: &Path,
+        expected_model_sha: Sha256Digest,
+        model: &QwenModel,
+        tok: &QwenBpeTokenizer,
+        current_system_prompt: Option<&str>,
+    ) -> Result<usize, String> {
+        self.auto_load_dir_inner(
+            auto_dir,
+            expected_model_sha,
+            Some((model, tok)),
+            current_system_prompt,
+        )
     }
 
     fn auto_load_dir_inner(
@@ -1562,6 +1697,7 @@ impl CpuWorkspaceManager {
         auto_dir: &Path,
         expected_model_sha: Sha256Digest,
         rebuild_ctx: Option<(&QwenModel, &QwenBpeTokenizer)>,
+        current_system_prompt: Option<&str>,
     ) -> Result<usize, String> {
         let Some((_backend, items)) = read_auto_save_manifest(auto_dir)? else {
             return Ok(0);
@@ -1575,8 +1711,14 @@ impl CpuWorkspaceManager {
             if let Ok(raw) = fs::read_to_string(&ledger_file) {
                 if let Ok(entries) = parse_ledger_jsonl(&raw) {
                     let (healed, removed) = heal_dangling_tool_call_ledger(&entries);
-                    if removed > 0 {
-                        let _ = fs::write(&ledger_file, serialize_ledger_jsonl(&healed));
+                    let (final_entries, prompt_refreshed) = match (current_system_prompt, rebuild_ctx) {
+                        (Some(sys_p), Some((_, tok))) => {
+                            refresh_ledger_system_prompt(&healed, sys_p, tok)
+                        }
+                        _ => (healed, false),
+                    };
+                    if removed > 0 || prompt_refreshed {
+                        let _ = fs::write(&ledger_file, serialize_ledger_jsonl(&final_entries));
                         needs_rebuild = true;
                     }
                 }

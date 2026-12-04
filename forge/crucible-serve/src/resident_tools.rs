@@ -10,14 +10,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{json, Value};
 
-use crate::agent_loop::run_workspace_cargo_test_with_opts;
+use crate::agent_loop::run_workspace_cargo_test_cancellable;
 use crate::protocol::ParsedToolCall;
 use crate::sandbox_exec::{
     is_immutable_rel_path, read_workspace_file_nofollow, resolve_workspace_path_no_symlinks,
-    write_workspace_file_nofollow,
+    write_workspace_file_nofollow, TURN_CANCELLED_ERR,
 };
 use crate::wasm_orchestrator::WasmTurnOrchestrator;
 use crate::wasm_tool_store::WasmToolStore;
@@ -323,16 +324,194 @@ pub struct ToolAskMetrics {
     pub wasm_tool_exec_us: Vec<(String, f64)>,
     pub orchestrator_latencies_us: Vec<f64>,
     pub policy_denied: Option<String>,
+    pub cancelled: bool,
 }
 
 /// Outcome of executing a single validated native or `WASIp2` tool call.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SingleToolOutcome {
     pub tool_name: String,
     pub output: String,
     pub edited_file: Option<String>,
+    pub pre_edit_bytes: Option<(String, Vec<u8>)>,
     pub wasm_exec_us: Option<(String, f64)>,
     pub forged_tool: Option<String>,
+    pub cancelled: bool,
+}
+
+impl SingleToolOutcome {
+    fn msg(tool_name: impl Into<String>, output: impl Into<String>) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            output: output.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Validate `run_cargo_test` `package` (`^[A-Za-z0-9_-]{1,64}$`, no leading `-`).
+pub fn validate_cargo_package(pkg: &str) -> Result<&str, String> {
+    let t = pkg.trim();
+    let bytes = t.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || bytes[0] == b'-' {
+        return Err(format!(
+            "FlagInjectionDenied: invalid cargo package '{t}' (must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$)"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        return Err(format!(
+            "FlagInjectionDenied: invalid cargo package '{t}' (allowed: [A-Za-z0-9_-])"
+        ));
+    }
+    Ok(t)
+}
+
+/// Validate `run_cargo_test` `filter` (`^[A-Za-z0-9_::-]{1,128}$`, no leading `-`).
+pub fn validate_cargo_filter(filter: &str) -> Result<&str, String> {
+    let t = filter.trim();
+    let bytes = t.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || bytes[0] == b'-' {
+        return Err(format!(
+            "FlagInjectionDenied: invalid cargo test filter '{t}' (must match ^[A-Za-z0-9_:][A-Za-z0-9_:-]{{0,127}}$)"
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b':' || *b == b'-')
+    {
+        return Err(format!(
+            "FlagInjectionDenied: invalid cargo test filter '{t}' (allowed: [A-Za-z0-9_:-])"
+        ));
+    }
+    Ok(t)
+}
+
+/// Build validated `cargo test --offline` scoping args (`-p <pkg>` and/or `<filter>`) plus
+/// recommended wall-clock timeout (`90 s` scoped, `120 s` workspace-wide).
+pub fn build_scoped_cargo_test_args(
+    package: Option<&str>,
+    filter: Option<&str>,
+) -> Result<(Vec<String>, u64), String> {
+    let mut args = Vec::new();
+    let mut scoped = false;
+    if let Some(pkg) = package.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid = validate_cargo_package(pkg)?;
+        args.push("-p".to_string());
+        args.push(valid.to_string());
+        scoped = true;
+    }
+    if let Some(flt) = filter.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid = validate_cargo_filter(flt)?;
+        args.push(valid.to_string());
+        scoped = true;
+    }
+    let timeout_secs = if scoped { 90 } else { 120 };
+    Ok((args, timeout_secs))
+}
+
+// ---------------------------------------------------------------------------
+// Non-Destructive POSIX `SIGINT` (`Ctrl-C`) Turn Cancellation Guard (`V38`)
+// ---------------------------------------------------------------------------
+
+static SIGINT_TURN_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+const LINUX_SIGINT: i32 = 2;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxSigAction {
+    sa_handler: usize,
+    sa_mask: [u64; 16],
+    sa_flags: i32,
+    _pad: i32,
+    sa_restorer: usize,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const _: () = assert!(std::mem::size_of::<LinuxSigAction>() == 152);
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn sigaction(
+        signum: i32,
+        act: *const LinuxSigAction,
+        oldact: *mut LinuxSigAction,
+    ) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn handle_sigint_turn_cancel(_sig: i32) {
+    // Strictly async-signal-safe atomic flag store.
+    SIGINT_TURN_CANCELLED.store(true, Ordering::SeqCst);
+}
+
+/// RAII guard installing a non-restarting (`sa_flags = 0`) POSIX `SIGINT` handler for the duration
+/// of one interactive generation/tool turn, restoring the previous handler on `Drop`.
+pub struct SigintTurnGuard {
+    #[cfg(target_os = "linux")]
+    prev_action: LinuxSigAction,
+    #[cfg(target_os = "linux")]
+    installed: bool,
+}
+
+impl SigintTurnGuard {
+    pub fn install() -> Self {
+        SIGINT_TURN_CANCELLED.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        {
+            let new_act = LinuxSigAction {
+                sa_handler: handle_sigint_turn_cancel as *const () as usize,
+                sa_mask: [0u64; 16],
+                sa_flags: 0,
+                _pad: 0,
+                sa_restorer: 0,
+            };
+            let mut prev = LinuxSigAction {
+                sa_handler: 0,
+                sa_mask: [0u64; 16],
+                sa_flags: 0,
+                _pad: 0,
+                sa_restorer: 0,
+            };
+            // SAFETY: `new_act` and `prev` match glibc `struct sigaction` layout (152 B on x86_64)
+            // and `handle_sigint_turn_cancel` only performs an async-signal-safe atomic store.
+            let rc = unsafe { sigaction(LINUX_SIGINT, &new_act, &mut prev) };
+            Self {
+                prev_action: prev,
+                installed: rc == 0,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self {}
+        }
+    }
+
+    pub fn flag(&self) -> &'static AtomicBool {
+        &SIGINT_TURN_CANCELLED
+    }
+
+    pub fn was_cancelled(&self) -> bool {
+        SIGINT_TURN_CANCELLED.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for SigintTurnGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.installed {
+            // SAFETY: restores the exact `sigaction` structure saved by `install()`.
+            unsafe {
+                let _ = sigaction(LINUX_SIGINT, &self.prev_action, std::ptr::null_mut());
+            }
+        }
+        SIGINT_TURN_CANCELLED.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Build the interactive resident system prompt from `agent-orchestrator.wasm` (`init_interactive`),
@@ -402,6 +581,26 @@ pub fn format_tool_trace(calls: &[ParsedToolCall]) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            "run_cargo_test" => {
+                let pkg = c
+                    .input
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let flt = c
+                    .input
+                    .get("filter")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (pkg, flt) {
+                    (Some(p), Some(f)) => format!("package={p}, filter={f}"),
+                    (Some(p), None) => format!("package={p}"),
+                    (None, Some(f)) => format!("filter={f}"),
+                    (None, None) => String::new(),
+                }
+            }
             _ => String::new(),
         };
         if arg.is_empty() {
@@ -441,17 +640,41 @@ pub fn execute_resident_tool_call(
     taint: WorkspaceTaint,
     tool_store: Option<&WasmToolStore>,
 ) -> SingleToolOutcome {
-    if taint == WorkspaceTaint::UntrustedExternal && !is_readonly_or_pure_wasm(&call.name) {
+    execute_resident_tool_call_cancellable(
+        call,
+        workspace_root,
+        immutable_rel_paths,
+        taint,
+        tool_store,
+        None,
+    )
+}
+
+/// Execute one orchestrator-approved tool call with optional cooperative `cancel_flag`.
+pub fn execute_resident_tool_call_cancellable(
+    call: &ParsedToolCall,
+    workspace_root: &Path,
+    immutable_rel_paths: &[String],
+    taint: WorkspaceTaint,
+    tool_store: Option<&WasmToolStore>,
+    cancel_flag: Option<&AtomicBool>,
+) -> SingleToolOutcome {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
         return SingleToolOutcome {
             tool_name: call.name.clone(),
-            output: format!(
+            output: "ERROR: TurnCancelled".into(),
+            cancelled: true,
+            ..SingleToolOutcome::default()
+        };
+    }
+    if taint == WorkspaceTaint::UntrustedExternal && !is_readonly_or_pure_wasm(&call.name) {
+        return SingleToolOutcome::msg(
+            call.name.clone(),
+            format!(
                 "ERROR: TaintEscalationDenied: UntrustedExternal workspace cannot execute '{}'",
                 call.name
             ),
-            edited_file: None,
-            wasm_exec_us: None,
-            forged_tool: None,
-        };
+        );
     }
 
     match call.name.as_str() {
@@ -468,13 +691,7 @@ pub fn execute_resident_tool_call(
                 Ok(s) => s,
                 Err(e) => format!("ERROR: {e}"),
             };
-            SingleToolOutcome {
-                tool_name: call.name.clone(),
-                output,
-                edited_file: None,
-                wasm_exec_us: None,
-                forged_tool: None,
-            }
+            SingleToolOutcome::msg(call.name.clone(), output)
         }
         "list_files" => {
             let output = match list_workspace_files(workspace_root) {
@@ -490,13 +707,7 @@ pub fn execute_resident_tool_call(
                 }
                 Err(e) => format!("ERROR: {e}"),
             };
-            SingleToolOutcome {
-                tool_name: call.name.clone(),
-                output,
-                edited_file: None,
-                wasm_exec_us: None,
-                forged_tool: None,
-            }
+            SingleToolOutcome::msg(call.name.clone(), output)
         }
         "grep_files" => {
             let pat = call
@@ -508,13 +719,7 @@ pub fn execute_resident_tool_call(
                 Ok(s) => s,
                 Err(e) => format!("ERROR: {e}"),
             };
-            SingleToolOutcome {
-                tool_name: call.name.clone(),
-                output,
-                edited_file: None,
-                wasm_exec_us: None,
-                forged_tool: None,
-            }
+            SingleToolOutcome::msg(call.name.clone(), output)
         }
         "edit_file" => {
             let path = call
@@ -534,19 +739,16 @@ pub fn execute_resident_tool_call(
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if is_immutable_rel_path(path, immutable_rel_paths) {
-                return SingleToolOutcome {
-                    tool_name: call.name.clone(),
-                    output: format!("ERROR: ImmutablePathDenied: '{path}' cannot be modified"),
-                    edited_file: None,
-                    wasm_exec_us: None,
-                    forged_tool: None,
-                };
+                return SingleToolOutcome::msg(
+                    call.name.clone(),
+                    format!("ERROR: ImmutablePathDenied: '{path}' cannot be modified"),
+                );
             }
-            let (output, edited) = match read_workspace_file_nofollow(workspace_root, path) {
-                Err(e) => (format!("ERROR: {e}"), None),
+            let (output, edited, pre_edit) = match read_workspace_file_nofollow(workspace_root, path) {
+                Err(e) => (format!("ERROR: {e}"), None, None),
                 Ok(content) => {
                     if old_text.is_empty() {
-                        ("ERROR: edit_file requires non-empty old_text".to_string(), None)
+                        ("ERROR: edit_file requires non-empty old_text".to_string(), None, None)
                     } else {
                         let count = content.matches(old_text).count();
                         if count == 0 {
@@ -555,6 +757,7 @@ pub fn execute_resident_tool_call(
                                     "ERROR: old_text not found in '{path}'; re-read the exact lines with read_file"
                                 ),
                                 None,
+                                None,
                             )
                         } else if count > 1 {
                             (
@@ -562,8 +765,10 @@ pub fn execute_resident_tool_call(
                                     "ERROR: old_text matched {count} times in '{path}'; provide more surrounding context"
                                 ),
                                 None,
+                                None,
                             )
                         } else {
+                            let orig_bytes = content.as_bytes().to_vec();
                             let updated = content.replacen(old_text, new_text, 1);
                             match write_workspace_file_nofollow(
                                 workspace_root,
@@ -578,8 +783,9 @@ pub fn execute_resident_tool_call(
                                         updated.len()
                                     ),
                                     Some(path.to_string()),
+                                    Some((path.to_string(), orig_bytes)),
                                 ),
-                                Err(e) => (format!("ERROR: {e}"), None),
+                                Err(e) => (format!("ERROR: {e}"), None, None),
                             }
                         }
                     }
@@ -589,26 +795,34 @@ pub fn execute_resident_tool_call(
                 tool_name: call.name.clone(),
                 output,
                 edited_file: edited,
-                wasm_exec_us: None,
-                forged_tool: None,
+                pre_edit_bytes: pre_edit,
+                ..SingleToolOutcome::default()
             }
         }
         "run_cargo_test" => {
-            let output = match run_workspace_cargo_test_with_opts(
-                workspace_root,
-                immutable_rel_paths,
-                &[],
-                60,
-            ) {
-                Ok(res) => res.summary,
-                Err(e) => format!("ERROR: {e}"),
-            };
-            SingleToolOutcome {
-                tool_name: call.name.clone(),
-                output,
-                edited_file: None,
-                wasm_exec_us: None,
-                forged_tool: None,
+            let pkg = call.input.get("package").and_then(Value::as_str);
+            let flt = call.input.get("filter").and_then(Value::as_str);
+            match build_scoped_cargo_test_args(pkg, flt) {
+                Err(e) => SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
+                Ok((scoped_args, timeout_secs)) => {
+                    let arg_refs: Vec<&str> = scoped_args.iter().map(String::as_str).collect();
+                    match run_workspace_cargo_test_cancellable(
+                        workspace_root,
+                        immutable_rel_paths,
+                        &arg_refs,
+                        timeout_secs,
+                        cancel_flag,
+                    ) {
+                        Ok(res) => SingleToolOutcome::msg(call.name.clone(), res.summary),
+                        Err(e) if e == TURN_CANCELLED_ERR => SingleToolOutcome {
+                            tool_name: call.name.clone(),
+                            output: "ERROR: TurnCancelled".into(),
+                            cancelled: true,
+                            ..SingleToolOutcome::default()
+                        },
+                        Err(e) => SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
+                    }
+                }
             }
         }
         "list_wasm_tools" => {
@@ -633,23 +847,14 @@ pub fn execute_resident_tool_call(
                     Err(e) => format!("ERROR: {e}"),
                 },
             };
-            SingleToolOutcome {
-                tool_name: call.name.clone(),
-                output,
-                edited_file: None,
-                wasm_exec_us: None,
-                forged_tool: None,
-            }
+            SingleToolOutcome::msg(call.name.clone(), output)
         }
         "invoke_wasm_tool" => {
             let Some(store) = tool_store else {
-                return SingleToolOutcome {
-                    tool_name: call.name.clone(),
-                    output: "ERROR: shared WASIp2 tool store is not initialized".into(),
-                    edited_file: None,
-                    wasm_exec_us: None,
-                    forged_tool: None,
-                };
+                return SingleToolOutcome::msg(
+                    call.name.clone(),
+                    "ERROR: shared WASIp2 tool store is not initialized",
+                );
             };
             let tool_name = call
                 .input
@@ -679,13 +884,10 @@ pub fn execute_resident_tool_call(
                     .to_string()
                     .into_bytes(),
                     Err(e) => {
-                        return SingleToolOutcome {
-                            tool_name: call.name.clone(),
-                            output: format!("ERROR: failed reading path '{rel}': {e}"),
-                            edited_file: None,
-                            wasm_exec_us: None,
-                            forged_tool: None,
-                        };
+                        return SingleToolOutcome::msg(
+                            call.name.clone(),
+                            format!("ERROR: failed reading path '{rel}': {e}"),
+                        );
                     }
                 }
             } else {
@@ -701,9 +903,8 @@ pub fn execute_resident_tool_call(
                         &res.sha256[..res.sha256.len().min(12)],
                         res.exec_us
                     ),
-                    edited_file: None,
                     wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
-                    forged_tool: None,
+                    ..SingleToolOutcome::default()
                 },
                 Ok(res) => SingleToolOutcome {
                     tool_name: call.name.clone(),
@@ -712,28 +913,18 @@ pub fn execute_resident_tool_call(
                         res.trap,
                         res.stderr.trim()
                     ),
-                    edited_file: None,
                     wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
-                    forged_tool: None,
+                    ..SingleToolOutcome::default()
                 },
-                Err(e) => SingleToolOutcome {
-                    tool_name: call.name.clone(),
-                    output: format!("ERROR: {e}"),
-                    edited_file: None,
-                    wasm_exec_us: None,
-                    forged_tool: None,
-                },
+                Err(e) => SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
             }
         }
         "forge_wasm_tool" => {
             let Some(store) = tool_store else {
-                return SingleToolOutcome {
-                    tool_name: call.name.clone(),
-                    output: "ERROR: shared WASIp2 tool store is not initialized".into(),
-                    edited_file: None,
-                    wasm_exec_us: None,
-                    forged_tool: None,
-                };
+                return SingleToolOutcome::msg(
+                    call.name.clone(),
+                    "ERROR: shared WASIp2 tool store is not initialized",
+                );
             };
             let name = call
                 .input
@@ -775,17 +966,11 @@ pub fn execute_resident_tool_call(
                         f.selftest_us,
                         f.selftest_stdout.trim()
                     ),
-                    edited_file: None,
                     wasm_exec_us: Some((f.entry.name.clone(), f.selftest_us)),
                     forged_tool: Some(f.entry.name),
+                    ..SingleToolOutcome::default()
                 },
-                Err(e) => SingleToolOutcome {
-                    tool_name: call.name.clone(),
-                    output: format!("ERROR: {e}"),
-                    edited_file: None,
-                    wasm_exec_us: None,
-                    forged_tool: None,
-                },
+                Err(e) => SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
             }
         }
         "run_wasm_check" => {
@@ -796,46 +981,30 @@ pub fn execute_resident_tool_call(
                         return SingleToolOutcome {
                             tool_name: call.name.clone(),
                             output: res.stdout,
-                            edited_file: None,
                             wasm_exec_us: Some(("statement-parse".into(), res.exec_us)),
-                            forged_tool: None,
+                            ..SingleToolOutcome::default()
                         };
                     }
                     Ok(res) => {
-                        return SingleToolOutcome {
-                            tool_name: call.name.clone(),
-                            output: format!("ERROR: statement-parse failed: {}", res.stderr.trim()),
-                            edited_file: None,
-                            wasm_exec_us: None,
-                            forged_tool: None,
-                        };
+                        return SingleToolOutcome::msg(
+                            call.name.clone(),
+                            format!("ERROR: statement-parse failed: {}", res.stderr.trim()),
+                        );
                     }
                     Err(e) => {
-                        return SingleToolOutcome {
-                            tool_name: call.name.clone(),
-                            output: format!("ERROR: {e}"),
-                            edited_file: None,
-                            wasm_exec_us: None,
-                            forged_tool: None,
-                        };
+                        return SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}"));
                     }
                 }
             }
-            SingleToolOutcome {
-                tool_name: call.name.clone(),
-                output: "ERROR: statement-parse WASIp2 tool not available".into(),
-                edited_file: None,
-                wasm_exec_us: None,
-                forged_tool: None,
-            }
+            SingleToolOutcome::msg(
+                call.name.clone(),
+                "ERROR: statement-parse WASIp2 tool not available",
+            )
         }
-        other => SingleToolOutcome {
-            tool_name: other.to_string(),
-            output: format!("ERROR: unknown tool '{other}'"),
-            edited_file: None,
-            wasm_exec_us: None,
-            forged_tool: None,
-        },
+        other => SingleToolOutcome::msg(
+            other.to_string(),
+            format!("ERROR: unknown tool '{other}'"),
+        ),
     }
 }
 
@@ -1029,5 +1198,58 @@ mod tests {
         assert!(note.contains("<|im_end|>"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scoped_cargo_test_validation_and_trace_reject_flag_injection() {
+        assert_eq!(validate_cargo_package("crate-a").unwrap(), "crate-a");
+        assert_eq!(validate_cargo_package("crucible_serve").unwrap(), "crucible_serve");
+        assert!(validate_cargo_package("-v").is_err());
+        assert!(validate_cargo_package("--all").is_err());
+        assert!(validate_cargo_package("crate;rm").is_err());
+        assert!(validate_cargo_package("").is_err());
+
+        assert_eq!(
+            validate_cargo_filter("mesh::tests::test_orient").unwrap(),
+            "mesh::tests::test_orient"
+        );
+        assert!(validate_cargo_filter("--help").is_err());
+        assert!(validate_cargo_filter("-q").is_err());
+        assert!(validate_cargo_filter("foo bar").is_err());
+
+        let (args_both, t_both) =
+            build_scoped_cargo_test_args(Some("crate-a"), Some("test_fast_target")).unwrap();
+        assert_eq!(args_both, vec!["-p", "crate-a", "test_fast_target"]);
+        assert_eq!(t_both, 90);
+
+        let (args_none, t_none) = build_scoped_cargo_test_args(None, None).unwrap();
+        assert!(args_none.is_empty());
+        assert_eq!(t_none, 120);
+
+        let calls = vec![
+            ParsedToolCall {
+                id: "1".into(),
+                name: "run_cargo_test".into(),
+                input: json!({"package": "crate-a", "filter": "test_fast_target"}),
+            },
+            ParsedToolCall {
+                id: "2".into(),
+                name: "run_cargo_test".into(),
+                input: json!({"package": "crate-a"}),
+            },
+            ParsedToolCall {
+                id: "3".into(),
+                name: "run_cargo_test".into(),
+                input: json!({}),
+            },
+        ];
+        assert_eq!(
+            format_tool_trace(&calls),
+            "run_cargo_test(package=crate-a, filter=test_fast_target), run_cargo_test(package=crate-a), run_cargo_test()"
+        );
+
+        let guard = SigintTurnGuard::install();
+        assert!(!guard.was_cancelled());
+        drop(guard);
     }
 }

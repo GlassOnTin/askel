@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crucible_engine::prefix_cache::{ServerBranch, ServerEngine, ServerPools};
@@ -33,10 +34,12 @@ use crate::git_worktree::{
     is_git_repo, promote_to_git_branch_verified, remove_worktree, GitWorktreeMeta,
 };
 use crate::resident_tools::{
-    execute_resident_tool_call, format_tool_trace, inject_step_limit_note, ToolAskMetrics,
-    ToolCallStreamFilter,
+    execute_resident_tool_call_cancellable, format_tool_trace, inject_step_limit_note,
+    ToolAskMetrics, ToolCallStreamFilter,
 };
-use crate::sandbox_exec::{is_immutable_rel_path, WorkspaceSnapshot};
+use crate::sandbox_exec::{
+    is_immutable_rel_path, write_workspace_file_nofollow, WorkspaceSnapshot,
+};
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use crate::wasm_tool_store::WasmToolStore;
 
@@ -491,6 +494,25 @@ pub fn heal_dangling_tool_call_ledger(entries: &[LedgerEntry]) -> (Vec<LedgerEnt
         e.seq = idx;
     }
     (healed, removed)
+}
+
+/// Update `ledger_entries[0]` (`role == "raw"`) when the live system prompt / shared `WASIp2`
+/// tool catalog has changed since the session was saved, preserving all conversation turns
+/// (`seq=1..N`). Returns `(updated_entries, refreshed)`.
+pub fn refresh_ledger_system_prompt(
+    entries: &[LedgerEntry],
+    current_system_prompt: &str,
+    tok: &QwenBpeTokenizer,
+) -> (Vec<LedgerEntry>, bool) {
+    if let Some(first) = entries.first() {
+        if first.role == "raw" && first.content != current_system_prompt {
+            let mut updated = entries.to_vec();
+            updated[0].content = current_system_prompt.to_string();
+            updated[0].token_count = tok.encode(current_system_prompt, true).len();
+            return (updated, true);
+        }
+    }
+    (entries.to_vec(), false)
 }
 
 pub fn render_ledger_prompt(entries: &[LedgerEntry]) -> String {
@@ -1297,6 +1319,20 @@ impl WorkspaceManager {
         pools: &mut ServerPools<'c0, 'c1>,
         tok: &QwenBpeTokenizer,
     ) -> Result<usize, String> {
+        self.auto_load_dir_with_prompt(auto_dir, expected_model_sha, engine, pools, tok, None)
+    }
+
+    /// Reload saved GPU workspaces, self-healing dangling `<tool_call>` ledgers and refreshing
+    /// `ledger_entries[0]` (`role == "raw"`) whenever `current_system_prompt` has updated tools.
+    pub fn auto_load_dir_with_prompt<'c0, 'c1>(
+        &mut self,
+        auto_dir: &Path,
+        expected_model_sha: Sha256Digest,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        tok: &QwenBpeTokenizer,
+        current_system_prompt: Option<&str>,
+    ) -> Result<usize, String> {
         let Some((_backend, items)) = read_auto_save_manifest(auto_dir)? else {
             return Ok(0);
         };
@@ -1309,8 +1345,12 @@ impl WorkspaceManager {
             if let Ok(raw) = fs::read_to_string(&ledger_file) {
                 if let Ok(entries) = parse_ledger_jsonl(&raw) {
                     let (healed, removed) = heal_dangling_tool_call_ledger(&entries);
-                    if removed > 0 {
-                        let _ = fs::write(&ledger_file, serialize_ledger_jsonl(&healed));
+                    let (final_entries, prompt_refreshed) = match current_system_prompt {
+                        Some(sys_p) => refresh_ledger_system_prompt(&healed, sys_p, tok),
+                        None => (healed, false),
+                    };
+                    if removed > 0 || prompt_refreshed {
+                        let _ = fs::write(&ledger_file, serialize_ledger_jsonl(&final_entries));
                         needs_rebuild = true;
                     }
                 }
@@ -1793,6 +1833,44 @@ impl WorkspaceManager {
         tool_store: Option<&WasmToolStore>,
         max_tokens_per_step: usize,
         max_tool_steps: usize,
+        on_piece: FP,
+        on_tool_event: FT,
+    ) -> Result<ToolAskMetrics, String>
+    where
+        FP: FnMut(&str),
+        FT: FnMut(&str),
+    {
+        self.ask_streaming_with_tools_cancellable(
+            prompt,
+            engine,
+            pools,
+            tok,
+            orchestrator,
+            tool_store,
+            max_tokens_per_step,
+            max_tool_steps,
+            None,
+            on_piece,
+            on_tool_event,
+        )
+    }
+
+    /// Resident multi-step `WASIp2`-gated interactive tool loop with cooperative `cancel_flag`
+    /// (`SIGINT` turn cancellation). On cancellation, restores the pre-turn CoW KV+SSM checkpoint
+    /// and any workspace files modified during this turn so zero partial edits or half-turns
+    /// pollute `ledger.jsonl` or GPU state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask_streaming_with_tools_cancellable<'c0, 'c1, FP, FT>(
+        &mut self,
+        prompt: &str,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        tok: &QwenBpeTokenizer,
+        orchestrator: &WasmTurnOrchestrator,
+        tool_store: Option<&WasmToolStore>,
+        max_tokens_per_step: usize,
+        max_tool_steps: usize,
+        cancel_flag: Option<&AtomicBool>,
         mut on_piece: FP,
         mut on_tool_event: FT,
     ) -> Result<ToolAskMetrics, String>
@@ -1800,6 +1878,7 @@ impl WorkspaceManager {
         FP: FnMut(&str),
         FT: FnMut(&str),
     {
+        let is_cancelled = || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed));
         let active = self
             .active_name
             .clone()
@@ -1853,11 +1932,17 @@ impl WorkspaceManager {
         let mut tool_steps = 0usize;
         let mut tool_calls_executed = Vec::new();
         let mut edited_files = Vec::new();
+        let mut pre_turn_file_backups: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut wasm_tool_exec_us = Vec::new();
         let mut orchestrator_latencies_us = Vec::new();
         let mut policy_denied = None;
+        let mut turn_cancelled = false;
 
         for step_idx in 1..=(max_tool_steps + 1) {
+            if is_cancelled() {
+                turn_cancelled = true;
+                break;
+            }
             let t_pf = Instant::now();
             let first_next_tok = {
                 let entry = self
@@ -1874,6 +1959,11 @@ impl WorkspaceManager {
                 st.next_token
             };
             total_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+
+            if is_cancelled() {
+                turn_cancelled = true;
+                break;
+            }
 
             let mut filter = ToolCallStreamFilter::new();
             let mut emit_visible = |piece: &str| {
@@ -1897,6 +1987,10 @@ impl WorkspaceManager {
                     BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
                 };
                 while step_out.len() < max_tokens_per_step {
+                    if is_cancelled() {
+                        turn_cancelled = true;
+                        break;
+                    }
                     if is_stop(cur) {
                         break;
                     }
@@ -1908,7 +2002,10 @@ impl WorkspaceManager {
                         filter.push(&decoded[emitted_bytes..], &mut emit_visible);
                         emitted_bytes = decoded.len();
                     }
-                    if step_out.len() >= max_tokens_per_step {
+                    if step_out.len() >= max_tokens_per_step || is_cancelled() {
+                        if is_cancelled() {
+                            turn_cancelled = true;
+                        }
                         break;
                     }
 
@@ -1951,6 +2048,9 @@ impl WorkspaceManager {
                 }
             }
             total_decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
+            if turn_cancelled {
+                break;
+            }
             let step_raw = tok.decode(&step_out);
             if step_raw.len() > emitted_bytes {
                 filter.push(&step_raw[emitted_bytes..], &mut emit_visible);
@@ -1985,6 +2085,10 @@ impl WorkspaceManager {
                     break;
                 }
                 OrchestratorDecision::AbortBudget { .. } => {
+                    if is_cancelled() {
+                        turn_cancelled = true;
+                        break;
+                    }
                     // Safety net: model still emitted `<tool_call>` after step budget exhausted.
                     // Close the dangling `<tool_call>` with a synthetic `<tool_response>` and force
                     // one plain-text synthesis pass so stdout is never blank and ledger stays valid.
@@ -2047,6 +2151,10 @@ impl WorkspaceManager {
                             }
                         };
                         while synth_out.len() < max_tokens_per_step {
+                            if is_cancelled() {
+                                turn_cancelled = true;
+                                break;
+                            }
                             if is_stop(cur_s) {
                                 break;
                             }
@@ -2069,6 +2177,9 @@ impl WorkspaceManager {
                         }
                     }
                     total_decode_ms += t_sdec.elapsed().as_secs_f64() * 1000.0;
+                    if turn_cancelled {
+                        break;
+                    }
                     let s_raw = tok.decode(&synth_out);
                     if s_raw.len() > s_emitted {
                         sfilter.push(&s_raw[s_emitted..], &mut emit_synth);
@@ -2097,14 +2208,26 @@ impl WorkspaceManager {
 
                     let mut raw_outputs: Vec<(String, String)> = Vec::with_capacity(tool_calls.len());
                     for tc in &tool_calls {
+                        if is_cancelled() {
+                            turn_cancelled = true;
+                            break;
+                        }
                         tool_calls_executed.push(tc.name.clone());
-                        let res = execute_resident_tool_call(
+                        let res = execute_resident_tool_call_cancellable(
                             tc,
                             &ws_root,
                             &imm_paths,
                             taint,
                             tool_store,
+                            cancel_flag,
                         );
+                        if let Some((rel, orig_bytes)) = res.pre_edit_bytes {
+                            pre_turn_file_backups.entry(rel).or_insert(orig_bytes);
+                        }
+                        if res.cancelled || is_cancelled() {
+                            turn_cancelled = true;
+                            break;
+                        }
                         if let Some(ef) = res.edited_file {
                             if !edited_files.contains(&ef) {
                                 edited_files.push(ef);
@@ -2114,6 +2237,9 @@ impl WorkspaceManager {
                             wasm_tool_exec_us.push(we);
                         }
                         raw_outputs.push((res.tool_name, res.output));
+                    }
+                    if turn_cancelled {
+                        break;
                     }
 
                     let refs: Vec<(&str, &str)> = raw_outputs
@@ -2139,6 +2265,48 @@ impl WorkspaceManager {
                     next_seq += 1;
                 }
             }
+        }
+
+        if turn_cancelled {
+            // Restore any workspace files edited during this cancelled turn and roll GPU KV+SSM
+            // cleanly back to `pre_parked`, leaving `ledger.jsonl` untouched at `pre_ledger_len`.
+            for (rel, orig_bytes) in &pre_turn_file_backups {
+                let _ = write_workspace_file_nofollow(&ws_root, rel, orig_bytes, &imm_paths);
+            }
+            let entry = self
+                .workspaces
+                .get_mut(&active)
+                .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+            let old_slot = std::mem::replace(&mut entry.slot, BranchSlot::ParkedDdr5(pre_parked));
+            if let BranchSlot::ActiveGpu(mut dirty_br) = old_slot {
+                dirty_br.release(pools);
+            }
+            let restored_br = match &entry.slot {
+                BranchSlot::ParkedDdr5(p) => engine.wake_branch_from_ddr5(p, pools)?,
+                BranchSlot::ActiveGpu(_) => unreachable!(),
+            };
+            entry.slot = BranchSlot::ActiveGpu(restored_br);
+
+            let decode_tok_s = if total_out_tokens == 0 {
+                0.0
+            } else {
+                (total_out_tokens as f64) / (total_decode_ms / 1000.0).max(1e-9)
+            };
+            return Ok(ToolAskMetrics {
+                workspace: active,
+                answer: visible_answer,
+                out_tokens: total_out_tokens,
+                prefill_ms: total_prefill_ms,
+                decode_ms: total_decode_ms,
+                decode_tok_s,
+                tool_steps,
+                tool_calls_executed,
+                edited_files: Vec::new(),
+                wasm_tool_exec_us,
+                orchestrator_latencies_us,
+                policy_denied,
+                cancelled: true,
+            });
         }
 
         // Commit final `<|im_end|>\n`, store single pre-turn checkpoint, and flush ledger.
@@ -2179,6 +2347,7 @@ impl WorkspaceManager {
             wasm_tool_exec_us,
             orchestrator_latencies_us,
             policy_denied,
+            cancelled: false,
         })
     }
 

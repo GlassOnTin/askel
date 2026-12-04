@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crucible_engine::decode::SeededSampler;
@@ -21,8 +22,9 @@ use crate::git_worktree::{
     git_worktree_rollback, git_worktree_rollback_verified, is_git_repo, GitWorktreeMeta,
 };
 use crate::protocol::ParsedToolCall;
+use crate::resident_tools::build_scoped_cargo_test_args;
 use crate::sandbox_exec::{
-    is_immutable_rel_path, read_workspace_file_nofollow, run_contained_cargo_test,
+    is_immutable_rel_path, read_workspace_file_nofollow, run_contained_cargo_test_cancellable,
     write_workspace_file_nofollow, WorkspaceSnapshot, DEFAULT_IMMUTABLE_PATHS,
 };
 use crate::wasm_orchestrator::{CandidateStrategy, OrchestratorDecision, WasmTurnOrchestrator};
@@ -76,7 +78,30 @@ pub fn run_workspace_cargo_test_with_opts(
     extra_cargo_args: &[&str],
     timeout_secs: u64,
 ) -> Result<CargoTestResult, String> {
-    let out = run_contained_cargo_test(workspace_root, immutable_rel_paths, extra_cargo_args, timeout_secs)?;
+    run_workspace_cargo_test_cancellable(
+        workspace_root,
+        immutable_rel_paths,
+        extra_cargo_args,
+        timeout_secs,
+        None,
+    )
+}
+
+/// Run `cargo test --offline` inside unprivileged `bwrap` with cooperative `cancel_flag`.
+pub fn run_workspace_cargo_test_cancellable(
+    workspace_root: &Path,
+    immutable_rel_paths: &[String],
+    extra_cargo_args: &[&str],
+    timeout_secs: u64,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<CargoTestResult, String> {
+    let out = run_contained_cargo_test_cancellable(
+        workspace_root,
+        immutable_rel_paths,
+        extra_cargo_args,
+        timeout_secs,
+        cancel_flag,
+    )?;
     let mut summary = format!(
         "exit_code={} passed={} failed={} ({:.0} ms, bwrap=isolated)\n",
         out.exit_code, out.passed, out.failed, out.wall_ms
@@ -347,19 +372,31 @@ fn execute_host_tool(tc: &ParsedToolCall, ctx: &ToolExecCtx<'_>) -> ToolExecOutc
                 Err(e) => ToolExecOutcome::edit_err(format!("ERROR: write {rel}: {e}")),
             }
         }
-        "run_cargo_test" => match run_workspace_cargo_test_with_opts(
-            ctx.workspace_root,
-            ctx.immutable_paths,
-            ctx.extra_cargo_args,
-            ctx.cargo_timeout_secs,
-        ) {
-            Ok(res) => ToolExecOutcome {
-                output: res.summary.clone(),
-                cargo_test: Some(res),
-                ..ToolExecOutcome::default()
-            },
-            Err(e) => ToolExecOutcome::msg(format!("ERROR: run_cargo_test: {e}")),
-        },
+        "run_cargo_test" => {
+            let pkg = Some(str_arg("package")).filter(|s| !s.is_empty());
+            let flt = Some(str_arg("filter")).filter(|s| !s.is_empty());
+            match build_scoped_cargo_test_args(pkg, flt) {
+                Err(e) => ToolExecOutcome::msg(format!("ERROR: {e}")),
+                Ok((scoped_args, scoped_timeout)) => {
+                    let mut all_args: Vec<&str> = ctx.extra_cargo_args.to_vec();
+                    all_args.extend(scoped_args.iter().map(String::as_str));
+                    let timeout = ctx.cargo_timeout_secs.max(scoped_timeout);
+                    match run_workspace_cargo_test_with_opts(
+                        ctx.workspace_root,
+                        ctx.immutable_paths,
+                        &all_args,
+                        timeout,
+                    ) {
+                        Ok(res) => ToolExecOutcome {
+                            output: res.summary.clone(),
+                            cargo_test: Some(res),
+                            ..ToolExecOutcome::default()
+                        },
+                        Err(e) => ToolExecOutcome::msg(format!("ERROR: run_cargo_test: {e}")),
+                    }
+                }
+            }
+        }
         "run_wasm_check" => match ctx.wasm_tool {
             Some(sb) => match sb.run_tool("statement-parse", &["--format", "csv"], str_arg("csv").as_bytes()) {
                 Ok(r) if r.ok => {

@@ -28,21 +28,24 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Rebuild agent-orchestrator.wasm from source and audit WASI imports
+      - name: Rebuild agent-orchestrator.wasm and code-outline.wasm from source and audit WASI imports
         run: |
-          cargo build --manifest-path crucible/wasm-tools/agent-orchestrator/Cargo.toml \
-            --target wasm32-wasip2 --release --locked
-          BUILT=crucible/wasm-tools/agent-orchestrator/target/wasm32-wasip2/release/agent-orchestrator.wasm
-          python3 - "$BUILT" <<'PY'
+          for tool in agent-orchestrator code-outline; do
+            cargo build --manifest-path "crucible/wasm-tools/${tool}/Cargo.toml" \
+              --target wasm32-wasip2 --release --locked
+            BUILT="crucible/wasm-tools/${tool}/target/wasm32-wasip2/release/${tool}.wasm"
+            python3 - "$BUILT" "$tool" <<'PY'
           import sys
           data = open(sys.argv[1], "rb").read()
+          name = sys.argv[2]
           forbidden = [b"wasi:sockets", b"wasi:http", b"wasi:filesystem"]
           hits = [f.decode() for f in forbidden if f in data]
           if hits:
-              sys.exit(f"ERROR: forbidden WASI imports in rebuilt agent-orchestrator.wasm: {hits}")
-          print(f"OK: rebuilt agent-orchestrator.wasm ({len(data)} bytes, 0 net/FS WASI imports)")
+              sys.exit(f"ERROR: forbidden WASI imports in rebuilt {name}.wasm: {hits}")
+          print(f"OK: rebuilt {name}.wasm ({len(data)} bytes, 0 net/FS WASI imports)")
           PY
-          cp "$BUILT" artifacts/agent-orchestrator.wasm
+            cp "$BUILT" "artifacts/${tool}.wasm"
+          done
 
       - name: Build release workspace (--locked)
         run: cargo build --release --workspace --locked
