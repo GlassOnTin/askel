@@ -35,6 +35,7 @@ pub mod paged_kv;
 #[allow(dead_code)]
 pub mod prefill;
 pub mod prefix_cache;
+pub mod qwen4_loader;
 #[allow(dead_code)]
 pub mod state_tree;
 #[allow(dead_code)]

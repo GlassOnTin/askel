@@ -11,13 +11,12 @@ use std::sync::Arc;
 use crucible_runtime::gguf::{GgmlType, GgufFile, GgufValue};
 use crucible_runtime::quant_k::row_byte_stride;
 use crucible_runtime::qwen4_block::Qwen4Config;
-use crucible_runtime::qwen_engine::f16_to_f32;
 
 use crate::cuda_driver::{
-    CUdeviceptr, CudaContext, CudaEvent, CudaGraphExec, CudaModule, CudaStream, DevBuf,
+    CUdeviceptr, CudaContext, CudaEvent, CudaGraphExec, CudaModule, CudaStream,
 };
 use crate::hot_cache::{
-    compute_dynamic_cache_slots, compute_stage_slot_stride, plan_prewarm_layers,
+    compute_dynamic_cache_slots, compute_stage_slot_stride, plan_prewarm_layers_for_experts,
     GpuHotExpertCache, EXPERTS_PER_LAYER, HOT_CACHE_VRAM_MARGIN_BYTES, MAX_CACHE_LAYERS,
 };
 pub(crate) use crate::kernels::*;
@@ -27,6 +26,10 @@ pub use crate::kernels::{
 };
 use crate::moe_pool::MoeThreadPool;
 use crate::paged_kv::{NATIVE_MAX_CTX, NATIVE_MAX_PAGES, QSA_POOL_RATIO, QSA_TOP_K_BLOCKS};
+use crate::qwen4_loader::{
+    dequant_table_row, discover_ple_companion_gguf, upload_f32_tensor, upload_gpu_tensor,
+    upload_hc_mixer, upload_ssm_alpha_and_beta, upload_ssm_qkv_and_gate,
+};
 pub use crate::state_tree::{
     load_parked_from_nvme, save_parked_to_nvme, CowStateApi, GpuSlabId, GpuSlabPool,
     HybridCowBranch, NvmeSnapshotMeta, ParkedHybridState, ParkedKvPage, ParkedStageState,
@@ -145,6 +148,8 @@ pub struct HybridQwen4V17Engine<'ctx> {
     pub(crate) graph_k2_nolm: Option<CudaGraphExec<'ctx>>,
     pub(crate) graph_k2_lm: Option<CudaGraphExec<'ctx>>,
     pub(crate) token_embd_off: usize,
+    pub(crate) token_embd_type: GgmlType,
+    pub(crate) token_embd_row_bytes: usize,
     pub(crate) k: Kernels,
     pub(crate) sc: Scratch<'ctx>,
     pub(crate) pin: PinnedBounce<'ctx>,
@@ -227,37 +232,6 @@ fn read_u64_meta_arr(gguf: &GgufFile, key: &str) -> Result<Vec<u64>, String> {
     }
 }
 
-fn upload_gpu_tensor<'ctx>(
-    ctx: &'ctx CudaContext,
-    gguf: &GgufFile,
-    name: &str,
-) -> Result<GpuTensor<'ctx>, String> {
-    let (info, slice) = gguf.tensor_bytes(name)?;
-    let base_ptr = gguf.raw_bytes().as_ptr() as usize;
-    let off = (slice.as_ptr() as usize) - base_ptr;
-    let len = slice.len();
-    let buf = ctx.upload_bytes(slice)?;
-    gguf.evict_range(off, len);
-    Ok(GpuTensor {
-        buf,
-        ggml_type: info.ggml_type,
-    })
-}
-
-fn upload_f32_tensor<'ctx>(
-    ctx: &'ctx CudaContext,
-    gguf: &GgufFile,
-    name: &str,
-) -> Result<DevBuf<'ctx>, String> {
-    let (_, slice) = gguf.tensor_bytes(name)?;
-    let base_ptr = gguf.raw_bytes().as_ptr() as usize;
-    let off = (slice.as_ptr() as usize) - base_ptr;
-    let len = slice.len();
-    let buf = ctx.upload_bytes(slice)?;
-    gguf.evict_range(off, len);
-    Ok(buf)
-}
-
 fn host_view(gguf: &GgufFile, name: &str, n_cols: usize) -> Result<HostTensorView, String> {
     let (info, slice) = gguf.tensor_bytes(name)?;
     let base_ptr = gguf.raw_bytes().as_ptr() as usize;
@@ -268,25 +242,6 @@ fn host_view(gguf: &GgufFile, name: &str, n_cols: usize) -> Result<HostTensorVie
         len: slice.len(),
         ggml_type: info.ggml_type,
         row_bytes,
-    })
-}
-
-fn upload_hc_mixer<'ctx>(
-    ctx: &'ctx CudaContext,
-    gguf: &GgufFile,
-    norm_name: &str,
-    down_name: &str,
-    up_name: &str,
-    inject_name: Option<&str>,
-) -> Result<GpuHcMixer<'ctx>, String> {
-    Ok(GpuHcMixer {
-        norm: upload_f32_tensor(ctx, gguf, norm_name)?,
-        down: upload_gpu_tensor(ctx, gguf, down_name)?,
-        up: upload_gpu_tensor(ctx, gguf, up_name)?,
-        inject: match inject_name {
-            Some(n) => Some(upload_gpu_tensor(ctx, gguf, n)?),
-            None => None,
-        },
     })
 }
 
@@ -451,6 +406,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let (embd_info, embd_slice) = gguf.tensor_bytes("token_embd.weight")?;
         let vocab_size = *embd_info.dims.get(1).ok_or("token_embd missing vocab dim")? as usize;
         let token_embd_off = (embd_slice.as_ptr() as usize) - (gguf.raw_bytes().as_ptr() as usize);
+        let token_embd_type = embd_info.ggml_type;
+        let token_embd_row_bytes = row_byte_stride(token_embd_type, n_embd)?;
+        let hc_dim = hc_mult * n_embd;
+        let qkv_dim = 2 * ssm_group_count * ssm_state_size + ssm_inner_size;
 
         let stream = ctx.create_stream()?;
         let ev_lookup = ctx.create_event()?;
@@ -465,6 +424,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     "output_hc_down.weight",
                     "output_hc_up.weight",
                     None,
+                    hc_dim,
+                    hc_low_rank,
+                    hc_mult,
                 )?),
                 Some(upload_gpu_tensor(ctx, &gguf, "output.weight")?),
             )
@@ -484,9 +446,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     let multipliers = get_u64_arr("ple.layer_multipliers")?;
                     let head_offsets = get_u64_arr("ple.head_offsets")?;
                     let head_vocab_sizes = get_u64_arr("ple.head_vocab_sizes")?;
-                    let (_, t_sl) = gguf.tensor_bytes("per_layer_token_embd.weight")?;
-                    let table_off = (t_sl.as_ptr() as usize) - (gguf.raw_bytes().as_ptr() as usize);
+                    let table_gguf = discover_ple_companion_gguf(&gguf, None)?
+                        .ok_or_else(|| {
+                            "missing per_layer_token_embd.weight in GGUF and no sibling shard-2 or CRUCIBLE_PLE found".to_string()
+                        })?;
+                    let (t_info, t_sl) = table_gguf.tensor_bytes("per_layer_token_embd.weight")?;
+                    let table_off =
+                        (t_sl.as_ptr() as usize) - (table_gguf.raw_bytes().as_ptr() as usize);
                     let table_len = t_sl.len();
+                    let table_type = t_info.ggml_type;
+                    let row_bytes = row_byte_stride(table_type, head_dim_ple)?;
                     Some(HybridPle {
                         layer_idx: il,
                         ngram_size,
@@ -497,8 +466,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                         multipliers,
                         head_offsets,
                         head_vocab_sizes,
+                        table_gguf,
                         table_off,
                         table_len,
+                        table_type,
+                        row_bytes,
                         ple_key: upload_gpu_tensor(ctx, &gguf, &format!("blk.{il}.ple_key.weight"))?,
                         ple_value: upload_gpu_tensor(ctx, &gguf, &format!("blk.{il}.ple_value.weight"))?,
                         ple_norm_key: upload_f32_tensor(ctx, &gguf, &format!("blk.{il}.ple_norm_key.weight"))?,
@@ -527,6 +499,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 &format!("blk.{il}.hc_attn_down.weight"),
                 &format!("blk.{il}.hc_attn_up.weight"),
                 Some(&format!("blk.{il}.hc_attn_inject.weight")),
+                hc_dim,
+                hc_low_rank,
+                hc_mult,
             )?;
             let hc_ffn = upload_hc_mixer(
                 ctx,
@@ -535,17 +510,24 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 &format!("blk.{il}.hc_ffn_down.weight"),
                 &format!("blk.{il}.hc_ffn_up.weight"),
                 Some(&format!("blk.{il}.hc_ffn_inject.weight")),
+                hc_dim,
+                hc_low_rank,
+                hc_mult,
             )?;
             let is_recr = (il + 1) % full_attn_interval != 0;
             let mixer = if is_recr {
+                let (attn_qkv, attn_gate) =
+                    upload_ssm_qkv_and_gate(ctx, &gguf, il, n_embd, qkv_dim, ssm_inner_size)?;
+                let (ssm_alpha, ssm_beta) =
+                    upload_ssm_alpha_and_beta(ctx, &gguf, il, n_embd, ssm_time_step_rank)?;
                 let w = GpuSsmWeights {
-                    attn_qkv: upload_gpu_tensor(ctx, &gguf, &format!("blk.{il}.attn_qkv.weight"))?,
-                    attn_gate: upload_gpu_tensor(ctx, &gguf, &format!("blk.{il}.attn_gate.weight"))?,
+                    attn_qkv,
+                    attn_gate,
                     ssm_conv1d: upload_f32_tensor(ctx, &gguf, &format!("blk.{il}.ssm_conv1d.weight"))?,
                     ssm_a: upload_f32_tensor(ctx, &gguf, &format!("blk.{il}.ssm_a"))?,
                     ssm_dt_bias: upload_f32_tensor(ctx, &gguf, &format!("blk.{il}.ssm_dt.bias"))?,
-                    ssm_alpha: upload_gpu_tensor(ctx, &gguf, &format!("blk.{il}.ssm_alpha.weight"))?,
-                    ssm_beta: upload_gpu_tensor(ctx, &gguf, &format!("blk.{il}.ssm_beta.weight"))?,
+                    ssm_alpha,
+                    ssm_beta,
                     ssm_norm: upload_f32_tensor(ctx, &gguf, &format!("blk.{il}.ssm_norm.weight"))?,
                     ssm_out: upload_gpu_tensor(ctx, &gguf, &format!("blk.{il}.ssm_out.weight"))?,
                 };
@@ -589,6 +571,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     &format!("blk.{mtp_idx}.hc_attn_down.weight"),
                     &format!("blk.{mtp_idx}.hc_attn_up.weight"),
                     Some(&format!("blk.{mtp_idx}.hc_attn_inject.weight")),
+                    hc_dim,
+                    hc_low_rank,
+                    hc_mult,
                 )?,
                 mixer: GpuMixer::FullAttn {
                     kv_slot,
@@ -613,21 +598,39 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     &format!("blk.{mtp_idx}.hc_ffn_down.weight"),
                     &format!("blk.{mtp_idx}.hc_ffn_up.weight"),
                     Some(&format!("blk.{mtp_idx}.hc_ffn_inject.weight")),
+                    hc_dim,
+                    hc_low_rank,
+                    hc_mult,
                 )?,
                 ffn: upload_ffn(ctx, &gguf, mtp_idx, n_embd, expert_count, n_ff_exp, n_ff_dense)?,
+            };
+            let head_hc_norm = format!("blk.{mtp_idx}.nextn.hc_head_norm.weight");
+            let head_hc = if gguf.tensors.contains_key(&head_hc_norm) {
+                Some(upload_hc_mixer(
+                    ctx,
+                    &gguf,
+                    &head_hc_norm,
+                    &format!("blk.{mtp_idx}.nextn.hc_head_down.weight"),
+                    &format!("blk.{mtp_idx}.nextn.hc_head_up.weight"),
+                    None,
+                    hc_dim,
+                    hc_low_rank,
+                    hc_mult,
+                )?)
+            } else {
+                None
             };
             Some(HybridMtp {
                 enorm: upload_f32_tensor(ctx, &gguf, &format!("blk.{mtp_idx}.nextn.enorm.weight"))?,
                 hnorm: upload_f32_tensor(ctx, &gguf, &format!("blk.{mtp_idx}.nextn.hnorm.weight"))?,
                 eh_proj: upload_gpu_tensor(ctx, &gguf, &format!("blk.{mtp_idx}.nextn.eh_proj.weight"))?,
+                head_hc,
                 block: mtp_block,
             })
         } else {
             None
         };
 
-        let hc_dim = hc_mult * n_embd;
-        let qkv_dim = 2 * ssm_group_count * ssm_state_size + ssm_inner_size;
         let q_dim = n_head * head_dim;
         let kv_dim = n_head_kv * head_dim;
         let n_kv_total = kv_slot + usize::from(mtp.is_some());
@@ -692,7 +695,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 bmax * (hc_dim.max(q_dim).max(ssm_inner_size).max(n_embd).max(ff_sh_alloc) / 32)
                     * Q8_1_BLOCK_BYTES,
             )?,
-            moe_offsets: ctx.alloc_zeroed((exp_alloc + 1) * 4)?,
+            moe_offsets: ctx.alloc_zeroed((exp_alloc.max(EXPERTS_PER_LAYER) + 1) * 4)?,
             moe_sorted_toks: ctx.alloc_zeroed(bmax * topk_alloc * 4)?,
             moe_sorted_k: ctx.alloc_zeroed(bmax * topk_alloc * 4)?,
             moe_sorted_wts: ctx.alloc_zeroed(bmax * topk_alloc * 4)?,
@@ -856,13 +859,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 .map(|&(g, u, d)| align256(g) + align256(u) + align256(d))
                 .collect();
             let stage_slot_stride = compute_stage_slot_stride(&expert_triples);
-            let max_stage_experts =
-                (layers.len() + usize::from(mtp.is_some())) * EXPERTS_PER_LAYER;
+            let n_exp = expert_count.clamp(1, EXPERTS_PER_LAYER);
+            let max_stage_experts = (layers.len() + usize::from(mtp.is_some())) * n_exp;
             let (free_vram_bytes, _) = ctx.mem_info_bytes()?;
             if hot_cache_slots == 0 {
-                GpuHotExpertCache::new_dynamic_exact(
+                GpuHotExpertCache::new_dynamic_exact_for_experts(
                     ctx,
                     &layer_strides,
+                    n_exp,
                     free_vram_bytes,
                     HOT_CACHE_VRAM_MARGIN_BYTES,
                 )?
@@ -874,7 +878,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     max_stage_experts,
                 );
                 let resolved_slots = hot_cache_slots.min(dynamic_max).max(1);
-                GpuHotExpertCache::new_with_stride(ctx, resolved_slots, stage_slot_stride)?
+                GpuHotExpertCache::new_with_stride_for_experts(
+                    ctx,
+                    resolved_slots,
+                    stage_slot_stride,
+                    n_exp,
+                )?
             }
         };
 
@@ -928,6 +937,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             graph_k2_nolm: None,
             graph_k2_lm: None,
             token_embd_off,
+            token_embd_type,
+            token_embd_row_bytes,
             k,
             sc,
             pin,
@@ -1078,9 +1089,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             let d_eb = n_embd * d_view.row_bytes;
             let g_al = align256(g_eb);
             let u_al = align256(u_eb);
+            let n_exp = self.hot_cache.n_experts_per_layer;
             let mut eid = 0usize;
-            while eid < EXPERTS_PER_LAYER {
-                let b_len = (EXPERTS_PER_LAYER - eid).min(PREWARM_BATCH);
+            while eid < n_exp {
+                let b_len = (n_exp - eid).min(PREWARM_BATCH);
                 let total_bytes = b_len * exact_stride;
                 let dst_va = base_va + (eid * exact_stride) as u64;
                 if use_b {
@@ -1131,15 +1143,20 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.hot_cache
                 .mark_pinned_layer_loaded(local_layer, &mut host_slot_table);
             // Evict host page-cache backing for experts now permanently resident in GDDR7
-            self.gguf.evict_range(g_view.off, EXPERTS_PER_LAYER * g_eb);
-            self.gguf.evict_range(u_view.off, EXPERTS_PER_LAYER * u_eb);
-            self.gguf.evict_range(d_view.off, EXPERTS_PER_LAYER * d_eb);
+            self.gguf.evict_range(g_view.off, n_exp * g_eb);
+            self.gguf.evict_range(u_view.off, n_exp * u_eb);
+            self.gguf.evict_range(d_view.off, n_exp * d_eb);
         }
 
         // Phase 2: Pre-warm any remaining unpinned partial layers into the shared LRU arena
         let shared_cap = self.hot_cache.capacity;
         if shared_cap > 0 && !unpinned_layers.is_empty() {
-            let sub_plan = plan_prewarm_layers(unpinned_layers.len(), false, shared_cap);
+            let sub_plan = plan_prewarm_layers_for_experts(
+                unpinned_layers.len(),
+                false,
+                shared_cap,
+                self.hot_cache.n_experts_per_layer,
+            );
             for (rel_idx, count) in sub_plan {
                 let local_layer = unpinned_layers[rel_idx];
                 let (g_view, u_view, d_view) = if local_layer < n_trunk {
@@ -1226,8 +1243,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         // `PLE` tables into DDR5 page cache while USB4 stages finish DMA (`0.0 s` added wall time),
         // eliminating `25–70 ms` random 4 KiB NVMe page-fault stalls during interactive decode!
         if self.layer_start == 0 {
-            let embd_row_b = (n_embd / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES;
-            let embd_len = self.cfg.vocab_size.saturating_mul(embd_row_b);
+            let embd_len = self.cfg.vocab_size.saturating_mul(self.token_embd_row_bytes);
             let mut acc: u8 = 0;
             if self.token_embd_off + embd_len <= raw.len() {
                 let mut p = self.token_embd_off;
@@ -1238,11 +1254,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 }
             }
             if let Some(ref ple) = self.ple {
-                if ple.table_off + ple.table_len <= raw.len() {
+                let ple_raw = ple.table_gguf.raw_bytes();
+                if ple.table_off + ple.table_len <= ple_raw.len() {
                     let mut p = ple.table_off;
                     let end = ple.table_off + ple.table_len;
                     while p < end {
-                        acc = acc.wrapping_add(raw[p]);
+                        acc = acc.wrapping_add(ple_raw[p]);
                         p += 4096;
                     }
                 }
@@ -1397,20 +1414,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
     pub(crate) fn lookup_token_embd_into(&mut self, token_id: u32, slot: usize) -> Result<(), String> {
         let raw = self.gguf.raw_bytes();
-        let row_bytes = (self.cfg.n_embd / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES;
+        let row_bytes = self.token_embd_row_bytes;
         let off = self.token_embd_off + (token_id as usize) * row_bytes;
-        let row_q8 = &raw[off..off + row_bytes];
-        let nb = self.cfg.n_embd / Q8_0_BLOCK_ELEMS;
+        let row = &raw[off..off + row_bytes];
         let dst = self.pin.embd[slot].as_mut_slice();
-        for b in 0..nb {
-            let bo = b * Q8_0_BLOCK_BYTES;
-            let d = f16_to_f32(u16::from_le_bytes([row_q8[bo], row_q8[bo + 1]]));
-            let qs = &row_q8[bo + 2..bo + 34];
-            for j in 0..32 {
-                dst[b * 32 + j] = d * (qs[j] as i8 as f32);
-            }
-        }
-        Ok(())
+        dequant_table_row(self.token_embd_type, row, dst)
     }
 
     #[inline]

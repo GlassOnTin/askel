@@ -31,7 +31,10 @@ impl DiscoveredModel {
     }
 
     pub fn is_gpu_compatible(&self) -> bool {
-        matches!(self.arch.as_str(), "qwen4exp" | "qwen35" | "qwen3_5")
+        matches!(
+            self.arch.as_str(),
+            "qwen4" | "qwen4exp" | "qwen35" | "qwen3_5"
+        )
     }
 }
 
@@ -43,7 +46,7 @@ pub fn infer_quant_hint(path: &Path) -> String {
         .unwrap_or("")
         .to_ascii_lowercase();
     for tag in [
-        "q4_k", "q5_k", "q6_k", "q8_0", "q5_0", "q5_1", "q4_0", "iq4_nl", "bf16", "f16",
+        "q4_k", "q5_k", "q6_k", "q8_k", "q8_0", "q5_0", "q5_1", "q4_0", "iq4_nl", "bf16", "f16",
     ] {
         if name.contains(tag) {
             return tag.to_string();
@@ -52,7 +55,23 @@ pub fn infer_quant_hint(path: &Path) -> String {
     "unknown".to_string()
 }
 
-/// Filter out non-standalone auxiliary GGUFs (vision projectors, draft heads, split shards).
+/// Strip trailing split-shard suffix (`-00001-of-00002`, etc.) from a GGUF file stem.
+pub fn clean_model_display_name(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    if let Some(idx) = stem.rfind("-00001-of-") {
+        let rest = &stem[idx + "-00001-of-".len()..];
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return stem[..idx].to_string();
+        }
+    }
+    stem.to_string()
+}
+
+/// Filter out non-standalone auxiliary GGUFs (vision projectors, draft heads, Engram tables,
+/// and secondary split shards `-00002-of-`..`-00099-of-`; primary `-00001-of-` is allowed).
 pub fn is_auxiliary_gguf(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -62,13 +81,18 @@ pub fn is_auxiliary_gguf(path: &Path) -> bool {
     if name.starts_with("mmproj") || name.contains("mmproj") {
         return true;
     }
-    if name.starts_with("dflash-") || name.starts_with("mtp-") {
+    if name.starts_with("dflash-")
+        || name.starts_with("mtp-")
+        || name.starts_with("engram-")
+        || name.starts_with("ggml-vocab-")
+        || name.contains("imatrix")
+    {
         return true;
     }
     if name.contains("-mtp-") && !name.contains("merged") {
         return true;
     }
-    if name.contains("-of-0") {
+    if name.contains("-of-0") && !name.contains("-00001-of-") {
         return true;
     }
     false
@@ -79,6 +103,12 @@ pub fn peek_gguf_model(path: &Path, source: &'static str) -> Option<DiscoveredMo
     if !path.is_file() || is_auxiliary_gguf(path) {
         return None;
     }
+    // Skip files with an active aria2c control file so incomplete downloads are never opened.
+    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+        if path.with_file_name(format!("{fname}.aria2")).exists() {
+            return None;
+        }
+    }
     let meta = fs::metadata(path).ok()?;
     let gguf = GgufFile::open(path).ok()?;
     let arch = gguf
@@ -87,11 +117,7 @@ pub fn peek_gguf_model(path: &Path, source: &'static str) -> Option<DiscoveredMo
         .and_then(GgufValue::as_str)
         .unwrap_or("unknown")
         .to_ascii_lowercase();
-    let display_name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model")
-        .to_string();
+    let display_name = clean_model_display_name(path);
     let quant_hint = infer_quant_hint(path);
     Some(DiscoveredModel {
         path: path.to_path_buf(),
@@ -108,6 +134,7 @@ fn quant_rank(q: &str) -> u8 {
         "q4_k" => 0,
         "q5_k" => 1,
         "q6_k" => 2,
+        "q8_k" => 3,
         "q8_0" => 3,
         "q5_1" => 4,
         "q5_0" => 5,
@@ -220,14 +247,12 @@ pub fn default_state_dir() -> PathBuf {
     env::temp_dir().join("crucible-sessions")
 }
 
-fn collect_ggufs_in_dir(dir: &Path, source: &'static str, recurse_1: bool) -> Vec<DiscoveredModel> {
-    let mut paths: Vec<PathBuf> = Vec::new();
+fn collect_gguf_paths_depth(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
+        return;
     };
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
-
     for p in entries {
         if p.is_file() {
             if p.extension()
@@ -235,27 +260,17 @@ fn collect_ggufs_in_dir(dir: &Path, source: &'static str, recurse_1: bool) -> Ve
                 .map(|e| e.eq_ignore_ascii_case("gguf"))
                 .unwrap_or(false)
             {
-                paths.push(p);
+                out.push(p);
             }
-        } else if recurse_1 && p.is_dir() {
-            if let Ok(sub_rd) = fs::read_dir(&p) {
-                let mut sub: Vec<PathBuf> = sub_rd.flatten().map(|e| e.path()).collect();
-                sub.sort();
-                for sp in sub {
-                    if sp.is_file()
-                        && sp
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("gguf"))
-                            .unwrap_or(false)
-                    {
-                        paths.push(sp);
-                    }
-                }
-            }
+        } else if max_depth > 0 && p.is_dir() {
+            collect_gguf_paths_depth(&p, max_depth - 1, out);
         }
     }
+}
 
+fn collect_ggufs_in_dir(dir: &Path, source: &'static str, recurse: bool) -> Vec<DiscoveredModel> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    collect_gguf_paths_depth(dir, if recurse { 2 } else { 0 }, &mut paths);
     paths
         .into_iter()
         .filter_map(|p| peek_gguf_model(&p, source))
@@ -279,6 +294,79 @@ pub fn missing_model_hint(prefer_gpu: bool) -> String {
     }
 }
 
+fn resolve_model_spec(
+    spec: &Path,
+    source: &'static str,
+    prefer_gpu: bool,
+    dirs: &[(PathBuf, &'static str, bool)],
+    not_found_label: &str,
+    invalid_label: &str,
+) -> Result<DiscoveredModel, String> {
+    if spec.is_file() {
+        return peek_gguf_model(spec, source)
+            .ok_or_else(|| format!("{invalid_label} is not a readable standalone GGUF model"));
+    }
+    if spec.is_dir() {
+        let mut found = collect_ggufs_in_dir(spec, source, true);
+        found.retain(|m| {
+            if prefer_gpu {
+                m.is_gpu_compatible()
+            } else {
+                m.is_cpu_compatible()
+            }
+        });
+        found.sort_by_key(|m| (quant_rank(&m.quant_hint), m.display_name.clone()));
+        if let Some(m) = found.into_iter().next() {
+            return Ok(m);
+        }
+    }
+    if let Some(raw) = spec.to_str() {
+        let query = raw.trim();
+        if !query.is_empty() && !query.contains('/') && !query.contains('\\') {
+            let q_low = query.to_ascii_lowercase();
+            let q_stem = q_low.strip_suffix(".gguf").unwrap_or(&q_low);
+            let mut pool: Vec<DiscoveredModel> = Vec::new();
+            for (dir, _, recurse) in dirs {
+                for mut m in collect_ggufs_in_dir(dir, source, *recurse) {
+                    let ok = if prefer_gpu {
+                        m.is_gpu_compatible()
+                    } else {
+                        m.is_cpu_compatible()
+                    };
+                    if ok && !pool.iter().any(|p| p.path == m.path) {
+                        m.source = source;
+                        pool.push(m);
+                    }
+                }
+            }
+            if let Some(exact) = pool
+                .iter()
+                .find(|m| m.display_name.eq_ignore_ascii_case(q_stem))
+                .cloned()
+            {
+                return Ok(exact);
+            }
+            let tokens: Vec<&str> = q_stem
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+                .filter(|t| !t.is_empty())
+                .collect();
+            let mut matches: Vec<DiscoveredModel> = pool
+                .into_iter()
+                .filter(|m| {
+                    let d = m.display_name.to_ascii_lowercase();
+                    d.contains(q_stem)
+                        || (!tokens.is_empty() && tokens.iter().all(|tok| d.contains(tok)))
+                })
+                .collect();
+            matches.sort_by_key(|m| (quant_rank(&m.quant_hint), m.display_name.clone()));
+            if let Some(best) = matches.into_iter().next() {
+                return Ok(best);
+            }
+        }
+    }
+    Err(format!("{not_found_label}: {}", spec.display()))
+}
+
 /// Testable model discovery core: `explicit > env_model > dirs[0] > dirs[1] > ...`.
 pub fn discover_model_in_dirs(
     prefer_gpu: bool,
@@ -287,25 +375,26 @@ pub fn discover_model_in_dirs(
     dirs: &[(PathBuf, &'static str, bool)],
 ) -> Result<DiscoveredModel, String> {
     if let Some(p) = explicit {
-        if !p.is_file() {
-            return Err(format!("model not found: {}", p.display()));
-        }
-        return peek_gguf_model(p, "explicit").ok_or_else(|| {
-            format!("{} is not a readable standalone GGUF model", p.display())
-        });
+        return resolve_model_spec(
+            p,
+            "explicit",
+            prefer_gpu,
+            dirs,
+            "model not found",
+            &p.display().to_string(),
+        );
     }
 
     if let Some(env_p) = env_model.map(str::trim).filter(|s| !s.is_empty()) {
         let pb = PathBuf::from(env_p);
-        if !pb.is_file() {
-            return Err(format!("CRUCIBLE_MODEL not found: {}", pb.display()));
-        }
-        return peek_gguf_model(&pb, "CRUCIBLE_MODEL").ok_or_else(|| {
-            format!(
-                "CRUCIBLE_MODEL ({}) is not a readable standalone GGUF model",
-                pb.display()
-            )
-        });
+        return resolve_model_spec(
+            &pb,
+            "CRUCIBLE_MODEL",
+            prefer_gpu,
+            dirs,
+            "CRUCIBLE_MODEL not found",
+            &format!("CRUCIBLE_MODEL ({})", pb.display()),
+        );
     }
 
     for (dir, source, recurse_1) in dirs {
@@ -735,13 +824,50 @@ pub fn resolve_gpu_topology(
     }
 }
 
+/// Primary GGUF size threshold below which a single Gen5 x16 RTX 5090 (`32 GiB`) holds
+/// 100% of weights + experts with `>= 6 GiB` headroom for KV/SSM slabs and avoids inter-GPU hops.
+pub const SINGLE_5090_MODEL_CAP_BYTES: u64 = 26 * 1024 * 1024 * 1024;
+
+/// Model-size-aware topology resolver: explicit `--gpus` or `CUDA_VISIBLE_DEVICES` always win;
+/// otherwise models fitting cleanly on GPU 0 (`<= 26 GiB`, e.g. `Qwen4-35B-A3B-UD-Q4_K_XL` at
+/// `23.02 GiB`) default to single Gen5 x16 GPU `0` (`2.3x` faster cold load, faster decode,
+/// and leaves GPUs `1..` at `0 MiB` VRAM), while larger models (`UD-Q8_K_XL`, `125B`) spread
+/// across all available GPUs.
+pub fn resolve_gpu_topology_for_model(
+    explicit_gpus: Option<&str>,
+    env_cuda_visible: Option<&str>,
+    dev_nvidia_count: usize,
+    primary_gguf_bytes: u64,
+) -> GpuTopology {
+    if explicit_gpus.map(|s| !s.trim().is_empty()).unwrap_or(false)
+        || env_cuda_visible.map(|s| !s.trim().is_empty()).unwrap_or(false)
+    {
+        return resolve_gpu_topology(explicit_gpus, env_cuda_visible, dev_nvidia_count);
+    }
+    if primary_gguf_bytes > 0 && primary_gguf_bytes <= SINGLE_5090_MODEL_CAP_BYTES && dev_nvidia_count >= 1 {
+        return GpuTopology::Single {
+            cuda_visible: "0".into(),
+        };
+    }
+    resolve_gpu_topology(explicit_gpus, env_cuda_visible, dev_nvidia_count)
+}
+
 /// Detect GPU pipeline topology and apply `CUDA_VISIBLE_DEVICES` BEFORE `dlopen("libcuda.so.1")`.
 pub fn detect_and_pin_gpu_topology(explicit_gpus: Option<&str>) -> GpuTopology {
+    detect_and_pin_gpu_topology_for_model(explicit_gpus, 0)
+}
+
+/// Model-size-aware variant of `detect_and_pin_gpu_topology`.
+pub fn detect_and_pin_gpu_topology_for_model(
+    explicit_gpus: Option<&str>,
+    primary_gguf_bytes: u64,
+) -> GpuTopology {
     let env_cvd = env::var("CUDA_VISIBLE_DEVICES").ok();
-    let topo = resolve_gpu_topology(
+    let topo = resolve_gpu_topology_for_model(
         explicit_gpus,
         env_cvd.as_deref(),
         count_nvidia_dev_nodes(),
+        primary_gguf_bytes,
     );
     if explicit_gpus.is_some() || env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
         env::set_var("CUDA_VISIBLE_DEVICES", topo.cuda_visible_devices());
@@ -861,10 +987,12 @@ mod tests {
         assert_eq!(best_gpu.arch, "qwen4exp");
         assert!(best_gpu.display_name.contains("merged"));
 
-        // Auxiliary files are rejected
+        // Auxiliary files are rejected; primary shard-1 (`-00001-of-`) is accepted
         assert!(is_auxiliary_gguf(Path::new("mmproj-BF16.gguf")));
         assert!(is_auxiliary_gguf(Path::new("mtp-Qwen3.8-Q8_0.gguf")));
-        assert!(is_auxiliary_gguf(Path::new("model-00001-of-00002.gguf")));
+        assert!(is_auxiliary_gguf(Path::new("engram-bf16.gguf")));
+        assert!(is_auxiliary_gguf(Path::new("model-00002-of-00002.gguf")));
+        assert!(!is_auxiliary_gguf(Path::new("model-00001-of-00002.gguf")));
         assert!(!is_auxiliary_gguf(Path::new(
             "Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf"
         )));
@@ -978,5 +1106,105 @@ mod tests {
                 cuda_visible: "0,1,2".into()
             }
         );
+    }
+
+    #[test]
+    fn split_shard_depth2_discovery_cleans_name_and_skips_aria2_and_aux() {
+        let root = mk_tmp("v41-split");
+        let q4_s1 = root.join("Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+        let q4_s2 = root.join("Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf");
+        let q8_s1 = root.join("Qwen4-35B-A3B/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf");
+        let engram = root.join("Qwen4-35B-A3B/engram/engram-bf16.gguf");
+        write_tiny_gguf(&q4_s1, "qwen4exp");
+        write_tiny_gguf(&q4_s2, "qwen4exp");
+        write_tiny_gguf(&q8_s1, "qwen4");
+        write_tiny_gguf(&engram, "qwen4exp");
+        // Mark q8_s1 as actively downloading via .aria2 control file -> must be skipped!
+        fs::write(
+            q8_s1.with_file_name("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf.aria2"),
+            b"aria2",
+        )
+        .unwrap();
+
+        let found = collect_ggufs_in_dir(&root, "home-models", true);
+        assert_eq!(found.len(), 1, "expected only completed shard-1: {found:?}");
+        assert_eq!(found[0].display_name, "Qwen4-35B-A3B-UD-Q4_K_XL");
+        assert_eq!(found[0].quant_hint, "q4_k");
+        assert!(found[0].is_gpu_compatible());
+
+        // Remove .aria2 -> q8_s1 is now discovered with q8_k hint and qwen4 arch!
+        fs::remove_file(q8_s1.with_file_name("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf.aria2"))
+            .unwrap();
+        let found2 = collect_ggufs_in_dir(&root, "home-models", true);
+        assert_eq!(found2.len(), 2, "expected both completed models: {found2:?}");
+        let q8 = found2
+            .iter()
+            .find(|m| m.display_name == "Qwen4-35B-A3B-UD-Q8_K_XL")
+            .unwrap();
+        assert_eq!(q8.quant_hint, "q8_k");
+        assert!(q8.is_gpu_compatible());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn model_size_aware_topology_prefers_single_for_q4_and_tri_for_q8_and_125b() {
+        let q4_bytes = 23 * 1024 * 1024 * 1024u64;
+        let q8_bytes = 38 * 1024 * 1024 * 1024u64;
+        assert_eq!(
+            resolve_gpu_topology_for_model(None, None, 3, q4_bytes),
+            GpuTopology::Single { cuda_visible: "0".into() }
+        );
+        assert_eq!(
+            resolve_gpu_topology_for_model(None, None, 3, q8_bytes),
+            GpuTopology::Tri { cuda_visible: "0,1,2".into() }
+        );
+        // Explicit --gpus or CUDA_VISIBLE_DEVICES always overrides auto-sizing
+        assert_eq!(
+            resolve_gpu_topology_for_model(Some("0,2"), None, 3, q8_bytes),
+            GpuTopology::Dual { cuda_visible: "0,2".into() }
+        );
+        assert_eq!(
+            resolve_gpu_topology_for_model(None, Some("0,1,2"), 3, q4_bytes),
+            GpuTopology::Tri { cuda_visible: "0,1,2".into() }
+        );
+    }
+
+    #[test]
+    fn named_and_directory_model_selector_resolves_qwen4_variants() {
+        let root = mk_tmp("v41-named");
+        let q4_dir = root.join("Qwen4-35B-A3B/UD-Q4_K_XL");
+        let q8_dir = root.join("Qwen4-35B-A3B/UD-Q8_K_XL");
+        let q4_s1 = q4_dir.join("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+        let q8_s1 = q8_dir.join("Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf");
+        let flash = root.join("Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf");
+        write_tiny_gguf(&q4_s1, "qwen4exp");
+        write_tiny_gguf(&q8_s1, "qwen4exp");
+        write_tiny_gguf(&flash, "qwen4exp");
+        let dirs = vec![(root.clone(), "home-models", true)];
+
+        // Short token query `qwen4` prefers Q4_K over Q8_K
+        let m_q4 = discover_model_in_dirs(true, Some(Path::new("qwen4")), None, &dirs).unwrap();
+        assert_eq!(m_q4.path, q4_s1);
+        assert_eq!(m_q4.source, "explicit");
+
+        // Token query `qwen4-q8` and exact display name select Q8_K_XL
+        let m_q8 = discover_model_in_dirs(true, Some(Path::new("qwen4-q8")), None, &dirs).unwrap();
+        assert_eq!(m_q8.path, q8_s1);
+        let m_q8_exact = discover_model_in_dirs(
+            true,
+            None,
+            Some("Qwen4-35B-A3B-UD-Q8_K_XL"),
+            &dirs,
+        )
+        .unwrap();
+        assert_eq!(m_q8_exact.path, q8_s1);
+        assert_eq!(m_q8_exact.source, "CRUCIBLE_MODEL");
+
+        // Passing a directory resolves its primary shard-1 GGUF
+        let m_dir = discover_model_in_dirs(true, Some(&q8_dir), None, &dirs).unwrap();
+        assert_eq!(m_dir.path, q8_s1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

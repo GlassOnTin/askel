@@ -163,9 +163,27 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
     }
 
     pub fn prewarm_hot_cache(&mut self) -> Result<[(usize, usize, f64); 2], String> {
-        let p0 = self.stage0.prewarm_hot_cache()?;
-        let p1 = self.stage1.prewarm_hot_cache()?;
-        Ok([p0, p1])
+        struct SendEnginePtr<T>(*mut T);
+        unsafe impl<T> Send for SendEnginePtr<T> {}
+
+        let p0_ptr = SendEnginePtr(&mut self.stage0 as *mut HybridQwen4V17Engine<'c0>);
+        let p1_ptr = SendEnginePtr(&mut self.stage1 as *mut HybridQwen4V17Engine<'c1>);
+
+        let (r0, r1) = std::thread::scope(|s| {
+            let h0 = s.spawn(move || {
+                let ptr = p0_ptr;
+                unsafe { (*ptr.0).prewarm_hot_cache() }
+            });
+            let h1 = s.spawn(move || {
+                let ptr = p1_ptr;
+                unsafe { (*ptr.0).prewarm_hot_cache() }
+            });
+            (
+                h0.join().unwrap_or_else(|_| Err("stage0 prewarm thread panicked".into())),
+                h1.join().unwrap_or_else(|_| Err("stage1 prewarm thread panicked".into())),
+            )
+        });
+        Ok([r0?, r1?])
     }
 
     pub fn use_vnni(&self) -> bool {

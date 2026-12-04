@@ -68,28 +68,39 @@ pub fn plan_prewarm_layers(
     has_mtp: bool,
     capacity_slots: usize,
 ) -> Vec<(usize, usize)> {
+    plan_prewarm_layers_for_experts(n_trunk_layers, has_mtp, capacity_slots, EXPERTS_PER_LAYER)
+}
+
+/// Plan startup expert pre-warming parameterized by `n_experts_per_layer` (`256` on `Qwen4-35B-A3B`,
+/// `512` on `125B`), packing complete `N/N` trunk layers first.
+pub fn plan_prewarm_layers_for_experts(
+    n_trunk_layers: usize,
+    has_mtp: bool,
+    capacity_slots: usize,
+    n_experts_per_layer: usize,
+) -> Vec<(usize, usize)> {
     let total_layers = n_trunk_layers + usize::from(has_mtp);
+    let n_exp = n_experts_per_layer.clamp(1, EXPERTS_PER_LAYER);
     if total_layers == 0 || capacity_slots == 0 {
         return Vec::new();
     }
     let mut counts = vec![0usize; total_layers];
     let mut remaining = capacity_slots;
 
-    // 1. Fill full 512/512 trunk layers first (maximum zero-sync 100%-resident layers!)
+    // 1. Fill full N/N trunk layers first (maximum zero-sync 100%-resident layers!)
     for c in counts.iter_mut().take(n_trunk_layers) {
-        if remaining >= EXPERTS_PER_LAYER {
-            *c = EXPERTS_PER_LAYER;
-            remaining -= EXPERTS_PER_LAYER;
+        if remaining >= n_exp {
+            *c = n_exp;
+            remaining -= n_exp;
         } else {
             break;
         }
     }
 
-    // 2. If MTP exists and we still have >= 512 slots left (i.e. all trunk layers are 100% full),
-    //    fill MTP completely too.
-    if has_mtp && remaining >= EXPERTS_PER_LAYER {
-        counts[n_trunk_layers] = EXPERTS_PER_LAYER;
-        remaining -= EXPERTS_PER_LAYER;
+    // 2. If MTP exists and we still have >= n_exp slots left, fill MTP completely too.
+    if has_mtp && remaining >= n_exp {
+        counts[n_trunk_layers] = n_exp;
+        remaining -= n_exp;
     }
 
     // 3. Distribute any remaining slots evenly across all not-yet-full layers.
@@ -97,14 +108,14 @@ pub fn plan_prewarm_layers(
         let partial: Vec<usize> = counts
             .iter()
             .enumerate()
-            .filter_map(|(i, &c)| (c < EXPERTS_PER_LAYER).then_some(i))
+            .filter_map(|(i, &c)| (c < n_exp).then_some(i))
             .collect();
         if !partial.is_empty() {
             let base = remaining / partial.len();
             let extra = remaining % partial.len();
             for (k, &idx) in partial.iter().enumerate() {
                 let add = base + usize::from(k < extra);
-                counts[idx] = (counts[idx] + add).min(EXPERTS_PER_LAYER);
+                counts[idx] = (counts[idx] + add).min(n_exp);
             }
         }
     }
@@ -132,6 +143,9 @@ pub struct GpuHotExpertCache<'ctx> {
     d_slot_table: DevBuf<'ctx>,
     pub capacity: usize,
     pub slot_stride: usize,
+    /// Actual expert count per layer (`256` on `Qwen4-35B-A3B`, `512` on `125B`), while
+    /// `d_slot_table` keeps fixed `EXPERTS_PER_LAYER = 512` row stride for CUDA kernels.
+    pub n_experts_per_layer: usize,
     pinned_exact_experts: usize,
     layer_resident: [u16; MAX_CACHE_LAYERS],
     slots: Vec<SlotMeta>,
@@ -155,11 +169,21 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
         capacity_slots: usize,
         slot_stride: usize,
     ) -> Result<Self, String> {
+        Self::new_with_stride_for_experts(ctx, capacity_slots, slot_stride, EXPERTS_PER_LAYER)
+    }
+
+    pub fn new_with_stride_for_experts(
+        ctx: &'ctx CudaContext,
+        capacity_slots: usize,
+        slot_stride: usize,
+        n_experts_per_layer: usize,
+    ) -> Result<Self, String> {
         if slot_stride < 256 || slot_stride % 256 != 0 {
             return Err(format!(
                 "invalid HotExpertCache slot_stride {slot_stride} (must be >= 256 and 256-byte aligned)"
             ));
         }
+        let n_exp = n_experts_per_layer.clamp(1, EXPERTS_PER_LAYER);
         let total_bytes = capacity_slots
             .checked_mul(slot_stride)
             .ok_or_else(|| "HotExpertCache total_bytes overflow".to_string())?;
@@ -181,6 +205,7 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
             d_slot_table,
             capacity: capacity_slots,
             slot_stride,
+            n_experts_per_layer: n_exp,
             pinned_exact_experts: 0,
             layer_resident: [0u16; MAX_CACHE_LAYERS],
             slots,
@@ -195,16 +220,32 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
         })
     }
 
-    /// Dynamic per-layer exact-stride allocator (`V34`): packs as many complete `512/512` layers
-    /// as fit in `free_vram - margin` using each layer's EXACT 256-byte-aligned expert stride
-    /// (`2.930 MiB` for 43/49 layers instead of `3.809 MiB`!), then allocates any leftover usable
-    /// VRAM as a shared LRU `arena` for remaining partial layers.
+    /// Dynamic per-layer exact-stride allocator (`V34`): packs as many complete `N/N` layers
+    /// as fit in `free_vram - margin` using each layer's EXACT 256-byte-aligned expert stride,
+    /// then allocates any leftover usable VRAM as a shared LRU `arena` for remaining partial layers.
     pub fn new_dynamic_exact(
         ctx: &'ctx CudaContext,
         layer_strides: &[usize],
         free_vram_bytes: usize,
         margin_bytes: usize,
     ) -> Result<Self, String> {
+        Self::new_dynamic_exact_for_experts(
+            ctx,
+            layer_strides,
+            EXPERTS_PER_LAYER,
+            free_vram_bytes,
+            margin_bytes,
+        )
+    }
+
+    pub fn new_dynamic_exact_for_experts(
+        ctx: &'ctx CudaContext,
+        layer_strides: &[usize],
+        n_experts_per_layer: usize,
+        free_vram_bytes: usize,
+        margin_bytes: usize,
+    ) -> Result<Self, String> {
+        let n_exp = n_experts_per_layer.clamp(1, EXPERTS_PER_LAYER);
         let mut usable = free_vram_bytes.saturating_sub(margin_bytes);
         let mut layer_pinned: Vec<Option<(DevBuf<'ctx>, usize)>> = Vec::with_capacity(layer_strides.len());
         let mut pinned_layers = 0usize;
@@ -212,7 +253,7 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
 
         for &ls in layer_strides {
             let stride = align256(ls.max(256));
-            let layer_bytes = EXPERTS_PER_LAYER.saturating_mul(stride);
+            let layer_bytes = n_exp.saturating_mul(stride);
             if layer_bytes <= usable {
                 let buf = ctx.alloc_uninit(layer_bytes)?;
                 usable -= layer_bytes;
@@ -240,7 +281,7 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
         let shared_slots = if unpinned_layers == 0 {
             0
         } else {
-            (usable / shared_stride).min(unpinned_layers * EXPERTS_PER_LAYER)
+            (usable / shared_stride).min(unpinned_layers * n_exp)
         };
 
         let arena_bytes = if shared_slots > 0 {
@@ -267,6 +308,7 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
             d_slot_table,
             capacity: shared_slots,
             slot_stride: shared_stride,
+            n_experts_per_layer: n_exp,
             pinned_exact_experts: 0,
             layer_resident: [0u16; MAX_CACHE_LAYERS],
             slots,
@@ -319,15 +361,16 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
 
     pub fn mark_pinned_layer_loaded(&mut self, layer: usize, host_slot_table: &mut [i32]) {
         let base = layer * EXPERTS_PER_LAYER;
-        for eid in 0..EXPERTS_PER_LAYER {
+        let n_exp = self.n_experts_per_layer;
+        for eid in 0..n_exp {
             if base + eid < host_slot_table.len() {
                 host_slot_table[base + eid] = eid as i32;
             }
         }
         if layer < MAX_CACHE_LAYERS {
             let prev = self.layer_resident[layer] as usize;
-            self.layer_resident[layer] = EXPERTS_PER_LAYER as u16;
-            self.pinned_exact_experts += EXPERTS_PER_LAYER.saturating_sub(prev);
+            self.layer_resident[layer] = n_exp as u16;
+            self.pinned_exact_experts += n_exp.saturating_sub(prev);
         }
     }
 
@@ -338,13 +381,14 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
             .iter()
             .filter(|o| o.is_some())
             .count()
-            * EXPERTS_PER_LAYER;
+            * self.n_experts_per_layer;
         exact_cap + self.capacity
     }
 
     #[inline]
     pub fn is_layer_fully_resident(&self, layer: usize) -> bool {
-        layer < MAX_CACHE_LAYERS && (self.layer_resident[layer] as usize) >= EXPERTS_PER_LAYER
+        layer < MAX_CACHE_LAYERS
+            && (self.layer_resident[layer] as usize) >= self.n_experts_per_layer
     }
 
     #[inline]
@@ -359,7 +403,7 @@ impl<'ctx> GpuHotExpertCache<'ctx> {
     pub fn full_layer_count(&self) -> usize {
         self.layer_resident
             .iter()
-            .filter(|&&c| (c as usize) >= EXPERTS_PER_LAYER)
+            .filter(|&&c| (c as usize) >= self.n_experts_per_layer)
             .count()
     }
 

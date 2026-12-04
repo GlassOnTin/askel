@@ -27,10 +27,10 @@ use crucible_runtime::qwen_engine::QwenModel;
 use crucible_runtime::sha256::sha256_bytes;
 use crucible_serve::agent_loop::run_native_agent_task;
 use crucible_serve::cli_ux::{
-    build_compact_repo_context, default_state_dir, detect_and_pin_gpu_topology, detect_git_branch,
-    discover_all_models, discover_artifact, discover_model, discover_repo_root, format_size,
-    parse_interactive_line, select_best_model, workspace_name_from_dir, DiscoveredModel,
-    GpuTopology, SlashCommand,
+    build_compact_repo_context, default_state_dir, detect_and_pin_gpu_topology_for_model,
+    detect_git_branch, discover_all_models, discover_artifact, discover_model, discover_repo_root,
+    format_size, parse_interactive_line, select_best_model, workspace_name_from_dir,
+    DiscoveredModel, GpuTopology, SlashCommand,
 };
 use crucible_serve::context_mgmt::resolve_auto_compact_threshold;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
@@ -50,6 +50,7 @@ struct CliConfig {
     prefer_gpu: bool,
     explicit_gpus: Option<String>,
     explicit_model: Option<PathBuf>,
+    explicit_ple: Option<PathBuf>,
     explicit_cubin: Option<PathBuf>,
     explicit_wasm: Option<PathBuf>,
     threads: usize,
@@ -63,6 +64,7 @@ impl Default for CliConfig {
             prefer_gpu: false,
             explicit_gpus: None,
             explicit_model: None,
+            explicit_ple: None,
             explicit_cubin: None,
             explicit_wasm: None,
             threads: default_moe_threads().min(16),
@@ -84,9 +86,10 @@ fn print_main_help() {
          \x20 crucible doctor             check bwrap, rustc, containment, wasm, models, and GPUs\n\
          \n\
          Options:\n\
-         \x20 --gpu                       use GPU qwen4exp backend (auto 3-GPU/2-GPU) instead of 0 MiB VRAM CPU\n\
-         \x20 --gpus <list>               explicit GPU ordinals (e.g. 0,1 or 0,1,2; implies --gpu)\n\
-         \x20 --model <path>              explicit GGUF model path (overrides CRUCIBLE_MODEL)\n\
+         \x20 --gpu                       use GPU qwen4exp backend (auto 3-GPU/2-GPU/1-GPU) instead of 0 MiB VRAM CPU\n\
+         \x20 --gpus <list>               explicit GPU ordinals (e.g. 0, 0,2, or 0,1,2; implies --gpu)\n\
+         \x20 --model <path|name>         explicit GGUF path, directory, or model name (overrides CRUCIBLE_MODEL)\n\
+         \x20 --ple <path>                explicit PLE / Engram companion GGUF path (overrides CRUCIBLE_PLE)\n\
          \x20 --threads <n>               CPU worker threads (default: physical cores / 2, max 16)\n\
          \x20 --state-dir <dir>           session directory (default: ~/.local/state/crucible/sessions)\n\
          \x20 --no-save                   disable automatic NVMe session save/wake\n\
@@ -898,25 +901,49 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
     let orch = WasmTurnOrchestrator::load(&wasm_path)?;
     let tool_store = WasmToolStore::open_default()?;
 
-    let topo = detect_and_pin_gpu_topology(cfg.explicit_gpus.as_deref());
+    if let Some(ref ple_p) = cfg.explicit_ple {
+        env::set_var("CRUCIBLE_PLE", ple_p);
+    }
+    let topo = detect_and_pin_gpu_topology_for_model(
+        cfg.explicit_gpus.as_deref(),
+        discovered.file_bytes,
+    );
     let model_sha = sha256_file_head4m(&discovered.path)?;
     let gguf = Arc::new(GgufFile::open(&discovered.path)?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let cubin = fs::read(&cubin_path)
         .map_err(|e| format!("read cubin {}: {e}", cubin_path.display()))?;
 
+    let allow_any_bdf =
+        cfg.explicit_gpus.is_some() || env::var_os("CUDA_VISIBLE_DEVICES").is_some();
     let (ctx0, ctx1_opt, ctx2_opt) = match topo {
         GpuTopology::Tri { .. } => (
             CudaContext::init_device_allow_all(0, "")?,
             Some(CudaContext::init_device_allow_all(1, "")?),
             Some(CudaContext::init_device_allow_all(2, "")?),
         ),
-        GpuTopology::Dual { .. } => (
-            CudaContext::init_device(0, "01:00.0")?,
-            Some(CudaContext::init_device(1, "19:00.0")?),
-            None,
-        ),
-        GpuTopology::Single { .. } => (CudaContext::init_device(0, "01:00.0")?, None, None),
+        GpuTopology::Dual { .. } => {
+            if allow_any_bdf {
+                (
+                    CudaContext::init_device_allow_all(0, "")?,
+                    Some(CudaContext::init_device_allow_all(1, "")?),
+                    None,
+                )
+            } else {
+                (
+                    CudaContext::init_device(0, "01:00.0")?,
+                    Some(CudaContext::init_device(1, "19:00.0")?),
+                    None,
+                )
+            }
+        }
+        GpuTopology::Single { .. } => {
+            if allow_any_bdf {
+                (CudaContext::init_device_allow_all(0, "")?, None, None)
+            } else {
+                (CudaContext::init_device(0, "01:00.0")?, None, None)
+            }
+        }
     };
     let mod0 = ctx0.load_cubin(&cubin)?;
     let mod1_opt = match ctx1_opt.as_ref() {
@@ -1706,6 +1733,10 @@ fn run() -> Result<(), String> {
             }
             "--model" if i + 1 < raw_args.len() => {
                 cfg.explicit_model = Some(PathBuf::from(&raw_args[i + 1]));
+                i += 2;
+            }
+            "--ple" if i + 1 < raw_args.len() => {
+                cfg.explicit_ple = Some(PathBuf::from(&raw_args[i + 1]));
                 i += 2;
             }
             "--cubin" if i + 1 < raw_args.len() => {

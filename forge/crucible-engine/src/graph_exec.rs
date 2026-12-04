@@ -7,14 +7,13 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
-use crucible_runtime::quant_k::dequant_iq4_nl_row;
 use crucible_runtime::qwen4_block::current_vm_rss_mib;
 
 use crate::cuda_driver::{CUdeviceptr, CudaGraphExec};
 use crate::engine::{
     GpuFullAttnWeights, GpuMixer, GpuSsmWeights, HybridPle, HybridQwen4V17Engine, K2StepTelemetry,
-    StepTelemetry, IDX_POOL_PTR_BASE, IDX_RAW_PTR_BASE, IQ4_NL_BLOCK_BYTES, IQ4_NL_BLOCK_ELEMS,
-    KV_K_PTR_BASE, KV_V_PTR_BASE, PLE_PTR_IDX, SSM_CONV_PTR_BASE, SSM_STATE_PTR_BASE,
+    StepTelemetry, IDX_POOL_PTR_BASE, IDX_RAW_PTR_BASE, KV_K_PTR_BASE, KV_V_PTR_BASE, PLE_PTR_IDX,
+    SSM_CONV_PTR_BASE, SSM_STATE_PTR_BASE,
 };
 use crate::paged_kv::{KV_PAGE_TOKENS, QSA_BLOCKS_PER_PAGE, QSA_POOL_RATIO, QSA_TOP_K_BLOCKS};
 use crate::state_tree::{GpuSlabPool, HybridCowBranch};
@@ -55,8 +54,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 cut = true;
             }
         }
-        let row_bytes = (ple.head_dim / IQ4_NL_BLOCK_ELEMS) * IQ4_NL_BLOCK_BYTES;
-        let raw = self.gguf.raw_bytes();
+        let row_bytes = ple.row_bytes;
+        let raw = ple.table_gguf.raw_bytes();
         let table_bytes = &raw[ple.table_off..ple.table_off + ple.table_len];
         let ple_dst = self.pin.ple_emb[slot].as_mut_slice();
         for n in 2..=ple.ngram_size {
@@ -69,7 +68,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 let h_i = base + g;
                 let row_idx = ((mixed % ple.head_vocab_sizes[h_i]) + ple.head_offsets[h_i]) as usize;
                 let roff = row_idx * row_bytes;
-                dequant_iq4_nl_row(
+                let _ = crate::qwen4_loader::dequant_table_row(
+                    ple.table_type,
                     &table_bytes[roff..roff + row_bytes],
                     &mut ple_dst[h_i * ple.head_dim..(h_i + 1) * ple.head_dim],
                 );

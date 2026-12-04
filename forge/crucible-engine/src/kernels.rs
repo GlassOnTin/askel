@@ -1,6 +1,8 @@
 //! GPU kernel handles, weight layouts, scratch buffers, and telemetry structs for `crucible-engine`.
 
-use crucible_runtime::gguf::GgmlType;
+use std::sync::Arc;
+
+use crucible_runtime::gguf::{GgmlType, GgufFile};
 
 use crate::cuda_driver::{CUdeviceptr, CUfunction, CudaContext, CudaModule, DevBuf, PinnedBuf};
 
@@ -140,8 +142,11 @@ pub(crate) struct HybridPle<'ctx> {
     pub(crate) multipliers: Vec<u64>,
     pub(crate) head_offsets: Vec<u64>,
     pub(crate) head_vocab_sizes: Vec<u64>,
+    pub(crate) table_gguf: Arc<GgufFile>,
     pub(crate) table_off: usize,
     pub(crate) table_len: usize,
+    pub(crate) table_type: GgmlType,
+    pub(crate) row_bytes: usize,
     pub(crate) ple_key: GpuTensor<'ctx>,
     pub(crate) ple_value: GpuTensor<'ctx>,
     pub(crate) ple_norm_key: DevBuf<'ctx>,
@@ -154,6 +159,7 @@ pub(crate) struct HybridMtp<'ctx> {
     pub(crate) enorm: DevBuf<'ctx>,
     pub(crate) hnorm: DevBuf<'ctx>,
     pub(crate) eh_proj: GpuTensor<'ctx>,
+    pub(crate) head_hc: Option<GpuHcMixer<'ctx>>,
     pub(crate) block: HybridLayer<'ctx>,
 }
 
@@ -295,6 +301,36 @@ pub(crate) struct Kernels {
     pub(crate) moe_ind_gu_q5k_2slot: CUfunction,
     pub(crate) moe_ind_dn_q51_2slot: CUfunction,
     pub(crate) moe_ind_dn_q80_2slot: CUfunction,
+    // V41: Official Qwen4-35B-A3B (`UD-Q4_K_XL` & `UD-Q8_K_XL`) MoE quant variants
+    pub(crate) moe_ind_gu_q6k: CUfunction,
+    pub(crate) moe_ind_gu_q80: CUfunction,
+    pub(crate) moe_ind_dn_q4k: CUfunction,
+    pub(crate) moe_ind_dn_q5k: CUfunction,
+    pub(crate) moe_ind_dn_q6k: CUfunction,
+    pub(crate) moe_ind_gu_b_q6k: CUfunction,
+    pub(crate) moe_ind_gu_b_q80: CUfunction,
+    pub(crate) moe_ind_dn_b_q4k: CUfunction,
+    pub(crate) moe_ind_dn_b_q5k: CUfunction,
+    pub(crate) moe_ind_dn_b_q6k: CUfunction,
+    pub(crate) moe_ind_gu_q6k_dp4a: CUfunction,
+    pub(crate) moe_ind_gu_q80_dp4a: CUfunction,
+    pub(crate) moe_ind_dn_q4k_dp4a: CUfunction,
+    pub(crate) moe_ind_dn_q5k_dp4a: CUfunction,
+    pub(crate) moe_ind_dn_q6k_dp4a: CUfunction,
+    pub(crate) moe_ind_gu_q6k_2slot: CUfunction,
+    pub(crate) moe_ind_gu_q80_2slot: CUfunction,
+    pub(crate) moe_ind_dn_q4k_2slot: CUfunction,
+    pub(crate) moe_ind_dn_q5k_2slot: CUfunction,
+    pub(crate) moe_ind_dn_q6k_2slot: CUfunction,
+    pub(crate) moe_grouped_gu_q6k: CUfunction,
+    pub(crate) moe_grouped_gu_q80: CUfunction,
+    pub(crate) moe_grouped_dn_q4k: CUfunction,
+    pub(crate) moe_grouped_dn_q5k: CUfunction,
+    pub(crate) moe_grouped_dn_q6k: CUfunction,
+    pub(crate) moe_ind_gu_bf16: CUfunction,
+    pub(crate) moe_ind_dn_bf16: CUfunction,
+    pub(crate) moe_ind_gu_b_bf16: CUfunction,
+    pub(crate) moe_ind_dn_b_bf16: CUfunction,
 }
 
 impl Kernels {
@@ -432,6 +468,35 @@ impl Kernels {
             moe_ind_gu_q5k_2slot: module.get_fn("moe_ind_gu_q5k_dp4a_2slot_sm120")?,
             moe_ind_dn_q51_2slot: module.get_fn("moe_ind_dn_q51_dp4a_2slot_sm120")?,
             moe_ind_dn_q80_2slot: module.get_fn("moe_ind_dn_q80_dp4a_2slot_sm120")?,
+            moe_ind_gu_q6k: module.get_fn("moe_indirect_gate_up_swiglu_q6_k_sm120")?,
+            moe_ind_gu_q80: module.get_fn("moe_indirect_gate_up_swiglu_q8_0_sm120")?,
+            moe_ind_dn_q4k: module.get_fn("moe_indirect_down_reduce_q4_k_sm120")?,
+            moe_ind_dn_q5k: module.get_fn("moe_indirect_down_reduce_q5_k_sm120")?,
+            moe_ind_dn_q6k: module.get_fn("moe_indirect_down_reduce_q6_k_sm120")?,
+            moe_ind_gu_b_q6k: module.get_fn("moe_indirect_gate_up_swiglu_batch_q6_k_sm120")?,
+            moe_ind_gu_b_q80: module.get_fn("moe_indirect_gate_up_swiglu_batch_q8_0_sm120")?,
+            moe_ind_dn_b_q4k: module.get_fn("moe_indirect_down_reduce_batch_q4_k_sm120")?,
+            moe_ind_dn_b_q5k: module.get_fn("moe_indirect_down_reduce_batch_q5_k_sm120")?,
+            moe_ind_dn_b_q6k: module.get_fn("moe_indirect_down_reduce_batch_q6_k_sm120")?,
+            moe_ind_gu_q6k_dp4a: module.get_fn("moe_ind_gu_q6k_dp4a_sm120")?,
+            moe_ind_gu_q80_dp4a: module.get_fn("moe_ind_gu_q80_dp4a_sm120")?,
+            moe_ind_dn_q4k_dp4a: module.get_fn("moe_ind_dn_q4k_dp4a_sm120")?,
+            moe_ind_dn_q5k_dp4a: module.get_fn("moe_ind_dn_q5k_dp4a_sm120")?,
+            moe_ind_dn_q6k_dp4a: module.get_fn("moe_ind_dn_q6k_dp4a_sm120")?,
+            moe_ind_gu_q6k_2slot: module.get_fn("moe_ind_gu_q6k_dp4a_2slot_sm120")?,
+            moe_ind_gu_q80_2slot: module.get_fn("moe_ind_gu_q80_dp4a_2slot_sm120")?,
+            moe_ind_dn_q4k_2slot: module.get_fn("moe_ind_dn_q4k_dp4a_2slot_sm120")?,
+            moe_ind_dn_q5k_2slot: module.get_fn("moe_ind_dn_q5k_dp4a_2slot_sm120")?,
+            moe_ind_dn_q6k_2slot: module.get_fn("moe_ind_dn_q6k_dp4a_2slot_sm120")?,
+            moe_grouped_gu_q6k: module.get_fn("moe_grouped_gu_q6k_sm120")?,
+            moe_grouped_gu_q80: module.get_fn("moe_grouped_gu_q80_sm120")?,
+            moe_grouped_dn_q4k: module.get_fn("moe_grouped_dn_q4k_sm120")?,
+            moe_grouped_dn_q5k: module.get_fn("moe_grouped_dn_q5k_sm120")?,
+            moe_grouped_dn_q6k: module.get_fn("moe_grouped_dn_q6k_sm120")?,
+            moe_ind_gu_bf16: module.get_fn("moe_indirect_gate_up_swiglu_bf16_sm120")?,
+            moe_ind_dn_bf16: module.get_fn("moe_indirect_down_reduce_bf16_sm120")?,
+            moe_ind_gu_b_bf16: module.get_fn("moe_indirect_gate_up_swiglu_batch_bf16_sm120")?,
+            moe_ind_dn_b_bf16: module.get_fn("moe_indirect_down_reduce_batch_bf16_sm120")?,
         })
     }
 }

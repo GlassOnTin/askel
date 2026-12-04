@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::sha256::{digest_to_hex, Sha256};
 
@@ -250,6 +250,8 @@ pub struct GgufFile {
     pub tensor_order: Vec<String>,
     /// Content fingerprint over the entire GGUF header + tensor manifest (fast even on 106 GiB files).
     pub header_sha256: String,
+    /// Original file path if opened via [`GgufFile::open`] (enables auto-discovery of split shards).
+    pub path: Option<PathBuf>,
 }
 
 // SAFETY: `GgufFile` holds an immutable `PROT_READ | MAP_PRIVATE` mapping for its entire lifetime.
@@ -432,11 +434,12 @@ impl GgufFile {
         }
         // `file` fd can be closed immediately after `mmap` on Linux.
         let data = unsafe { std::slice::from_raw_parts(base, len) };
-        let parsed = Self::parse_slice(data, base, len);
-        if parsed.is_err() {
-            unsafe {
+        let mut parsed = Self::parse_slice(data, base, len);
+        match &mut parsed {
+            Ok(g) => g.path = Some(path.to_path_buf()),
+            Err(_) => unsafe {
                 let _ = munmap(base, len);
-            }
+            },
         }
         parsed
     }
@@ -521,6 +524,7 @@ impl GgufFile {
             tensors,
             tensor_order,
             header_sha256,
+            path: None,
         })
     }
 

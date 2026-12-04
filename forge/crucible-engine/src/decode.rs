@@ -5,14 +5,12 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use crucible_runtime::gguf::GgmlType;
-use crucible_runtime::quant_k::dequant_iq4_nl_row;
 use crucible_runtime::qwen4_block::{current_vm_rss_mib, max_abs_diff_f32};
 
 use crate::cuda_driver::CUdeviceptr;
 use crate::engine::{
     Blk47CapturedStep, Blk47LoraWeights, FullAttnRefs, GpuDenseFfn, GpuMixer, GpuSsmWeights,
     HybridFfn, HybridQwen4V17Engine, K2StepTelemetry, MtpDraftResult, StepTelemetry,
-    IQ4_NL_BLOCK_BYTES, IQ4_NL_BLOCK_ELEMS,
 };
 use crate::moe_pool::K2ExpertEntry;
 use crate::paged_kv::{
@@ -60,8 +58,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 cut = true;
             }
         }
-        let row_bytes = (ple.head_dim / IQ4_NL_BLOCK_ELEMS) * IQ4_NL_BLOCK_BYTES;
-        let raw = self.gguf.raw_bytes();
+        let row_bytes = ple.row_bytes;
+        let raw = ple.table_gguf.raw_bytes();
         let table_bytes = &raw[ple.table_off..ple.table_off + ple.table_len];
         let ple_dst = self.pin.ple_emb[slot].as_mut_slice();
         for n in 2..=ple.ngram_size {
@@ -74,10 +72,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 let h_i = base + g;
                 let row_idx = ((mixed % ple.head_vocab_sizes[h_i]) + ple.head_offsets[h_i]) as usize;
                 let roff = row_idx * row_bytes;
-                dequant_iq4_nl_row(
+                crate::qwen4_loader::dequant_table_row(
+                    ple.table_type,
                     &table_bytes[roff..roff + row_bytes],
                     &mut ple_dst[h_i * ple.head_dim..(h_i + 1) * ple.head_dim],
-                );
+                )?;
             }
         }
         self.ctx.copy_htod_async(self.sc.ple_emb.ptr(slot), self.pin.ple_emb[slot].as_slice(), st)?;
@@ -813,7 +812,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         up_off_in_slot: u64,
         down_off_in_slot: u64,
     ) -> Result<(), String> {
-        if !self.use_mmvq {
+        if !self.use_mmvq || g_type == GgmlType::Bf16 || d_type == GgmlType::Bf16 {
             self.launch_indirect_cached_moe_slot(cache_layer, g_type, d_type, up_off_in_slot, down_off_in_slot, 0)?;
             return self.launch_indirect_cached_moe_slot(cache_layer, g_type, d_type, up_off_in_slot, down_off_in_slot, 1);
         }
@@ -825,9 +824,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let f_gu = match g_type {
             GgmlType::Q4K => self.k.moe_ind_gu_q4k_2slot,
             GgmlType::Q5K => self.k.moe_ind_gu_q5k_2slot,
+            GgmlType::Q6K => self.k.moe_ind_gu_q6k_2slot,
+            GgmlType::Q8_0 => self.k.moe_ind_gu_q80_2slot,
             other => return Err(format!("unsupported indirect 2-slot gate/up type {other:?}")),
         };
         let f_dn = match d_type {
+            GgmlType::Q4K => self.k.moe_ind_dn_q4k_2slot,
+            GgmlType::Q5K => self.k.moe_ind_dn_q5k_2slot,
+            GgmlType::Q6K => self.k.moe_ind_dn_q6k_2slot,
             GgmlType::Q5_1 => self.k.moe_ind_dn_q51_2slot,
             GgmlType::Q8_0 => self.k.moe_ind_dn_q80_2slot,
             other => return Err(format!("unsupported indirect 2-slot down type {other:?}")),
@@ -910,13 +914,18 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let top_k = self.cfg.expert_used_count;
         let st = self.stream.stream;
 
-        if self.use_mmvq {
+        if self.use_mmvq && g_type != GgmlType::Bf16 && d_type != GgmlType::Bf16 {
             let f_gu = match g_type {
                 GgmlType::Q4K => self.k.moe_ind_gu_q4k_dp4a,
                 GgmlType::Q5K => self.k.moe_ind_gu_q5k_dp4a,
+                GgmlType::Q6K => self.k.moe_ind_gu_q6k_dp4a,
+                GgmlType::Q8_0 => self.k.moe_ind_gu_q80_dp4a,
                 other => return Err(format!("unsupported indirect gate/up type {other:?}")),
             };
             let f_dn = match d_type {
+                GgmlType::Q4K => self.k.moe_ind_dn_q4k_dp4a,
+                GgmlType::Q5K => self.k.moe_ind_dn_q5k_dp4a,
+                GgmlType::Q6K => self.k.moe_ind_dn_q6k_dp4a,
                 GgmlType::Q5_1 => self.k.moe_ind_dn_q51_dp4a,
                 GgmlType::Q8_0 => self.k.moe_ind_dn_q80_dp4a,
                 other => return Err(format!("unsupported indirect down type {other:?}")),
@@ -973,11 +982,18 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let f_gu = match g_type {
             GgmlType::Q4K => self.k.moe_ind_gu_q4k,
             GgmlType::Q5K => self.k.moe_ind_gu_q5k,
+            GgmlType::Q6K => self.k.moe_ind_gu_q6k,
+            GgmlType::Q8_0 => self.k.moe_ind_gu_q80,
+            GgmlType::Bf16 => self.k.moe_ind_gu_bf16,
             other => return Err(format!("unsupported indirect gate/up type {other:?}")),
         };
         let f_dn = match d_type {
+            GgmlType::Q4K => self.k.moe_ind_dn_q4k,
+            GgmlType::Q5K => self.k.moe_ind_dn_q5k,
+            GgmlType::Q6K => self.k.moe_ind_dn_q6k,
             GgmlType::Q5_1 => self.k.moe_ind_dn_q51,
             GgmlType::Q8_0 => self.k.moe_ind_dn_q80,
+            GgmlType::Bf16 => self.k.moe_ind_dn_bf16,
             other => return Err(format!("unsupported indirect down type {other:?}")),
         };
 
@@ -2403,7 +2419,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.run_hybrid_moe_k1(0, true, &mut cm, &mut sw)?;
         self.launch_hc_combine(self.sc.mtp_res_hc.ptr, self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
 
-        let ohc = self.output_hc.as_ref().ok_or("stage has no output_hc")?;
+        let ohc = self
+            .mtp
+            .as_ref()
+            .and_then(|m| m.head_hc.as_ref())
+            .or(self.output_hc.as_ref())
+            .ok_or("stage has no output_hc")?;
         let ow = self.output_weight.as_ref().ok_or("stage has no output_weight")?;
         self.launch_hc_mix_k1(self.sc.mtp_res_hc.ptr, ohc, 0)?;
         self.launch_gemv(ow, self.sc.cur.ptr(0), self.sc.logits.ptr(0), self.cfg.vocab_size, n_embd)?;

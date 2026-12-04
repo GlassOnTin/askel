@@ -1103,6 +1103,45 @@ pub fn dequant_row_ggml(ggml_type: GgmlType, row_bytes: &[u8], out: &mut [f32]) 
             }
             Ok(())
         }
+        GgmlType::Q5_0 => {
+            let nb = n / Q5_0_BLOCK_ELEMS;
+            for b in 0..nb {
+                let blk = &row_bytes[b * Q5_0_BLOCK_BYTES..(b + 1) * Q5_0_BLOCK_BYTES];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let qs = &blk[6..22];
+                let dst = &mut out[b * 32..b * 32 + 32];
+                for j in 0..16 {
+                    let xh0 = ((qh >> j) << 4) & 0x10;
+                    let xh1 = (qh >> (j + 12)) & 0x10;
+                    let q0 = (((qs[j] & 0x0F) as u32) | xh0) as i32 - 16;
+                    let q1 = (((qs[j] >> 4) as u32) | xh1) as i32 - 16;
+                    dst[j] = (q0 as f32) * d;
+                    dst[j + 16] = (q1 as f32) * d;
+                }
+            }
+            Ok(())
+        }
+        GgmlType::Q4_0 => {
+            let nb = n / 32;
+            for b in 0..nb {
+                let blk = &row_bytes[b * 18..(b + 1) * 18];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qs = &blk[2..18];
+                let dst = &mut out[b * 32..b * 32 + 32];
+                for j in 0..16 {
+                    let q0 = ((qs[j] & 0x0F) as i32) - 8;
+                    let q1 = ((qs[j] >> 4) as i32) - 8;
+                    dst[j] = (q0 as f32) * d;
+                    dst[j + 16] = (q1 as f32) * d;
+                }
+            }
+            Ok(())
+        }
+        GgmlType::Iq4Nl => {
+            dequant_iq4_nl_row(row_bytes, out);
+            Ok(())
+        }
         GgmlType::Bf16 => {
             for i in 0..n {
                 out[i] = bf16_to_f32(u16::from_le_bytes([row_bytes[i * 2], row_bytes[i * 2 + 1]]));

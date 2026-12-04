@@ -6,13 +6,10 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use crucible_runtime::gguf::GgmlType;
-use crucible_runtime::quant_k::dequant_iq4_nl_row;
 use crucible_runtime::qwen4_block::current_vm_rss_mib;
-use crucible_runtime::qwen_engine::f16_to_f32;
 
 use crate::engine::{
-    GpuHcMixer, GpuMixer, HybridFfn, HybridQwen4V17Engine, StepTelemetry, IQ4_NL_BLOCK_BYTES,
-    IQ4_NL_BLOCK_ELEMS, MAX_PREFILL_BATCH, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMS,
+    GpuHcMixer, GpuMixer, HybridFfn, HybridQwen4V17Engine, StepTelemetry, MAX_PREFILL_BATCH,
 };
 use crate::moe_pool::ExpertTokenGroup;
 use crate::paged_kv::{
@@ -134,8 +131,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let hc_dim = n_embd * hc;
         let st = self.stream.stream;
 
-        let row_bytes = (ple.head_dim / IQ4_NL_BLOCK_ELEMS) * IQ4_NL_BLOCK_BYTES;
-        let raw = self.gguf.raw_bytes();
+        let row_bytes = ple.row_bytes;
+        let raw = ple.table_gguf.raw_bytes();
         let table_bytes = &raw[ple.table_off..ple.table_off + ple.table_len];
         let ple_all = self.pin.b_ple_emb.as_mut_slice();
         let hist_len = branch.token_history.len();
@@ -173,10 +170,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     let h_i = base + g;
                     let row_idx = ((mixed % ple.head_vocab_sizes[h_i]) + ple.head_offsets[h_i]) as usize;
                     let roff = row_idx * row_bytes;
-                    dequant_iq4_nl_row(
+                    crate::qwen4_loader::dequant_table_row(
+                        ple.table_type,
                         &table_bytes[roff..roff + row_bytes],
                         &mut ple_dst[h_i * ple.head_dim..(h_i + 1) * ple.head_dim],
-                    );
+                    )?;
                 }
             }
         }
@@ -285,14 +283,19 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let n_ff = self.cfg.n_ff_exp;
         let top_k = self.cfg.expert_used_count;
 
-        if self.use_mmq && batch >= 8 {
+        if self.use_mmq && batch >= 8 && gu_type != GgmlType::Bf16 && dn_type != GgmlType::Bf16 {
             let n_exp = self.cfg.expert_count;
             let gu_fn = match gu_type {
                 GgmlType::Q4K => self.k.moe_grouped_gu_q4k,
                 GgmlType::Q5K => self.k.moe_grouped_gu_q5k,
+                GgmlType::Q6K => self.k.moe_grouped_gu_q6k,
+                GgmlType::Q8_0 => self.k.moe_grouped_gu_q80,
                 other => return Err(format!("unsupported grouped MoE gate/up type {other:?}")),
             };
             let dn_fn = match dn_type {
+                GgmlType::Q4K => self.k.moe_grouped_dn_q4k,
+                GgmlType::Q5K => self.k.moe_grouped_dn_q5k,
+                GgmlType::Q6K => self.k.moe_grouped_dn_q6k,
                 GgmlType::Q5_1 => self.k.moe_grouped_dn_q51,
                 GgmlType::Q8_0 => self.k.moe_grouped_dn_q80,
                 other => return Err(format!("unsupported grouped MoE down type {other:?}")),
@@ -430,11 +433,18 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let gu_fn = match gu_type {
             GgmlType::Q4K => self.k.moe_ind_gu_b_q4k,
             GgmlType::Q5K => self.k.moe_ind_gu_b_q5k,
+            GgmlType::Q6K => self.k.moe_ind_gu_b_q6k,
+            GgmlType::Q8_0 => self.k.moe_ind_gu_b_q80,
+            GgmlType::Bf16 => self.k.moe_ind_gu_b_bf16,
             other => return Err(format!("unsupported batched indirect MoE gate/up type {other:?}")),
         };
         let dn_fn = match dn_type {
+            GgmlType::Q4K => self.k.moe_ind_dn_b_q4k,
+            GgmlType::Q5K => self.k.moe_ind_dn_b_q5k,
+            GgmlType::Q6K => self.k.moe_ind_dn_b_q6k,
             GgmlType::Q5_1 => self.k.moe_ind_dn_b_q51,
             GgmlType::Q8_0 => self.k.moe_ind_dn_b_q80,
+            GgmlType::Bf16 => self.k.moe_ind_dn_b_bf16,
             other => return Err(format!("unsupported batched indirect MoE down type {other:?}")),
         };
         {
@@ -850,20 +860,14 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             }
             self.ctx.copy_htod_async(self.sc.batch.res_hc.ptr, &in_hc[..batch * hc_dim], st)?;
         } else {
-            let row_bytes = (n_embd / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES;
+            let row_bytes = self.token_embd_row_bytes;
             let raw = self.gguf.raw_bytes();
             let emb_slice = self.pin.b_embd.as_mut_slice();
             for (t, &tid) in tokens.iter().enumerate() {
                 let row = &raw[self.token_embd_off + (tid as usize) * row_bytes
                     ..self.token_embd_off + (tid as usize + 1) * row_bytes];
                 let dst = &mut emb_slice[t * n_embd..(t + 1) * n_embd];
-                for b in 0..(n_embd / Q8_0_BLOCK_ELEMS) {
-                    let blk = &row[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES];
-                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                    for j in 0..32 {
-                        dst[b * 32 + j] = (blk[2 + j] as i8) as f32 * d;
-                    }
-                }
+                crate::qwen4_loader::dequant_table_row(self.token_embd_type, row, dst)?;
             }
             self.ctx.copy_htod_async(self.sc.batch.embd.ptr, &self.pin.b_embd.as_slice()[..batch * n_embd], st)?;
             let mut pe = self.sc.batch.embd.ptr;
