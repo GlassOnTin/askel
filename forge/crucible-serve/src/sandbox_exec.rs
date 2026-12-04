@@ -48,12 +48,34 @@ pub const ALWAYS_IMMUTABLE_PATHS: &[&str] = &[".git", ".gitmodules", ".gitattrib
 
 static BWRAP_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Default verifier-immutable relative paths enforced by `bwrap --ro-bind` and `edit_file`.
+/// Default verifier-immutable relative paths enforced by `bwrap --ro-bind` and `edit_file`
+/// in TDD `/fix` and `crucible-agent` benchmark runs.
 pub fn default_immutable_rel_paths() -> Vec<String> {
     DEFAULT_IMMUTABLE_PATHS
         .iter()
         .map(|s| (*s).to_string())
         .collect()
+}
+
+/// Interactive workspace immutable control paths (`.git`, `.gitmodules`, `.gitattributes`,
+/// `.cargo`), allowing developers and interactive agents to edit `Cargo.toml`, `build.rs`, and
+/// `tests/` freely while keeping Git and Cargo control metadata strictly read-only.
+pub fn interactive_immutable_rel_paths() -> Vec<String> {
+    ALWAYS_IMMUTABLE_PATHS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+/// Upgrade legacy interactive sessions persisted with `default_immutable_rel_paths()` to
+/// `interactive_immutable_rel_paths()`, preserving any custom caller-specified immutable lists.
+pub fn upgrade_legacy_interactive_immutables(paths: &[String]) -> (Vec<String>, bool) {
+    let legacy = default_immutable_rel_paths();
+    if paths == legacy.as_slice() {
+        (interactive_immutable_rel_paths(), true)
+    } else {
+        (paths.to_vec(), false)
+    }
 }
 
 /// Normalize a relative path string (`./src/lib.rs` -> `src/lib.rs`, strip trailing `/`).

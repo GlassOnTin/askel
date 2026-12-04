@@ -5,7 +5,7 @@
 //!   or raw source text on `stdin`.
 //! - Extracts exact 1-indexed `start_line..end_line` structural symbol ranges for Rust,
 //!   TS/JS/C/CUDA, Python, and Markdown while ignoring braces inside strings, char literals,
-//!   and comments, staying well inside the `10M` Wasm fuel cap even on `4,000+`-line files.
+//!   and comments, staying well inside the `50M` Wasm fuel cap even on `8,000+`-line files.
 
 use std::io::{self, Read};
 
@@ -267,7 +267,7 @@ impl<'a> FastJsonInput<'a> {
                 "input" if self.b.get(self.i) == Some(&b'"') => input = Some(self.parse_str(32)?),
                 "path" if self.b.get(self.i) == Some(&b'"') => path = Some(self.parse_str(64)?),
                 "content" if self.b.get(self.i) == Some(&b'"') => {
-                    let rem = self.b.len().saturating_sub(self.i).min(512 * 1024);
+                    let rem = self.b.len().saturating_sub(self.i).min(2 * 1024 * 1024);
                     content = Some(self.parse_str_bytes_with_lines(rem, true)?);
                 }
                 _ => self.skip_val()?,
@@ -909,10 +909,14 @@ fn strip_cstyle_prefix_bytes(mut s: &[u8]) -> &[u8] {
             b"public",
             b"private",
             b"protected",
+            b"readonly",
+            b"override",
             b"static",
             b"inline",
             b"virtual",
             b"constexpr",
+            b"get",
+            b"set",
             b"extern",
         ] {
             if let Some(rest) = s.strip_prefix(kw) {
@@ -953,6 +957,10 @@ fn is_c_control_keyword(ident: &[u8]) -> bool {
             | b"new"
             | b"delete"
             | b"typedef"
+            | b"try"
+            | b"finally"
+            | b"throw"
+            | b"case"
     )
 }
 
@@ -985,7 +993,65 @@ fn looks_like_c_fn_def(code_trimmed: &[u8], scanned: &[ScannedLine], idx: usize)
         return false;
     }
     let start_depth = scanned[idx].depth_before;
-    for sc in scanned.iter().skip(idx).take(5) {
+    for sc in scanned.iter().skip(idx).take(10) {
+        if sc.opened_brace {
+            return true;
+        }
+        if sc.semicolon_before_open && sc.depth_before == start_depth {
+            return false;
+        }
+    }
+    false
+}
+
+fn looks_like_class_method(code_trimmed: &[u8], scanned: &[ScannedLine], idx: usize) -> bool {
+    if code_trimmed.starts_with(b"#")
+        || code_trimmed.starts_with(b"@")
+        || code_trimmed.starts_with(b"using ")
+        || code_trimmed.starts_with(b"typedef ")
+        || code_trimmed.starts_with(b"return ")
+        || code_trimmed.ends_with(b";")
+    {
+        return false;
+    }
+    let after = strip_cstyle_prefix_bytes(code_trimmed);
+    let Some(paren_pos) = after.iter().position(|&b| b == b'(') else {
+        return false;
+    };
+    let mut before_paren = trim_ascii_bytes(&after[..paren_pos]);
+    if before_paren.is_empty()
+        || before_paren.contains(&b'=')
+        || before_paren.contains(&b';')
+        || before_paren.contains(&b'.')
+        || before_paren.contains(&b',')
+        || before_paren.contains(&b'[')
+    {
+        return false;
+    }
+    if before_paren.ends_with(b">") {
+        if let Some(lt) = before_paren.iter().position(|&b| b == b'<') {
+            before_paren = trim_ascii_bytes(&before_paren[..lt]);
+        }
+    }
+    let mut end = before_paren.len();
+    while end > 0
+        && (is_ident_byte(before_paren[end - 1])
+            || before_paren[end - 1] == b'$'
+            || before_paren[end - 1] == b'~'
+            || before_paren[end - 1] == b':')
+    {
+        end -= 1;
+    }
+    let ident = &before_paren[end..];
+    if ident.is_empty() || is_c_control_keyword(ident) {
+        return false;
+    }
+    let first = ident[0];
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$' || first == b'~') {
+        return false;
+    }
+    let start_depth = scanned[idx].depth_before;
+    for sc in scanned.iter().skip(idx).take(10) {
         if sc.opened_brace {
             return true;
         }
@@ -1000,11 +1066,14 @@ fn extract_cstyle(buf: &[u8], spans: &[(usize, usize)]) -> Vec<OutlineItem> {
     let scanned = scan_brace_lines(buf, spans, false);
     let mut items = Vec::new();
     let mut fn_body_ends: Vec<usize> = Vec::new();
+    let mut class_body_ends: Vec<usize> = Vec::new();
 
     for (idx, sc) in scanned.iter().enumerate() {
         let line_no = idx + 1;
         fn_body_ends.retain(|&end| line_no <= end);
+        class_body_ends.retain(|&end| line_no <= end);
         let in_fn_body = !fn_body_ends.is_empty();
+        let in_class_body = !class_body_ends.is_empty();
         let code_trimmed = &buf[sc.code_start as usize..sc.code_end as usize];
         if code_trimmed.is_empty() || code_trimmed.starts_with(b"#") {
             continue;
@@ -1014,33 +1083,59 @@ fn extract_cstyle(buf: &[u8], spans: &[(usize, usize)]) -> Vec<OutlineItem> {
         let is_cuda = code_trimmed.starts_with(b"__global__")
             || code_trimmed.starts_with(b"__device__")
             || code_trimmed.starts_with(b"__host__");
+        let is_class_or_struct =
+            starts_with_kw_bytes(after, b"class") || starts_with_kw_bytes(after, b"struct");
         let is_arrow = !in_fn_body
             && sc.depth_before <= 1
             && (starts_with_kw_bytes(after, b"const")
                 || starts_with_kw_bytes(after, b"let")
                 || starts_with_kw_bytes(after, b"var"))
-            && code_trimmed.windows(2).any(|w| w == b"=>");
+            && (code_trimmed.windows(2).any(|w| w == b"=>")
+                || (sc.depth_before == 0
+                    && code_trimmed.contains(&b'=')
+                    && scanned
+                        .iter()
+                        .skip(idx)
+                        .take(5)
+                        .any(|s| {
+                            let seg = &buf[s.code_start as usize..s.code_end as usize];
+                            seg.windows(2).any(|w| w == b"=>")
+                        })));
         let is_c_fn = sc.depth_before == 0
             && !in_fn_body
             && looks_like_c_fn_def(code_trimmed, &scanned, idx);
+        let is_class_method = sc.depth_before == 1
+            && in_class_body
+            && !in_fn_body
+            && !is_class_or_struct
+            && !starts_with_kw_bytes(after, b"function")
+            && looks_like_class_method(code_trimmed, &scanned, idx);
         let matched = is_cuda
             || starts_with_kw_bytes(after, b"function")
-            || starts_with_kw_bytes(after, b"class")
+            || is_class_or_struct
             || starts_with_kw_bytes(after, b"interface")
-            || starts_with_kw_bytes(after, b"struct")
             || starts_with_kw_bytes(after, b"enum")
             || starts_with_kw_bytes(after, b"namespace")
             || (!in_fn_body
                 && starts_with_kw_bytes(after, b"type")
                 && code_trimmed.contains(&b'='))
             || is_arrow
-            || is_c_fn;
+            || is_c_fn
+            || is_class_method;
 
         if !matched {
             continue;
         }
         let end_line = find_brace_item_end(&scanned, idx);
-        if is_cuda || starts_with_kw_bytes(after, b"function") || is_arrow || is_c_fn {
+        if is_class_or_struct {
+            class_body_ends.push(end_line);
+        }
+        if is_cuda
+            || starts_with_kw_bytes(after, b"function")
+            || is_arrow
+            || is_c_fn
+            || is_class_method
+        {
             fn_body_ends.push(end_line);
         }
         let (ls, le) = spans[idx];

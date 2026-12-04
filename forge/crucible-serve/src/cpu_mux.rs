@@ -20,7 +20,8 @@ use crucible_runtime::sha256::{sha256_bytes, Sha256Digest};
 use crucible_runtime::slab::{SlabKind, SlabStore};
 
 use crate::context_mgmt::{
-    compact_ledger_entries, normalize_tool_response_chatml, CompactMetrics,
+    compact_ledger_entries, normalize_legacy_ledger_entries, normalize_tool_response_chatml,
+    CompactMetrics,
 };
 use crate::git_worktree::{
     create_worktree_fork, format_worktree_branch_name, git_worktree_diff,
@@ -32,7 +33,8 @@ use crate::resident_tools::{
     inject_step_limit_note, ToolAskMetrics, ToolCallStreamFilter,
 };
 use crate::sandbox_exec::{
-    run_contained_cargo_test, write_workspace_file_nofollow, WorkspaceSnapshot,
+    run_contained_cargo_test, upgrade_legacy_interactive_immutables, write_workspace_file_nofollow,
+    WorkspaceSnapshot,
 };
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use crate::wasm_tool_store::WasmToolStore;
@@ -819,6 +821,13 @@ impl CpuWorkspaceManager {
         }
     }
 
+    /// Release all in-memory CPU KV slabs on auto-save shutdown WITHOUT deleting
+    /// persisted `/fork` git worktrees or unpromoted branches on disk.
+    pub fn close_all_preserving_worktrees(&mut self) {
+        self.workspaces.clear();
+        self.active_name = None;
+    }
+
     pub fn probe_logits(&mut self, model: &QwenModel, probe_tok: u32) -> Result<Vec<f32>, String> {
         let active = self
             .active_name
@@ -1131,13 +1140,17 @@ impl CpuWorkspaceManager {
             });
             next_seq += 1;
 
-            let (decision, orch_us) = orchestrator.decide_interactive(
+            let shared_names = tool_store
+                .map(WasmToolStore::list_tool_names)
+                .unwrap_or_default();
+            let (decision, orch_us) = orchestrator.decide_interactive_with_tools(
                 &step_raw,
                 taint.as_str(),
                 &imm_paths,
                 step_idx,
                 max_tool_steps,
                 false,
+                &shared_names,
             )?;
             orchestrator_latencies_us.push(orch_us);
 
@@ -1644,6 +1657,7 @@ impl CpuWorkspaceManager {
                 taint: w.taint,
                 immutable_rel_paths: w.immutable_rel_paths.clone(),
                 was_active: was_active.as_deref() == Some(name.as_str()),
+                git_worktree: w.git_worktree.clone(),
             });
         }
         write_auto_save_manifest(auto_dir, "cpu", &items)?;
@@ -1775,16 +1789,21 @@ impl CpuWorkspaceManager {
             let sub_dir = auto_dir.join(&item.subdir);
             let ledger_file = sub_dir.join("ledger.jsonl");
             let mut needs_rebuild = false;
+            let (imm, _) = upgrade_legacy_interactive_immutables(&item.immutable_rel_paths);
             if let Ok(raw) = fs::read_to_string(&ledger_file) {
                 if let Ok(entries) = parse_ledger_jsonl(&raw) {
                     let (healed, removed) = heal_dangling_tool_call_ledger(&entries);
+                    let (normalized, legacy_migrated) = match rebuild_ctx {
+                        Some((_, tok)) => normalize_legacy_ledger_entries(&healed, tok),
+                        None => (healed, false),
+                    };
                     let (final_entries, prompt_refreshed) = match (current_system_prompt, rebuild_ctx) {
                         (Some(sys_p), Some((_, tok))) => {
-                            refresh_ledger_system_prompt(&healed, sys_p, tok)
+                            refresh_ledger_system_prompt(&normalized, sys_p, tok)
                         }
-                        _ => (healed, false),
+                        _ => (normalized, false),
                     };
-                    if removed > 0 || prompt_refreshed {
+                    if removed > 0 || legacy_migrated || prompt_refreshed {
                         let _ = fs::write(&ledger_file, serialize_ledger_jsonl(&final_entries));
                         needs_rebuild = true;
                     }
@@ -1796,7 +1815,7 @@ impl CpuWorkspaceManager {
                         &item.name,
                         item.workspace_root.clone(),
                         &sub_dir,
-                        item.immutable_rel_paths.clone(),
+                        imm.clone(),
                         item.taint,
                         expected_model_sha,
                     )
@@ -1808,7 +1827,7 @@ impl CpuWorkspaceManager {
                     &item.name,
                     item.workspace_root.clone(),
                     &sub_dir,
-                    item.immutable_rel_paths.clone(),
+                    imm,
                     item.taint,
                     model,
                     tok,
@@ -1819,10 +1838,15 @@ impl CpuWorkspaceManager {
             };
             if ok {
                 loaded += 1;
-                if let Some(ref pr) = item.parent_root {
-                    if let Some(entry) = self.workspaces.get_mut(&item.name) {
+                if let Some(entry) = self.workspaces.get_mut(&item.name) {
+                    if let Some(ref pr) = item.parent_root {
                         entry.parent_root = Some(pr.clone());
                         entry.baseline_snapshot = capture_snapshot_or_empty(pr);
+                    }
+                    if let Some(ref wt) = item.git_worktree {
+                        if wt.worktree_dir.exists() {
+                            entry.git_worktree = Some(wt.clone());
+                        }
                     }
                 }
                 if item.was_active {

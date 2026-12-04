@@ -322,6 +322,7 @@ impl WasmTurnOrchestrator {
             test_passed,
             edit_error_streak,
             last_edit_regressed,
+            &[],
         )
     }
 
@@ -338,6 +339,31 @@ impl WasmTurnOrchestrator {
         max_turns: usize,
         last_edit_regressed: bool,
     ) -> Result<(OrchestratorDecision, f64), String> {
+        self.decide_interactive_with_tools(
+            raw_assistant_text,
+            workspace_taint,
+            immutable_paths,
+            turn_idx,
+            max_turns,
+            last_edit_regressed,
+            &[],
+        )
+    }
+
+    /// Interactive turn decision passing currently registered `shared_wasm_tools` names so
+    /// direct `<function=code_outline>` / `<function=<wasm_tool>>` calls are recognized and
+    /// validated (pure `WASIp2` read-only taint policy + `PathTraversalDenied`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide_interactive_with_tools(
+        &self,
+        raw_assistant_text: &str,
+        workspace_taint: &str,
+        immutable_paths: &[String],
+        turn_idx: usize,
+        max_turns: usize,
+        last_edit_regressed: bool,
+        shared_wasm_tools: &[String],
+    ) -> Result<(OrchestratorDecision, f64), String> {
         self.decide_turn_with_mode(
             "interactive",
             raw_assistant_text,
@@ -348,6 +374,7 @@ impl WasmTurnOrchestrator {
             false,
             0,
             last_edit_regressed,
+            shared_wasm_tools,
         )
     }
 
@@ -363,6 +390,7 @@ impl WasmTurnOrchestrator {
         test_passed: bool,
         edit_error_streak: usize,
         last_edit_regressed: bool,
+        shared_wasm_tools: &[String],
     ) -> Result<(OrchestratorDecision, f64), String> {
         let payload = json!({
             "cmd": "decide_turn",
@@ -375,6 +403,7 @@ impl WasmTurnOrchestrator {
             "test_passed": test_passed,
             "edit_error_streak": edit_error_streak,
             "last_edit_regressed": last_edit_regressed,
+            "shared_wasm_tools": shared_wasm_tools,
         });
         let (val, total_us) = self.invoke_json(&payload)?;
         let dec = val
@@ -641,6 +670,28 @@ mod tests {
         let bad_wasm_path = "<tool_call>\n<function=invoke_wasm_tool>\n<parameter=name>line_stats</parameter>\n<parameter=path>../secret.txt</parameter>\n</function>\n</tool_call>";
         assert!(matches!(
             orch.decide_interactive(bad_wasm_path, "Clean", &imm, 1, 8, false).unwrap().0,
+            OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "PathTraversalDenied"
+        ));
+
+        // 6. Direct shared WASIp2 tool call (`<function=code_outline>`) allowed under UntrustedExternal
+        //    and enforces PathTraversalDenied on `path`.
+        let shared = vec!["code_outline".to_string()];
+        let direct_ok = "<tool_call>\n<function=code_outline>\n<parameter=path>src/adaptive.rs</parameter>\n<parameter=filter>orient</parameter>\n</function>\n</tool_call>";
+        assert!(matches!(
+            orch.decide_interactive_with_tools(direct_ok, "UntrustedExternal", &imm, 1, 8, false, &shared)
+                .unwrap()
+                .0,
+            OrchestratorDecision::ExecuteToolCalls { ref tool_calls, .. }
+            if tool_calls.len() == 1
+                && tool_calls[0].name == "code_outline"
+                && tool_calls[0].input["path"] == "src/adaptive.rs"
+                && tool_calls[0].input["filter"] == "orient"
+        ));
+        let direct_bad = "<tool_call>\n<function=code_outline>\n<parameter=path>../secret.rs</parameter>\n</function>\n</tool_call>";
+        assert!(matches!(
+            orch.decide_interactive_with_tools(direct_bad, "Clean", &imm, 1, 8, false, &shared)
+                .unwrap()
+                .0,
             OrchestratorDecision::DenyPolicy { ref reason, .. } if reason == "PathTraversalDenied"
         ));
     }

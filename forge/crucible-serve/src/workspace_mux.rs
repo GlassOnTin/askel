@@ -22,15 +22,15 @@ use std::time::Instant;
 use crucible_engine::prefix_cache::{ServerBranch, ServerEngine, ServerPools};
 use crucible_engine::state_tree::{
     load_parked_from_nvme, save_parked_to_nvme, CowStateApi, NvmeSnapshotMeta, ParkedHybridState,
-    SnapshotError,
+    ParkedStageState, SnapshotError,
 };
 use crucible_runtime::gguf::QwenBpeTokenizer;
 use crucible_runtime::sha256::{digest_to_hex, sha256_bytes, Sha256Digest};
 use serde_json::{json, Value};
 
 use crate::context_mgmt::{
-    active_gpu_branch_mem_mib, compact_ledger_entries, normalize_tool_response_chatml,
-    CompactMetrics,
+    active_gpu_branch_mem_mib, compact_ledger_entries, normalize_legacy_ledger_entries,
+    normalize_tool_response_chatml, CompactMetrics,
 };
 pub use crate::context_mgmt::{
     heal_dangling_tool_call_ledger, refresh_ledger_system_prompt, render_ledger_prompt,
@@ -45,7 +45,8 @@ use crate::resident_tools::{
     inject_step_limit_note, ToolAskMetrics, ToolCallStreamFilter,
 };
 use crate::sandbox_exec::{
-    is_immutable_rel_path, write_workspace_file_nofollow, WorkspaceSnapshot,
+    is_immutable_rel_path, upgrade_legacy_interactive_immutables, write_workspace_file_nofollow,
+    WorkspaceSnapshot,
 };
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use crate::wasm_tool_store::WasmToolStore;
@@ -468,9 +469,24 @@ pub struct AutoSaveWorkspaceMeta {
     pub taint: WorkspaceTaint,
     pub immutable_rel_paths: Vec<String>,
     pub was_active: bool,
+    pub git_worktree: Option<GitWorktreeMeta>,
 }
 
 pub const AUTO_SAVE_SCHEMA_VERSION: &str = "crucible-sessions-v2";
+
+fn empty_parked_placeholder() -> ParkedHybridState {
+    ParkedHybridState::Single(ParkedStageState {
+        tokens_committed: 0,
+        mtp_kv_len: 0,
+        token_history: Vec::new(),
+        ssm_state_slabs: Vec::new(),
+        ssm_conv_slabs: Vec::new(),
+        ple_conv_slab: Vec::new(),
+        idx_raw_tail_slabs: Vec::new(),
+        kv_layers: Vec::new(),
+        gpu_slabs_released: 0,
+    })
+}
 
 pub fn write_auto_save_manifest(
     dir: &Path,
@@ -481,6 +497,18 @@ pub fn write_auto_save_manifest(
     let arr: Vec<Value> = items
         .iter()
         .map(|m| {
+            let wt_val = m.git_worktree.as_ref().map(|wt| {
+                json!({
+                    "parent_repo": wt.parent_repo.to_string_lossy(),
+                    "worktree_dir": wt.worktree_dir.to_string_lossy(),
+                    "branch_name": wt.branch_name,
+                    "base_head_sha": wt.base_head_sha,
+                    "trusted_git_dir": wt.trusted_git_dir.to_string_lossy(),
+                    "parent_dirty_files": wt.parent_dirty_files,
+                    "promoted_commit_sha": wt.promoted_commit_sha,
+                    "poisoned": wt.poisoned,
+                })
+            });
             json!({
                 "name": m.name,
                 "subdir": m.subdir,
@@ -489,6 +517,7 @@ pub fn write_auto_save_manifest(
                 "taint": m.taint.as_str(),
                 "immutable_rel_paths": m.immutable_rel_paths,
                 "was_active": m.was_active,
+                "git_worktree": wt_val,
             })
         })
         .collect();
@@ -550,6 +579,38 @@ pub fn read_auto_save_manifest(dir: &Path) -> Result<Option<(String, Vec<AutoSav
                 .get("was_active")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let git_worktree = item.get("git_worktree").and_then(Value::as_object).and_then(|o| {
+                let parent_repo = PathBuf::from(o.get("parent_repo")?.as_str()?);
+                let worktree_dir = PathBuf::from(o.get("worktree_dir")?.as_str()?);
+                let branch_name = o.get("branch_name")?.as_str()?.to_string();
+                let base_head_sha = o.get("base_head_sha")?.as_str()?.to_string();
+                let trusted_git_dir = PathBuf::from(o.get("trusted_git_dir")?.as_str()?);
+                let parent_dirty_files = o
+                    .get("parent_dirty_files")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let promoted_commit_sha = o
+                    .get("promoted_commit_sha")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let poisoned = o.get("poisoned").and_then(Value::as_bool).unwrap_or(false);
+                Some(GitWorktreeMeta {
+                    parent_repo,
+                    worktree_dir,
+                    branch_name,
+                    base_head_sha,
+                    trusted_git_dir,
+                    parent_dirty_files,
+                    promoted_commit_sha,
+                    poisoned,
+                })
+            });
             if !name.is_empty() && !subdir.is_empty() {
                 out.push(AutoSaveWorkspaceMeta {
                     name,
@@ -559,6 +620,7 @@ pub fn read_auto_save_manifest(dir: &Path) -> Result<Option<(String, Vec<AutoSav
                     taint,
                     immutable_rel_paths: imm,
                     was_active,
+                    git_worktree,
                 });
             }
         }
@@ -1158,6 +1220,21 @@ impl WorkspaceManager {
         }
     }
 
+    /// Release every live GPU slab (`[0, 0, 0]`) on auto-save shutdown WITHOUT deleting
+    /// persisted `/fork` git worktrees or unpromoted branches on disk.
+    pub fn close_all_preserving_worktrees<'c0, 'c1>(
+        &mut self,
+        engine: &ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+    ) {
+        for (_, mut entry) in std::mem::take(&mut self.workspaces) {
+            if let BranchSlot::ActiveGpu(ref mut br) = entry.slot {
+                engine.cow_rollback(br, pools);
+            }
+        }
+        self.active_name = None;
+    }
+
     /// Compute the SHA-256 digest of a workspace's persisted Canonical Replay Ledger.
     pub fn ledger_sha256(&self, name: &str) -> Result<Sha256Digest, String> {
         let entry = self
@@ -1232,6 +1309,7 @@ impl WorkspaceManager {
                 taint: w.taint,
                 immutable_rel_paths: w.immutable_rel_paths.clone(),
                 was_active: was_active.as_deref() == Some(name.as_str()),
+                git_worktree: w.git_worktree.clone(),
             });
         }
         write_auto_save_manifest(auto_dir, "gpu", &items)?;
@@ -1270,14 +1348,17 @@ impl WorkspaceManager {
             let sub_dir = auto_dir.join(&item.subdir);
             let ledger_file = sub_dir.join("ledger.jsonl");
             let mut needs_rebuild = false;
+            let (imm, _) = upgrade_legacy_interactive_immutables(&item.immutable_rel_paths);
             if let Ok(raw) = fs::read_to_string(&ledger_file) {
                 if let Ok(entries) = parse_ledger_jsonl(&raw) {
                     let (healed, removed) = heal_dangling_tool_call_ledger(&entries);
+                    let (normalized, legacy_migrated) =
+                        normalize_legacy_ledger_entries(&healed, tok);
                     let (final_entries, prompt_refreshed) = match current_system_prompt {
-                        Some(sys_p) => refresh_ledger_system_prompt(&healed, sys_p, tok),
-                        None => (healed, false),
+                        Some(sys_p) => refresh_ledger_system_prompt(&normalized, sys_p, tok),
+                        None => (normalized, false),
                     };
-                    if removed > 0 || prompt_refreshed {
+                    if removed > 0 || legacy_migrated || prompt_refreshed {
                         let _ = fs::write(&ledger_file, serialize_ledger_jsonl(&final_entries));
                         needs_rebuild = true;
                     }
@@ -1289,7 +1370,7 @@ impl WorkspaceManager {
                         &item.name,
                         item.workspace_root.clone(),
                         &sub_dir,
-                        item.immutable_rel_paths.clone(),
+                        imm.clone(),
                         item.taint,
                         expected_model_sha,
                         engine,
@@ -1303,7 +1384,7 @@ impl WorkspaceManager {
                     &item.name,
                     item.workspace_root.clone(),
                     &sub_dir,
-                    item.immutable_rel_paths.clone(),
+                    imm,
                     item.taint,
                     engine,
                     pools,
@@ -1311,10 +1392,15 @@ impl WorkspaceManager {
                 )?;
                 loaded += 1;
             }
-            if let Some(ref pr) = item.parent_root {
-                if let Some(entry) = self.workspaces.get_mut(&item.name) {
+            if let Some(entry) = self.workspaces.get_mut(&item.name) {
+                if let Some(ref pr) = item.parent_root {
                     entry.parent_root = Some(pr.clone());
                     entry.baseline_snapshot = capture_snapshot_or_empty(pr);
+                }
+                if let Some(ref wt) = item.git_worktree {
+                    if wt.worktree_dir.exists() {
+                        entry.git_worktree = Some(wt.clone());
+                    }
                 }
             }
             if item.was_active {
@@ -1424,14 +1510,22 @@ impl WorkspaceManager {
         }
         let mut br = engine.cow_new_branch(pools)?;
         let t0 = Instant::now();
-        let _ = engine.prefill_tokens_batched(&ids, false, false, pools, &mut br)?;
+        if let Err(e) = engine.prefill_tokens_batched(&ids, false, false, pools, &mut br) {
+            br.release(pools);
+            return Err(e);
+        }
         let rebuild_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let ws_dir = self.state_dir.join(sanitize_name(name));
-        fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir {}: {e}", ws_dir.display()))?;
+        if let Err(e) = fs::create_dir_all(&ws_dir) {
+            br.release(pools);
+            return Err(format!("mkdir {}: {e}", ws_dir.display()));
+        }
         let local_ledger = ws_dir.join("ledger.jsonl");
-        fs::write(&local_ledger, &ledger_out)
-            .map_err(|e| format!("write {}: {e}", local_ledger.display()))?;
+        if let Err(e) = fs::write(&local_ledger, &ledger_out) {
+            br.release(pools);
+            return Err(format!("write {}: {e}", local_ledger.display()));
+        }
         let baseline_snapshot = capture_snapshot_or_empty(&workspace_root);
 
         let committed = ids.len();
@@ -1997,13 +2091,17 @@ impl WorkspaceManager {
             });
             next_seq += 1;
 
-            let (decision, orch_us) = orchestrator.decide_interactive(
+            let shared_names = tool_store
+                .map(WasmToolStore::list_tool_names)
+                .unwrap_or_default();
+            let (decision, orch_us) = orchestrator.decide_interactive_with_tools(
                 &step_raw,
                 taint.as_str(),
                 &imm_paths,
                 step_idx,
                 max_tool_steps,
                 false,
+                &shared_names,
             )?;
             orchestrator_latencies_us.push(orch_us);
 
@@ -2338,7 +2436,7 @@ impl WorkspaceManager {
             let before = entry.committed_tokens;
             let old_slot = std::mem::replace(
                 &mut entry.slot,
-                BranchSlot::ActiveGpu(engine.cow_new_branch(pools)?),
+                BranchSlot::ParkedDdr5(empty_parked_placeholder()),
             );
             if let BranchSlot::ActiveGpu(mut old_br) = old_slot {
                 old_br.release(pools);
@@ -2348,27 +2446,33 @@ impl WorkspaceManager {
 
         let mut br = engine.cow_new_branch(pools)?;
         let t0 = Instant::now();
-        let _ = engine.prefill_tokens_batched(&ids, false, false, pools, &mut br)?;
+        if let Err(e) = engine.prefill_tokens_batched(&ids, false, false, pools, &mut br) {
+            br.release(pools);
+            return Err(e);
+        }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let after_tokens = ids.len();
 
         let serialized = serialize_ledger_jsonl(&new_ledger);
         let tmp_path = ledger_path.with_extension("jsonl.tmp");
-        fs::write(&tmp_path, &serialized)
-            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &ledger_path)
-            .map_err(|e| format!("rename {}: {e}", ledger_path.display()))?;
+        if let Err(e) = fs::write(&tmp_path, &serialized) {
+            br.release(pools);
+            return Err(format!("write {}: {e}", tmp_path.display()));
+        }
+        if let Err(e) = fs::rename(&tmp_path, &ledger_path) {
+            br.release(pools);
+            return Err(format!("rename {}: {e}", ledger_path.display()));
+        }
 
         if let Some(entry) = self.workspaces.get_mut(name) {
-            let placeholder = std::mem::replace(&mut entry.slot, BranchSlot::ActiveGpu(br));
-            if let BranchSlot::ActiveGpu(mut tmp_br) = placeholder {
-                tmp_br.release(pools);
-            }
+            entry.slot = BranchSlot::ActiveGpu(br);
             entry.checkpoint_parked = None;
             entry.checkpoint_ledger_len = None;
             entry.poisoned = false;
             entry.committed_tokens = after_tokens;
             entry.ledger_entries = new_ledger;
+        } else {
+            br.release(pools);
         }
         self.active_name = Some(name.to_string());
         Ok((before_tokens, after_tokens, prefill_ms))
@@ -2412,7 +2516,7 @@ impl WorkspaceManager {
             );
             let old_slot = std::mem::replace(
                 &mut entry.slot,
-                BranchSlot::ActiveGpu(engine.cow_new_branch(pools)?),
+                BranchSlot::ParkedDdr5(empty_parked_placeholder()),
             );
             if let BranchSlot::ActiveGpu(mut old_br) = old_slot {
                 old_br.release(pools);
@@ -2424,28 +2528,34 @@ impl WorkspaceManager {
         let ids = tok.encode(&prompt, true);
         let mut br = engine.cow_new_branch(pools)?;
         let t0 = Instant::now();
-        let _ = engine.prefill_tokens_batched(&ids, false, false, pools, &mut br)?;
+        if let Err(e) = engine.prefill_tokens_batched(&ids, false, false, pools, &mut br) {
+            br.release(pools);
+            return Err(e);
+        }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let after_tokens = ids.len();
         let after_entries = compacted.len();
 
         let serialized = serialize_ledger_jsonl(&compacted);
         let tmp_path = ledger_path.with_extension("jsonl.tmp");
-        fs::write(&tmp_path, &serialized)
-            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &ledger_path)
-            .map_err(|e| format!("rename {}: {e}", ledger_path.display()))?;
+        if let Err(e) = fs::write(&tmp_path, &serialized) {
+            br.release(pools);
+            return Err(format!("write {}: {e}", tmp_path.display()));
+        }
+        if let Err(e) = fs::rename(&tmp_path, &ledger_path) {
+            br.release(pools);
+            return Err(format!("rename {}: {e}", ledger_path.display()));
+        }
 
         if let Some(entry) = self.workspaces.get_mut(name) {
-            let placeholder = std::mem::replace(&mut entry.slot, BranchSlot::ActiveGpu(br));
-            if let BranchSlot::ActiveGpu(mut tmp_br) = placeholder {
-                tmp_br.release(pools);
-            }
+            entry.slot = BranchSlot::ActiveGpu(br);
             entry.checkpoint_parked = None;
             entry.checkpoint_ledger_len = None;
             entry.poisoned = false;
             entry.committed_tokens = after_tokens;
             entry.ledger_entries = compacted;
+        } else {
+            br.release(pools);
         }
         self.active_name = Some(name.to_string());
         Ok(CompactMetrics {
@@ -2607,8 +2717,18 @@ mod tests {
         assert!(after_rb.is_clean(), "expected clean after rollback: {after_rb:?}");
         assert!(!child_dir.join("src/extra.rs").exists());
 
-        // 5. Auto-save manifest roundtrip
+        // 5. Auto-save manifest roundtrip (including optional git_worktree persistence)
         let auto_dir = base.join("autosave");
+        let wt_meta = GitWorktreeMeta {
+            parent_repo: parent_dir.clone(),
+            worktree_dir: child_dir.clone(),
+            branch_name: "crucible/orient-opt".into(),
+            base_head_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            trusted_git_dir: parent_dir.join(".git/worktrees/orient-opt"),
+            parent_dirty_files: vec!["README.md".into()],
+            promoted_commit_sha: None,
+            poisoned: false,
+        };
         let meta = vec![AutoSaveWorkspaceMeta {
             name: "ws/alpha".into(),
             subdir: "ws_alpha".into(),
@@ -2617,6 +2737,7 @@ mod tests {
             taint: WorkspaceTaint::Clean,
             immutable_rel_paths: imm,
             was_active: true,
+            git_worktree: Some(wt_meta),
         }];
         write_auto_save_manifest(&auto_dir, "cpu", &meta).unwrap();
         let (backend, loaded) = read_auto_save_manifest(&auto_dir).unwrap().unwrap();
@@ -2624,6 +2745,10 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "ws/alpha");
         assert!(loaded[0].was_active);
+        let rt_wt = loaded[0].git_worktree.as_ref().expect("git_worktree preserved");
+        assert_eq!(rt_wt.branch_name, "crucible/orient-opt");
+        assert_eq!(rt_wt.worktree_dir, child_dir);
+        assert_eq!(rt_wt.parent_dirty_files, vec!["README.md"]);
 
         let _ = fs::remove_dir_all(&base);
     }

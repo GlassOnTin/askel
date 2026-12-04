@@ -79,6 +79,19 @@ fn should_skip_grep_file(rel: &str, pat: &str) -> bool {
     if file_name.ends_with(".min.css") && !pat.contains(".min.css") {
         return true;
     }
+    if file_name.ends_with(".bundle.js") && !pat.contains(".bundle.js") {
+        return true;
+    }
+    if file_name.ends_with(".bundle.css") && !pat.contains(".bundle.css") {
+        return true;
+    }
+    let in_assets_dir = rel.starts_with("assets/") || rel.contains("/assets/");
+    if in_assets_dir
+        && (file_name.ends_with(".js") || file_name.ends_with(".css"))
+        && !pat.to_ascii_lowercase().contains("assets")
+    {
+        return true;
+    }
     let is_lock = file_name.ends_with(".lock")
         || matches!(
             file_name,
@@ -601,7 +614,27 @@ pub fn format_tool_trace(calls: &[ParsedToolCall]) -> String {
                     (None, None) => String::new(),
                 }
             }
-            _ => String::new(),
+            _ => {
+                let p = c
+                    .input
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let flt = c
+                    .input
+                    .get("filter")
+                    .or_else(|| c.input.get("input"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (p, flt) {
+                    (Some(pv), Some(fv)) => format!("{pv}, filter={fv}"),
+                    (Some(pv), None) => pv.to_string(),
+                    (None, Some(fv)) => format!("input={fv}"),
+                    (None, None) => String::new(),
+                }
+            }
         };
         if arg.is_empty() {
             parts.push(format!("{}()", c.name));
@@ -650,6 +683,72 @@ pub fn execute_resident_tool_call(
     )
 }
 
+fn invoke_shared_wasm_tool(
+    store: &WasmToolStore,
+    call_label: &str,
+    tool_name: &str,
+    call: &ParsedToolCall,
+    workspace_root: &Path,
+) -> SingleToolOutcome {
+    let raw_input = call
+        .input
+        .get("input")
+        .or_else(|| call.input.get("filter"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let opt_path = call
+        .input
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let stdin_bytes = if let Some(rel) = opt_path {
+        match read_workspace_file_nofollow(workspace_root, rel) {
+            Ok(content) => json!({
+                "input": raw_input,
+                "path": rel,
+                "content": content,
+            })
+            .to_string()
+            .into_bytes(),
+            Err(e) => {
+                return SingleToolOutcome::msg(
+                    call_label.to_string(),
+                    format!("ERROR: failed reading path '{rel}': {e}"),
+                );
+            }
+        }
+    } else {
+        raw_input.as_bytes().to_vec()
+    };
+
+    match store.invoke_tool(tool_name, &stdin_bytes) {
+        Ok(res) if res.ok => SingleToolOutcome {
+            tool_name: call_label.to_string(),
+            output: format!(
+                "{}\n[wasm:{tool_name} sha256={} exec={:.1}us]",
+                res.stdout.trim_end(),
+                &res.sha256[..res.sha256.len().min(12)],
+                res.exec_us
+            ),
+            wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
+            ..SingleToolOutcome::default()
+        },
+        Ok(res) => SingleToolOutcome {
+            tool_name: call_label.to_string(),
+            output: format!(
+                "ERROR: WASIp2 tool '{tool_name}' trapped/failed: trap={:?} stderr={}",
+                res.trap,
+                res.stderr.trim()
+            ),
+            wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
+            ..SingleToolOutcome::default()
+        },
+        Err(e) => SingleToolOutcome::msg(call_label.to_string(), format!("ERROR: {e}")),
+    }
+}
+
 /// Execute one orchestrator-approved tool call with optional cooperative `cancel_flag`.
 pub fn execute_resident_tool_call_cancellable(
     call: &ParsedToolCall,
@@ -667,7 +766,11 @@ pub fn execute_resident_tool_call_cancellable(
             ..SingleToolOutcome::default()
         };
     }
-    if taint == WorkspaceTaint::UntrustedExternal && !is_readonly_or_pure_wasm(&call.name) {
+    let is_shared_wasm_tool = tool_store.is_some_and(|s| s.has_tool(&call.name));
+    if taint == WorkspaceTaint::UntrustedExternal
+        && !is_readonly_or_pure_wasm(&call.name)
+        && !is_shared_wasm_tool
+    {
         return SingleToolOutcome::msg(
             call.name.clone(),
             format!(
@@ -862,62 +965,7 @@ pub fn execute_resident_tool_call_cancellable(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            let raw_input = call
-                .input
-                .get("input")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let opt_path = call
-                .input
-                .get("path")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let stdin_bytes = if let Some(rel) = opt_path {
-                match read_workspace_file_nofollow(workspace_root, rel) {
-                    Ok(content) => json!({
-                        "input": raw_input,
-                        "path": rel,
-                        "content": content,
-                    })
-                    .to_string()
-                    .into_bytes(),
-                    Err(e) => {
-                        return SingleToolOutcome::msg(
-                            call.name.clone(),
-                            format!("ERROR: failed reading path '{rel}': {e}"),
-                        );
-                    }
-                }
-            } else {
-                raw_input.as_bytes().to_vec()
-            };
-
-            match store.invoke_tool(tool_name, &stdin_bytes) {
-                Ok(res) if res.ok => SingleToolOutcome {
-                    tool_name: call.name.clone(),
-                    output: format!(
-                        "{}\n[wasm:{tool_name} sha256={} exec={:.1}us]",
-                        res.stdout.trim_end(),
-                        &res.sha256[..res.sha256.len().min(12)],
-                        res.exec_us
-                    ),
-                    wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
-                    ..SingleToolOutcome::default()
-                },
-                Ok(res) => SingleToolOutcome {
-                    tool_name: call.name.clone(),
-                    output: format!(
-                        "ERROR: WASIp2 tool '{tool_name}' trapped/failed: trap={:?} stderr={}",
-                        res.trap,
-                        res.stderr.trim()
-                    ),
-                    wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
-                    ..SingleToolOutcome::default()
-                },
-                Err(e) => SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
-            }
+            invoke_shared_wasm_tool(store, &call.name, tool_name, call, workspace_root)
         }
         "forge_wasm_tool" => {
             let Some(store) = tool_store else {
@@ -958,13 +1006,14 @@ pub fn execute_resident_tool_call_cancellable(
                 Ok(f) => SingleToolOutcome {
                     tool_name: call.name.clone(),
                     output: format!(
-                        "OK: forged and signed shared WASIp2 tool '{}' (sha256={}, {} B, 0 net/FS imports, compile={:.1}ms, selftest={:.1}us, selftest_stdout={:?}). It is now available via invoke_wasm_tool across all workspaces.",
+                        "OK: forged and signed shared WASIp2 tool '{}' (sha256={}, {} B, 0 net/FS imports, compile={:.1}ms, selftest={:.1}us, selftest_stdout={:?}). It is now available directly as <function={}> or via invoke_wasm_tool across all workspaces.",
                         f.entry.name,
                         &f.entry.sha256[..f.entry.sha256.len().min(12)],
                         f.entry.byte_len,
                         f.compile_ms,
                         f.selftest_us,
-                        f.selftest_stdout.trim()
+                        f.selftest_stdout.trim(),
+                        f.entry.name
                     ),
                     wasm_exec_us: Some((f.entry.name.clone(), f.selftest_us)),
                     forged_tool: Some(f.entry.name),
@@ -1001,10 +1050,17 @@ pub fn execute_resident_tool_call_cancellable(
                 "ERROR: statement-parse WASIp2 tool not available",
             )
         }
-        other => SingleToolOutcome::msg(
-            other.to_string(),
-            format!("ERROR: unknown tool '{other}'"),
-        ),
+        other => {
+            if let Some(store) = tool_store {
+                if store.has_tool(other) {
+                    return invoke_shared_wasm_tool(store, other, other, call, workspace_root);
+                }
+            }
+            SingleToolOutcome::msg(
+                other.to_string(),
+                format!("ERROR: unknown tool '{other}'"),
+            )
+        }
     }
 }
 
@@ -1251,5 +1307,93 @@ mod tests {
         let guard = SigintTurnGuard::install();
         assert!(!guard.was_cancelled());
         drop(guard);
+    }
+
+    #[test]
+    fn direct_wasm_tool_dispatch_trace_taint_and_asset_grep_skip() {
+        let root = std::env::temp_dir().join(format!(
+            "crucible-v40-direct-wasm-{}",
+            std::process::id()
+        ));
+        let store_dir = std::env::temp_dir().join(format!(
+            "crucible-v40-direct-wasm-store-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&store_dir);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("android/app/src/main/assets")).unwrap();
+
+        fs::write(
+            root.join("src/adaptive.rs"),
+            "pub fn orient_mesh() -> usize {\n    42\n}\n\npub fn other_helper() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("android/app/src/main/assets/index-ABC123.js"),
+            "// orient_mesh hashed vite asset noise\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/web.bundle.js"),
+            "// orient_mesh bundle noise\n",
+        )
+        .unwrap();
+
+        let hits = grep_workspace_files(&root, "orient_mesh").unwrap();
+        assert!(hits.contains("src/adaptive.rs:1:"));
+        assert!(!hits.contains("index-ABC123.js"), "hashed asset should be skipped: {hits}");
+        assert!(!hits.contains("web.bundle.js"), "bundle should be skipped: {hits}");
+
+        let store = WasmToolStore::open(store_dir.clone()).unwrap();
+        assert!(store.has_tool("code_outline"));
+
+        let direct_call = ParsedToolCall {
+            id: "d1".into(),
+            name: "code_outline".into(),
+            input: json!({"path": "src/adaptive.rs", "filter": "orient"}),
+        };
+        assert_eq!(
+            format_tool_trace(std::slice::from_ref(&direct_call)),
+            "code_outline(src/adaptive.rs, filter=orient)"
+        );
+
+        let imm = crate::sandbox_exec::interactive_immutable_rel_paths();
+        let out = execute_resident_tool_call(
+            &direct_call,
+            &root,
+            &imm,
+            WorkspaceTaint::UntrustedExternal,
+            Some(&store),
+        );
+        assert!(
+            out.output.contains("orient_mesh"),
+            "direct code_outline under UntrustedExternal should succeed: {}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("other_helper"),
+            "filter alias should filter outline output: {}",
+            out.output
+        );
+        assert!(out.wasm_exec_us.is_some());
+
+        // Traversal is rejected on direct WASIp2 tool calls too.
+        let bad_call = ParsedToolCall {
+            id: "d2".into(),
+            name: "code_outline".into(),
+            input: json!({"path": "../etc/passwd"}),
+        };
+        let bad_out = execute_resident_tool_call(
+            &bad_call,
+            &root,
+            &imm,
+            WorkspaceTaint::Clean,
+            Some(&store),
+        );
+        assert!(bad_out.output.contains("ERROR:"), "{}", bad_out.output);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&store_dir);
     }
 }

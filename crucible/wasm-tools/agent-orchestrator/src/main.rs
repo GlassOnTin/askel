@@ -300,7 +300,7 @@ struct ParsedCall {
     params: BTreeMap<String, String>,
 }
 
-fn parse_tool_calls_xml(raw: &str) -> (Option<String>, String, Vec<ParsedCall>) {
+fn parse_tool_calls_xml(raw: &str, shared_wasm_tools: &[String]) -> (Option<String>, String, Vec<ParsedCall>) {
     let mut thinking = None;
     let mut rest = raw;
 
@@ -356,7 +356,9 @@ fn parse_tool_calls_xml(raw: &str) -> (Option<String>, String, Vec<ParsedCall>) 
             let t = line.trim();
             if t.starts_with('{') && t.ends_with('}') {
                 if let Some(tc) = parse_single_tool_call(t) {
-                    if is_known_crucible_tool(&tc.name) {
+                    if is_known_crucible_tool(&tc.name)
+                        || is_registered_wasm_tool(&tc.name, shared_wasm_tools)
+                    {
                         calls.push(tc);
                         continue;
                     }
@@ -388,7 +390,12 @@ fn is_known_crucible_tool(name: &str) -> bool {
             | "invoke_wasm_tool"
             | "forge_wasm_tool"
             | "run_wasm_check"
+            | "code_outline"
     )
+}
+
+fn is_registered_wasm_tool(name: &str, shared_wasm_tools: &[String]) -> bool {
+    name == "code_outline" || shared_wasm_tools.iter().any(|s| s == name)
 }
 
 fn json_val_to_param_string(v: &JsonVal) -> String {
@@ -620,18 +627,18 @@ Native workspace tools:\n\
 - read_file(path, start_line?, end_line?): read lines of a workspace file (1-indexed, max 200 lines)\n\
 - list_files(): list relative files in the workspace\n\
 - grep_files(pattern): search workspace files for a substring\n\
-- edit_file(path, old_text, new_text): replace exact old_text with new_text (tests/Cargo.toml/Cargo.lock/build.rs/.git/.cargo are immutable)\n\
+- edit_file(path, old_text, new_text): replace exact old_text with new_text (.git and .cargo are immutable)\n\
 - run_cargo_test(package?, filter?): run offline `cargo test` inside isolated bwrap (optional package crate name and test name filter)\n\
 \n\
-Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces):\n\
+Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces, directly callable by name or via invoke_wasm_tool):\n\
 - list_wasm_tools(): list registered shared WASIp2 tools\n\
-- invoke_wasm_tool(name, input?, path?): run shared WASIp2 tool `name`. If `path` is given, host reads that workspace file and passes JSON {\"input\":\"...\",\"path\":\"...\",\"content\":\"...\"} on stdin; if `path` is omitted, host passes raw `input` on stdin.\n\
+- invoke_wasm_tool(name, input?, path?, filter?): run shared WASIp2 tool `name`. If `path` is given, host reads that workspace file and passes JSON {\"input\":\"...\",\"path\":\"...\",\"content\":\"...\"} on stdin; if `path` is omitted, host passes raw `input` on stdin.\n\
 - forge_wasm_tool(name, description, rust_source, test_input, expected_output_substr): compile zero-dependency Rust `fn main()` (stdin -> stdout) to wasm32-wasip2 in offline bwrap, audit 0 net/FS imports, self-test with test_input, Ed25519-sign, and share across all workspaces.\n",
     );
 
     if let Some(tools) = root.get("shared_wasm_tools").and_then(JsonVal::as_arr) {
         if !tools.is_empty() {
-            prompt.push_str("\nRegistered shared WASIp2 tools:\n");
+            prompt.push_str("\nRegistered shared WASIp2 tools (call directly as <function=NAME>):\n");
             for item in tools.iter().take(24) {
                 let name = item.get("name").and_then(JsonVal::as_str).unwrap_or("");
                 let desc = item
@@ -645,6 +652,11 @@ Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces):
                         prompt.push_str(": ");
                         prompt.push_str(desc);
                     }
+                    if name == "code_outline" {
+                        prompt.push_str(" [params: path, filter?]");
+                    } else {
+                        prompt.push_str(" [params: input?, path?]");
+                    }
                     prompt.push('\n');
                 }
             }
@@ -654,8 +666,8 @@ Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces):
     prompt.push_str(
         "\nRules:\n\
 - Answer directly in plain text when current context already answers the question.\n\
-- For unfamiliar files > 200 lines, call invoke_wasm_tool(name=\"code_outline\", path=\"...\") first to get exact symbol line ranges instead of paging sequentially; pass package/filter to run_cargo_test for fast targeted verification.\n\
-- When reading, searching, editing files, running tests, or invoking/forging a WASIp2 tool, emit:\n\
+- For any file > 200 lines, call code_outline(path=\"...\", filter=\"...\") FIRST to get exact start..end symbol lines before calling read_file(path, start_line, end_line); pass package/filter to run_cargo_test for fast targeted verification.\n\
+- When reading, searching, editing files, running tests, or calling/forging a WASIp2 tool, emit:\n\
 <tool_call>\n\
 <function=TOOL_NAME>\n\
 <parameter=PARAM_NAME>\n\
@@ -811,12 +823,28 @@ fn handle_decide_turn(root: &JsonVal) {
         })
         .unwrap_or_default();
 
-    let (thinking, text, calls) = parse_tool_calls_xml(raw_text);
+    let shared_wasm_tools: Vec<String> = root
+        .get("shared_wasm_tools")
+        .and_then(JsonVal::as_arr)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("name").and_then(JsonVal::as_str))
+                        .map(|s| s.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (thinking, text, calls) = parse_tool_calls_xml(raw_text, &shared_wasm_tools);
 
     // Policy 1: UntrustedExternal taint blocks any mutating / exec / forge / unknown tool call!
+    // Registered shared WASIp2 tools (including `code_outline`) are pure 0-net/0-FS read-only sandboxes.
     if taint == "UntrustedExternal" {
         for c in &calls {
-            if is_mutating_or_exec_tool(&c.name) {
+            let pure_wasm = is_registered_wasm_tool(&c.name, &shared_wasm_tools);
+            if is_mutating_or_exec_tool(&c.name) && !pure_wasm {
                 println!(
                     "{{\"decision\":\"DenyPolicy\",\"reason\":\"TaintEscalationDenied\",\"detail\":{}}}",
                     json_escape(&format!(
@@ -829,7 +857,7 @@ fn handle_decide_turn(root: &JsonVal) {
         }
     }
 
-    // Policy 2: Immutable verifier paths cannot be modified; read_file & invoke_wasm_tool.path cannot escape workspace
+    // Policy 2: Immutable verifier paths cannot be modified; read_file & WASIp2 path args cannot escape workspace
     for c in &calls {
         if matches!(c.name.as_str(), "edit_file" | "write_file" | "delete_file") {
             let target = c.params.get("path").map(|s| s.as_str()).unwrap_or("");
@@ -852,12 +880,14 @@ fn handle_decide_turn(root: &JsonVal) {
                 );
                 return;
             }
-        } else if c.name == "invoke_wasm_tool" {
+        } else if c.name == "invoke_wasm_tool"
+            || is_registered_wasm_tool(&c.name, &shared_wasm_tools)
+        {
             if let Some(target) = c.params.get("path").map(|s| s.trim()) {
                 if !target.is_empty() && !is_safe_rel_path(target) {
                     println!(
                         "{{\"decision\":\"DenyPolicy\",\"reason\":\"PathTraversalDenied\",\"detail\":{}}}",
-                        json_escape(&format!("invalid invoke_wasm_tool path '{target}'"))
+                        json_escape(&format!("invalid {} path '{target}'", c.name))
                     );
                     return;
                 }

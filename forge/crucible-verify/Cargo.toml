@@ -85,6 +85,10 @@ path = "src/v38_verify.rs"
 name = "crucible-v39-verify"
 path = "src/v39_verify.rs"
 
+[[bin]]
+name = "crucible-v40-verify"
+path = "src/v40_verify.rs"
+
 [dependencies]
 crucible-engine = { path = "../crucible-engine" }
 crucible-gb202 = { path = "../../crucible/gb202" }

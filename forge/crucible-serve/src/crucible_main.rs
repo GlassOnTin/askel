@@ -36,7 +36,9 @@ use crucible_serve::context_mgmt::resolve_auto_compact_threshold;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
 use crucible_serve::resident_tools::{build_interactive_system_prompt, SigintTurnGuard};
-use crucible_serve::sandbox_exec::{default_immutable_rel_paths, run_contained_cargo_test};
+use crucible_serve::sandbox_exec::{
+    default_immutable_rel_paths, interactive_immutable_rel_paths, run_contained_cargo_test,
+};
 use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
 use crucible_serve::wasm_tool_store::WasmToolStore;
 use crucible_serve::workspace_mux::{format_workspace_table, WorkspaceManager, WorkspaceTaint};
@@ -467,6 +469,7 @@ struct CpuSession {
     orch: Option<WasmTurnOrchestrator>,
     tool_store: Option<WasmToolStore>,
     save_dir: Option<PathBuf>,
+    startup_wake_ms: f64,
 }
 
 impl CpuSession {
@@ -486,15 +489,22 @@ impl CpuSession {
         let orch = resolve_wasm(cfg).and_then(|p| WasmTurnOrchestrator::load(&p).ok());
         let tool_store = WasmToolStore::open_default().ok();
         let mut mgr = CpuWorkspaceManager::new(state_dir.clone())?;
+        let mut startup_wake_ms = 0.0;
         let save_dir = if auto_save && !cfg.no_save {
             let sys_prompt = build_interactive_system_prompt(orch.as_ref(), tool_store.as_ref());
-            let _ = mgr.auto_load_dir_with_heal_and_prompt(
-                &state_dir,
-                model_sha,
-                &model,
-                &tok,
-                Some(&sys_prompt),
-            );
+            let t_wake = Instant::now();
+            let loaded = mgr
+                .auto_load_dir_with_heal_and_prompt(
+                    &state_dir,
+                    model_sha,
+                    &model,
+                    &tok,
+                    Some(&sys_prompt),
+                )
+                .unwrap_or(0);
+            if loaded > 0 {
+                startup_wake_ms = t_wake.elapsed().as_secs_f64() * 1000.0;
+            }
             Some(state_dir)
         } else {
             None
@@ -508,6 +518,7 @@ impl CpuSession {
             orch,
             tool_store,
             save_dir,
+            startup_wake_ms,
         })
     }
 
@@ -529,7 +540,9 @@ impl CpuSession {
                     let _ = self.mgr.switch_workspace(&name)?;
                 }
                 let toks = self.mgr.get(&name).map(|w| w.committed_tokens).unwrap_or(0);
-                return Ok((name, toks, t0.elapsed().as_secs_f64() * 1000.0, true));
+                let wake_ms =
+                    std::mem::take(&mut self.startup_wake_ms) + t0.elapsed().as_secs_f64() * 1000.0;
+                return Ok((name, toks, wake_ms, true));
             }
         }
         let ctx_text = build_compact_repo_context(&canon);
@@ -537,7 +550,7 @@ impl CpuSession {
         let (toks, ms) = self.mgr.open_workspace_with_system_prompt(
             &name,
             canon,
-            default_immutable_rel_paths(),
+            interactive_immutable_rel_paths(),
             taint,
             &ctx_text,
             &sys_prompt,
@@ -608,8 +621,12 @@ impl CpuSession {
                 Err(e) => eprintln!("error: {e}"),
             }
         }
-        self.save_if_enabled();
-        self.mgr.close_all();
+        if self.save_dir.is_some() {
+            self.save_if_enabled();
+            self.mgr.close_all_preserving_worktrees();
+        } else {
+            self.mgr.close_all();
+        }
         Ok(())
     }
 
@@ -960,15 +977,22 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
     let state_dir = resolve_state_dir(cfg);
     let mut mgr = WorkspaceManager::new(state_dir.clone())?;
     let current_sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
+    let mut startup_wake_ms = 0.0;
     if !cfg.no_save {
-        let _ = mgr.auto_load_dir_with_prompt(
-            &state_dir,
-            model_sha,
-            &mut engine,
-            &mut pools,
-            &tok,
-            Some(&current_sys_prompt),
-        );
+        let t_wake = Instant::now();
+        let loaded = mgr
+            .auto_load_dir_with_prompt(
+                &state_dir,
+                model_sha,
+                &mut engine,
+                &mut pools,
+                &tok,
+                Some(&current_sys_prompt),
+            )
+            .unwrap_or(0);
+        if loaded > 0 {
+            startup_wake_ms = t_wake.elapsed().as_secs_f64() * 1000.0;
+        }
     }
 
     let canon = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
@@ -979,14 +1003,14 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
             let _ = mgr.switch_workspace(&ws_name, &mut engine, &mut pools)?;
         }
         let t = mgr.get(&ws_name).map(|w| w.committed_tokens).unwrap_or(0);
-        (t, t0.elapsed().as_secs_f64() * 1000.0, true)
+        (t, startup_wake_ms + t0.elapsed().as_secs_f64() * 1000.0, true)
     } else {
         let ctx_text = build_compact_repo_context(&canon);
         let sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
         let (t, m) = mgr.open_workspace_with_system_prompt(
             &ws_name,
             canon.clone(),
-            default_immutable_rel_paths(),
+            interactive_immutable_rel_paths(),
             WorkspaceTaint::Clean,
             &ctx_text,
             &sys_prompt,
@@ -996,7 +1020,15 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
         )?;
         (t, m, false)
     };
-    let branch = detect_git_branch(&canon)
+    let branch = mgr
+        .get(&ws_name)
+        .and_then(|w| {
+            w.git_worktree
+                .as_ref()
+                .map(|wt| wt.branch_name.clone())
+                .or_else(|| detect_git_branch(&w.workspace_root))
+        })
+        .or_else(|| detect_git_branch(&canon))
         .map(|b| format!(" ({b})"))
         .unwrap_or_default();
     let wake_tag = if woke { " · restored" } else { "" };
@@ -1060,7 +1092,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                 let (t, m) = mgr.open_workspace_with_system_prompt(
                     &name,
                     c,
-                    default_immutable_rel_paths(),
+                    interactive_immutable_rel_paths(),
                     taint,
                     &ctx_text,
                     &sys_prompt,
@@ -1321,8 +1353,10 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
 
     if !cfg.no_save {
         let _ = mgr.auto_save_all(&state_dir, model_sha, &mut engine, &mut pools);
+        mgr.close_all_preserving_worktrees(&engine, &mut pools);
+    } else {
+        mgr.close_all(&engine, &mut pools);
     }
-    mgr.close_all(&engine, &mut pools);
     Ok(())
 }
 

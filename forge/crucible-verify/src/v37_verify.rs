@@ -497,6 +497,7 @@ fn main() {
             taint: WorkspaceTaint::Clean,
             immutable_rel_paths: imm.clone(),
             was_active: true,
+            git_worktree: None,
         }],
     )?;
     let v2 = read_auto_save_manifest(&stale_dir)?;

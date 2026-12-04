@@ -173,6 +173,32 @@ pub fn heal_dangling_tool_call_ledger(entries: &[LedgerEntry]) -> (Vec<LedgerEnt
     (healed, removed)
 }
 
+/// Normalize any legacy double-wrapped `<tool_response>` entries on disk (`role == "user"` with
+/// `<|im_start|>` prefix, or `role == "raw"` carrying a trailing `<|im_start|>assistant` primer)
+/// into clean single-wrapped `role: "raw"` entries. Returns `(updated_entries, migrated)`.
+pub fn normalize_legacy_ledger_entries(
+    entries: &[LedgerEntry],
+    tok: &QwenBpeTokenizer,
+) -> (Vec<LedgerEntry>, bool) {
+    let mut out = entries.to_vec();
+    let mut changed = false;
+    for e in &mut out {
+        let is_legacy_user_wrapped =
+            e.role == "user" && e.content.trim_start().starts_with("<|im_start|>");
+        let is_raw_with_trailing_assistant = e.role == "raw"
+            && e.content.contains("<tool_response>")
+            && e.content.contains("<|im_start|>assistant");
+        if is_legacy_user_wrapped || is_raw_with_trailing_assistant {
+            let norm = normalize_tool_response_chatml(&e.content);
+            e.role = "raw".to_string();
+            e.token_count = tok.encode(&norm, true).len();
+            e.content = norm;
+            changed = true;
+        }
+    }
+    (out, changed)
+}
+
 /// Update `ledger_entries[0]` (`role == "raw"`) when the live system prompt / shared `WASIp2`
 /// tool catalog has changed since the session was saved, preserving all conversation turns
 /// (`seq=1..N`). Returns `(updated_entries, refreshed)`.
@@ -295,6 +321,23 @@ fn format_folded_group_entries(
     (assistant_entry, user_entry)
 }
 
+fn is_native_host_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "list_files"
+            | "grep_files"
+            | "edit_file"
+            | "write_file"
+            | "delete_file"
+            | "run_cargo_test"
+            | "list_wasm_tools"
+            | "invoke_wasm_tool"
+            | "forge_wasm_tool"
+            | "run_wasm_check"
+    )
+}
+
 fn record_wasm_breadcrumb(
     call: &ParsedToolCall,
     forged_wasm: &mut Vec<String>,
@@ -319,6 +362,11 @@ fn record_wasm_breadcrumb(
                 if !invoked_wasm.iter().any(|x| x == n) {
                     invoked_wasm.push(n.to_string());
                 }
+            }
+        }
+        other if !other.is_empty() && !is_native_host_tool(other) => {
+            if !invoked_wasm.iter().any(|x| x == other) {
+                invoked_wasm.push(other.to_string());
             }
         }
         _ => {}

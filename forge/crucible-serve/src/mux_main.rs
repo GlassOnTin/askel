@@ -799,8 +799,10 @@ fn main() -> Result<(), String> {
         if let Some(ref adir) = auto_save_dir {
             let n = mgr.auto_save_all(adir, model_sha)?;
             println!("AUTO-SAVE [cpu]: persisted {n} workspace(s) to {}", adir.display());
+            mgr.close_all_preserving_worktrees();
+        } else {
+            mgr.close_all();
         }
-        mgr.close_all();
         return Ok(());
     }
 
@@ -943,8 +945,10 @@ fn main() -> Result<(), String> {
     if let Some(ref adir) = auto_save_dir {
         let n = mgr.auto_save_all(adir, model_sha, &engine, &mut pools)?;
         println!("AUTO-SAVE [gpu]: persisted {n} workspace(s) to {}", adir.display());
+        mgr.close_all_preserving_worktrees(&engine, &mut pools);
+    } else {
+        mgr.close_all(&engine, &mut pools);
     }
-    mgr.close_all(&engine, &mut pools);
     Ok(())
 }
 

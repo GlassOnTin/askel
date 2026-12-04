@@ -739,6 +739,22 @@ impl WasmToolStore {
             .collect()
     }
 
+    /// Returns `true` when `name` is currently registered in `<tools_dir>/index.json`.
+    pub fn has_tool(&self, name: &str) -> bool {
+        self.read_index_map()
+            .map(|m| m.contains_key(name))
+            .unwrap_or(false)
+    }
+
+    /// Return sorted registered tool names for passing into `agent-orchestrator.wasm`.
+    pub fn list_tool_names(&self) -> Vec<String> {
+        self.list_tools()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.name)
+            .collect()
+    }
+
     /// Fail-closed verification + warm resident execution of registered `WASIp2` tool `name`.
     pub fn invoke_tool(
         &self,
@@ -790,11 +806,19 @@ impl WasmToolStore {
         }
         let verify_us = t_ver.elapsed().as_secs_f64() * 1e6;
 
+        // Verified Ed25519-signed tools run with 50M fuel headroom (so 8,000-line / 310 KiB
+        // files like qwen4_sm120.cu or systems.tsx complete in ~1 ms without OutOfFuel) while
+        // still enforcing 16 MiB memory and 500 ms wall-clock caps. Self-tests on freshly forged
+        // tools keep strict 10M default fuel so adversarial infinite-loop bombs trap in < 5 ms.
+        let limits = WasmResourceLimits {
+            max_fuel: 50_000_000,
+            ..WasmResourceLimits::default()
+        };
         let res = self.sandbox.run_tool_with_limits(
             name,
             &[],
             stdin_bytes,
-            WasmResourceLimits::default(),
+            limits,
         )?;
         Ok(WasmToolExecOutcome {
             name: entry.name.clone(),
