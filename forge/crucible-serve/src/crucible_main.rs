@@ -39,6 +39,7 @@ use crucible_serve::resident_tools::{build_interactive_system_prompt, SigintTurn
 use crucible_serve::sandbox_exec::{
     default_immutable_rel_paths, interactive_immutable_rel_paths, run_contained_cargo_test,
 };
+use crucible_serve::term_gfx::{run_interactive_tty_gfx, TermGfxProtocol};
 use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
 use crucible_serve::wasm_tool_store::WasmToolStore;
 use crucible_serve::wasm_ui_server::{WasmUiServer, DEFAULT_UI_BIND};
@@ -111,6 +112,7 @@ fn print_slash_help() {
          \x20 /promote [commit message]   commit edits to crucible/<label> (blocks untrusted)\n\
          \x20 /list | /status             list workspaces or show active status\n\
          \x20 /tools [name|rollback <n>]  list, inspect source/tests/fuel, or roll back WASIp2 tools\n\
+         \x20 /gfx <tool> [proto] [path]  interactive terminal graphics (kitty|iterm2|sixel|blocks + touch)\n\
          \x20 /ui [tool [path] | stop]    serve interactive WASIp2 UI & /stream/<tool> video on 127.0.0.1\n\
          \x20 /compact [keep_steps]       fold older tool dumps while keeping turns & WASIp2 tools\n\
          \x20 /clear | /reset             reset KV+SSM context in place (keeps /fork worktree & WASIp2 tools)\n\
@@ -252,6 +254,42 @@ fn handle_ui_subcommand(
                 }
             }
         }
+    }
+}
+
+fn handle_gfx_command(
+    store: Option<&WasmToolStore>,
+    tool: &str,
+    proto_opt: Option<&str>,
+    path_opt: Option<&str>,
+    active_ws_root: Option<&Path>,
+) {
+    let Some(store) = store else {
+        eprintln!("shared WASIp2 tool store unavailable");
+        return;
+    };
+    let parsed_proto = match proto_opt {
+        Some(raw) => match TermGfxProtocol::parse(raw) {
+            Some(p) => Some(p),
+            None => {
+                eprintln!(
+                    "unknown terminal graphics protocol '{raw}' (expected kitty, iterm2, sixel, or blocks)"
+                );
+                return;
+            }
+        },
+        None => None,
+    };
+    match run_interactive_tty_gfx(store, tool, parsed_proto, path_opt, active_ws_root) {
+        Ok(stats) => {
+            println!(
+                "gfx closed · {tool} · {} · {} frame(s) · {} event(s)",
+                stats.protocol.label(),
+                stats.frames_rendered,
+                stats.events_dispatched
+            );
+        }
+        Err(e) => eprintln!("gfx error: {e}"),
     }
 }
 
@@ -852,6 +890,24 @@ impl CpuSession {
                     &sub,
                 );
             }
+            SlashCommand::Gfx {
+                tool,
+                protocol,
+                path,
+            } => {
+                let ws_root = self
+                    .mgr
+                    .active_name()
+                    .and_then(|n| self.mgr.get(n))
+                    .map(|w| w.workspace_root.clone());
+                handle_gfx_command(
+                    self.tool_store.as_deref(),
+                    &tool,
+                    protocol.as_deref(),
+                    path.as_deref(),
+                    ws_root.as_deref(),
+                );
+            }
             SlashCommand::Reset => {
                 let active = self
                     .mgr
@@ -1333,6 +1389,24 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     .and_then(|n| mgr.get(n))
                     .map(|w| w.workspace_root.clone());
                 handle_ui_subcommand(Some(&tool_store), &mut ui_server, ws_root, &sub);
+                Ok(true)
+            }
+            SlashCommand::Gfx {
+                tool,
+                protocol,
+                path,
+            } => {
+                let ws_root = mgr
+                    .active_name()
+                    .and_then(|n| mgr.get(n))
+                    .map(|w| w.workspace_root.clone());
+                handle_gfx_command(
+                    Some(&tool_store),
+                    &tool,
+                    protocol.as_deref(),
+                    path.as_deref(),
+                    ws_root.as_deref(),
+                );
                 Ok(true)
             }
             SlashCommand::Reset => {

@@ -20,6 +20,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/list",
     "/tools",
     "/ui",
+    "/gfx",
     "/clear",
     "/compact",
     "/reset",

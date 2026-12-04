@@ -90,7 +90,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let orch = WasmTurnOrchestrator::load_default()?;
     let store = Arc::new(WasmToolStore::open(tmp.join("gate1-tools"))?);
     let sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&store));
-    if !sys_prompt.contains("WASIp2 UI & pixel-stream convention") {
+    if !sys_prompt.contains("pixel-stream convention") {
         return Err("Gate 1 FAIL: orchestrator prompt missing WASIp2 UI convention".into());
     }
     for forbidden in ["create_ui", "serve_ui", "stream_video", "open_window"] {

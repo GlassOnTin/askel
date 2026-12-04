@@ -20,8 +20,10 @@ use crate::sandbox_exec::{
     is_immutable_rel_path, read_workspace_file_nofollow, resolve_workspace_path_no_symlinks,
     write_workspace_file_nofollow, TURN_CANCELLED_ERR,
 };
+use crate::term_gfx::maybe_emit_inline_chat_ppm;
 use crate::wasm_orchestrator::WasmTurnOrchestrator;
 use crate::wasm_tool_store::{WasmToolStore, WasmToolTestCase};
+use crate::wasm_ui_server::parse_ppm_p6;
 use crate::workspace_mux::WorkspaceTaint;
 
 const IGNORED_WORKSPACE_DIRS: &[&str] = &[
@@ -741,18 +743,39 @@ fn invoke_shared_wasm_tool(
     };
 
     match store.invoke_tool(tool_name, &stdin_bytes) {
-        Ok(res) if res.ok => SingleToolOutcome {
-            tool_name: call_label.to_string(),
-            output: format!(
-                "{}\n[wasm:{tool_name} sha256={} exec={:.1}us fuel={}]",
-                res.stdout.trim_end(),
-                &res.sha256[..res.sha256.len().min(12)],
-                res.exec_us,
-                res.fuel_used
-            ),
-            wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
-            ..SingleToolOutcome::default()
-        },
+        Ok(res) if res.ok => {
+            let formatted_out = if let Some(ppm) = parse_ppm_p6(&res.stdout_bytes) {
+                let emitted = maybe_emit_inline_chat_ppm(ppm.width, ppm.height, ppm.rgb);
+                let note = if emitted {
+                    "rendered inline to terminal"
+                } else {
+                    "valid P6 frame; view via /gfx or /ui"
+                };
+                format!(
+                    "OK: {}x{} RGB P6 frame ({note}, state={})\n[wasm:{tool_name} sha256={} exec={:.1}us fuel={}]",
+                    ppm.width,
+                    ppm.height,
+                    ppm.state_json.as_deref().unwrap_or("{}"),
+                    &res.sha256[..res.sha256.len().min(12)],
+                    res.exec_us,
+                    res.fuel_used
+                )
+            } else {
+                format!(
+                    "{}\n[wasm:{tool_name} sha256={} exec={:.1}us fuel={}]",
+                    res.stdout.trim_end(),
+                    &res.sha256[..res.sha256.len().min(12)],
+                    res.exec_us,
+                    res.fuel_used
+                )
+            };
+            SingleToolOutcome {
+                tool_name: call_label.to_string(),
+                output: formatted_out,
+                wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
+                ..SingleToolOutcome::default()
+            }
+        }
         Ok(res) => SingleToolOutcome {
             tool_name: call_label.to_string(),
             output: format!(
@@ -1095,6 +1118,13 @@ pub fn execute_resident_tool_call_cancellable(
                         Some(p) => format!(", upgraded_from={}", &p[..p.len().min(12)]),
                         None => String::new(),
                     };
+                    let st_trimmed = f.selftest_stdout.trim();
+                    let st_preview: String = if st_trimmed.chars().count() > 240 {
+                        let head: String = st_trimmed.chars().take(240).collect();
+                        format!("{head}...")
+                    } else {
+                        st_trimmed.to_string()
+                    };
                     SingleToolOutcome {
                         tool_name: call.name.clone(),
                         output: format!(
@@ -1108,7 +1138,7 @@ pub fn execute_resident_tool_call_cancellable(
                             f.max_selftest_fuel,
                             f.compile_ms,
                             f.selftest_us,
-                            f.selftest_stdout.trim(),
+                            st_preview,
                             f.entry.name
                         ),
                         wasm_exec_us: Some((f.entry.name.clone(), f.selftest_us)),

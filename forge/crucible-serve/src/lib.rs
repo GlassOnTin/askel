@@ -12,6 +12,7 @@ pub mod line_editor;
 pub mod protocol;
 pub mod resident_tools;
 pub mod sandbox_exec;
+pub mod term_gfx;
 pub mod wasm_orchestrator;
 pub mod wasm_tool_store;
 pub mod wasm_ui_server;

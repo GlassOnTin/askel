@@ -672,6 +672,11 @@ pub enum SlashCommand {
     Status,
     Tools(ToolsSubcommand),
     Ui(UiSubcommand),
+    Gfx {
+        tool: String,
+        protocol: Option<String>,
+        path: Option<String>,
+    },
     Reset,
     Compact(Option<usize>),
     Drop(Option<String>),
@@ -717,6 +722,16 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
         "/ui" => match rest.as_slice() {
             [] => Some(SlashCommand::Ui(UiSubcommand::Index)),
             ["stop"] => Some(SlashCommand::Ui(UiSubcommand::Stop)),
+            ["--tty", tool] => Some(SlashCommand::Gfx {
+                tool: (*tool).to_string(),
+                protocol: None,
+                path: None,
+            }),
+            ["--tty", tool, path] => Some(SlashCommand::Gfx {
+                tool: (*tool).to_string(),
+                protocol: None,
+                path: Some((*path).to_string()),
+            }),
             [tool] => Some(SlashCommand::Ui(UiSubcommand::Open {
                 tool: (*tool).to_string(),
                 path: None,
@@ -726,7 +741,42 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
                 path: Some((*path).to_string()),
             })),
             _ => Some(SlashCommand::Unknown(
-                "usage: /ui [tool [workspace_path] | stop]".into(),
+                "usage: /ui [tool [workspace_path] | --tty <tool> [path] | stop]".into(),
+            )),
+        },
+        "/gfx" => match rest.as_slice() {
+            [tool] => Some(SlashCommand::Gfx {
+                tool: (*tool).to_string(),
+                protocol: None,
+                path: None,
+            }),
+            [tool, second] => {
+                let low = second.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "kitty" | "apc" | "iterm" | "iterm2" | "osc1337" | "1337" | "sixel" | "dcs"
+                        | "blocks" | "halfblock" | "ansi" | "utf8"
+                ) {
+                    Some(SlashCommand::Gfx {
+                        tool: (*tool).to_string(),
+                        protocol: Some(low),
+                        path: None,
+                    })
+                } else {
+                    Some(SlashCommand::Gfx {
+                        tool: (*tool).to_string(),
+                        protocol: None,
+                        path: Some((*second).to_string()),
+                    })
+                }
+            }
+            [tool, proto, path] => Some(SlashCommand::Gfx {
+                tool: (*tool).to_string(),
+                protocol: Some(proto.to_ascii_lowercase()),
+                path: Some((*path).to_string()),
+            }),
+            _ => Some(SlashCommand::Unknown(
+                "usage: /gfx <tool> [kitty|iterm2|sixel|blocks] [workspace_path]".into(),
             )),
         },
         "/reset" | "/clear" => Some(SlashCommand::Reset),
@@ -1106,6 +1156,22 @@ mod tests {
                 tool: "wave_lab".into(),
                 path: Some("src/lib.rs".into()),
             }))
+        );
+        assert_eq!(
+            parse_interactive_line("/gfx wave_lab kitty src/lib.rs"),
+            Some(SlashCommand::Gfx {
+                tool: "wave_lab".into(),
+                protocol: Some("kitty".into()),
+                path: Some("src/lib.rs".into()),
+            })
+        );
+        assert_eq!(
+            parse_interactive_line("/ui --tty wave_lab"),
+            Some(SlashCommand::Gfx {
+                tool: "wave_lab".into(),
+                protocol: None,
+                path: None,
+            })
         );
         assert_eq!(parse_interactive_line("/clear"), Some(SlashCommand::Reset));
         assert_eq!(parse_interactive_line("/reset"), Some(SlashCommand::Reset));

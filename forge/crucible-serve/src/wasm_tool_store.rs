@@ -1398,7 +1398,17 @@ impl WasmToolStore {
                     st_res.stdout, tc.expected_output_substr
                 ));
             }
-            last_stdout = st_res.stdout;
+            last_stdout =
+                if let Some(ppm) = crate::wasm_ui_server::parse_ppm_p6(&st_res.stdout_bytes) {
+                    format!(
+                        "[P6 {}x{} RGB frame, state={}]",
+                        ppm.width,
+                        ppm.height,
+                        ppm.state_json.as_deref().unwrap_or("{}")
+                    )
+                } else {
+                    st_res.stdout
+                };
         }
 
         let new_sha = digest_to_hex(&sha256_bytes(&wasm_bytes));

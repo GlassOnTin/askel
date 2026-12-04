@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crucible_runtime::sandbox::{
-    inspect_proc_self_maps, ProcessMapsAudit, WasmStaticInspection, Wasip2Sandbox,
+    inspect_proc_self_maps, ProcessMapsAudit, WasmResourceLimits, WasmStaticInspection,
+    Wasip2Sandbox,
 };
 use serde_json::{json, Value};
 
@@ -160,17 +161,25 @@ impl WasmTurnOrchestrator {
 
     fn invoke_json(&self, payload: &Value) -> Result<(Value, f64), String> {
         let stdin_bytes = payload.to_string().into_bytes();
-        let res = self
-            .sandbox
-            .run_tool("agent-orchestrator", &[], &stdin_bytes)?;
+        let limits = WasmResourceLimits {
+            max_fuel: 50_000_000,
+            ..WasmResourceLimits::default()
+        };
+        let res =
+            self.sandbox
+                .run_tool_with_limits("agent-orchestrator", &[], &stdin_bytes, limits)?;
         let total_us = res.instantiate_us + res.run_us;
         if let Ok(mut guard) = self.latencies_us.lock() {
             guard.push(total_us);
         }
         if !res.ok {
+            let cmd = payload.get("cmd").and_then(Value::as_str).unwrap_or("?");
             return Err(format!(
-                "agent-orchestrator.wasm trapped/failed: trap={:?} stderr={}",
-                res.trap, res.stderr
+                "agent-orchestrator.wasm trapped/failed (cmd={cmd}, in_bytes={}, fuel={}): trap={:?} stderr={}",
+                stdin_bytes.len(),
+                res.fuel_used,
+                res.trap,
+                res.stderr
             ));
         }
         let val: Value = serde_json::from_str(res.stdout.trim()).map_err(|e| {
