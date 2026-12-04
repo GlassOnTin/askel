@@ -28,14 +28,21 @@ use crucible_runtime::gguf::QwenBpeTokenizer;
 use crucible_runtime::sha256::{digest_to_hex, sha256_bytes, Sha256Digest};
 use serde_json::{json, Value};
 
+use crate::context_mgmt::{
+    active_gpu_branch_mem_mib, compact_ledger_entries, normalize_tool_response_chatml,
+    CompactMetrics,
+};
+pub use crate::context_mgmt::{
+    heal_dangling_tool_call_ledger, refresh_ledger_system_prompt, render_ledger_prompt,
+};
 use crate::git_worktree::{
     create_worktree_fork, format_worktree_branch_name, git_worktree_diff,
     git_worktree_diff_verified, git_worktree_rollback, git_worktree_rollback_verified,
     is_git_repo, promote_to_git_branch_verified, remove_worktree, GitWorktreeMeta,
 };
 use crate::resident_tools::{
-    execute_resident_tool_call_cancellable, format_tool_trace, inject_step_limit_note,
-    ToolAskMetrics, ToolCallStreamFilter,
+    build_interactive_system_prompt, execute_resident_tool_call_cancellable, format_tool_trace,
+    inject_step_limit_note, ToolAskMetrics, ToolCallStreamFilter,
 };
 use crate::sandbox_exec::{
     is_immutable_rel_path, write_workspace_file_nofollow, WorkspaceSnapshot,
@@ -449,85 +456,6 @@ pub fn parse_ledger_jsonl(raw: &str) -> Result<Vec<LedgerEntry>, String> {
         });
     }
     Ok(entries)
-}
-
-/// Build the exact chat prompt string represented by a Canonical Replay Ledger.
-/// Self-heal a saved session ledger by truncating any dangling `assistant` `<tool_call>` that
-/// lacks a subsequent `<tool_response>` user turn (along with its incomplete trailing tool turn).
-/// Returns `(healed_entries, removed_count)`.
-pub fn heal_dangling_tool_call_ledger(entries: &[LedgerEntry]) -> (Vec<LedgerEntry>, usize) {
-    let mut cut_at = entries.len();
-    for (i, e) in entries.iter().enumerate() {
-        if e.role == "assistant" && e.content.contains("<tool_call>") {
-            let has_response = entries
-                .get(i + 1)
-                .map(|n| n.role == "user" && n.content.contains("<tool_response>"))
-                .unwrap_or(false);
-            if !has_response {
-                cut_at = i;
-                break;
-            }
-        }
-    }
-    // Also peel back any trailing incomplete tool_call/tool_response loop entries (and the
-    // unanswered user question that started the aborted turn if we truncated anything).
-    let mut healed = entries[..cut_at].to_vec();
-    let had_dangling = cut_at < entries.len();
-    while let Some(last) = healed.last() {
-        let is_tool_resp = last.role == "user" && last.content.contains("<tool_response>");
-        let is_tool_call = last.role == "assistant" && last.content.contains("<tool_call>");
-        if is_tool_resp || is_tool_call {
-            healed.pop();
-        } else {
-            break;
-        }
-    }
-    if had_dangling && healed.len() > 2 {
-        if let Some(last) = healed.last() {
-            if last.role == "user" {
-                healed.pop();
-            }
-        }
-    }
-    let removed = entries.len().saturating_sub(healed.len());
-    for (idx, e) in healed.iter_mut().enumerate() {
-        e.seq = idx;
-    }
-    (healed, removed)
-}
-
-/// Update `ledger_entries[0]` (`role == "raw"`) when the live system prompt / shared `WASIp2`
-/// tool catalog has changed since the session was saved, preserving all conversation turns
-/// (`seq=1..N`). Returns `(updated_entries, refreshed)`.
-pub fn refresh_ledger_system_prompt(
-    entries: &[LedgerEntry],
-    current_system_prompt: &str,
-    tok: &QwenBpeTokenizer,
-) -> (Vec<LedgerEntry>, bool) {
-    if let Some(first) = entries.first() {
-        if first.role == "raw" && first.content != current_system_prompt {
-            let mut updated = entries.to_vec();
-            updated[0].content = current_system_prompt.to_string();
-            updated[0].token_count = tok.encode(current_system_prompt, true).len();
-            return (updated, true);
-        }
-    }
-    (entries.to_vec(), false)
-}
-
-pub fn render_ledger_prompt(entries: &[LedgerEntry]) -> String {
-    let mut prompt = String::new();
-    for e in entries {
-        if e.role == "raw" {
-            prompt.push_str(&e.content);
-        } else {
-            prompt.push_str(&format!(
-                "<|im_start|>{}\n{}<|im_end|>\n",
-                e.role, e.content
-            ));
-        }
-    }
-    prompt
 }
 
 /// Auto-save manifest entry stored in `<auto_save_dir>/manifest.json`.
@@ -1937,6 +1865,7 @@ impl WorkspaceManager {
         let mut orchestrator_latencies_us = Vec::new();
         let mut policy_denied = None;
         let mut turn_cancelled = false;
+        let mut any_tool_forged = false;
 
         for step_idx in 1..=(max_tool_steps + 1) {
             if is_cancelled() {
@@ -2236,6 +2165,9 @@ impl WorkspaceManager {
                         if let Some(we) = res.wasm_exec_us {
                             wasm_tool_exec_us.push(we);
                         }
+                        if res.forged_tool.is_some() {
+                            any_tool_forged = true;
+                        }
                         raw_outputs.push((res.tool_name, res.output));
                     }
                     if turn_cancelled {
@@ -2256,11 +2188,13 @@ impl WorkspaceManager {
                     };
                     let delta_chunk = format!("<|im_end|>\n{turn_body}");
                     next_prefill_ids = tok.encode(&delta_chunk, true);
+                    let norm_resp = normalize_tool_response_chatml(&turn_body);
+                    let norm_toks = tok.encode(&norm_resp, true).len();
                     new_ledger.push(LedgerEntry {
                         seq: next_seq,
-                        role: "user".into(),
-                        content: turn_body,
-                        token_count: next_prefill_ids.len(),
+                        role: "raw".into(),
+                        content: norm_resp,
+                        token_count: norm_toks,
                     });
                     next_seq += 1;
                 }
@@ -2325,6 +2259,15 @@ impl WorkspaceManager {
             entry.checkpoint_ledger_len = Some(pre_ledger_len);
             entry.committed_tokens += total_committed_delta + end_ids.len();
             entry.ledger_entries.extend(new_ledger);
+            if any_tool_forged {
+                let refreshed_sys = build_interactive_system_prompt(Some(orchestrator), tool_store);
+                if let Some(first) = entry.ledger_entries.first_mut() {
+                    if first.role == "raw" {
+                        first.token_count = tok.encode(&refreshed_sys, true).len();
+                        first.content = refreshed_sys;
+                    }
+                }
+            }
             fs::write(&entry.ledger_path, serialize_ledger_jsonl(&entry.ledger_entries))
                 .map_err(|e| format!("write {}: {e}", entry.ledger_path.display()))?;
         }
@@ -2351,12 +2294,181 @@ impl WorkspaceManager {
         })
     }
 
+    /// In-place `/clear` & `/reset`: releases old GPU KV+SSM slabs (`0` leaks) and rebuilds
+    /// `[seq=0 (fresh_sys_prompt), seq=1 (fresh_repo_context)]` WITHOUT dropping `/fork` git
+    /// worktrees, `parent_root`, `baseline_snapshot`, `immutable_rel_paths`, or `taint`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_workspace_context<'c0, 'c1>(
+        &mut self,
+        name: &str,
+        fresh_sys_prompt: &str,
+        fresh_repo_context: &str,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        tok: &QwenBpeTokenizer,
+    ) -> Result<(usize, usize, f64), String> {
+        if !self.workspaces.contains_key(name) {
+            return Err(format!("workspace '{name}' not found"));
+        }
+        if self.active_name.as_deref() != Some(name) {
+            let _ = self.park_active_to_ddr5(engine, pools)?;
+        }
+        let new_ledger = vec![
+            LedgerEntry {
+                seq: 0,
+                role: "raw".into(),
+                content: fresh_sys_prompt.to_string(),
+                token_count: tok.encode(fresh_sys_prompt, true).len(),
+            },
+            LedgerEntry {
+                seq: 1,
+                role: "user".into(),
+                content: fresh_repo_context.to_string(),
+                token_count: tok.encode(fresh_repo_context, false).len(),
+            },
+        ];
+        let prompt = render_ledger_prompt(&new_ledger);
+        let ids = tok.encode(&prompt, true);
+
+        let (before_tokens, ledger_path) = {
+            let entry = self
+                .workspaces
+                .get_mut(name)
+                .ok_or_else(|| format!("workspace '{name}' not found"))?;
+            let before = entry.committed_tokens;
+            let old_slot = std::mem::replace(
+                &mut entry.slot,
+                BranchSlot::ActiveGpu(engine.cow_new_branch(pools)?),
+            );
+            if let BranchSlot::ActiveGpu(mut old_br) = old_slot {
+                old_br.release(pools);
+            }
+            (before, entry.ledger_path.clone())
+        };
+
+        let mut br = engine.cow_new_branch(pools)?;
+        let t0 = Instant::now();
+        let _ = engine.prefill_tokens_batched(&ids, false, false, pools, &mut br)?;
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let after_tokens = ids.len();
+
+        let serialized = serialize_ledger_jsonl(&new_ledger);
+        let tmp_path = ledger_path.with_extension("jsonl.tmp");
+        fs::write(&tmp_path, &serialized)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &ledger_path)
+            .map_err(|e| format!("rename {}: {e}", ledger_path.display()))?;
+
+        if let Some(entry) = self.workspaces.get_mut(name) {
+            let placeholder = std::mem::replace(&mut entry.slot, BranchSlot::ActiveGpu(br));
+            if let BranchSlot::ActiveGpu(mut tmp_br) = placeholder {
+                tmp_br.release(pools);
+            }
+            entry.checkpoint_parked = None;
+            entry.checkpoint_ledger_len = None;
+            entry.poisoned = false;
+            entry.committed_tokens = after_tokens;
+            entry.ledger_entries = new_ledger;
+        }
+        self.active_name = Some(name.to_string());
+        Ok((before_tokens, after_tokens, prefill_ms))
+    }
+
+    /// In-place `/compact [keep_recent_tool_steps]`: folds bulky older `<tool_response>` entries
+    /// while preserving live `WASIp2` tools in `seq=0`, fresh repo context in `seq=1`, human user
+    /// turns, final assistant syntheses, and `/fork` git worktrees with `0` leaked GPU slabs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_workspace_context<'c0, 'c1>(
+        &mut self,
+        name: &str,
+        fresh_sys_prompt: &str,
+        fresh_repo_context: &str,
+        keep_recent_tool_steps: usize,
+        wasm_tools_preserved: usize,
+        engine: &mut ServerEngine<'c0, 'c1>,
+        pools: &mut ServerPools<'c0, 'c1>,
+        tok: &QwenBpeTokenizer,
+    ) -> Result<CompactMetrics, String> {
+        if !self.workspaces.contains_key(name) {
+            return Err(format!("workspace '{name}' not found"));
+        }
+        if self.active_name.as_deref() != Some(name) {
+            let _ = self.park_active_to_ddr5(engine, pools)?;
+        }
+
+        let (before_tokens, before_entries, compacted, folded_tool_steps, ledger_path) = {
+            let entry = self
+                .workspaces
+                .get_mut(name)
+                .ok_or_else(|| format!("workspace '{name}' not found"))?;
+            let before_tok = entry.committed_tokens;
+            let before_ent = entry.ledger_entries.len();
+            let (compacted, folded) = compact_ledger_entries(
+                &entry.ledger_entries,
+                fresh_sys_prompt,
+                fresh_repo_context,
+                keep_recent_tool_steps,
+                tok,
+            );
+            let old_slot = std::mem::replace(
+                &mut entry.slot,
+                BranchSlot::ActiveGpu(engine.cow_new_branch(pools)?),
+            );
+            if let BranchSlot::ActiveGpu(mut old_br) = old_slot {
+                old_br.release(pools);
+            }
+            (before_tok, before_ent, compacted, folded, entry.ledger_path.clone())
+        };
+
+        let prompt = render_ledger_prompt(&compacted);
+        let ids = tok.encode(&prompt, true);
+        let mut br = engine.cow_new_branch(pools)?;
+        let t0 = Instant::now();
+        let _ = engine.prefill_tokens_batched(&ids, false, false, pools, &mut br)?;
+        let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let after_tokens = ids.len();
+        let after_entries = compacted.len();
+
+        let serialized = serialize_ledger_jsonl(&compacted);
+        let tmp_path = ledger_path.with_extension("jsonl.tmp");
+        fs::write(&tmp_path, &serialized)
+            .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &ledger_path)
+            .map_err(|e| format!("rename {}: {e}", ledger_path.display()))?;
+
+        if let Some(entry) = self.workspaces.get_mut(name) {
+            let placeholder = std::mem::replace(&mut entry.slot, BranchSlot::ActiveGpu(br));
+            if let BranchSlot::ActiveGpu(mut tmp_br) = placeholder {
+                tmp_br.release(pools);
+            }
+            entry.checkpoint_parked = None;
+            entry.checkpoint_ledger_len = None;
+            entry.poisoned = false;
+            entry.committed_tokens = after_tokens;
+            entry.ledger_entries = compacted;
+        }
+        self.active_name = Some(name.to_string());
+        Ok(CompactMetrics {
+            workspace: name.to_string(),
+            before_tokens,
+            after_tokens,
+            before_entries,
+            after_entries,
+            folded_tool_steps,
+            prefill_ms,
+            wasm_tools_preserved,
+        })
+    }
+
     pub fn list_workspaces(&self) -> Vec<WorkspaceStatusRow> {
         self.workspaces
             .values()
             .map(|w| {
                 let (loc, mem_mib) = match &w.slot {
-                    BranchSlot::ActiveGpu(_) => ("GPU (active)".to_string(), 0.0),
+                    BranchSlot::ActiveGpu(_) => (
+                        "GPU (active)".to_string(),
+                        active_gpu_branch_mem_mib(w.committed_tokens),
+                    ),
                     BranchSlot::ParkedDdr5(p) => (
                         "DDR5 (parked)".to_string(),
                         (p.approx_ddr5_bytes() as f64) / (1024.0 * 1024.0),

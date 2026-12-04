@@ -32,6 +32,7 @@ use crucible_serve::cli_ux::{
     parse_interactive_line, select_best_model, workspace_name_from_dir, DiscoveredModel,
     GpuTopology, SlashCommand,
 };
+use crucible_serve::context_mgmt::resolve_auto_compact_threshold;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
 use crucible_serve::resident_tools::{build_interactive_system_prompt, SigintTurnGuard};
@@ -104,7 +105,8 @@ fn print_slash_help() {
          \x20 /promote [commit message]   commit edits to crucible/<label> (blocks untrusted)\n\
          \x20 /list | /status             list workspaces or show active status\n\
          \x20 /tools                      list shared Ed25519-signed WASIp2 tools\n\
-         \x20 /reset                      rebuild active workspace KV+SSM branch with fresh repo & tool context\n\
+         \x20 /compact [keep_steps]       fold older tool dumps while keeping turns & WASIp2 tools\n\
+         \x20 /clear | /reset             reset KV+SSM context in place (keeps /fork worktree & WASIp2 tools)\n\
          \x20 /drop [name]                release workspace and prune unpromoted worktree\n\
          \x20 /fix <task>                 run contained WASIp2 coding agent (--gpu)\n\
          \x20 /quit                       auto-save sessions and exit\n\
@@ -117,6 +119,20 @@ fn print_tool_event(trace: &str) {
         println!("\x1b[2m  -> {trace}\x1b[0m");
     } else {
         println!("  -> {trace}");
+    }
+}
+
+fn wasm_tool_count(store: Option<&WasmToolStore>) -> usize {
+    store
+        .and_then(|s| s.list_tools().ok())
+        .map(|v| v.len())
+        .unwrap_or(0)
+}
+
+fn format_auto_compact_label(is_gpu: bool) -> String {
+    match resolve_auto_compact_threshold(is_gpu) {
+        Some(t) => format!("{t} tok"),
+        None => "off".to_string(),
     }
 }
 
@@ -683,16 +699,22 @@ impl CpuSession {
             SlashCommand::List => print!("{}", format_workspace_table(&self.mgr.list_workspaces())),
             SlashCommand::Status => {
                 let active = self.mgr.active_name().unwrap_or("none");
-                let toks = self
+                let (toks, entries) = self
                     .mgr
                     .active_name()
                     .and_then(|n| self.mgr.get(n))
-                    .map(|w| w.committed_tokens)
-                    .unwrap_or(0);
+                    .map(|w| (w.committed_tokens, w.ledger_entries.len()))
+                    .unwrap_or((0, 0));
+                let pct = (toks as f64) * 100.0 / 32_768.0;
+                let n_tools = wasm_tool_count(self.tool_store.as_ref());
                 println!(
                     "cpu · {} · active={active} · {toks} tok · {} workspace(s) · 0 MiB VRAM",
                     self.discovered.display_name,
                     self.mgr.list_workspaces().len()
+                );
+                println!(
+                    "context: {toks} / 32768 tok ({pct:.1}%) · auto-compact={} · entries={entries} · wasm_tools={n_tools}",
+                    format_auto_compact_label(false)
                 );
             }
             SlashCommand::Tools => print_shared_tools(self.tool_store.as_ref()),
@@ -700,27 +722,58 @@ impl CpuSession {
                 let active = self
                     .mgr
                     .active_name()
-                    .ok_or_else(|| "no active workspace to reset".to_string())?
+                    .ok_or_else(|| "no active workspace to clear".to_string())?
                     .to_string();
-                let (root, imm, taint) = self
+                let root = self
                     .mgr
                     .get(&active)
-                    .map(|w| (w.workspace_root.clone(), w.immutable_rel_paths.clone(), w.taint))
+                    .map(|w| w.workspace_root.clone())
                     .ok_or_else(|| format!("workspace '{active}' not found"))?;
-                self.mgr.drop_workspace(&active)?;
                 let ctx_text = build_compact_repo_context(&root);
                 let sys_prompt = self.interactive_system_prompt();
-                let (toks, ms) = self.mgr.open_workspace_with_system_prompt(
+                let n_tools = wasm_tool_count(self.tool_store.as_ref());
+                let (before, after, ms) = self.mgr.reset_workspace_context(
                     &active,
-                    root,
-                    imm,
-                    taint,
-                    &ctx_text,
                     &sys_prompt,
+                    &ctx_text,
                     &self.model,
                     &self.tok,
                 )?;
-                println!("reset {active} · {toks} tok · {ms:.0} ms");
+                println!(
+                    "cleared {active} · {before} -> {after} tok · {ms:.0} ms · {n_tools} wasm tool(s) preserved"
+                );
+            }
+            SlashCommand::Compact(keep_opt) => {
+                let active = self
+                    .mgr
+                    .active_name()
+                    .ok_or_else(|| "no active workspace to compact".to_string())?
+                    .to_string();
+                let root = self
+                    .mgr
+                    .get(&active)
+                    .map(|w| w.workspace_root.clone())
+                    .ok_or_else(|| format!("workspace '{active}' not found"))?;
+                let ctx_text = build_compact_repo_context(&root);
+                let sys_prompt = self.interactive_system_prompt();
+                let n_tools = wasm_tool_count(self.tool_store.as_ref());
+                let cm = self.mgr.compact_workspace_context(
+                    &active,
+                    &sys_prompt,
+                    &ctx_text,
+                    keep_opt.unwrap_or(0),
+                    n_tools,
+                    &self.model,
+                    &self.tok,
+                )?;
+                println!(
+                    "compacted {active} · {} -> {} tok (folded {} tool step(s)) · {:.0} ms · {} wasm tool(s) preserved",
+                    cm.before_tokens,
+                    cm.after_tokens,
+                    cm.folded_tool_steps,
+                    cm.prefill_ms,
+                    cm.wasm_tools_preserved
+                );
             }
             SlashCommand::Drop(name_opt) => {
                 let target = name_opt
@@ -735,6 +788,38 @@ impl CpuSession {
                 );
             }
             SlashCommand::Ask(prompt) => {
+                if let Some(thresh) = resolve_auto_compact_threshold(false) {
+                    if let Some(active) = self.mgr.active_name().map(str::to_string) {
+                        if let Some((toks, root)) = self
+                            .mgr
+                            .get(&active)
+                            .map(|w| (w.committed_tokens, w.workspace_root.clone()))
+                        {
+                            if toks >= thresh {
+                                let ctx_text = build_compact_repo_context(&root);
+                                let sys_prompt = self.interactive_system_prompt();
+                                let n_tools = wasm_tool_count(self.tool_store.as_ref());
+                                if let Ok(cm) = self.mgr.compact_workspace_context(
+                                    &active,
+                                    &sys_prompt,
+                                    &ctx_text,
+                                    2,
+                                    n_tools,
+                                    &self.model,
+                                    &self.tok,
+                                ) {
+                                    print_tool_event(&format!(
+                                        "auto-compact: {} -> {} tok (folded {} tool step(s), {} wasm tool(s) preserved)",
+                                        cm.before_tokens,
+                                        cm.after_tokens,
+                                        cm.folded_tool_steps,
+                                        cm.wasm_tools_preserved
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut stdout = io::stdout();
                 let sigint = SigintTurnGuard::install();
                 if let Some(ref orch) = self.orch {
@@ -1037,10 +1122,21 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
             }
             SlashCommand::Status => {
                 let active = mgr.active_name().unwrap_or("none");
+                let (toks, entries) = mgr
+                    .active_name()
+                    .and_then(|n| mgr.get(n))
+                    .map(|w| (w.committed_tokens, w.ledger_entries.len()))
+                    .unwrap_or((0, 0));
+                let pct = (toks as f64) * 100.0 / 262_144.0;
+                let n_tools = wasm_tool_count(Some(&tool_store));
                 println!(
                     "gpu · {} · active={active} · live_slabs={:?}",
                     discovered.display_name,
                     pools.live_slabs_all()
+                );
+                println!(
+                    "context: {toks} / 262144 tok ({pct:.1}%) · auto-compact={} · entries={entries} · wasm_tools={n_tools}",
+                    format_auto_compact_label(true)
                 );
                 if let Ok(gpus) = NvmlProbe::snapshot() {
                     for g in gpus {
@@ -1056,27 +1152,58 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
             SlashCommand::Reset => {
                 let active = mgr
                     .active_name()
-                    .ok_or_else(|| "no active workspace to reset".to_string())?
+                    .ok_or_else(|| "no active workspace to clear".to_string())?
                     .to_string();
-                let (root, imm, taint) = mgr
+                let root = mgr
                     .get(&active)
-                    .map(|w| (w.workspace_root.clone(), w.immutable_rel_paths.clone(), w.taint))
+                    .map(|w| w.workspace_root.clone())
                     .ok_or_else(|| format!("workspace '{active}' not found"))?;
-                mgr.drop_workspace(&active, &engine, &mut pools)?;
                 let ctx_text = build_compact_repo_context(&root);
                 let sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
-                let (t, m) = mgr.open_workspace_with_system_prompt(
+                let n_tools = wasm_tool_count(Some(&tool_store));
+                let (before, after, m) = mgr.reset_workspace_context(
                     &active,
-                    root,
-                    imm,
-                    taint,
-                    &ctx_text,
                     &sys_prompt,
+                    &ctx_text,
                     &mut engine,
                     &mut pools,
                     &tok,
                 )?;
-                println!("reset {active} · {t} tok · {m:.0} ms");
+                println!(
+                    "cleared {active} · {before} -> {after} tok · {m:.0} ms · {n_tools} wasm tool(s) preserved"
+                );
+                Ok(true)
+            }
+            SlashCommand::Compact(keep_opt) => {
+                let active = mgr
+                    .active_name()
+                    .ok_or_else(|| "no active workspace to compact".to_string())?
+                    .to_string();
+                let root = mgr
+                    .get(&active)
+                    .map(|w| w.workspace_root.clone())
+                    .ok_or_else(|| format!("workspace '{active}' not found"))?;
+                let ctx_text = build_compact_repo_context(&root);
+                let sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
+                let n_tools = wasm_tool_count(Some(&tool_store));
+                let cm = mgr.compact_workspace_context(
+                    &active,
+                    &sys_prompt,
+                    &ctx_text,
+                    keep_opt.unwrap_or(0),
+                    n_tools,
+                    &mut engine,
+                    &mut pools,
+                    &tok,
+                )?;
+                println!(
+                    "compacted {active} · {} -> {} tok (folded {} tool step(s)) · {:.0} ms · {} wasm tool(s) preserved",
+                    cm.before_tokens,
+                    cm.after_tokens,
+                    cm.folded_tool_steps,
+                    cm.prefill_ms,
+                    cm.wasm_tools_preserved
+                );
                 Ok(true)
             }
             SlashCommand::Drop(name_opt) => {
@@ -1121,6 +1248,39 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                 Ok(true)
             }
             SlashCommand::Ask(prompt) => {
+                if let Some(thresh) = resolve_auto_compact_threshold(true) {
+                    if let Some(active) = mgr.active_name().map(str::to_string) {
+                        if let Some((toks, root)) = mgr
+                            .get(&active)
+                            .map(|w| (w.committed_tokens, w.workspace_root.clone()))
+                        {
+                            if toks >= thresh {
+                                let ctx_text = build_compact_repo_context(&root);
+                                let sys_prompt =
+                                    build_interactive_system_prompt(Some(&orch), Some(&tool_store));
+                                let n_tools = wasm_tool_count(Some(&tool_store));
+                                if let Ok(cm) = mgr.compact_workspace_context(
+                                    &active,
+                                    &sys_prompt,
+                                    &ctx_text,
+                                    2,
+                                    n_tools,
+                                    &mut engine,
+                                    &mut pools,
+                                    &tok,
+                                ) {
+                                    print_tool_event(&format!(
+                                        "auto-compact: {} -> {} tok (folded {} tool step(s), {} wasm tool(s) preserved)",
+                                        cm.before_tokens,
+                                        cm.after_tokens,
+                                        cm.folded_tool_steps,
+                                        cm.wasm_tools_preserved
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut stdout = io::stdout();
                 let sigint = SigintTurnGuard::install();
                 let m = mgr.ask_streaming_with_tools_cancellable(

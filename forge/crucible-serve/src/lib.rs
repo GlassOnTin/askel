@@ -4,6 +4,7 @@
 #[allow(dead_code)]
 pub mod agent_loop;
 pub mod cli_ux;
+pub mod context_mgmt;
 pub mod cpu_mux;
 pub mod git_worktree;
 pub mod line_editor;

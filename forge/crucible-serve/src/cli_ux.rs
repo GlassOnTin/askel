@@ -552,6 +552,7 @@ pub enum SlashCommand {
     Status,
     Tools,
     Reset,
+    Compact(Option<usize>),
     Drop(Option<String>),
     Fix(String),
     Quit,
@@ -580,7 +581,19 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
         "/list" => Some(SlashCommand::List),
         "/status" => Some(SlashCommand::Status),
         "/tools" => Some(SlashCommand::Tools),
-        "/reset" => Some(SlashCommand::Reset),
+        "/reset" | "/clear" => Some(SlashCommand::Reset),
+        "/compact" => match rest.as_slice() {
+            [] => Some(SlashCommand::Compact(None)),
+            [n_str] => match n_str.parse::<usize>() {
+                Ok(n) => Some(SlashCommand::Compact(Some(n))),
+                Err(_) => Some(SlashCommand::Unknown(
+                    "usage: /compact [keep_tool_steps]".into(),
+                )),
+            },
+            _ => Some(SlashCommand::Unknown(
+                "usage: /compact [keep_tool_steps]".into(),
+            )),
+        },
         "/open" => {
             let mut dir: Option<PathBuf> = None;
             let mut untrusted = false;
@@ -870,6 +883,22 @@ mod tests {
         );
         assert_eq!(parse_interactive_line("/test"), Some(SlashCommand::Test));
         assert_eq!(parse_interactive_line("/diff"), Some(SlashCommand::Diff));
+        assert_eq!(parse_interactive_line("/clear"), Some(SlashCommand::Reset));
+        assert_eq!(parse_interactive_line("/reset"), Some(SlashCommand::Reset));
+        assert_eq!(
+            parse_interactive_line("/compact"),
+            Some(SlashCommand::Compact(None))
+        );
+        assert_eq!(
+            parse_interactive_line("/compact 2"),
+            Some(SlashCommand::Compact(Some(2)))
+        );
+        assert_eq!(
+            parse_interactive_line("/compact nope"),
+            Some(SlashCommand::Unknown(
+                "usage: /compact [keep_tool_steps]".into()
+            ))
+        );
         assert_eq!(
             parse_interactive_line("/rollback"),
             Some(SlashCommand::Rollback)
