@@ -649,6 +649,14 @@ pub enum ToolsSubcommand {
     Rollback(String),
 }
 
+/// Subcommand action for interactive `/ui`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiSubcommand {
+    Index,
+    Open { tool: String, path: Option<String> },
+    Stop,
+}
+
 /// Parsed minimalist interactive input line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
@@ -663,6 +671,7 @@ pub enum SlashCommand {
     List,
     Status,
     Tools(ToolsSubcommand),
+    Ui(UiSubcommand),
     Reset,
     Compact(Option<usize>),
     Drop(Option<String>),
@@ -703,6 +712,21 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
             [name] => Some(SlashCommand::Tools(ToolsSubcommand::Inspect((*name).to_string()))),
             _ => Some(SlashCommand::Unknown(
                 "usage: /tools [name | rollback <name>]".into(),
+            )),
+        },
+        "/ui" => match rest.as_slice() {
+            [] => Some(SlashCommand::Ui(UiSubcommand::Index)),
+            ["stop"] => Some(SlashCommand::Ui(UiSubcommand::Stop)),
+            [tool] => Some(SlashCommand::Ui(UiSubcommand::Open {
+                tool: (*tool).to_string(),
+                path: None,
+            })),
+            [tool, path] => Some(SlashCommand::Ui(UiSubcommand::Open {
+                tool: (*tool).to_string(),
+                path: Some((*path).to_string()),
+            })),
+            _ => Some(SlashCommand::Unknown(
+                "usage: /ui [tool [workspace_path] | stop]".into(),
             )),
         },
         "/reset" | "/clear" => Some(SlashCommand::Reset),
@@ -1067,6 +1091,21 @@ mod tests {
             Some(SlashCommand::Tools(ToolsSubcommand::Rollback(
                 "code_outline".into()
             )))
+        );
+        assert_eq!(
+            parse_interactive_line("/ui"),
+            Some(SlashCommand::Ui(UiSubcommand::Index))
+        );
+        assert_eq!(
+            parse_interactive_line("/ui stop"),
+            Some(SlashCommand::Ui(UiSubcommand::Stop))
+        );
+        assert_eq!(
+            parse_interactive_line("/ui wave_lab src/lib.rs"),
+            Some(SlashCommand::Ui(UiSubcommand::Open {
+                tool: "wave_lab".into(),
+                path: Some("src/lib.rs".into()),
+            }))
         );
         assert_eq!(parse_interactive_line("/clear"), Some(SlashCommand::Reset));
         assert_eq!(parse_interactive_line("/reset"), Some(SlashCommand::Reset));

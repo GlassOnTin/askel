@@ -71,6 +71,7 @@ pub struct WasmExecResult {
     pub tool_name: String,
     pub ok: bool,
     pub stdout: String,
+    pub stdout_bytes: Vec<u8>,
     pub stderr: String,
     pub trap: Option<String>,
     pub instantiate_us: f64,
@@ -361,7 +362,7 @@ impl Wasip2Sandbox {
             .get(name)
             .ok_or_else(|| format!("WASIp2 tool '{name}' is not loaded"))?;
 
-        let stdout = MemoryOutputPipe::new(64 * 1024);
+        let stdout = MemoryOutputPipe::new(2 * 1024 * 1024);
         let stderr = MemoryOutputPipe::new(64 * 1024);
         let mut builder = WasiCtxBuilder::new();
         // Zero ambient authority: NO preopened_dir, NO inherit_network, NO inherit_env.
@@ -406,7 +407,8 @@ impl Wasip2Sandbox {
             .saturating_sub(store.get_fuel().unwrap_or(0));
         drop(store);
 
-        let out_s = String::from_utf8_lossy(&stdout.contents()).trim().to_string();
+        let raw_out = stdout.contents().to_vec();
+        let out_s = String::from_utf8_lossy(&raw_out).trim().to_string();
         let err_s = String::from_utf8_lossy(&stderr.contents()).trim().to_string();
 
         match call_res {
@@ -414,6 +416,7 @@ impl Wasip2Sandbox {
                 tool_name: name.to_string(),
                 ok: true,
                 stdout: out_s,
+                stdout_bytes: raw_out,
                 stderr: err_s,
                 trap: None,
                 instantiate_us,
@@ -424,6 +427,7 @@ impl Wasip2Sandbox {
                 tool_name: name.to_string(),
                 ok: false,
                 stdout: out_s,
+                stdout_bytes: raw_out,
                 stderr: err_s,
                 trap: Some("exit_nonzero".into()),
                 instantiate_us,
@@ -441,6 +445,7 @@ impl Wasip2Sandbox {
                     tool_name: name.to_string(),
                     ok: false,
                     stdout: out_s,
+                    stdout_bytes: raw_out,
                     stderr: err_s,
                     trap: Some(trap_name),
                     instantiate_us,
@@ -489,6 +494,7 @@ impl Wasip2Sandbox {
                     tool_name: export_fn.to_string(),
                     ok: false,
                     stdout: String::new(),
+                    stdout_bytes: Vec::new(),
                     stderr: format!("{e}"),
                     trap: Some("ResourceLimitExceeded::MemoryLimitExceeded".into()),
                     instantiate_us,
@@ -512,11 +518,14 @@ impl Wasip2Sandbox {
 
         match res {
             Ok(ret) => {
+                let out_str = format!("{ret}");
+                let out_b = out_str.as_bytes().to_vec();
                 if ret < 0 {
                     Ok(WasmExecResult {
                         tool_name: export_fn.to_string(),
                         ok: false,
-                        stdout: format!("{ret}"),
+                        stdout: out_str,
+                        stdout_bytes: out_b,
                         stderr: String::new(),
                         trap: Some("ResourceLimitExceeded::MemoryLimitExceeded".into()),
                         instantiate_us,
@@ -527,7 +536,8 @@ impl Wasip2Sandbox {
                     Ok(WasmExecResult {
                         tool_name: export_fn.to_string(),
                         ok: true,
-                        stdout: format!("{ret}"),
+                        stdout: out_str,
+                        stdout_bytes: out_b,
                         stderr: String::new(),
                         trap: None,
                         instantiate_us,
@@ -547,6 +557,7 @@ impl Wasip2Sandbox {
                     tool_name: export_fn.to_string(),
                     ok: false,
                     stdout: String::new(),
+                    stdout_bytes: Vec::new(),
                     stderr: format!("{e}"),
                     trap: Some(trap_name),
                     instantiate_us,

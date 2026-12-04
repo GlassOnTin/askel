@@ -14,4 +14,5 @@ pub mod resident_tools;
 pub mod sandbox_exec;
 pub mod wasm_orchestrator;
 pub mod wasm_tool_store;
+pub mod wasm_ui_server;
 pub mod workspace_mux;

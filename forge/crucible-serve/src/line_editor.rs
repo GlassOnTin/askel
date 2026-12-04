@@ -19,6 +19,7 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/status",
     "/list",
     "/tools",
+    "/ui",
     "/clear",
     "/compact",
     "/reset",

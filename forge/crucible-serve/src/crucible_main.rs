@@ -30,7 +30,7 @@ use crucible_serve::cli_ux::{
     build_compact_repo_context, default_state_dir, detect_and_pin_gpu_topology_for_model,
     detect_git_branch, discover_all_models, discover_artifact, discover_model, discover_repo_root,
     format_size, parse_interactive_line, select_best_model, workspace_name_from_dir,
-    DiscoveredModel, GpuTopology, SlashCommand, ToolsSubcommand,
+    DiscoveredModel, GpuTopology, SlashCommand, ToolsSubcommand, UiSubcommand,
 };
 use crucible_serve::context_mgmt::resolve_auto_compact_threshold;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
@@ -41,6 +41,7 @@ use crucible_serve::sandbox_exec::{
 };
 use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
 use crucible_serve::wasm_tool_store::WasmToolStore;
+use crucible_serve::wasm_ui_server::{WasmUiServer, DEFAULT_UI_BIND};
 use crucible_serve::workspace_mux::{format_workspace_table, WorkspaceManager, WorkspaceTaint};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -110,6 +111,7 @@ fn print_slash_help() {
          \x20 /promote [commit message]   commit edits to crucible/<label> (blocks untrusted)\n\
          \x20 /list | /status             list workspaces or show active status\n\
          \x20 /tools [name|rollback <n>]  list, inspect source/tests/fuel, or roll back WASIp2 tools\n\
+         \x20 /ui [tool [path] | stop]    serve interactive WASIp2 UI & /stream/<tool> video on 127.0.0.1\n\
          \x20 /compact [keep_steps]       fold older tool dumps while keeping turns & WASIp2 tools\n\
          \x20 /clear | /reset             reset KV+SSM context in place (keeps /fork worktree & WASIp2 tools)\n\
          \x20 /drop [name]                release workspace and prune unpromoted worktree\n\
@@ -189,6 +191,67 @@ fn handle_tools_subcommand(store: Option<&WasmToolStore>, sub: &ToolsSubcommand)
             }
             Err(e) => eprintln!("error rolling back '{name}': {e}"),
         },
+    }
+}
+
+fn handle_ui_subcommand(
+    store_arc: Option<&Arc<WasmToolStore>>,
+    ui_srv: &mut Option<WasmUiServer>,
+    active_ws_root: Option<PathBuf>,
+    sub: &UiSubcommand,
+) {
+    match sub {
+        UiSubcommand::Stop => {
+            if let Some(mut srv) = ui_srv.take() {
+                let url = srv.base_url();
+                srv.shutdown();
+                println!("stopped loopback UI server ({url})");
+            } else {
+                println!("loopback UI server is not running");
+            }
+        }
+        UiSubcommand::Index | UiSubcommand::Open { .. } => {
+            let Some(store) = store_arc else {
+                eprintln!("shared WASIp2 tool store unavailable");
+                return;
+            };
+            if let UiSubcommand::Open { tool, .. } = sub {
+                if !store.has_tool(tool) {
+                    eprintln!(
+                        "WASIp2 tool '{tool}' not registered (use /tools to list or ask the model to forge it)"
+                    );
+                    return;
+                }
+            }
+            if ui_srv.is_none() {
+                match WasmUiServer::start(Arc::clone(store), active_ws_root.clone(), DEFAULT_UI_BIND) {
+                    Ok(srv) => *ui_srv = Some(srv),
+                    Err(e) => {
+                        eprintln!("failed to start loopback UI server: {e}");
+                        return;
+                    }
+                }
+            }
+            if let Some(ref srv) = ui_srv {
+                srv.set_workspace_root(active_ws_root);
+                let base = srv.base_url();
+                match sub {
+                    UiSubcommand::Index => {
+                        println!("wasm ui ready · {base}/ (127.0.0.1 loopback, 0 net/FS WASI imports)");
+                    }
+                    UiSubcommand::Open { tool, path } => {
+                        let qs = match path.as_deref() {
+                            Some(p) if !p.is_empty() => format!("?path={p}"),
+                            _ => String::new(),
+                        };
+                        println!(
+                            "wasm ui ready · {base}/ui/{tool}{qs}  (pixel stream: {base}/stream/{tool}{qs})"
+                        );
+                    }
+                    UiSubcommand::Stop => {}
+                }
+            }
+        }
     }
 }
 
@@ -497,7 +560,8 @@ struct CpuSession {
     tok: QwenBpeTokenizer,
     mgr: CpuWorkspaceManager,
     orch: Option<WasmTurnOrchestrator>,
-    tool_store: Option<WasmToolStore>,
+    tool_store: Option<Arc<WasmToolStore>>,
+    ui_server: Option<WasmUiServer>,
     save_dir: Option<PathBuf>,
     startup_wake_ms: f64,
 }
@@ -517,11 +581,11 @@ impl CpuSession {
         let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
         let model = QwenModel::from_gguf(gguf, cfg.threads)?;
         let orch = resolve_wasm(cfg).and_then(|p| WasmTurnOrchestrator::load(&p).ok());
-        let tool_store = WasmToolStore::open_default().ok();
+        let tool_store = WasmToolStore::open_default().ok().map(Arc::new);
         let mut mgr = CpuWorkspaceManager::new(state_dir.clone())?;
         let mut startup_wake_ms = 0.0;
         let save_dir = if auto_save && !cfg.no_save {
-            let sys_prompt = build_interactive_system_prompt(orch.as_ref(), tool_store.as_ref());
+            let sys_prompt = build_interactive_system_prompt(orch.as_ref(), tool_store.as_deref());
             let t_wake = Instant::now();
             let loaded = mgr
                 .auto_load_dir_with_heal_and_prompt(
@@ -547,13 +611,14 @@ impl CpuSession {
             mgr,
             orch,
             tool_store,
+            ui_server: None,
             save_dir,
             startup_wake_ms,
         })
     }
 
     fn interactive_system_prompt(&self) -> String {
-        build_interactive_system_prompt(self.orch.as_ref(), self.tool_store.as_ref())
+        build_interactive_system_prompt(self.orch.as_ref(), self.tool_store.as_deref())
     }
 
     fn open_or_wake_dir(
@@ -650,6 +715,9 @@ impl CpuSession {
                 Ok(false) => break,
                 Err(e) => eprintln!("error: {e}"),
             }
+        }
+        if let Some(mut srv) = self.ui_server.take() {
+            srv.shutdown();
         }
         if self.save_dir.is_some() {
             self.save_if_enabled();
@@ -753,7 +821,7 @@ impl CpuSession {
                     .map(|w| (w.committed_tokens, w.ledger_entries.len()))
                     .unwrap_or((0, 0));
                 let pct = (toks as f64) * 100.0 / 32_768.0;
-                let n_tools = wasm_tool_count(self.tool_store.as_ref());
+                let n_tools = wasm_tool_count(self.tool_store.as_deref());
                 println!(
                     "cpu · {} · active={active} · {toks} tok · {} workspace(s) · 0 MiB VRAM",
                     self.discovered.display_name,
@@ -765,11 +833,24 @@ impl CpuSession {
                 );
             }
             SlashCommand::Tools(sub) => {
-                handle_tools_subcommand(self.tool_store.as_ref(), &sub);
+                handle_tools_subcommand(self.tool_store.as_deref(), &sub);
                 if matches!(sub, ToolsSubcommand::Rollback(_)) {
                     let sys = self.interactive_system_prompt();
                     self.mgr.refresh_active_system_prompt(&sys, &self.tok);
                 }
+            }
+            SlashCommand::Ui(sub) => {
+                let ws_root = self
+                    .mgr
+                    .active_name()
+                    .and_then(|n| self.mgr.get(n))
+                    .map(|w| w.workspace_root.clone());
+                handle_ui_subcommand(
+                    self.tool_store.as_ref(),
+                    &mut self.ui_server,
+                    ws_root,
+                    &sub,
+                );
             }
             SlashCommand::Reset => {
                 let active = self
@@ -784,7 +865,7 @@ impl CpuSession {
                     .ok_or_else(|| format!("workspace '{active}' not found"))?;
                 let ctx_text = build_compact_repo_context(&root);
                 let sys_prompt = self.interactive_system_prompt();
-                let n_tools = wasm_tool_count(self.tool_store.as_ref());
+                let n_tools = wasm_tool_count(self.tool_store.as_deref());
                 let (before, after, ms) = self.mgr.reset_workspace_context(
                     &active,
                     &sys_prompt,
@@ -809,7 +890,7 @@ impl CpuSession {
                     .ok_or_else(|| format!("workspace '{active}' not found"))?;
                 let ctx_text = build_compact_repo_context(&root);
                 let sys_prompt = self.interactive_system_prompt();
-                let n_tools = wasm_tool_count(self.tool_store.as_ref());
+                let n_tools = wasm_tool_count(self.tool_store.as_deref());
                 let cm = self.mgr.compact_workspace_context(
                     &active,
                     &sys_prompt,
@@ -851,7 +932,7 @@ impl CpuSession {
                             if toks >= thresh {
                                 let ctx_text = build_compact_repo_context(&root);
                                 let sys_prompt = self.interactive_system_prompt();
-                                let n_tools = wasm_tool_count(self.tool_store.as_ref());
+                                let n_tools = wasm_tool_count(self.tool_store.as_deref());
                                 if let Ok(cm) = self.mgr.compact_workspace_context(
                                     &active,
                                     &sys_prompt,
@@ -881,7 +962,7 @@ impl CpuSession {
                         &self.model,
                         &self.tok,
                         orch,
-                        self.tool_store.as_ref(),
+                        self.tool_store.as_deref(),
                         2048,
                         24,
                         Some(sigint.flag()),
@@ -932,7 +1013,8 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
         "missing artifacts/agent-orchestrator.wasm (set CRUCIBLE_WASM)".to_string()
     })?;
     let orch = WasmTurnOrchestrator::load(&wasm_path)?;
-    let tool_store = WasmToolStore::open_default()?;
+    let tool_store = Arc::new(WasmToolStore::open_default()?);
+    let mut ui_server: Option<WasmUiServer> = None;
 
     if let Some(ref ple_p) = cfg.explicit_ple {
         env::set_var("CRUCIBLE_PLE", ple_p);
@@ -1245,6 +1327,14 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                 }
                 Ok(true)
             }
+            SlashCommand::Ui(sub) => {
+                let ws_root = mgr
+                    .active_name()
+                    .and_then(|n| mgr.get(n))
+                    .map(|w| w.workspace_root.clone());
+                handle_ui_subcommand(Some(&tool_store), &mut ui_server, ws_root, &sub);
+                Ok(true)
+            }
             SlashCommand::Reset => {
                 let active = mgr
                     .active_name()
@@ -1415,6 +1505,9 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
         }
     }
 
+    if let Some(mut srv) = ui_server.take() {
+        srv.shutdown();
+    }
     if !cfg.no_save {
         let _ = mgr.auto_save_all(&state_dir, model_sha, &mut engine, &mut pools);
         mgr.close_all_preserving_worktrees(&engine, &mut pools);
@@ -1684,7 +1777,7 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
             &session.model,
             &session.tok,
             orch,
-            session.tool_store.as_ref(),
+            session.tool_store.as_deref(),
             2048,
             24,
             Some(sigint.flag()),

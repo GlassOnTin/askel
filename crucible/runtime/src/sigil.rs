@@ -1698,6 +1698,49 @@ pub fn build_png_with_custom_crcb(crcb_data: &[u8]) -> Vec<u8> {
     png
 }
 
+/// Encode a raw `width × height` RGB8 (`3` bytes/pixel) framebuffer into a standard non-interlaced
+/// PNG byte buffer using pure-Rust `Sub` scanline filtering + `zlib_compress` (`0` C libraries).
+pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width > 2048 || height > 2048 {
+        return Err(format!("invalid PNG dimensions {width}x{height}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| "PNG dimension overflow".to_string())?;
+    if rgb.len() != expected {
+        return Err(format!(
+            "RGB byte length {} != expected {} ({width}x{height}x3)",
+            rgb.len(),
+            expected
+        ));
+    }
+    let row_bytes = w * 3;
+    let mut raw = Vec::with_capacity(h * (row_bytes + 1));
+    for y in 0..h {
+        raw.push(1u8); // Sub filter
+        let row = &rgb[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..row_bytes {
+            let left = if x >= 3 { row[x - 3] } else { 0 };
+            raw.push(row[x].wrapping_sub(left));
+        }
+    }
+    let idat = zlib_compress(&raw);
+    let mut png = Vec::with_capacity(idat.len() + 64);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 2; // RGB
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    push_png_chunk(&mut png, *b"IDAT", &idat);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    Ok(png)
+}
+
 /// Encode an Ed25519-signed `CapabilityCapsule` into a `512 × 512` Living Sigil `.png` carrying:
 /// - Layer A: zlib-compressed `crCb` ancillary chunk (guarded by `MAX_CAPSULE_DECOMPRESSED_BYTES`),
 /// - Layer B: `GF(2^8)` `RS(48, 32)` visual hash ring baked into the geometric artwork.
