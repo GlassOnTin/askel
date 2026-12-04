@@ -58,9 +58,145 @@ struct LinuxTermios {
 const _: () = assert!(std::mem::size_of::<LinuxTermios>() == 60);
 
 #[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LinuxWinsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(std::mem::size_of::<LinuxWinsize>() == 8);
+
+#[cfg(target_os = "linux")]
 unsafe extern "C" {
     fn tcgetattr(fd: i32, termios_p: *mut LinuxTermios) -> i32;
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const LinuxTermios) -> i32;
+    fn ioctl(fd: i32, request: usize, ...) -> i32;
+}
+
+/// Query live terminal column width (`TIOCGWINSZ` on stdout -> stdin -> `$COLUMNS` -> `80`).
+pub fn terminal_cols() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        const TIOCGWINSZ: usize = 0x5413;
+        for fd in [1i32, 0i32] {
+            let mut ws = LinuxWinsize::default();
+            if unsafe { ioctl(fd, TIOCGWINSZ, &mut ws as *mut LinuxWinsize) } == 0 && ws.ws_col > 0
+            {
+                return ws.ws_col as usize;
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("COLUMNS") {
+        if let Ok(cols) = raw.trim().parse::<usize>() {
+            if cols > 0 {
+                return cols;
+            }
+        }
+    }
+    80
+}
+
+/// Pure-Rust terminal cell display width for a Unicode scalar value (`0` control, `2` CJK/emoji, `1` default).
+pub fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if cp < 0x20 || cp == 0x7F || (0x80..=0x9F).contains(&cp) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+/// Display width of `s` in terminal cells.
+pub fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// Tracked multi-row terminal layout across interactive redraws.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TermLayout {
+    pub prev_cursor_row: usize,
+    pub prev_total_rows: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WrappedPositions {
+    end_row: usize,
+    end_col: usize,
+    target_row: usize,
+    target_col: usize,
+    ended_at_right_margin: bool,
+}
+
+fn layout_wrapped_text(rendered: &str, cursor_char_idx: usize, cols: usize) -> WrappedPositions {
+    let cols = cols.max(1);
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let mut target_row = 0usize;
+    let mut target_col = 0usize;
+    let mut recorded_target = false;
+
+    for (idx, ch) in rendered.chars().enumerate() {
+        if idx == cursor_char_idx {
+            if col == cols {
+                target_row = row + 1;
+                target_col = 0;
+            } else {
+                target_row = row;
+                target_col = col;
+            }
+            recorded_target = true;
+        }
+        let w = char_display_width(ch);
+        if w == 0 {
+            continue;
+        }
+        if col == cols {
+            row += 1;
+            col = 0;
+        }
+        if w == 2 && cols >= 2 && col == cols - 1 {
+            row += 1;
+            col = 0;
+        }
+        col += w.min(cols);
+    }
+
+    let ended_at_right_margin = col == cols;
+    let (end_row, end_col) = if ended_at_right_margin {
+        (row + 1, 0)
+    } else {
+        (row, col)
+    };
+    if !recorded_target {
+        target_row = end_row;
+        target_col = end_col;
+    }
+
+    WrappedPositions {
+        end_row,
+        end_col,
+        target_row,
+        target_col,
+        ended_at_right_margin,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -763,40 +899,38 @@ impl LineEditor {
     ) -> Result<ReadOutcome, String> {
         let _guard = RawModeGuard::enter(0)?;
         let mut state = EditState::new(self.history.clone());
+        let mut layout = TermLayout::default();
         let mut stdout = io::stdout();
         let stdin = io::stdin();
         let mut reader = stdin.lock();
 
-        redraw_tty_line(&mut stdout, prompt, &state)?;
+        redraw_tty_line(&mut stdout, prompt, &state, &mut layout)?;
 
         loop {
             let Some(key) = read_key_event(&mut reader).map_err(|e| format!("read tty: {e}"))?
             else {
-                let _ = write!(stdout, "\r\n");
-                let _ = stdout.flush();
+                finish_tty_line(&mut stdout, &layout, "\r\n")?;
                 return Ok(ReadOutcome::Eof);
             };
             match state.apply_key(key, workspace_completions) {
                 EditAction::Redraw => {
-                    redraw_tty_line(&mut stdout, prompt, &state)?;
+                    redraw_tty_line(&mut stdout, prompt, &state, &mut layout)?;
                 }
                 EditAction::ClearScreenAndRedraw => {
                     write!(stdout, "\x1b[2J\x1b[H").map_err(|e| e.to_string())?;
-                    redraw_tty_line(&mut stdout, prompt, &state)?;
+                    layout = TermLayout::default();
+                    redraw_tty_line(&mut stdout, prompt, &state, &mut layout)?;
                 }
                 EditAction::Submit(line) => {
-                    write!(stdout, "\r\n").map_err(|e| e.to_string())?;
-                    stdout.flush().map_err(|e| e.to_string())?;
+                    finish_tty_line(&mut stdout, &layout, "\r\n")?;
                     return Ok(ReadOutcome::Line(line));
                 }
                 EditAction::Interrupt => {
-                    write!(stdout, "^C\r\n").map_err(|e| e.to_string())?;
-                    stdout.flush().map_err(|e| e.to_string())?;
+                    finish_tty_line(&mut stdout, &layout, "^C\r\n")?;
                     return Ok(ReadOutcome::Interrupted);
                 }
                 EditAction::Eof => {
-                    write!(stdout, "\r\n").map_err(|e| e.to_string())?;
-                    stdout.flush().map_err(|e| e.to_string())?;
+                    finish_tty_line(&mut stdout, &layout, "\r\n")?;
                     return Ok(ReadOutcome::Eof);
                 }
             }
@@ -804,16 +938,74 @@ impl LineEditor {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn redraw_tty_line<W: Write>(out: &mut W, prompt: &str, state: &EditState) -> Result<(), String> {
-    let (rendered, cursor_col) = state.render_line(prompt);
-    let total_cols = rendered.chars().count();
-    write!(out, "\r{rendered}\x1b[K").map_err(|e| e.to_string())?;
-    let back = total_cols.saturating_sub(cursor_col);
-    if back > 0 {
-        write!(out, "\x1b[{back}D").map_err(|e| e.to_string())?;
+/// Move cursor down past any wrapped rows below `prev_cursor_row` before terminating a line.
+pub fn finish_tty_line<W: Write>(
+    out: &mut W,
+    layout: &TermLayout,
+    suffix: &str,
+) -> Result<(), String> {
+    let end_row = layout.prev_total_rows.saturating_sub(1);
+    if end_row > layout.prev_cursor_row {
+        let down = end_row - layout.prev_cursor_row;
+        write!(out, "\x1b[{down}B").map_err(|e| e.to_string())?;
     }
+    write!(out, "{suffix}").map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())
+}
+
+/// Stateful multi-row redraw with explicit terminal column width `cols` and VT100 `xenl`
+/// delayed-wrap resolution (`\r\n` when the rendered text fills column `cols - 1`).
+pub fn redraw_tty_line_with_cols<W: Write>(
+    out: &mut W,
+    prompt: &str,
+    state: &EditState,
+    cols: usize,
+    layout: &mut TermLayout,
+) -> Result<(), String> {
+    let (rendered, cursor_char_idx) = state.render_line(prompt);
+    let pos = layout_wrapped_text(&rendered, cursor_char_idx, cols);
+
+    // 1. Return to prompt origin (row 0, col 0) and clear all previously wrapped rows.
+    write!(out, "\r").map_err(|e| e.to_string())?;
+    if layout.prev_cursor_row > 0 {
+        write!(out, "\x1b[{}A", layout.prev_cursor_row).map_err(|e| e.to_string())?;
+    }
+    write!(out, "\x1b[J").map_err(|e| e.to_string())?;
+
+    // 2. Render full prompt + buffer, resolving VT100/tmux/Ghostty `xenl` delayed-wrap when the
+    //    last printed cell filled column `cols - 1`.
+    write!(out, "{rendered}").map_err(|e| e.to_string())?;
+    if pos.ended_at_right_margin {
+        write!(out, "\r\n").map_err(|e| e.to_string())?;
+    }
+
+    // 3. Reposition from unambiguous `(end_row, end_col)` to `(target_row, target_col)`.
+    if pos.end_row > pos.target_row {
+        write!(out, "\x1b[{}A", pos.end_row - pos.target_row).map_err(|e| e.to_string())?;
+    } else if pos.end_row < pos.target_row {
+        write!(out, "\x1b[{}B", pos.target_row - pos.end_row).map_err(|e| e.to_string())?;
+    }
+    if pos.end_row != pos.target_row || pos.end_col != pos.target_col {
+        write!(out, "\r").map_err(|e| e.to_string())?;
+        if pos.target_col > 0 {
+            write!(out, "\x1b[{}C", pos.target_col).map_err(|e| e.to_string())?;
+        }
+    }
+
+    layout.prev_cursor_row = pos.target_row;
+    layout.prev_total_rows = pos.end_row + 1;
+    out.flush().map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn redraw_tty_line<W: Write>(
+    out: &mut W,
+    prompt: &str,
+    state: &EditState,
+    layout: &mut TermLayout,
+) -> Result<(), String> {
+    let cols = terminal_cols();
+    redraw_tty_line_with_cols(out, prompt, state, cols, layout)
 }
 
 /// Resolve default persistent history file path (`${XDG_STATE_HOME:-$HOME/.local/state}/crucible/history`).
@@ -976,5 +1168,258 @@ mod tests {
         assert_eq!(ed2.history(), &["/list", "What does add do?"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal VT100 / tmux / Ghostty `xenl` (delayed-wrap) virtual screen for deterministic
+    /// multi-row redraw verification across arbitrary pane sizes (including bottom-row scrolling).
+    struct VtScreen {
+        cols: usize,
+        rows: usize,
+        cells: Vec<Vec<char>>,
+        row: usize,
+        col: usize,
+        pending_wrap: bool,
+    }
+
+    impl VtScreen {
+        fn new(cols: usize, rows: usize, start_row: usize) -> Self {
+            Self {
+                cols,
+                rows,
+                cells: vec![vec![' '; cols]; rows],
+                row: start_row.min(rows - 1),
+                col: 0,
+                pending_wrap: false,
+            }
+        }
+
+        fn newline(&mut self) {
+            self.pending_wrap = false;
+            if self.row + 1 < self.rows {
+                self.row += 1;
+            } else {
+                self.cells.remove(0);
+                self.cells.push(vec![' '; self.cols]);
+            }
+        }
+
+        fn feed(&mut self, bytes: &[u8]) {
+            let s = std::str::from_utf8(bytes).expect("utf8 output");
+            let chars: Vec<char> = s.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                match chars[i] {
+                    '\r' => {
+                        self.col = 0;
+                        self.pending_wrap = false;
+                        i += 1;
+                    }
+                    '\n' => {
+                        self.newline();
+                        i += 1;
+                    }
+                    '\x1b' if i + 1 < chars.len() && chars[i + 1] == '[' => {
+                        i += 2;
+                        let mut num_s = String::new();
+                        while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == ';') {
+                            num_s.push(chars[i]);
+                            i += 1;
+                        }
+                        let cmd = chars.get(i).copied().unwrap_or(' ');
+                        i += 1;
+                        let n = num_s.parse::<usize>().unwrap_or(1).max(1);
+                        self.pending_wrap = false;
+                        match cmd {
+                            'A' => self.row = self.row.saturating_sub(n),
+                            'B' => self.row = (self.row + n).min(self.rows - 1),
+                            'C' => self.col = (self.col + n).min(self.cols - 1),
+                            'D' => self.col = self.col.saturating_sub(n),
+                            'J' => {
+                                for c in self.col..self.cols {
+                                    self.cells[self.row][c] = ' ';
+                                }
+                                for r in (self.row + 1)..self.rows {
+                                    for c in 0..self.cols {
+                                        self.cells[r][c] = ' ';
+                                    }
+                                }
+                            }
+                            'K' => {
+                                for c in self.col..self.cols {
+                                    self.cells[self.row][c] = ' ';
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ch => {
+                        let w = char_display_width(ch);
+                        if w > 0 {
+                            if self.pending_wrap {
+                                self.col = 0;
+                                self.newline();
+                            }
+                            if w == 2 && self.cols >= 2 && self.col == self.cols - 1 {
+                                self.cells[self.row][self.col] = ' ';
+                                self.col = 0;
+                                self.newline();
+                            }
+                            self.cells[self.row][self.col] = ch;
+                            if w == 2 && self.col + 1 < self.cols {
+                                self.cells[self.row][self.col + 1] = '\0';
+                            }
+                            if self.col + w >= self.cols {
+                                self.col = self.cols - 1;
+                                self.pending_wrap = true;
+                            } else {
+                                self.col += w;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        fn dump_trimmed(&self) -> String {
+            self.cells
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .filter(|&&c| c != '\0')
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn joined_nonempty(&self) -> String {
+            self.cells
+                .iter()
+                .map(|r| r.iter().filter(|&&c| c != '\0').collect::<String>())
+                .filter(|l| !l.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("")
+                .trim_end()
+                .to_string()
+        }
+    }
+
+    #[test]
+    fn multi_row_redraw_56_cols_handles_exact_wrap_midline_edits_history_and_bottom_scroll() {
+        let prompt = "fieldsmith> "; // 12 cols
+        let long_input = "plan how you will contribute to the progression of fieldsmith and verify multi-line wrapping across 130 columns cleanly!";
+
+        for start_row in [3usize, 24usize] {
+            let mut scr = VtScreen::new(56, 25, start_row);
+            let mut st = EditState::new(vec![
+                "short".to_string(),
+                long_input.to_string(),
+            ]);
+            let mut layout = TermLayout::default();
+            let mut buf = Vec::new();
+            redraw_tty_line_with_cols(&mut buf, prompt, &st, 56, &mut layout).unwrap();
+            scr.feed(&buf);
+
+            // 1. Type char-by-char across 1 -> 55 -> 56 (exact wrap!) -> 57 -> 132 cols
+            for ch in long_input.chars() {
+                st.apply_key(KeyEvent::Char(ch), &[]);
+                buf.clear();
+                redraw_tty_line_with_cols(&mut buf, prompt, &st, 56, &mut layout).unwrap();
+                scr.feed(&buf);
+                let text = scr.dump_trimmed();
+                assert_eq!(
+                    text.matches(prompt).count(),
+                    1,
+                    "prompt duplicated on start_row={start_row} after typing len={}:\n{text}",
+                    st.text().len()
+                );
+            }
+            assert_eq!(scr.joined_nonempty(), format!("{prompt}{long_input}"));
+            assert!(layout.prev_total_rows >= 3);
+
+            // 2. Move cursor Left across wrap boundaries (`col 56 -> 55` and row 2 -> 1 -> 0),
+            //    insert mid-line, then backspace to shrink from 3 rows -> 2 rows -> 1 row!
+            for _ in 0..80 {
+                st.apply_key(KeyEvent::Left, &[]);
+                buf.clear();
+                redraw_tty_line_with_cols(&mut buf, prompt, &st, 56, &mut layout).unwrap();
+                scr.feed(&buf);
+            }
+            st.apply_key(KeyEvent::Char('X'), &[]);
+            buf.clear();
+            redraw_tty_line_with_cols(&mut buf, prompt, &st, 56, &mut layout).unwrap();
+            scr.feed(&buf);
+            assert_eq!(scr.dump_trimmed().matches(prompt).count(), 1);
+            assert!(scr.joined_nonempty().contains('X'));
+
+            // Delete back down to 1 row via Ctrl-K then Ctrl-W
+            st.apply_key(KeyEvent::CtrlK, &[]);
+            buf.clear();
+            redraw_tty_line_with_cols(&mut buf, prompt, &st, 56, &mut layout).unwrap();
+            scr.feed(&buf);
+            assert_eq!(layout.prev_total_rows, 1);
+            assert_eq!(scr.dump_trimmed().matches(prompt).count(), 1);
+
+            // 3. Up/Down history switch between 3-row 130-col entry and 1-row 5-char entry
+            st.apply_key(KeyEvent::Up, &[]);
+            buf.clear();
+            redraw_tty_line_with_cols(&mut buf, prompt, &st, 56, &mut layout).unwrap();
+            scr.feed(&buf);
+            assert_eq!(layout.prev_total_rows, 3);
+            assert_eq!(scr.joined_nonempty(), format!("{prompt}{long_input}"));
+
+            st.apply_key(KeyEvent::Up, &[]);
+            buf.clear();
+            redraw_tty_line_with_cols(&mut buf, prompt, &st, 56, &mut layout).unwrap();
+            scr.feed(&buf);
+            assert_eq!(layout.prev_total_rows, 1);
+            assert_eq!(scr.joined_nonempty(), format!("{prompt}short"));
+            assert_eq!(scr.dump_trimmed().matches(prompt).count(), 1);
+
+            // 4. Submit while cursor is on row 0 of a 3-row buffer must NOT clobber rows 1..2!
+            st.apply_key(KeyEvent::Down, &[]);
+            st.apply_key(KeyEvent::Home, &[]);
+            buf.clear();
+            redraw_tty_line_with_cols(&mut buf, prompt, &st, 56, &mut layout).unwrap();
+            scr.feed(&buf);
+            assert_eq!(layout.prev_cursor_row, 0);
+            assert_eq!(layout.prev_total_rows, 3);
+            buf.clear();
+            finish_tty_line(&mut buf, &layout, "\r\n").unwrap();
+            scr.feed(&buf);
+            scr.feed(b"AFTER_SUBMIT");
+            let final_dump = scr.dump_trimmed();
+            assert_eq!(final_dump.matches(prompt).count(), 1);
+            assert!(final_dump.contains("AFTER_SUBMIT"));
+            assert!(final_dump.contains("cleanly!"));
+        }
+    }
+
+    #[test]
+    fn display_width_handles_cjk_emoji_and_wide_char_wrap_at_right_margin() {
+        assert_eq!(char_display_width('a'), 1);
+        assert_eq!(char_display_width('µ'), 1);
+        assert_eq!(char_display_width('\x07'), 0);
+        assert_eq!(char_display_width('中'), 2);
+        assert_eq!(char_display_width('🔥'), 2);
+        assert_eq!(str_display_width("a中🔥"), 5);
+
+        // 5-col terminal: "abcd" fills cols 0..3 (col=4 = cols-1), so width-2 '中' wraps to row 1!
+        let pos = layout_wrapped_text("abcd中", 5, 5);
+        assert_eq!(pos.end_row, 1);
+        assert_eq!(pos.end_col, 2);
+        assert!(!pos.ended_at_right_margin);
+
+        // Exact 56-col boundary sets ended_at_right_margin = true and advances to (1, 0)
+        let exact56 = "a".repeat(56);
+        let p56 = layout_wrapped_text(&exact56, 56, 56);
+        assert!(p56.ended_at_right_margin);
+        assert_eq!(p56.end_row, 1);
+        assert_eq!(p56.end_col, 0);
+        assert_eq!(p56.target_row, 1);
+        assert_eq!(p56.target_col, 0);
     }
 }
