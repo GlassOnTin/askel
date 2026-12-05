@@ -3,6 +3,7 @@
 
 #[allow(dead_code)]
 pub mod agent_loop;
+pub mod cdrom_hw;
 pub mod cli_ux;
 pub mod context_mgmt;
 pub mod cpu_mux;

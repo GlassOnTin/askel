@@ -26,6 +26,7 @@ use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::qwen_engine::QwenModel;
 use crucible_runtime::sha256::sha256_bytes;
 use crucible_serve::agent_loop::run_native_agent_task;
+use crucible_serve::cdrom_hw::is_cdrom_lens_path;
 use crucible_serve::cli_ux::{
     build_compact_repo_context, default_state_dir, detect_git_branch, discover_all_models,
     discover_any_model, discover_artifact, discover_model, discover_repo_root, format_size,
@@ -101,6 +102,7 @@ fn print_main_help() {
          \x20 crucible [dir]              open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)\n\
          \x20 crucible models [--all]     inspect hardware fit, local models (#1..#N), and Qwen presets\n\
          \x20 crucible pull <preset|url>  download a curated Qwen GGUF (supports multi-shard & --dry-run)\n\
+         \x20 crucible gfx <tool> [args]  run a shared WASIp2 graphical app in terminal (0 MiB VRAM)\n\
          \x20 crucible demo [--auto]      guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)\n\
          \x20 crucible test [dir]         run contained bwrap `cargo test --offline` (no model needed)\n\
          \x20 crucible ask <prompt...>    stream a single answer against the current workspace\n\
@@ -1138,11 +1140,16 @@ impl CpuSession {
                 protocol,
                 path,
             } => {
-                let ws_root = self
-                    .mgr
-                    .active_name()
-                    .and_then(|n| self.mgr.get(n))
-                    .map(|w| w.workspace_root.clone());
+                let active_ws = self.mgr.active_name().and_then(|n| self.mgr.get(n));
+                if active_ws.is_some_and(|w| w.taint == WorkspaceTaint::UntrustedExternal)
+                    && path.as_deref().is_some_and(is_cdrom_lens_path)
+                {
+                    return Err(
+                        "TaintEscalationDenied: UntrustedExternal workspace cannot access hardware lens 'hw:cdrom'"
+                            .into(),
+                    );
+                }
+                let ws_root = active_ws.map(|w| w.workspace_root.clone());
                 handle_gfx_command(
                     self.tool_store.as_deref(),
                     &tool,
@@ -1262,7 +1269,7 @@ impl CpuSession {
                         &self.tok,
                         orch,
                         self.tool_store.as_deref(),
-                        2048,
+                        4096,
                         24,
                         Some(sigint.flag()),
                         |piece| {
@@ -1692,10 +1699,16 @@ fn run_gpu_session(
                 protocol,
                 path,
             } => {
-                let ws_root = mgr
-                    .active_name()
-                    .and_then(|n| mgr.get(n))
-                    .map(|w| w.workspace_root.clone());
+                let active_ws = mgr.active_name().and_then(|n| mgr.get(n));
+                if active_ws.is_some_and(|w| w.taint == WorkspaceTaint::UntrustedExternal)
+                    && path.as_deref().is_some_and(is_cdrom_lens_path)
+                {
+                    return Err(
+                        "TaintEscalationDenied: UntrustedExternal workspace cannot access hardware lens 'hw:cdrom'"
+                            .into(),
+                    );
+                }
+                let ws_root = active_ws.map(|w| w.workspace_root.clone());
                 handle_gfx_command(
                     Some(&tool_store),
                     &tool,
@@ -1846,7 +1859,7 @@ fn run_gpu_session(
                     &tok,
                     &orch,
                     Some(&tool_store),
-                    2048,
+                    6144,
                     24,
                     Some(sigint.flag()),
                     |piece| {
@@ -2221,7 +2234,7 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
             &session.tok,
             orch,
             session.tool_store.as_deref(),
-            2048,
+            4096,
             24,
             Some(sigint.flag()),
             |piece| {
@@ -2369,6 +2382,31 @@ fn run() -> Result<(), String> {
         Some("pull") => {
             let target = pos.get(1).map(String::as_str).unwrap_or("");
             run_pull_command(&cfg, target)
+        }
+        Some("gfx") => {
+            let cmd_line = format!("/gfx {}", pos[1..].join(" "));
+            match parse_interactive_line(&cmd_line) {
+                Some(SlashCommand::Gfx {
+                    tool,
+                    protocol,
+                    path,
+                }) => {
+                    let store = WasmToolStore::open_default()?;
+                    let cwd = env::current_dir().ok();
+                    handle_gfx_command(
+                        Some(&store),
+                        &tool,
+                        protocol.as_deref(),
+                        path.as_deref(),
+                        cwd.as_deref(),
+                    );
+                    Ok(())
+                }
+                _ => Err(
+                    "usage: crucible gfx <tool> [kitty|iterm2|sixel|blocks] [path_or_hw:cdrom]"
+                        .into(),
+                ),
+            }
         }
         Some("test") => {
             let dir = pos

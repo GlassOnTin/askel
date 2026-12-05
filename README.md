@@ -50,6 +50,7 @@ Top-level `crucible` modes (zero-GPU CPU default at `0 MiB` VRAM; `--auto` picks
 crucible [dir]            open workspace interactively (--auto picks best model/backend; /help for slash commands)
 crucible models [--all]   inspect host RAM/VRAM fit, local models (#1..#N), and Qwen pull presets
 crucible pull <preset>    download a curated Qwen GGUF (0.5B..125B, multi-shard PLE, --dry-run)
+crucible gfx <tool> [arg] run a shared WASIp2 graphical app in terminal at 0 MiB VRAM (e.g. kitty hw:cdrom)
 crucible demo [--auto]    guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)
 crucible test [dir]       run contained bwrap `cargo test --offline` (no model required)
 crucible ask <prompt...>  single-shot streamed answer with automatic NVMe session save/wake
@@ -79,12 +80,13 @@ export CRUCIBLE_CUBIN=target/qwen4_sm120.cubin
 ./target/release/crucible-serve --bind 127.0.0.1:18790
 ```
 
-## Measured Numbers (`V23`-`V45`)
+## Measured Numbers (`V23`-`V46`)
 
-Single-run canonical measurements on Ryzen 9 9950X (`16` threads, `MemoryMax=16G`), dual RTX 5090 (`01:00.0` PCIe Gen 5 x16 + `19:00.0` USB4/TB5 eGPU; third GPU `49:00.0` at `0 MiB` for `V23`-`V31`), and `1x`/`2x`/`3x` RTX 5090 (`01:00.0` + `19:00.0` + `49:00.0`, up to `96 GiB` GDDR7 for `V34`-`V45`).
+Single-run canonical measurements on Ryzen 9 9950X (`16` threads, `MemoryMax=16G`), dual RTX 5090 (`01:00.0` PCIe Gen 5 x16 + `19:00.0` USB4/TB5 eGPU; third GPU `49:00.0` at `0 MiB` for `V23`-`V31`), and `1x`/`2x`/`3x` RTX 5090 (`01:00.0` + `19:00.0` + `49:00.0`, up to `96 GiB` GDDR7 for `V34`-`V46`).
 
 | Capability | Measured Result | Notes |
 | :--- | :--- | :--- |
+| Capability-brokered `hw:cdrom` USB Audio CD lens, aspect-aware mobile Kitty `/gfx`, and live `Qwen4-35B-A3B` CD player synthesis (`V46`) | Live `1x` Gen5 x16 RTX 5090 `Qwen4-35B-A3B-UD-Q4_K_XL` (`8.59 s` load, GPUs `1,2` at `0 MiB`): `2`-turn / `7`-step live probe of `/dev/sr0` (`ASUS SDRW-08U9M-U`, `5` tracks, `25:33`, `dae_ok=true`) + autonomous `rustc` self-repair (`cd_deck` `93,397 B`, `240x160` `P6`, `0` net/FS imports, `4.49M` fuel) + live `hw:cdrom` render at **`135.9 tok/s`**, `0.000e0` CoW rollback, `[0]` slabs; `0 MiB` VRAM `crucible gfx cd_deck kitty hw:cdrom` streamed `29` + `21` live `8 fps` Kitty frames with real `44.1 kHz` Red Book audio to PipeWire `SMSL USB AUDIO Pro` (`[active]`) across SGR touch `PLAY` and `NEXT` | `0` new model tool names (`hw:cdrom` gated on `WorkspaceTaint::Clean` in both `agent-orchestrator.wasm` and native floor; `TaintEscalationDenied` on `UntrustedExternal`); added `placement_cells_for_frame` aspect sizing for mobile terminals, `InvalidPpmP6` selftest check, and `XDG_RUNTIME_DIR` fallback inside SSH `tmux`; `193/193` workspace tests (`386` with `--selfcheck`) under `MemoryMax=16G` |
 | Hardware-aware Qwen advisor (`crucible models`), `crucible pull`, `--auto` & live `/model` CPU/GPU swap (`V45`) | Live CLI session swap `qwen2.5-0.5b` (`0 MiB` VRAM) -> `Qwen4-35B-A3B-UD-Q4_K_XL` (`1x` RTX 5090 `0`, GPUs `1,2` at `0 MiB`) -> `qwen2.5-0.5b` (`CUDA` context destroyed) in **`13.52 s`** wall with `[0, 0, 0]` MiB post-exit VRAM; in-place CPU `0.5B -> 1.5B` swap rebuilt `2` workspaces (with `/fork` worktree) in **`2.19 s`** (`0` leaked slabs) | `HardwareProfile` probes `/proc/meminfo`, cgroup `MemoryMax`, NVML + sysfs BAR1 (`0 MiB` VRAM, `< 10 ms`), and `sm_120` capability across `7` verified hardware tiers (`3 GiB` VM to `3x 32 GiB` / `1x 96 GiB`); `14` curated Qwen GGUF presets (`0.5B`..`125B`, 2-shard PLE) with `aria2c`/`curl` resumable `crucible pull`; `192/192` workspace tests (`384` with `--selfcheck`) under `MemoryMax=16G` |
 | Native terminal graphics (`Kitty`, `iTerm2`, `Sixel`, `Halfblock`, `$TMUX`), zero-KV-bloat inline frames & `/gfx` SGR touch (`V44`) | Live `1x` Gen5 x16 RTX 5090 `Qwen4-35B-A3B-UD-Q4_K_XL` (`8.24 s` load, GPUs `1,2` at `0 MiB`): `2`-step zero-retry forge + inline invoke at **`158.2 tok/s`** (`ripple_pad` `160x90` `P6`), SGR touch tap -> `{"cx":39,"cy":26,"taps":1}` verified across `kitty` (Haven `a=T` + Mutiny `a=t` + `tmux` DCS), `iterm2` (`OSC 1337`), and `sixel` (`336/336` exact pixels in Gate 1); `21,600 B -> 142 B` (`152.1x`) KV summary (`0` `U+FFFD` in `ledger.jsonl`), `0.000e0` CoW rollback, `[0]` slabs | `0` new model tool names, `0` HTTP ports needed over SSH; `/gfx <tool> [kitty\|iterm2\|sixel\|blocks] [path]` (`--tty` alias) runs alternate-screen SGR mouse/touch + key loop; `WasmTurnOrchestrator` raised to `50M` fuel; `190/190` workspace tests (`380` with `--selfcheck`) under `MemoryMax=16G` |
 | Loopback `WASIp2` `/ui` substrate, `P6` multipart video stream & live `Qwen4-35B-A3B` UI synthesis (`V43`) | Live `1x` Gen5 x16 RTX 5090 `Qwen4-35B-A3B-UD-Q4_K_XL` (`8.34 s` load, GPUs `1,2` at `0 MiB`): `2`-step zero-retry forge at **`152.2 tok/s`** (`orbit_calc` interactive slider/button/SVG UI `400->500->35,786 km` GEO = `3.075 km/s`, `1435.7 min` in **`90.6 us`**, `fuel=50,213` + `wave_stream` `64x48` `P6` streaming `4` animated PNG frames, `8,497 B`), `0.000e0` CoW rollback, `[0]` slabs | `0` new model tool names (`0` net/FS WASI imports); `WasmUiServer` (`127.0.0.1` only, `403` Host/Origin CSRF guards, strict CSP) auto-detects `ui`+`svg`, `?path=` workspace lens, `P6` `<canvas>` + `/stream/<tool>` `multipart/x-mixed-replace` PNG video, and `<iframe sandbox="allow-scripts">` HTML/WebGPU (`window.crucible.step`), with state-preserving `v1->v2` hot-reload; `188/188` workspace tests (`376` with `--selfcheck`) under `MemoryMax=16G` |
@@ -137,5 +139,5 @@ cargo run --release -p crucible-serve --bin crucible-serve -- --help
 
 - [SECURITY.md](SECURITY.md): trust boundaries, containment guarantees, and scope limits.
 - [VISION.md](VISION.md): axioms, two-layer microkernel boundary, and capability horizons.
-- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V45`).
+- [forge/verification/](forge/verification/): canonical empirical reports (`V1` through `V46`).
 - [LICENSE](LICENSE): GNU Affero General Public License v3.0 or later.

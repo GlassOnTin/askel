@@ -1384,18 +1384,34 @@ impl WasmToolStore {
                     st_res.stderr.trim()
                 ));
             }
+            if st_res.stdout_bytes.starts_with(b"P6")
+                && st_res.stdout_bytes.get(2).is_some_and(u8::is_ascii_whitespace)
+                && crate::wasm_ui_server::parse_ppm_p6(&st_res.stdout_bytes).is_none()
+            {
+                let hdr_preview: String = st_res.stdout.chars().take(160).collect();
+                return Err(format!(
+                    "InvalidPpmP6: case[{idx}] starts with 'P6' but is not a valid Netpbm P6 frame (expected 'P6\\n[# state: ...\\n]<W> <H>\\n255\\n' followed by exact W*H*3 RGB bytes; header={hdr_preview:?}, total_bytes={})",
+                    st_res.stdout_bytes.len()
+                ));
+            }
             if !tc.expected_output_substr.is_empty()
                 && !st_res.stdout.contains(&tc.expected_output_substr)
             {
+                let preview: String = if st_res.stdout.chars().count() > 320 {
+                    let head: String = st_res.stdout.chars().take(320).collect();
+                    format!("{head}... ({} B total)", st_res.stdout_bytes.len())
+                } else {
+                    st_res.stdout.clone()
+                };
                 if idx < prior_count {
                     return Err(format!(
-                        "RegressionRatchetFailed: prior test_case[{idx}] stdout {:?} missing expected {:?}",
-                        st_res.stdout, tc.expected_output_substr
+                        "RegressionRatchetFailed: prior test_case[{idx}] stdout {preview:?} missing expected {:?}",
+                        tc.expected_output_substr
                     ));
                 }
                 return Err(format!(
-                    "SelfTestMismatch: stdout {:?} does not contain expected {:?}",
-                    st_res.stdout, tc.expected_output_substr
+                    "SelfTestMismatch: stdout {preview:?} does not contain expected {:?}",
+                    tc.expected_output_substr
                 ));
             }
             last_stdout =

@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use crucible_runtime::sigil::encode_rgb_png;
 use serde_json::{json, Value};
 
+use crate::cdrom_hw::{is_cdrom_lens_path, CdAudioSession};
 use crate::sandbox_exec::read_workspace_file_nofollow;
 use crate::wasm_tool_store::{validate_tool_name, WasmToolStore};
 use crate::wasm_ui_server::parse_ppm_p6;
@@ -443,6 +444,32 @@ pub fn encode_halfblock_frame(
     Ok(out)
 }
 
+/// Compute aspect-preserving `(cols, rows)` cell dimensions for an in-place terminal image placed
+/// starting at row `2`, col `1` (assuming standard ~1:2 cell width:height aspect ratio so landscape
+/// canvases are not stretched vertically on tall portrait mobile terminals and stay above mobile IMEs).
+pub fn placement_cells_for_frame(
+    term_cols: u16,
+    term_rows: u16,
+    frame_w: u32,
+    frame_h: u32,
+) -> (u16, u16) {
+    let max_c = term_cols.saturating_sub(1).max(1);
+    let max_r = term_rows.saturating_sub(2).max(1);
+    if frame_w == 0 || frame_h == 0 {
+        return (max_c, max_r);
+    }
+    let aspect_r = ((max_c as u64) * (frame_h as u64))
+        .div_ceil((frame_w as u64) * 2)
+        .max(1) as u16;
+    if aspect_r <= max_r {
+        (max_c, aspect_r)
+    } else {
+        let fit_c = (((max_r as u64) * 2 * (frame_w as u64)) / (frame_h as u64))
+            .clamp(1, max_c as u64) as u16;
+        (fit_c, max_r)
+    }
+}
+
 /// Encode an RGB8 frame using the chosen [`TermGfxEnv`] protocol.
 pub fn encode_terminal_frame(
     width: u32,
@@ -455,8 +482,7 @@ pub fn encode_terminal_frame(
     match env_cfg.protocol {
         TermGfxProtocol::Kitty => {
             let (id, cols_rows) = if in_place {
-                let c = env_cfg.cols.saturating_sub(1).max(1);
-                let r = env_cfg.rows.saturating_sub(2).max(1);
+                let (c, r) = placement_cells_for_frame(env_cfg.cols, env_cfg.rows, width, height);
                 (Some(KITTY_LIVE_IMAGE_ID), Some((c, r)))
             } else {
                 (None, None)
@@ -625,8 +651,9 @@ pub fn map_cell_to_frame_pixel(
     frame_w: u32,
     frame_h: u32,
 ) -> (u32, u32) {
-    let usable_cols = (term_cols.saturating_sub(2)).max(1) as u32;
-    let usable_rows = (term_rows.saturating_sub(3)).max(1) as u32;
+    let (placed_c, placed_r) = placement_cells_for_frame(term_cols, term_rows, frame_w, frame_h);
+    let usable_cols = (placed_c as u32).max(1);
+    let usable_rows = (placed_r as u32).max(1);
     let rel_c = (col.saturating_sub(1) as u32).min(usable_cols - 1);
     let rel_r = (row.saturating_sub(2) as u32).min(usable_rows - 1);
     let px = (rel_c * frame_w / usable_cols).min(frame_w.saturating_sub(1));
@@ -799,7 +826,12 @@ where
         return Err(format!("ToolNotFound: shared WASIp2 tool '{tool}' is not registered"));
     }
 
+    let mut cd_session: Option<CdAudioSession> = None;
     let file_content_opt = match opt_rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rel) if is_cdrom_lens_path(rel) => {
+            cd_session = Some(CdAudioSession::open());
+            None
+        }
         Some(rel) => {
             let ws = active_ws.ok_or_else(|| {
                 format!("workspace path '{rel}' requested without an active workspace")
@@ -829,7 +861,15 @@ where
                     "state": cur_state,
                     "event": ev_json,
                 });
-                if let Some((ref rel, ref content)) = file_content_opt {
+                if let Some(ref cd) = cd_session {
+                    let hw = cd.snapshot_json();
+                    let hw_str = hw.to_string();
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("path".into(), Value::String("hw:cdrom".into()));
+                        obj.insert("hw".into(), hw);
+                        obj.insert("content".into(), Value::String(hw_str));
+                    }
+                } else if let Some((ref rel, ref content)) = file_content_opt {
                     if let Some(obj) = payload.as_object_mut() {
                         obj.insert("path".into(), Value::String(rel.clone()));
                         obj.insert("content".into(), Value::String(content.clone()));
@@ -851,6 +891,9 @@ where
                         if let Ok(parsed) = serde_json::from_str::<Value>(st_s) {
                             cur_state = parsed;
                         }
+                    }
+                    if let Some(ref cd) = cd_session {
+                        cd.apply_tool_state(&cur_state);
                     }
                     last_ui_doc = None;
                     let plain_hdr = format!(
@@ -879,6 +922,9 @@ where
                 } else if let Ok(doc) = serde_json::from_str::<Value>(exec.stdout.trim()) {
                     if let Some(st) = doc.get("state") {
                         cur_state = st.clone();
+                    }
+                    if let Some(ref cd) = cd_session {
+                        cd.apply_tool_state(&cur_state);
                     }
                     target_fps = doc
                         .get("fps")
@@ -915,8 +961,15 @@ where
                 }
             }
 
-            let wait = if target_fps > 0 {
-                Duration::from_micros(1_000_000 / (target_fps as u64))
+            let effective_fps = if target_fps > 0 {
+                target_fps
+            } else if cd_session.as_ref().is_some_and(CdAudioSession::is_playing) {
+                8
+            } else {
+                0
+            };
+            let wait = if effective_fps > 0 {
+                Duration::from_micros(1_000_000 / (effective_fps as u64))
             } else {
                 Duration::from_millis(250)
             };
@@ -974,8 +1027,8 @@ where
                     }
                 }
                 None => {
-                    if target_fps > 0 {
-                        let dt = 1.0f64 / (target_fps as f64);
+                    if effective_fps > 0 {
+                        let dt = 1.0f64 / (effective_fps as f64);
                         pending_ev = Some(json!({
                             "type": "tick",
                             "frame": frames_rendered,

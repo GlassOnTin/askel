@@ -252,9 +252,21 @@ impl WasmTurnOrchestrator {
         responses: &[(&str, &str)],
         max_bytes: usize,
     ) -> Result<(FormattedToolTurn, f64), String> {
+        let pre_cap = max_bytes.clamp(256, 65536) + 1024;
         let arr: Vec<Value> = responses
             .iter()
-            .map(|(tool, output)| json!({ "tool": tool, "output": output }))
+            .map(|(tool, output)| {
+                let capped = if output.len() > pre_cap {
+                    let mut cut = pre_cap;
+                    while cut > 0 && !output.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    &output[..cut]
+                } else {
+                    *output
+                };
+                json!({ "tool": tool, "output": capped })
+            })
             .collect();
         let payload = json!({
             "cmd": "format_tool_response",

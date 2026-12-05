@@ -516,7 +516,15 @@ fn normalize_rel(p: &str) -> String {
 const ALWAYS_IMMUTABLE_CONTROL_PATHS: &[&str] =
     &[".git", ".gitmodules", ".gitattributes", ".cargo"];
 
+fn is_hw_lens_path(target: &str) -> bool {
+    let t = target.trim();
+    t.len() >= 3 && t[..3].eq_ignore_ascii_case("hw:")
+}
+
 fn is_immutable_path(target: &str, immutable_paths: &[String]) -> bool {
+    if is_hw_lens_path(target) {
+        return true;
+    }
     let norm = normalize_rel(target);
     if norm.is_empty() || norm.starts_with('/') || norm.split('/').any(|c| c == "..") {
         return true;
@@ -634,7 +642,8 @@ Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces, 
 - list_wasm_tools(name?, start_line?, end_line?): list registered shared WASIp2 tools, or pass `name` to inspect a tool's Rust source, WASI imports/exports, fuel, and regression test cases\n\
 - invoke_wasm_tool(name, input?, path?, filter?): run shared WASIp2 tool `name`. If `path` is given, host reads that workspace file and passes JSON {\"input\":\"...\",\"path\":\"...\",\"content\":\"...\"} on stdin; if `path` is omitted, host passes raw `input` on stdin.\n\
 - forge_wasm_tool(name, description, rust_source, test_input, expected_output_substr): create or upgrade a zero-dependency Rust `fn main()` (stdin -> stdout) wasm32-wasip2 tool in offline bwrap; upgrading an existing `name` re-runs all prior regression tests plus the new test before replacing it (keeping prev_sha256 for rollback).\n\
-- WASIp2 UI, inline terminal graphics & pixel-stream convention: a WASIp2 tool reading JSON `{\"state\":{...},\"event\":{\"type\":\"init\"|\"change\"|\"click\"|\"pointerdown\"|\"key\"|\"tick\",\"id\"?:...,\"value\"?:...,\"x\"?:0,\"y\"?:0}}` on stdin may print JSON `{\"state\":{...},\"title\"?:...,\"fps\"?:0,\"ui\":[...],\"svg\"?:...}` (widgets: `{\"kind\":\"metric\",\"label\":...,\"value\":...}`, `{\"kind\":\"slider\",\"id\":...,\"label\":...,\"min\":0,\"max\":100,\"step\":1,\"value\":50}`, `{\"kind\":\"button\",\"id\":...,\"label\":...}`, `{\"kind\":\"input\",\"id\":...,\"label\":...,\"value\":...}`, `{\"kind\":\"table\",\"headers\":[...],\"rows\":[[...]]}`, `{\"kind\":\"plot\",\"label\":...,\"values\":[...]}`, `{\"kind\":\"code\",\"text\":...}`), OR binary Netpbm `P6\\n# state: {...}\\n# fps: 30\\n<W> <H>\\n255\\n<RGB>` (which renders inline in Haven/Mutiny terminals via Kitty/iTerm2/Sixel when invoked directly, runs interactively with touch/mouse in `/gfx <name>`, and streams `<canvas>` + `/stream/<name>` video in `/ui <name>`), OR standalone `<!doctype html>` (Canvas2D/WebGPU calling `window.crucible.step(event)`).\n",
+- WASIp2 UI, inline terminal graphics & pixel-stream convention: a WASIp2 tool reading JSON `{\"state\":{...},\"event\":{\"type\":\"init\"|\"change\"|\"click\"|\"pointerdown\"|\"key\"|\"tick\",\"id\"?:...,\"value\"?:...,\"x\"?:0,\"y\"?:0}}` on stdin may print JSON `{\"state\":{...},\"title\"?:...,\"fps\"?:0,\"ui\":[...],\"svg\"?:...}` (widgets: `{\"kind\":\"metric\",\"label\":...,\"value\":...}`, `{\"kind\":\"slider\",\"id\":...,\"label\":...,\"min\":0,\"max\":100,\"step\":1,\"value\":50}`, `{\"kind\":\"button\",\"id\":...,\"label\":...}`, `{\"kind\":\"input\",\"id\":...,\"label\":...,\"value\":...}`, `{\"kind\":\"table\",\"headers\":[...],\"rows\":[[...]]}`, `{\"kind\":\"plot\",\"label\":...,\"values\":[...]}`, `{\"kind\":\"code\",\"text\":...}`), OR binary Netpbm `P6\\n# state: {...}\\n# fps: 30\\n<W> <H>\\n255\\n<RGB>` (which renders inline in Haven/Mutiny terminals via Kitty/iTerm2/Sixel when invoked directly, runs interactively with touch/mouse in `/gfx <name>`, and streams `<canvas>` + `/stream/<name>` video in `/ui <name>`), OR standalone `<!doctype html>` (Canvas2D/WebGPU calling `window.crucible.step(event)`).\n\
+- Capability-brokered optical CD lens (`path=\"hw:cdrom\"`, Clean workspaces only, 0 WASI imports): `read_file(path=\"hw:cdrom\")` probes the connected USB Audio CD drive, PipeWire/ALSA sink, Red Book TOC tracks, and live DAE peak levels; `invoke_wasm_tool(name, path=\"hw:cdrom\")` and `/gfx <name> kitty hw:cdrom` inject `\"hw\": {\"connected\":bool,\"vendor_model\":...,\"audio_sink\":...,\"disc_present\":bool,\"disc_id\":...,\"total_duration\":...,\"dae_ok\":bool,\"tracks\":[{\"num\":1,\"start_lba\":0,\"frames\":...,\"secs\":...,\"duration\":\"mm:ss\"}],\"playing\":bool,\"track\":1,\"elapsed_s\":0,\"elapsed_mm_ss\":\"00:00\",\"track_s\":...,\"track_mm_ss\":\"mm:ss\",\"progress_pct\":0,\"vu_l\":0..100,\"vu_r\":0..100,\"wave\":[16]}` on stdin and reconcile `# state: {\"playing\":bool,\"track\":1..N,\"seek_pct\"?:0..99,\"cmd\"?:\"toggle\"|\"play\"|\"pause\"|\"stop\"|\"next\"|\"prev\"|\"seek\",\"cmd_seq\"?:N}` to stream real 44.1 kHz Red Book audio.\n",
     );
 
     if let Some(tools) = root.get("shared_wasm_tools").and_then(JsonVal::as_arr) {
@@ -840,10 +849,23 @@ fn handle_decide_turn(root: &JsonVal) {
 
     let (thinking, text, calls) = parse_tool_calls_xml(raw_text, &shared_wasm_tools);
 
-    // Policy 1: UntrustedExternal taint blocks any mutating / exec / forge / unknown tool call!
+    // Policy 1: UntrustedExternal taint blocks any mutating / exec / forge / unknown tool call
+    // and any host hardware capability lens (`hw:*`)!
     // Registered shared WASIp2 tools (including `code_outline`) are pure 0-net/0-FS read-only sandboxes.
     if taint == "UntrustedExternal" {
         for c in &calls {
+            if let Some(target) = c.params.get("path") {
+                if is_hw_lens_path(target) {
+                    println!(
+                        "{{\"decision\":\"DenyPolicy\",\"reason\":\"TaintEscalationDenied\",\"detail\":{}}}",
+                        json_escape(&format!(
+                            "UntrustedExternal workspace cannot access hardware lens '{}'",
+                            target.trim()
+                        ))
+                    );
+                    return;
+                }
+            }
             let pure_wasm = is_registered_wasm_tool(&c.name, &shared_wasm_tools);
             if is_mutating_or_exec_tool(&c.name) && !pure_wasm {
                 println!(

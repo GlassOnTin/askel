@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{json, Value};
 
 use crate::agent_loop::run_workspace_cargo_test_cancellable;
+use crate::cdrom_hw::{is_cdrom_lens_path, probe_cdrom_hardware};
 use crate::protocol::ParsedToolCall;
 use crate::sandbox_exec::{
     is_immutable_rel_path, read_workspace_file_nofollow, resolve_workspace_path_no_symlinks,
@@ -708,6 +709,7 @@ fn invoke_shared_wasm_tool(
     tool_name: &str,
     call: &ParsedToolCall,
     workspace_root: &Path,
+    taint: WorkspaceTaint,
 ) -> SingleToolOutcome {
     let raw_input = call
         .input
@@ -723,19 +725,42 @@ fn invoke_shared_wasm_tool(
         .filter(|s| !s.is_empty());
 
     let stdin_bytes = if let Some(rel) = opt_path {
-        match read_workspace_file_nofollow(workspace_root, rel) {
-            Ok(content) => json!({
-                "input": raw_input,
-                "path": rel,
-                "content": content,
-            })
-            .to_string()
-            .into_bytes(),
-            Err(e) => {
+        if is_cdrom_lens_path(rel) {
+            if taint != WorkspaceTaint::Clean {
                 return SingleToolOutcome::msg(
                     call_label.to_string(),
-                    format!("ERROR: failed reading path '{rel}': {e}"),
+                    format!(
+                        "ERROR: TaintEscalationDenied: UntrustedExternal workspace cannot access hardware lens '{rel}'"
+                    ),
                 );
+            }
+            let hw = probe_cdrom_hardware().to_live_idle_json();
+            let hw_str = hw.to_string();
+            json!({
+                "state": {},
+                "event": { "type": "init" },
+                "input": raw_input,
+                "path": "hw:cdrom",
+                "hw": hw,
+                "content": hw_str,
+            })
+            .to_string()
+            .into_bytes()
+        } else {
+            match read_workspace_file_nofollow(workspace_root, rel) {
+                Ok(content) => json!({
+                    "input": raw_input,
+                    "path": rel,
+                    "content": content,
+                })
+                .to_string()
+                .into_bytes(),
+                Err(e) => {
+                    return SingleToolOutcome::msg(
+                        call_label.to_string(),
+                        format!("ERROR: failed reading path '{rel}': {e}"),
+                    );
+                }
             }
         }
     } else {
@@ -829,6 +854,19 @@ pub fn execute_resident_tool_call_cancellable(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
+            if is_cdrom_lens_path(path) {
+                if taint != WorkspaceTaint::Clean {
+                    return SingleToolOutcome::msg(
+                        call.name.clone(),
+                        format!(
+                            "ERROR: TaintEscalationDenied: UntrustedExternal workspace cannot access hardware lens '{path}'"
+                        ),
+                    );
+                }
+                let doc = probe_cdrom_hardware().to_live_idle_json();
+                let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| doc.to_string());
+                return SingleToolOutcome::msg(call.name.clone(), format!("[hw:cdrom]\n{pretty}"));
+            }
             let start = parse_opt_usize(call.input.get("start_line"));
             let end = parse_opt_usize(call.input.get("end_line"));
             let output = match read_workspace_file_ranged(workspace_root, path, start, end) {
@@ -882,7 +920,7 @@ pub fn execute_resident_tool_call_cancellable(
                 .get("new_text")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if is_immutable_rel_path(path, immutable_rel_paths) {
+            if is_cdrom_lens_path(path) || is_immutable_rel_path(path, immutable_rel_paths) {
                 return SingleToolOutcome::msg(
                     call.name.clone(),
                     format!("ERROR: ImmutablePathDenied: '{path}' cannot be modified"),
@@ -1033,7 +1071,7 @@ pub fn execute_resident_tool_call_cancellable(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim();
-            invoke_shared_wasm_tool(store, &call.name, tool_name, call, workspace_root)
+            invoke_shared_wasm_tool(store, &call.name, tool_name, call, workspace_root, taint)
         }
         "forge_wasm_tool" => {
             let Some(store) = tool_store else {
@@ -1180,7 +1218,7 @@ pub fn execute_resident_tool_call_cancellable(
         other => {
             if let Some(store) = tool_store {
                 if store.has_tool(other) {
-                    return invoke_shared_wasm_tool(store, other, other, call, workspace_root);
+                    return invoke_shared_wasm_tool(store, other, other, call, workspace_root, taint);
                 }
             }
             SingleToolOutcome::msg(

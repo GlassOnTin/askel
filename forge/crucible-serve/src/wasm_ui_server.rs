@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use crucible_runtime::sigil::encode_rgb_png;
 use serde_json::{json, Value};
 
+use crate::cdrom_hw::{is_cdrom_lens_path, probe_cdrom_hardware};
 use crate::sandbox_exec::read_workspace_file_nofollow;
 use crate::wasm_tool_store::{validate_tool_name, WasmToolStore};
 
@@ -77,7 +78,9 @@ pub fn parse_ppm_p6(bytes: &[u8]) -> Option<PpmFrame<'_>> {
                         }
                     } else if let Some(rest) = trimmed.strip_prefix("fps:") {
                         if let Ok(v) = rest.trim().parse::<u32>() {
-                            fps = Some(v.clamp(1, 60));
+                            if v > 0 {
+                                fps = Some(v.clamp(1, 60));
+                            }
                         }
                     }
                 }
@@ -588,12 +591,20 @@ fn prepare_stdin_payload(
     if let Some(rel) = opt_rel {
         if let Some(obj) = base.as_object_mut() {
             if !obj.contains_key("content") {
-                let ws = active_ws.ok_or_else(|| {
-                    format!("workspace path '{rel}' requested without an active workspace")
-                })?;
-                let content = read_workspace_file_nofollow(ws, rel)?;
-                obj.insert("path".to_string(), Value::String(rel.to_string()));
-                obj.insert("content".to_string(), Value::String(content));
+                if is_cdrom_lens_path(rel) {
+                    let hw = probe_cdrom_hardware().to_live_idle_json();
+                    let hw_str = hw.to_string();
+                    obj.insert("path".to_string(), Value::String("hw:cdrom".to_string()));
+                    obj.insert("hw".to_string(), hw);
+                    obj.insert("content".to_string(), Value::String(hw_str));
+                } else {
+                    let ws = active_ws.ok_or_else(|| {
+                        format!("workspace path '{rel}' requested without an active workspace")
+                    })?;
+                    let content = read_workspace_file_nofollow(ws, rel)?;
+                    obj.insert("path".to_string(), Value::String(rel.to_string()));
+                    obj.insert("content".to_string(), Value::String(content));
+                }
             }
         }
     }
