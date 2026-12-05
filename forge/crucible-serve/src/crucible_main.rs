@@ -27,14 +27,19 @@ use crucible_runtime::qwen_engine::QwenModel;
 use crucible_runtime::sha256::sha256_bytes;
 use crucible_serve::agent_loop::run_native_agent_task;
 use crucible_serve::cli_ux::{
-    build_compact_repo_context, default_state_dir, detect_and_pin_gpu_topology_for_model,
-    detect_git_branch, discover_all_models, discover_artifact, discover_model, discover_repo_root,
-    format_size, parse_interactive_line, select_best_model, workspace_name_from_dir,
+    build_compact_repo_context, default_state_dir, detect_git_branch, discover_all_models,
+    discover_any_model, discover_artifact, discover_model, discover_repo_root, format_size,
+    missing_model_hint, parse_interactive_line, select_best_model, workspace_name_from_dir,
     DiscoveredModel, GpuTopology, SlashCommand, ToolsSubcommand, UiSubcommand,
 };
 use crucible_serve::context_mgmt::resolve_auto_compact_threshold;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
+use crucible_serve::model_catalog::{
+    auto_select_model_and_backend, build_pull_plan, execute_pull_plan,
+    format_models_catalog_report, resolve_gpu_topology_for_hardware,
+    select_best_model_for_hardware, HardwareProfile,
+};
 use crucible_serve::resident_tools::{build_interactive_system_prompt, SigintTurnGuard};
 use crucible_serve::sandbox_exec::{
     default_immutable_rel_paths, interactive_immutable_rel_paths, run_contained_cargo_test,
@@ -50,28 +55,40 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone)]
 struct CliConfig {
     prefer_gpu: bool,
+    auto_hardware: bool,
     explicit_gpus: Option<String>,
     explicit_model: Option<PathBuf>,
     explicit_ple: Option<PathBuf>,
     explicit_cubin: Option<PathBuf>,
     explicit_wasm: Option<PathBuf>,
+    pull_dir: Option<PathBuf>,
+    dry_run: bool,
+    force: bool,
+    show_all: bool,
     threads: usize,
     state_dir: Option<PathBuf>,
     no_save: bool,
+    initial_cuda_visible: Option<String>,
 }
 
 impl Default for CliConfig {
     fn default() -> Self {
         Self {
             prefer_gpu: false,
+            auto_hardware: false,
             explicit_gpus: None,
             explicit_model: None,
             explicit_ple: None,
             explicit_cubin: None,
             explicit_wasm: None,
+            pull_dir: None,
+            dry_run: false,
+            force: false,
+            show_all: false,
             threads: default_moe_threads().min(16),
             state_dir: None,
             no_save: false,
+            initial_cuda_visible: env::var("CUDA_VISIBLE_DEVICES").ok(),
         }
     }
 }
@@ -81,17 +98,22 @@ fn print_main_help() {
         "crucible {VERSION} - resident tensor workspace runtime\n\
          \n\
          Usage:\n\
-         \x20 crucible [dir]              open workspace interactively (0 MiB VRAM CPU default)\n\
+         \x20 crucible [dir]              open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)\n\
+         \x20 crucible models [--all]     inspect hardware fit, local models (#1..#N), and Qwen presets\n\
+         \x20 crucible pull <preset|url>  download a curated Qwen GGUF (supports multi-shard & --dry-run)\n\
          \x20 crucible demo [--auto]      guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)\n\
          \x20 crucible test [dir]         run contained bwrap `cargo test --offline` (no model needed)\n\
          \x20 crucible ask <prompt...>    stream a single answer against the current workspace\n\
          \x20 crucible doctor             check bwrap, rustc, containment, wasm, models, and GPUs\n\
          \n\
          Options:\n\
+         \x20 --auto, --auto-model        auto-select best Qwen model & backend (GPU sm_120 vs CPU) for this host\n\
          \x20 --gpu                       use GPU qwen4exp backend (auto 3-GPU/2-GPU/1-GPU) instead of 0 MiB VRAM CPU\n\
          \x20 --gpus <list>               explicit GPU ordinals (e.g. 0, 0,2, or 0,1,2; implies --gpu)\n\
-         \x20 --model <path|name>         explicit GGUF path, directory, or model name (overrides CRUCIBLE_MODEL)\n\
+         \x20 --model <#|alias|path>      model index (#1), alias (0.5b, 1.5b, 8b, qwen4, qwen4-q8, 125b), or path\n\
          \x20 --ple <path>                explicit PLE / Engram companion GGUF path (overrides CRUCIBLE_PLE)\n\
+         \x20 --dir <dir>                 destination directory for `crucible pull` (default: ~/.cache/crucible/models)\n\
+         \x20 --dry-run                   print resolved download URLs and shard paths without network traffic\n\
          \x20 --threads <n>               CPU worker threads (default: physical cores / 2, max 16)\n\
          \x20 --state-dir <dir>           session directory (default: ~/.local/state/crucible/sessions)\n\
          \x20 --no-save                   disable automatic NVMe session save/wake\n\
@@ -103,6 +125,7 @@ fn print_main_help() {
 fn print_slash_help() {
     println!(
         "Commands (plain text streams directly to ask with resident WASIp2 tools):\n\
+         \x20 /models | /model <#|name>   inspect hardware fit or live-swap Qwen model (keeps ledgers & tools)\n\
          \x20 /open <dir> [--untrusted]   open another workspace (parks current to DDR5)\n\
          \x20 /switch <name>              instant DDR5 workspace switch\n\
          \x20 /fork <label>               O(1) CoW fork + git worktree (crucible/<label>)\n\
@@ -480,9 +503,12 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
     let default_cpu = pick_by_tier(false);
     let default_gpu = pick_by_tier(true);
     if models.is_empty() {
-        println!("  models:       none found (drop a Qwen2.5/Qwen3 GGUF into ~/.cache/crucible/models/)");
+        println!("  models:       none found (run `crucible models` or `crucible pull <preset>`)");
     } else {
-        println!("  models:       {} discovered", models.len());
+        println!(
+            "  models:       {} discovered (run `crucible models` for hardware fit & pull presets)",
+            models.len()
+        );
         for m in &models {
             let mut tags = Vec::new();
             if default_cpu.as_ref().map(|d| &d.path) == Some(&m.path) {
@@ -552,6 +578,110 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Mode 1b: `crucible models` & `crucible pull` (`V45`)
+// ---------------------------------------------------------------------------
+
+fn detect_host_profile(cfg: &CliConfig) -> HardwareProfile {
+    HardwareProfile::detect(resolve_cubin(cfg).is_some())
+}
+
+fn run_models_command(cfg: &CliConfig) -> Result<(), String> {
+    let hw = detect_host_profile(cfg);
+    let models = discover_all_models();
+    let report = format_models_catalog_report(VERSION, &models, &hw, None, cfg.show_all);
+    print!("{report}");
+    Ok(())
+}
+
+fn run_pull_command(cfg: &CliConfig, target: &str) -> Result<(), String> {
+    let hw = detect_host_profile(cfg);
+    let plan = build_pull_plan(target, cfg.pull_dir.as_deref(), &hw)?;
+    let _ = execute_pull_plan(&plan, cfg.dry_run, cfg.force)?;
+    Ok(())
+}
+
+enum SessionOutcome {
+    Quit,
+    SwitchToModel {
+        target: DiscoveredModel,
+        transfer_dir: Option<PathBuf>,
+    },
+}
+
+fn resolve_startup_model_and_backend(cfg: &CliConfig) -> Result<(DiscoveredModel, bool), String> {
+    let hw = detect_host_profile(cfg);
+    let env_model = env::var("CRUCIBLE_MODEL").ok().filter(|s| !s.trim().is_empty());
+
+    if cfg.explicit_model.is_some() || env_model.is_some() {
+        let m = discover_any_model(cfg.prefer_gpu, cfg.explicit_model.as_deref())?;
+        if m.is_gpu_compatible() {
+            if !hw.can_run_gpu_engine() {
+                let reason = if hw.sm120_gpus().is_empty() {
+                    "no NVIDIA sm_120 GPU (RTX 50-series / Blackwell) is visible"
+                } else {
+                    "target/qwen4_sm120.cubin is missing"
+                };
+                return Err(format!(
+                    "model '{}' ({}) requires the sm_120 GPU engine, which is unavailable ({reason}).\nRun `crucible models` to pick or pull a CPU Qwen2.5 / Qwen3 GGUF.",
+                    m.display_name, m.arch
+                ));
+            }
+            if !cfg.prefer_gpu {
+                println!(
+                    "note: auto-selecting GPU backend for {} ({})",
+                    m.display_name, m.arch
+                );
+            }
+            return Ok((m, true));
+        }
+        if cfg.prefer_gpu {
+            println!(
+                "note: {} ({}) is a dense CPU GGUF; running on 0 MiB VRAM CPU engine",
+                m.display_name, m.arch
+            );
+        }
+        return Ok((m, false));
+    }
+
+    let all = discover_all_models();
+    if cfg.auto_hardware {
+        return auto_select_model_and_backend(&all, &hw)
+            .ok_or_else(|| missing_model_hint(hw.can_run_gpu_engine()));
+    }
+    if cfg.prefer_gpu {
+        if let Some(m) = select_best_model_for_hardware(&all, true, &hw) {
+            return Ok((m, true));
+        }
+        let m = discover_model(true, None)?;
+        return Ok((m, true));
+    }
+    // Preserve standard directory tier precedence (`xdg-cache` > `xdg-data` > `home-models` > `tmp-fallback`)
+    // while applying hardware-aware selection inside the winning directory tier!
+    for tier in [
+        "models-env",
+        "xdg-cache",
+        "xdg-data",
+        "home-models",
+        "tmp-fallback",
+    ] {
+        let tier_models: Vec<DiscoveredModel> =
+            all.iter().filter(|m| m.source == tier).cloned().collect();
+        if let Some(m) = select_best_model_for_hardware(&tier_models, false, &hw) {
+            return Ok((m, false));
+        }
+    }
+    let m = discover_model(false, None)?;
+    Ok((m, false))
+}
+
+fn current_model_completion_names() -> Vec<String> {
+    discover_all_models()
+        .into_iter()
+        .map(|m| m.display_name)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Mode 2: `crucible test [dir] [-- <extra cargo args>]`
 // ---------------------------------------------------------------------------
 
@@ -596,6 +726,8 @@ struct CpuSession {
     model_sha: [u8; 32],
     model: QwenModel,
     tok: QwenBpeTokenizer,
+    threads: usize,
+    cubin_hint: Option<PathBuf>,
     mgr: CpuWorkspaceManager,
     orch: Option<WasmTurnOrchestrator>,
     tool_store: Option<Arc<WasmToolStore>>,
@@ -606,7 +738,17 @@ struct CpuSession {
 
 impl CpuSession {
     fn boot(cfg: &CliConfig, state_dir: PathBuf, auto_save: bool) -> Result<Self, String> {
-        let discovered = discover_model(false, cfg.explicit_model.as_deref())?;
+        let discovered = discover_any_model(false, cfg.explicit_model.as_deref())?;
+        Self::boot_with_model(cfg, discovered, state_dir, auto_save, None)
+    }
+
+    fn boot_with_model(
+        cfg: &CliConfig,
+        discovered: DiscoveredModel,
+        state_dir: PathBuf,
+        auto_save: bool,
+        transfer_dir: Option<&Path>,
+    ) -> Result<Self, String> {
         if !discovered.is_cpu_compatible() {
             return Err(format!(
                 "model {} has architecture '{}' (CPU mode supports qwen2/qwen3; pass --gpu for qwen4exp)",
@@ -622,12 +764,12 @@ impl CpuSession {
         let tool_store = WasmToolStore::open_default().ok().map(Arc::new);
         let mut mgr = CpuWorkspaceManager::new(state_dir.clone())?;
         let mut startup_wake_ms = 0.0;
-        let save_dir = if auto_save && !cfg.no_save {
-            let sys_prompt = build_interactive_system_prompt(orch.as_ref(), tool_store.as_deref());
+        let sys_prompt = build_interactive_system_prompt(orch.as_ref(), tool_store.as_deref());
+        if let Some(xfer) = transfer_dir {
             let t_wake = Instant::now();
             let loaded = mgr
                 .auto_load_dir_with_heal_and_prompt(
-                    &state_dir,
+                    xfer,
                     model_sha,
                     &model,
                     &tok,
@@ -636,6 +778,23 @@ impl CpuSession {
                 .unwrap_or(0);
             if loaded > 0 {
                 startup_wake_ms = t_wake.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        let save_dir = if auto_save && !cfg.no_save {
+            if transfer_dir.is_none() {
+                let t_wake = Instant::now();
+                let loaded = mgr
+                    .auto_load_dir_with_heal_and_prompt(
+                        &state_dir,
+                        model_sha,
+                        &model,
+                        &tok,
+                        Some(&sys_prompt),
+                    )
+                    .unwrap_or(0);
+                if loaded > 0 {
+                    startup_wake_ms = t_wake.elapsed().as_secs_f64() * 1000.0;
+                }
             }
             Some(state_dir)
         } else {
@@ -646,6 +805,8 @@ impl CpuSession {
             model_sha,
             model,
             tok,
+            threads: cfg.threads,
+            cubin_hint: resolve_cubin(cfg),
             mgr,
             orch,
             tool_store,
@@ -653,6 +814,26 @@ impl CpuSession {
             save_dir,
             startup_wake_ms,
         })
+    }
+
+    fn swap_cpu_model_in_place(&mut self, target: DiscoveredModel) -> Result<(usize, f64), String> {
+        let new_sha = sha256_file_head4m(&target.path)?;
+        let new_gguf = Arc::new(GgufFile::open(&target.path)?);
+        let new_tok = QwenBpeTokenizer::from_gguf(&new_gguf)?;
+        let new_model = QwenModel::from_gguf(new_gguf, self.threads)?;
+        let sys_prompt = self.interactive_system_prompt();
+        let (rebuilt, ms) = self.mgr.swap_model_in_place(
+            self.model_sha,
+            new_sha,
+            &new_model,
+            &new_tok,
+            &sys_prompt,
+        )?;
+        self.discovered = target;
+        self.model_sha = new_sha;
+        self.model = new_model;
+        self.tok = new_tok;
+        Ok((rebuilt, ms))
     }
 
     fn interactive_system_prompt(&self) -> String {
@@ -722,12 +903,9 @@ impl CpuSession {
         }
     }
 
-    fn run_interactive_loop(&mut self) -> Result<(), String> {
-        let hist_path = self
-            .save_dir
-            .as_deref()
-            .and_then(|d| default_history_path(d.parent()));
-        let mut editor = LineEditor::new(hist_path);
+    fn run_interactive_loop(&mut self, editor: &mut LineEditor) -> Result<SessionOutcome, String> {
+        editor.set_model_completions(current_model_completion_names());
+        let mut outcome = SessionOutcome::Quit;
         loop {
             let active = self.mgr.active_name().unwrap_or("crucible");
             let prompt = format!("{active}> ");
@@ -749,28 +927,93 @@ impl CpuSession {
                 continue;
             };
             match self.handle_slash_command(cmd) {
-                Ok(true) => {}
-                Ok(false) => break,
+                Ok(None) => {}
+                Ok(Some(exit)) => {
+                    outcome = exit;
+                    break;
+                }
                 Err(e) => eprintln!("error: {e}"),
             }
         }
         if let Some(mut srv) = self.ui_server.take() {
             srv.shutdown();
         }
-        if self.save_dir.is_some() {
-            self.save_if_enabled();
-            self.mgr.close_all_preserving_worktrees();
-        } else {
-            self.mgr.close_all();
+        match outcome {
+            SessionOutcome::SwitchToModel { ref target, ref mut transfer_dir } => {
+                let xfer = match self.save_dir.clone() {
+                    Some(dir) => dir,
+                    None => env::temp_dir().join(format!("crucible-xfer-{}", process::id())),
+                };
+                let _ = self.mgr.auto_save_all(&xfer, self.model_sha);
+                self.mgr.close_all_preserving_worktrees();
+                if self.save_dir.is_none() {
+                    *transfer_dir = Some(xfer);
+                }
+                let _ = target;
+            }
+            SessionOutcome::Quit => {
+                if self.save_dir.is_some() {
+                    self.save_if_enabled();
+                    self.mgr.close_all_preserving_worktrees();
+                } else {
+                    self.mgr.close_all();
+                }
+            }
         }
-        Ok(())
+        Ok(outcome)
     }
 
-    fn handle_slash_command(&mut self, cmd: SlashCommand) -> Result<bool, String> {
+    fn handle_slash_command(&mut self, cmd: SlashCommand) -> Result<Option<SessionOutcome>, String> {
         match cmd {
-            SlashCommand::Quit => return Ok(false),
+            SlashCommand::Quit => return Ok(Some(SessionOutcome::Quit)),
             SlashCommand::Help => print_slash_help(),
             SlashCommand::Unknown(msg) => eprintln!("{msg}"),
+            SlashCommand::Models => {
+                let hw = HardwareProfile::detect(self.cubin_hint.is_some());
+                let models = discover_all_models();
+                print!(
+                    "{}",
+                    format_models_catalog_report(
+                        VERSION,
+                        &models,
+                        &hw,
+                        Some(&self.discovered.path),
+                        false
+                    )
+                );
+            }
+            SlashCommand::Model(query) => {
+                let target = discover_any_model(false, Some(Path::new(query.trim())))?;
+                if target.path == self.discovered.path {
+                    println!("already loaded: {} (cpu)", self.discovered.display_name);
+                    return Ok(None);
+                }
+                if target.is_cpu_compatible() {
+                    let (rebuilt, ms) = self.swap_cpu_model_in_place(target)?;
+                    println!(
+                        "swapped model -> {} ({}, {}) · rebuilt {rebuilt} workspace(s) in {ms:.0} ms · 0 MiB VRAM",
+                        self.discovered.display_name,
+                        self.discovered.arch,
+                        format_size(self.discovered.file_bytes),
+                    );
+                    return Ok(None);
+                }
+                let hw = HardwareProfile::detect(self.cubin_hint.is_some());
+                if !hw.can_run_gpu_engine() {
+                    return Err(format!(
+                        "cannot switch to GPU model '{}': sm_120 GPU + cubin required on this host",
+                        target.display_name
+                    ));
+                }
+                println!(
+                    "switching session backend: cpu ({}) -> gpu ({}) ...",
+                    self.discovered.display_name, target.display_name
+                );
+                return Ok(Some(SessionOutcome::SwitchToModel {
+                    target,
+                    transfer_dir: None,
+                }));
+            }
             SlashCommand::Open { dir, untrusted } => {
                 if !dir.is_dir() {
                     return Err(format!("directory not found: {}", dir.display()));
@@ -1052,16 +1295,21 @@ impl CpuSession {
                 }
             }
         }
-        Ok(true)
+        Ok(None)
     }
 }
 
 // ---------------------------------------------------------------------------
-// GPU Runtime Session (`--gpu` opt-in, dual RTX 5090 leaving 49:00.0 untouched)
+// GPU Runtime Session (`--gpu` or auto-selected for `qwen4exp`)
 // ---------------------------------------------------------------------------
 
-fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
-    let discovered = discover_model(true, cfg.explicit_model.as_deref())?;
+fn run_gpu_session(
+    cfg: &CliConfig,
+    discovered: DiscoveredModel,
+    ws_dir: &Path,
+    editor: &mut LineEditor,
+    transfer_dir: Option<&Path>,
+) -> Result<SessionOutcome, String> {
     let cubin_path = resolve_cubin(cfg).ok_or_else(|| {
         "missing target/qwen4_sm120.cubin (set CRUCIBLE_CUBIN or build cubin)".to_string()
     })?;
@@ -1075,46 +1323,52 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
     if let Some(ref ple_p) = cfg.explicit_ple {
         env::set_var("CRUCIBLE_PLE", ple_p);
     }
-    let topo = detect_and_pin_gpu_topology_for_model(
+    let hw = HardwareProfile::detect(true);
+    let topo = resolve_gpu_topology_for_hardware(
         cfg.explicit_gpus.as_deref(),
+        cfg.initial_cuda_visible.as_deref(),
         discovered.file_bytes,
+        &hw,
     );
+    // Open exact integer CUDA ordinals directly whenever `CUDA_VISIBLE_DEVICES` was not pre-set,
+    // avoiding permanent process-wide `cuInit(0)` narrowing so live `/model` can freely scale
+    // between 1x GPU (`0`), 2x/3x GPU (`0,1,2`), and 0 MiB VRAM CPU in one session!
+    let ords: Vec<i32> = if cfg.initial_cuda_visible.is_some() {
+        match topo {
+            GpuTopology::Single { .. } => vec![0],
+            GpuTopology::Dual { .. } => vec![0, 1],
+            GpuTopology::Tri { .. } => vec![0, 1, 2],
+        }
+    } else if let Some(parsed) = topo.parsed_ordinals() {
+        parsed
+    } else {
+        env::set_var("CUDA_VISIBLE_DEVICES", topo.cuda_visible_devices());
+        match topo {
+            GpuTopology::Single { .. } => vec![0],
+            GpuTopology::Dual { .. } => vec![0, 1],
+            GpuTopology::Tri { .. } => vec![0, 1, 2],
+        }
+    };
+
     let model_sha = sha256_file_head4m(&discovered.path)?;
     let gguf = Arc::new(GgufFile::open(&discovered.path)?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let cubin = fs::read(&cubin_path)
         .map_err(|e| format!("read cubin {}: {e}", cubin_path.display()))?;
 
-    let allow_any_bdf =
-        cfg.explicit_gpus.is_some() || env::var_os("CUDA_VISIBLE_DEVICES").is_some();
-    let (ctx0, ctx1_opt, ctx2_opt) = match topo {
-        GpuTopology::Tri { .. } => (
-            CudaContext::init_device_allow_all(0, "")?,
-            Some(CudaContext::init_device_allow_all(1, "")?),
-            Some(CudaContext::init_device_allow_all(2, "")?),
+    let (ctx0, ctx1_opt, ctx2_opt) = match ords.as_slice() {
+        [o0, o1, o2, ..] => (
+            CudaContext::init_device_allow_all(*o0, "")?,
+            Some(CudaContext::init_device_allow_all(*o1, "")?),
+            Some(CudaContext::init_device_allow_all(*o2, "")?),
         ),
-        GpuTopology::Dual { .. } => {
-            if allow_any_bdf {
-                (
-                    CudaContext::init_device_allow_all(0, "")?,
-                    Some(CudaContext::init_device_allow_all(1, "")?),
-                    None,
-                )
-            } else {
-                (
-                    CudaContext::init_device(0, "01:00.0")?,
-                    Some(CudaContext::init_device(1, "19:00.0")?),
-                    None,
-                )
-            }
-        }
-        GpuTopology::Single { .. } => {
-            if allow_any_bdf {
-                (CudaContext::init_device_allow_all(0, "")?, None, None)
-            } else {
-                (CudaContext::init_device(0, "01:00.0")?, None, None)
-            }
-        }
+        [o0, o1] => (
+            CudaContext::init_device_allow_all(*o0, "")?,
+            Some(CudaContext::init_device_allow_all(*o1, "")?),
+            None,
+        ),
+        [o0] => (CudaContext::init_device_allow_all(*o0, "")?, None, None),
+        [] => (CudaContext::init_device_allow_all(0, "")?, None, None),
     };
     let mod0 = ctx0.load_cubin(&cubin)?;
     let mod1_opt = match ctx1_opt.as_ref() {
@@ -1176,7 +1430,22 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
     let mut mgr = WorkspaceManager::new(state_dir.clone())?;
     let current_sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
     let mut startup_wake_ms = 0.0;
-    if !cfg.no_save {
+    if let Some(xfer) = transfer_dir {
+        let t_wake = Instant::now();
+        let loaded = mgr
+            .auto_load_dir_with_prompt(
+                xfer,
+                model_sha,
+                &mut engine,
+                &mut pools,
+                &tok,
+                Some(&current_sys_prompt),
+            )
+            .unwrap_or(0);
+        if loaded > 0 {
+            startup_wake_ms = t_wake.elapsed().as_secs_f64() * 1000.0;
+        }
+    } else if !cfg.no_save {
         let t_wake = Instant::now();
         let loaded = mgr
             .auto_load_dir_with_prompt(
@@ -1242,12 +1511,8 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
         ms / 1000.0
     );
 
-    let hist_path = if cfg.no_save {
-        None
-    } else {
-        default_history_path(state_dir.parent())
-    };
-    let mut editor = LineEditor::new(hist_path);
+    editor.set_model_completions(current_model_completion_names());
+    let mut outcome = SessionOutcome::Quit;
     loop {
         let active = mgr.active_name().unwrap_or("crucible");
         let prompt = format!("{active}> ");
@@ -1267,15 +1532,46 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
         let Some(cmd) = parse_interactive_line(&line) else {
             continue;
         };
-        let step_res: Result<bool, String> = (|| match cmd {
-            SlashCommand::Quit => Ok(false),
+        let step_res: Result<Option<SessionOutcome>, String> = (|| match cmd {
+            SlashCommand::Quit => Ok(Some(SessionOutcome::Quit)),
             SlashCommand::Help => {
                 print_slash_help();
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Unknown(msg) => {
                 eprintln!("{msg}");
-                Ok(true)
+                Ok(None)
+            }
+            SlashCommand::Models => {
+                let hw_now = HardwareProfile::detect(true);
+                let models = discover_all_models();
+                print!(
+                    "{}",
+                    format_models_catalog_report(
+                        VERSION,
+                        &models,
+                        &hw_now,
+                        Some(&discovered.path),
+                        false
+                    )
+                );
+                Ok(None)
+            }
+            SlashCommand::Model(query) => {
+                let target = discover_any_model(true, Some(Path::new(query.trim())))?;
+                if target.path == discovered.path {
+                    println!("already loaded: {} (gpu)", discovered.display_name);
+                    return Ok(None);
+                }
+                let next_mode = if target.is_gpu_compatible() { "gpu" } else { "cpu" };
+                println!(
+                    "switching model: gpu ({}) -> {next_mode} ({}) ...",
+                    discovered.display_name, target.display_name
+                );
+                Ok(Some(SessionOutcome::SwitchToModel {
+                    target,
+                    transfer_dir: None,
+                }))
             }
             SlashCommand::Open { dir, untrusted } => {
                 let c = fs::canonicalize(&dir).unwrap_or(dir);
@@ -1299,12 +1595,12 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     &tok,
                 )?;
                 println!("opened {name} · {t} tok · {m:.0} ms");
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Switch(name) => {
                 let m = mgr.switch_workspace(&name, &mut engine, &mut pools)?;
                 println!("switched -> {} · {:.1} ms", m.target, m.total_ms);
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Fork(label) => {
                 let parent = mgr
@@ -1316,7 +1612,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     "forked {} -> {} · cow {:.1} us · worktree {:.1} ms",
                     m.parent, m.child, m.cow_fork_us, m.git_worktree_ms
                 );
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Test => {
                 let root = mgr
@@ -1325,7 +1621,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     .map(|w| w.workspace_root.clone())
                     .ok_or_else(|| "no active workspace".to_string())?;
                 run_contained_test_dir(&root, &[])?;
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Diff => {
                 let d = mgr.diff_workspace(None)?;
@@ -1334,21 +1630,21 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                 } else {
                     println!("{} dirty file(s):\n{}", d.total_dirty(), d.unified_diff);
                 }
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Rollback => {
                 let msg = mgr.rollback_workspace(None, &mut engine, &mut pools)?;
                 println!("{msg}");
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Promote(msg_opt) => {
                 let p = mgr.promote_workspace_with_message(None, msg_opt.as_deref())?;
                 println!("promoted {} · {:?}", p.workspace, p.files_promoted);
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::List => {
                 print!("{}", format_workspace_table(&mgr.list_workspaces()));
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Status => {
                 let active = mgr.active_name().unwrap_or("none");
@@ -1373,7 +1669,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                         println!("  {}", g.format_compact());
                     }
                 }
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Tools(sub) => {
                 handle_tools_subcommand(Some(&tool_store), &sub);
@@ -1381,7 +1677,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     let sys = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
                     mgr.refresh_active_system_prompt(&sys, &tok);
                 }
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Ui(sub) => {
                 let ws_root = mgr
@@ -1389,7 +1685,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     .and_then(|n| mgr.get(n))
                     .map(|w| w.workspace_root.clone());
                 handle_ui_subcommand(Some(&tool_store), &mut ui_server, ws_root, &sub);
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Gfx {
                 tool,
@@ -1407,7 +1703,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     path.as_deref(),
                     ws_root.as_deref(),
                 );
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Reset => {
                 let active = mgr
@@ -1432,7 +1728,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                 println!(
                     "cleared {active} · {before} -> {after} tok · {m:.0} ms · {n_tools} wasm tool(s) preserved"
                 );
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Compact(keep_opt) => {
                 let active = mgr
@@ -1464,7 +1760,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     cm.prefill_ms,
                     cm.wasm_tools_preserved
                 );
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Drop(name_opt) => {
                 let target = name_opt
@@ -1472,7 +1768,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     .ok_or_else(|| "no workspace to drop".to_string())?;
                 mgr.drop_workspace(&target, &engine, &mut pools)?;
                 println!("dropped {target}");
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Fix(task) => {
                 let active = mgr
@@ -1505,7 +1801,7 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                     oc.edited_files,
                     oc.total_wall_ms / 1000.0
                 );
-                Ok(true)
+                Ok(None)
             }
             SlashCommand::Ask(prompt) => {
                 if let Some(thresh) = resolve_auto_compact_threshold(true) {
@@ -1569,12 +1865,15 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
                 } else {
                     println!("\n({} tok · {:.1} tok/s)", m.out_tokens, m.decode_tok_s);
                 }
-                Ok(true)
+                Ok(None)
             }
         })();
         match step_res {
-            Ok(true) => {}
-            Ok(false) => break,
+            Ok(None) => {}
+            Ok(Some(exit)) => {
+                outcome = exit;
+                break;
+            }
             Err(e) => eprintln!("error: {e}"),
         }
     }
@@ -1582,11 +1881,80 @@ fn run_gpu_interactive(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
     if let Some(mut srv) = ui_server.take() {
         srv.shutdown();
     }
-    if !cfg.no_save {
-        let _ = mgr.auto_save_all(&state_dir, model_sha, &mut engine, &mut pools);
-        mgr.close_all_preserving_worktrees(&engine, &mut pools);
+    match outcome {
+        SessionOutcome::SwitchToModel { ref mut transfer_dir, .. } => {
+            let xfer = if cfg.no_save {
+                env::temp_dir().join(format!("crucible-xfer-{}", process::id()))
+            } else {
+                state_dir.clone()
+            };
+            let _ = mgr.auto_save_all(&xfer, model_sha, &mut engine, &mut pools);
+            mgr.close_all_preserving_worktrees(&engine, &mut pools);
+            if cfg.no_save {
+                *transfer_dir = Some(xfer);
+            }
+        }
+        SessionOutcome::Quit => {
+            if !cfg.no_save {
+                let _ = mgr.auto_save_all(&state_dir, model_sha, &mut engine, &mut pools);
+                mgr.close_all_preserving_worktrees(&engine, &mut pools);
+            } else {
+                mgr.close_all(&engine, &mut pools);
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn run_interactive_entry(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
+    let state_dir = resolve_state_dir(cfg);
+    let hist_path = if cfg.no_save {
+        None
     } else {
-        mgr.close_all(&engine, &mut pools);
+        default_history_path(state_dir.parent())
+    };
+    let mut editor = LineEditor::new(hist_path);
+    let (mut cur_model, mut use_gpu) = resolve_startup_model_and_backend(cfg)?;
+    let mut pending_transfer: Option<PathBuf> = None;
+
+    loop {
+        let outcome = if use_gpu {
+            run_gpu_session(
+                cfg,
+                cur_model.clone(),
+                ws_dir,
+                &mut editor,
+                pending_transfer.as_deref(),
+            )?
+        } else {
+            let mut session = CpuSession::boot_with_model(
+                cfg,
+                cur_model.clone(),
+                state_dir.clone(),
+                true,
+                pending_transfer.as_deref(),
+            )?;
+            let (name, toks, ms, woke) =
+                session.open_or_wake_dir(ws_dir, WorkspaceTaint::Clean)?;
+            session.print_header(&name, toks, ms, woke);
+            session.run_interactive_loop(&mut editor)?
+        };
+
+        if let Some(old_xfer) = pending_transfer.take() {
+            let _ = fs::remove_dir_all(&old_xfer);
+        }
+
+        match outcome {
+            SessionOutcome::Quit => break,
+            SessionOutcome::SwitchToModel {
+                target,
+                transfer_dir,
+            } => {
+                use_gpu = target.is_gpu_compatible();
+                cur_model = target;
+                pending_transfer = transfer_dir;
+            }
+        }
     }
     Ok(())
 }
@@ -1818,7 +2186,8 @@ fn run_demo(cfg: &CliConfig, auto: bool) -> Result<(), String> {
 
         if !auto && io::stdin().is_terminal() {
             println!("\nTour complete. Continuing in demo@exp (type a prompt, /help, or /quit):");
-            session.run_interactive_loop()?;
+            let mut editor = LineEditor::new(None);
+            let _ = session.run_interactive_loop(&mut editor)?;
         } else {
             session.mgr.close_all();
         }
@@ -1933,7 +2302,28 @@ fn run() -> Result<(), String> {
             }
             "--auto" => {
                 demo_auto = true;
+                cfg.auto_hardware = true;
                 i += 1;
+            }
+            "--auto-model" => {
+                cfg.auto_hardware = true;
+                i += 1;
+            }
+            "--dry-run" => {
+                cfg.dry_run = true;
+                i += 1;
+            }
+            "--force" => {
+                cfg.force = true;
+                i += 1;
+            }
+            "--all" | "-a" => {
+                cfg.show_all = true;
+                i += 1;
+            }
+            "--dir" if i + 1 < raw_args.len() => {
+                cfg.pull_dir = Some(PathBuf::from(&raw_args[i + 1]));
+                i += 2;
             }
             "--model" if i + 1 < raw_args.len() => {
                 cfg.explicit_model = Some(PathBuf::from(&raw_args[i + 1]));
@@ -1975,6 +2365,11 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Some("doctor") => run_doctor(&cfg),
+        Some("models") | Some("model") => run_models_command(&cfg),
+        Some("pull") => {
+            let target = pos.get(1).map(String::as_str).unwrap_or("");
+            run_pull_command(&cfg, target)
+        }
         Some("test") => {
             let dir = pos
                 .get(1)
@@ -1992,33 +2387,12 @@ fn run() -> Result<(), String> {
             let dir = PathBuf::from(dir_str);
             if !dir.is_dir() {
                 return Err(format!(
-                    "unknown command or missing directory '{dir_str}' (run `crucible --help`)"
+                    "unknown command or missing directory '{dir_str}' (run `crucible --help` or `crucible models`)"
                 ));
             }
-            if cfg.prefer_gpu {
-                run_gpu_interactive(&cfg, &dir)
-            } else {
-                let state_dir = resolve_state_dir(&cfg);
-                let mut session = CpuSession::boot(&cfg, state_dir, true)?;
-                let (name, toks, ms, woke) =
-                    session.open_or_wake_dir(&dir, WorkspaceTaint::Clean)?;
-                session.print_header(&name, toks, ms, woke);
-                session.run_interactive_loop()
-            }
+            run_interactive_entry(&cfg, &dir)
         }
-        None => {
-            let dir = PathBuf::from(".");
-            if cfg.prefer_gpu {
-                run_gpu_interactive(&cfg, &dir)
-            } else {
-                let state_dir = resolve_state_dir(&cfg);
-                let mut session = CpuSession::boot(&cfg, state_dir, true)?;
-                let (name, toks, ms, woke) =
-                    session.open_or_wake_dir(&dir, WorkspaceTaint::Clean)?;
-                session.print_header(&name, toks, ms, woke);
-                session.run_interactive_loop()
-            }
-        }
+        None => run_interactive_entry(&cfg, Path::new(".")),
     }
 }
 

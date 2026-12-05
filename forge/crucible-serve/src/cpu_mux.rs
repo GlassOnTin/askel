@@ -328,6 +328,10 @@ impl CpuWorkspaceManager {
         self.active_name.as_deref()
     }
 
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     pub fn live_slab_count(&self) -> usize {
         self.slabs.stats().live_slab_count
     }
@@ -1880,6 +1884,48 @@ impl CpuWorkspaceManager {
             }
         }
         Ok(loaded)
+    }
+
+    /// Hot-swap the active CPU [`QwenModel`] + [`QwenBpeTokenizer`] in place, releasing 100% of
+    /// prior KV slabs (`0` leaks) and rebuilding every open workspace's KV state from `ledger.jsonl`
+    /// while preserving `/fork` git worktrees, `parent_root`, `baseline_snapshot`, and `taint`.
+    pub fn swap_model_in_place(
+        &mut self,
+        old_model_sha: Sha256Digest,
+        new_model_sha: Sha256Digest,
+        new_model: &QwenModel,
+        new_tok: &QwenBpeTokenizer,
+        current_system_prompt: &str,
+    ) -> Result<(usize, f64), String> {
+        if self.workspaces.is_empty() {
+            self.slabs = Arc::new(SlabStore::new(16 * 1024 * 1024, None)?);
+            return Ok((0, 0.0));
+        }
+        let stage_dir = self
+            .state_dir
+            .join(format!(".cpu-model-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage_dir);
+        // If `old_model_sha == new_model_sha` (e.g. duplicate file copy), tag saved snapshot with
+        // inverted byte 0 so `auto_load_dir_with_heal_and_prompt` always runs a fresh rebuild.
+        let mut save_sha = old_model_sha;
+        if save_sha == new_model_sha {
+            save_sha[0] ^= 0xFF;
+        }
+        self.auto_save_all(&stage_dir, save_sha)?;
+        self.close_all_preserving_worktrees();
+        self.slabs = Arc::new(SlabStore::new(16 * 1024 * 1024, None)?);
+        let t0 = Instant::now();
+        let res = self.auto_load_dir_with_heal_and_prompt(
+            &stage_dir,
+            new_model_sha,
+            new_model,
+            new_tok,
+            Some(current_system_prompt),
+        );
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = fs::remove_dir_all(&stage_dir);
+        let count = res?;
+        Ok((count, elapsed_ms))
     }
 
     /// In-place `/clear` & `/reset`: releases old CPU KV slabs (`0` leaks) and rebuilds

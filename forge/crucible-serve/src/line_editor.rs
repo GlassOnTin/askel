@@ -18,6 +18,8 @@ pub const SLASH_COMMANDS: &[&str] = &[
     "/help",
     "/status",
     "/list",
+    "/models",
+    "/model",
     "/tools",
     "/ui",
     "/gfx",
@@ -315,6 +317,7 @@ pub struct EditState {
     search_match_idx: Option<usize>,
     pre_search_buf: Vec<char>,
     pre_search_cursor: usize,
+    model_completions: Vec<String>,
 }
 
 impl EditState {
@@ -332,7 +335,12 @@ impl EditState {
             search_match_idx: None,
             pre_search_buf: Vec::new(),
             pre_search_cursor: 0,
+            model_completions: Vec::new(),
         }
+    }
+
+    pub fn set_model_completions(&mut self, models: Vec<String>) {
+        self.model_completions = models;
     }
 
     pub fn text(&self) -> String {
@@ -645,6 +653,25 @@ impl EditState {
                 return;
             }
         }
+        if let Some(arg) = line.strip_prefix("/model ") {
+            if !arg.contains(' ') {
+                let q = arg.to_ascii_lowercase();
+                let matches: Vec<&str> = self
+                    .model_completions
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|m| m.to_ascii_lowercase().starts_with(&q))
+                    .collect();
+                if matches.len() == 1 {
+                    self.set_buffer_from_str(&format!("/model {}", matches[0]));
+                } else if matches.len() > 1 {
+                    let common = longest_common_prefix(&matches);
+                    if common.chars().count() > arg.chars().count() {
+                        self.set_buffer_from_str(&format!("/model {common}"));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -788,6 +815,7 @@ fn decode_csi(params: &[u8], final_byte: u8) -> KeyEvent {
 pub struct LineEditor {
     history: Vec<String>,
     history_path: Option<PathBuf>,
+    model_completions: Vec<String>,
 }
 
 impl LineEditor {
@@ -810,7 +838,12 @@ impl LineEditor {
         Self {
             history,
             history_path,
+            model_completions: Vec::new(),
         }
+    }
+
+    pub fn set_model_completions(&mut self, models: Vec<String>) {
+        self.model_completions = models;
     }
 
     pub fn push_history(&mut self, line: &str) {
@@ -903,6 +936,7 @@ impl LineEditor {
     ) -> Result<ReadOutcome, String> {
         let _guard = RawModeGuard::enter(0)?;
         let mut state = EditState::new(self.history.clone());
+        state.set_model_completions(self.model_completions.clone());
         let mut layout = TermLayout::default();
         let mut stdout = io::stdout();
         let stdin = io::stdin();

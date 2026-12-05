@@ -8,6 +8,7 @@ pub mod context_mgmt;
 pub mod cpu_mux;
 pub mod git_worktree;
 pub mod line_editor;
+pub mod model_catalog;
 #[allow(dead_code)]
 pub mod protocol;
 pub mod resident_tools;

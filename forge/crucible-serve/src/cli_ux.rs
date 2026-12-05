@@ -95,7 +95,21 @@ pub fn is_auxiliary_gguf(path: &Path) -> bool {
     if name.contains("-of-0") && !name.contains("-00001-of-") {
         return true;
     }
+    if is_multishard_three_or_more(path) {
+        return true;
+    }
     false
+}
+
+fn is_multishard_three_or_more(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(idx) = stem.rfind("-00001-of-") else {
+        return false;
+    };
+    let rest = &stem[idx + "-00001-of-".len()..];
+    rest.parse::<u32>().map(|n| n >= 3).unwrap_or(false)
 }
 
 /// Peek a GGUF header without loading weights to read `general.architecture` and size.
@@ -219,23 +233,29 @@ pub fn default_model_search_dirs() -> Vec<(PathBuf, &'static str, bool)> {
         .filter(|s| !s.trim().is_empty());
 
     let mut dirs = Vec::new();
+    if let Ok(custom) = env::var("CRUCIBLE_MODELS_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            dirs.push((PathBuf::from(trimmed), "models-env", true));
+        }
+    }
     if let Some(c) = xdg_cache {
-        dirs.push((PathBuf::from(c).join("crucible/models"), "xdg-cache", false));
+        dirs.push((PathBuf::from(c).join("crucible/models"), "xdg-cache", true));
     } else if let Some(ref h) = home {
         dirs.push((
             PathBuf::from(h).join(".cache/crucible/models"),
             "xdg-cache",
-            false,
+            true,
         ));
     }
 
     if let Some(d) = xdg_data {
-        dirs.push((PathBuf::from(d).join("crucible/models"), "xdg-data", false));
+        dirs.push((PathBuf::from(d).join("crucible/models"), "xdg-data", true));
     } else if let Some(ref h) = home {
         dirs.push((
             PathBuf::from(h).join(".local/share/crucible/models"),
             "xdg-data",
-            false,
+            true,
         ));
     }
 
@@ -432,19 +452,22 @@ pub fn discover_model(
     discover_model_in_dirs(prefer_gpu, explicit, env_model.as_deref(), &dirs)
 }
 
-/// Discover all compatible GGUF models across standard directories (for `crucible doctor`).
-pub fn discover_all_models() -> Vec<DiscoveredModel> {
+/// Discover all compatible GGUF models across `dirs` (for `crucible models` / `doctor`).
+pub fn discover_all_models_in_dirs(
+    env_model: Option<&str>,
+    dirs: &[(PathBuf, &'static str, bool)],
+) -> Vec<DiscoveredModel> {
     let mut out = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
-    if let Ok(env_p) = env::var("CRUCIBLE_MODEL") {
-        let pb = PathBuf::from(env_p.trim());
+    if let Some(env_p) = env_model.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(env_p);
         if let Some(m) = peek_gguf_model(&pb, "CRUCIBLE_MODEL") {
             seen.push(m.path.clone());
             out.push(m);
         }
     }
-    for (dir, source, recurse_1) in default_model_search_dirs() {
-        for m in collect_ggufs_in_dir(&dir, source, recurse_1) {
+    for (dir, source, recurse) in dirs {
+        for m in collect_ggufs_in_dir(dir, source, *recurse) {
             if (m.is_cpu_compatible() || m.is_gpu_compatible()) && !seen.contains(&m.path) {
                 seen.push(m.path.clone());
                 out.push(m);
@@ -452,6 +475,154 @@ pub fn discover_all_models() -> Vec<DiscoveredModel> {
         }
     }
     out
+}
+
+/// Discover all compatible GGUF models across standard directories (for `crucible doctor`).
+pub fn discover_all_models() -> Vec<DiscoveredModel> {
+    let env_model = env::var("CRUCIBLE_MODEL").ok();
+    let dirs = default_model_search_dirs();
+    discover_all_models_in_dirs(env_model.as_deref(), &dirs)
+}
+
+/// Cross-backend model resolver for `--model <#|alias|name|path>` and interactive `/model <query>`:
+/// 1. Tries `prefer_gpu` pool first so ambiguous queries honor `--gpu` vs CPU default.
+/// 2. Supports `#1` / `1` 1-based index from `crucible models` / `/models`.
+/// 3. Expands curated [`crate::model_catalog::QWEN_CATALOG`] preset aliases (`0.5b`, `1.5b`, `8b`, `qwen4`, `qwen4-q8`, `125b`).
+/// 4. Falls back cleanly across CPU <-> GPU pools so `crucible --model qwen4` (without `--gpu`)
+///    and `crucible --gpu --model 1.5b` resolve without manual flag juggling.
+pub fn resolve_any_model_spec_in_dirs(
+    spec: &Path,
+    source: &'static str,
+    prefer_gpu: bool,
+    env_model: Option<&str>,
+    dirs: &[(PathBuf, &'static str, bool)],
+) -> Result<DiscoveredModel, String> {
+    if let Ok(m) = resolve_model_spec(
+        spec,
+        source,
+        prefer_gpu,
+        dirs,
+        "model not found",
+        &spec.display().to_string(),
+    ) {
+        return Ok(m);
+    }
+
+    let all = discover_all_models_in_dirs(env_model, dirs);
+    if let Some(raw) = spec.to_str() {
+        let q = raw.trim();
+        // 1-based numeric index (`1` or `#1`) matching `crucible models` / `/models`
+        let idx_str = q.strip_prefix('#').unwrap_or(q);
+        if !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                if idx >= 1 && idx <= all.len() {
+                    let mut chosen = all[idx - 1].clone();
+                    chosen.source = source;
+                    return Ok(chosen);
+                }
+                return Err(format!(
+                    "model index #{idx} out of range ({} local model(s) installed; run `crucible models`)",
+                    all.len()
+                ));
+            }
+        }
+
+        // Natural backend keywords (`cpu`, `gpu`, `fast`)
+        let q_low = q.to_ascii_lowercase();
+        if q_low == "cpu" || q_low == "fast" {
+            if let Some(mut m) = select_best_model(&all, false) {
+                m.source = source;
+                return Ok(m);
+            }
+        } else if q_low == "gpu" {
+            if let Some(mut m) = select_best_model(&all, true) {
+                m.source = source;
+                return Ok(m);
+            }
+        }
+
+        // Curated Qwen preset alias expansion (`8b`, `1.5b`, `qwen4`, `qwen4-q8`, `125b`, etc.)
+        if let Some(preset) = crate::model_catalog::find_preset(q) {
+            if let Some(first_file) = preset.files.first() {
+                let p_stem = Path::new(first_file)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let clean = p_stem.split("-00001-of-").next().unwrap_or(p_stem);
+                if let Some(mut exact) = all
+                    .iter()
+                    .find(|m| m.display_name.eq_ignore_ascii_case(clean))
+                    .cloned()
+                {
+                    exact.source = source;
+                    return Ok(exact);
+                }
+                // Or match by parameter tag (`0.5b`, `1.5b`, `35b`, `125b`) within matching arch family
+                let p_low = preset.params.to_ascii_lowercase();
+                let mut fam_matches: Vec<DiscoveredModel> = all
+                    .iter()
+                    .filter(|m| {
+                        m.is_gpu_compatible() == preset.is_gpu_arch()
+                            && m.display_name.to_ascii_lowercase().contains(&p_low)
+                    })
+                    .cloned()
+                    .collect();
+                fam_matches.sort_by_key(|m| (quant_rank(&m.quant_hint), m.display_name.clone()));
+                if let Some(mut m) = fam_matches.into_iter().next() {
+                    m.source = source;
+                    return Ok(m);
+                }
+            }
+        }
+    }
+
+    // Cross-backend fallback (`!prefer_gpu`)
+    if let Ok(m) = resolve_model_spec(
+        spec,
+        source,
+        !prefer_gpu,
+        dirs,
+        "model not found",
+        &spec.display().to_string(),
+    ) {
+        return Ok(m);
+    }
+
+    if let Some(raw) = spec.to_str() {
+        let q = raw.trim();
+        if let Some(preset) = crate::model_catalog::find_preset(q) {
+            return Err(format!(
+                "model '{}' is not installed locally.\nDownload it with: crucible pull {}\nOr inspect installed models with: crucible models",
+                q, preset.id
+            ));
+        }
+    }
+    Err(format!(
+        "model not found: {} (run `crucible models` to list local and downloadable Qwen models)",
+        spec.display()
+    ))
+}
+
+/// Resolve `--model <spec>` or `CRUCIBLE_MODEL` across both CPU and GPU backends.
+pub fn discover_any_model(
+    prefer_gpu: bool,
+    explicit: Option<&Path>,
+) -> Result<DiscoveredModel, String> {
+    let env_model = env::var("CRUCIBLE_MODEL").ok();
+    let dirs = default_model_search_dirs();
+    if let Some(p) = explicit {
+        return resolve_any_model_spec_in_dirs(p, "explicit", prefer_gpu, env_model.as_deref(), &dirs);
+    }
+    if let Some(env_p) = env_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_any_model_spec_in_dirs(
+            Path::new(env_p),
+            "CRUCIBLE_MODEL",
+            prefer_gpu,
+            env_model.as_deref(),
+            &dirs,
+        );
+    }
+    discover_model_in_dirs(prefer_gpu, None, None, &dirs)
 }
 
 /// Locate a repository artifact (e.g. `artifacts/agent-orchestrator.wasm` or
@@ -670,6 +841,8 @@ pub enum SlashCommand {
     Promote(Option<String>),
     List,
     Status,
+    Models,
+    Model(String),
     Tools(ToolsSubcommand),
     Ui(UiSubcommand),
     Gfx {
@@ -706,6 +879,14 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
         "/rollback" => Some(SlashCommand::Rollback),
         "/list" => Some(SlashCommand::List),
         "/status" => Some(SlashCommand::Status),
+        "/models" => match rest.as_slice() {
+            [] => Some(SlashCommand::Models),
+            _ => Some(SlashCommand::Model(rest.join(" "))),
+        },
+        "/model" => match rest.as_slice() {
+            [] => Some(SlashCommand::Models),
+            _ => Some(SlashCommand::Model(rest.join(" "))),
+        },
         "/tools" => match rest.as_slice() {
             [] => Some(SlashCommand::Tools(ToolsSubcommand::List)),
             ["rollback", name] => Some(SlashCommand::Tools(ToolsSubcommand::Rollback(
@@ -871,6 +1052,19 @@ impl GpuTopology {
             GpuTopology::Dual { .. } => "dual-GPU",
             GpuTopology::Tri { .. } => "tri-GPU",
         }
+    }
+
+    /// Parse integer device ordinals (`"0"`, `"0,2"`, `"0,1,2"`), returning `None` if UUIDs are used.
+    pub fn parsed_ordinals(&self) -> Option<Vec<i32>> {
+        let mut out = Vec::new();
+        for item in self.cuda_visible_devices().split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            out.push(trimmed.parse::<i32>().ok()?);
+        }
+        (!out.is_empty()).then_some(out)
     }
 }
 
@@ -1366,6 +1560,34 @@ mod tests {
         // Passing a directory resolves its primary shard-1 GGUF
         let m_dir = discover_model_in_dirs(true, Some(&q8_dir), None, &dirs).unwrap();
         assert_eq!(m_dir.path, q8_s1);
+
+        // V45: Cross-backend `resolve_any_model_spec_in_dirs` resolves GPU `qwen4` even when
+        // `prefer_gpu == false`, resolves `#1` numeric index, and suggests `crucible pull` on missing preset!
+        let cpu_15b = root.join("qwen2.5-1.5b-q4_k_m.gguf");
+        write_tiny_gguf(&cpu_15b, "qwen2");
+        let auto_q4 =
+            resolve_any_model_spec_in_dirs(Path::new("qwen4"), "explicit", false, None, &dirs)
+                .unwrap();
+        assert_eq!(auto_q4.path, q4_s1);
+        let auto_15b =
+            resolve_any_model_spec_in_dirs(Path::new("1.5b"), "explicit", true, None, &dirs)
+                .unwrap();
+        assert_eq!(auto_15b.path, cpu_15b);
+        let idx_1 =
+            resolve_any_model_spec_in_dirs(Path::new("#1"), "explicit", false, None, &dirs)
+                .unwrap();
+        assert!(!idx_1.display_name.is_empty());
+        let pull_hint =
+            resolve_any_model_spec_in_dirs(Path::new("qwen3-8b"), "explicit", false, None, &dirs)
+                .unwrap_err();
+        assert!(pull_hint.contains("crucible pull qwen3-8b"), "{pull_hint}");
+
+        assert_eq!(parse_interactive_line("/models"), Some(SlashCommand::Models));
+        assert_eq!(parse_interactive_line("/model"), Some(SlashCommand::Models));
+        assert_eq!(
+            parse_interactive_line("/model qwen4-q8"),
+            Some(SlashCommand::Model("qwen4-q8".into()))
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

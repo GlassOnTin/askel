@@ -673,7 +673,21 @@ mod tests {
             "got trap: {:?}",
             r_loop.trap
         );
-        assert!(elapsed_ms < 100.0, "infinite loop took {elapsed_ms:.1} ms >= 100 ms");
+        assert!(
+            r_loop.run_us < 100_000.0,
+            "infinite loop execution took {:.1} us >= 100000 us (100 ms)",
+            r_loop.run_us
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed_ms < 100.0,
+            "infinite loop release compile+run took {elapsed_ms:.1} ms >= 100 ms"
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            elapsed_ms < 2_500.0,
+            "infinite loop debug compile+run took {elapsed_ms:.1} ms >= 2500 ms"
+        );
 
         // 2. Memory-grow bomb (requests +32 MiB > 16 MiB cap) -> MUST fail cleanly!
         let mem_wasm = build_memory_grow_bomb_wasm();

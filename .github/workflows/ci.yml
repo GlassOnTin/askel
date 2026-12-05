@@ -56,6 +56,12 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/crucible-bwrap-test --selfcheck
 
+      - name: Run V45 hardware-aware Qwen model advisor and pull planner check
+        run: |
+          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v45-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/crucible models --all
+          CUDA_VISIBLE_DEVICES="" ./target/release/crucible pull qwen3-8b --dry-run
+
       - name: Run V20 security hardening verification
         run: ./target/release/crucible-runtime verify-v20
 
