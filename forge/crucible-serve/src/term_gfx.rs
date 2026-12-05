@@ -17,7 +17,7 @@
 //!   routing Haven touch taps, drags, and keypresses into `{ "state": ..., "event": ... }`.
 
 use std::env;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -454,12 +454,14 @@ pub fn encode_terminal_frame(
     let tmux_wrap = env_cfg.in_tmux && env_cfg.tmux_passthrough_enabled;
     match env_cfg.protocol {
         TermGfxProtocol::Kitty => {
-            let id = if in_place {
-                Some(KITTY_LIVE_IMAGE_ID)
+            let (id, cols_rows) = if in_place {
+                let c = env_cfg.cols.saturating_sub(1).max(1);
+                let r = env_cfg.rows.saturating_sub(2).max(1);
+                (Some(KITTY_LIVE_IMAGE_ID), Some((c, r)))
             } else {
-                None
+                (None, None)
             };
-            encode_kitty_frame(width, height, rgb, id, None, env_cfg.is_mutiny, tmux_wrap)
+            encode_kitty_frame(width, height, rgb, id, cols_rows, env_cfg.is_mutiny, tmux_wrap)
         }
         TermGfxProtocol::Iterm2 => encode_iterm2_frame(width, height, rgb, tmux_wrap),
         TermGfxProtocol::Sixel => encode_sixel_frame(width, height, rgb, tmux_wrap),
@@ -496,6 +498,7 @@ pub fn maybe_emit_inline_chat_ppm(width: u32, height: u32, rgb: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TermInputEvent {
     Quit,
+    Ignore,
     Pointer {
         kind: &'static str, // "pointerdown" | "pointermove" | "pointerup"
         col: u16,
@@ -570,9 +573,37 @@ pub fn parse_term_input_event(buf: &[u8]) -> Option<(TermInputEvent, usize)> {
                 if let Some((k, len)) = seq {
                     return Some((TermInputEvent::Key(k.into()), len));
                 }
-                return Some((TermInputEvent::Quit, 2));
+                // Consume benign CSI sequences (e.g. `\x1b[I` / `\x1b[O` tmux focus events or DA1)
+                let mut end = 2usize;
+                while end < buf.len() && !(0x40..=0x7E).contains(&buf[end]) {
+                    end += 1;
+                    if end > 64 {
+                        return Some((TermInputEvent::Ignore, end));
+                    }
+                }
+                if end >= buf.len() {
+                    return None;
+                }
+                return Some((TermInputEvent::Ignore, end + 1));
             }
-            return Some((TermInputEvent::Quit, 1));
+            // Consume APC / DCS / OSC terminal replies (`\x1b_...\x1b\\`, `\x1bP...\x1b\\`, `\x1b]...\x07`)
+            if matches!(buf[1], b'_' | b'P' | b']') {
+                let mut end = 2usize;
+                while end < buf.len() {
+                    if buf[1] == b']' && buf[end] == 0x07 {
+                        return Some((TermInputEvent::Ignore, end + 1));
+                    }
+                    if buf[end] == 0x1b && end + 1 < buf.len() && buf[end + 1] == b'\\' {
+                        return Some((TermInputEvent::Ignore, end + 2));
+                    }
+                    end += 1;
+                    if end > 512 {
+                        return Some((TermInputEvent::Ignore, end));
+                    }
+                }
+                return None;
+            }
+            return Some((TermInputEvent::Ignore, 2));
         }
         b if (0x20..0x7f).contains(&b) => {
             return Some((TermInputEvent::Key((b as char).to_string()), 1));
@@ -822,14 +853,18 @@ where
                         }
                     }
                     last_ui_doc = None;
-                    let hdr = format!(
-                        "\x1b[H\x1b[1;36mcrucible · /gfx {tool}\x1b[0m ({} {}x{} · {:.1} us · fuel {} · tap/click or q to exit)\x1b[K\r\n",
+                    let plain_hdr = format!(
+                        "/gfx {tool} · {} {}x{} · {:.0}us · tap or q",
                         env_cfg.protocol.label(),
                         ppm.width,
                         ppm.height,
                         exec.exec_us,
-                        exec.fuel_used
                     );
+                    let max_cols = (env_cfg.cols as usize).saturating_sub(1).max(16);
+                    let clipped: String = plain_hdr.chars().take(max_cols).collect();
+                    let hdr = format!("\x1b[1;1H\x1b[1;36m{clipped}\x1b[0m\x1b[K\x1b[2;1H");
+                    let tmux_wrap = env_cfg.in_tmux && env_cfg.tmux_passthrough_enabled;
+                    let outer_row2 = maybe_wrap_tmux(b"\x1b[2;1H", tmux_wrap);
                     let gfx = encode_terminal_frame(
                         ppm.width,
                         ppm.height,
@@ -838,6 +873,7 @@ where
                         true,
                     )?;
                     out.write_all(hdr.as_bytes()).map_err(|e| e.to_string())?;
+                    out.write_all(&outer_row2).map_err(|e| e.to_string())?;
                     out.write_all(&gfx).map_err(|e| e.to_string())?;
                     out.flush().map_err(|e| e.to_string())?;
                 } else if let Ok(doc) = serde_json::from_str::<Value>(exec.stdout.trim()) {
@@ -887,6 +923,7 @@ where
 
             match poll_event(wait) {
                 Some(TermInputEvent::Quit) => break,
+                Some(TermInputEvent::Ignore) => continue,
                 Some(TermInputEvent::Pointer {
                     kind,
                     col,
@@ -1012,6 +1049,23 @@ unsafe extern "C" {
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const LinuxTermios) -> i32;
     fn ioctl(fd: i32, request: usize, ...) -> i32;
     fn poll(fds: *mut LinuxPollFd, nfds: u64, timeout: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+}
+
+fn read_tty_fd0_unbuffered(dst: &mut [u8]) -> io::Result<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let n = unsafe { read(0, dst.as_mut_ptr().cast(), dst.len()) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        io::stdin().read(dst)
+    }
 }
 
 fn query_terminal_winsize() -> (u16, u16) {
@@ -1059,7 +1113,7 @@ impl TtyRawGuard {
         raw.c_iflag &= !(0x0100 | 0x0400);
         raw.c_lflag &= !(0x0008 | 0x0002 | 0x0001 | 0x8000);
         raw.c_cflag |= 0x0030;
-        raw.c_cc[6] = 0; // VMIN
+        raw.c_cc[6] = 1; // VMIN
         raw.c_cc[5] = 0; // VTIME
         if unsafe { tcsetattr(fd, 0, &raw) } != 0 {
             return None;
@@ -1109,9 +1163,8 @@ pub fn run_interactive_tty_gfx(
     #[cfg(target_os = "linux")]
     let _raw_guard = TtyRawGuard::enter(0);
 
-    let mut stdin = io::stdin();
     let mut stdout = io::stdout();
-    let mut pending_bytes: Vec<u8> = Vec::with_capacity(64);
+    let mut pending_bytes: Vec<u8> = Vec::with_capacity(128);
 
     run_gfx_loop_with_poller(
         store,
@@ -1124,8 +1177,31 @@ pub fn run_interactive_tty_gfx(
         |timeout: Duration| {
             let deadline = Instant::now() + timeout;
             loop {
+                // If bare ESC arrived, wait briefly (30 ms) in case trailing CSI/APC bytes are in flight
+                if pending_bytes.as_slice() == [0x1b] {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let mut pfd = LinuxPollFd {
+                            fd: 0,
+                            events: 1,
+                            revents: 0,
+                        };
+                        let rc = unsafe { poll(&mut pfd, 1, 30) };
+                        if rc > 0 && (pfd.revents & 1) != 0 {
+                            let mut tmp = [0u8; 128];
+                            if let Ok(n) = read_tty_fd0_unbuffered(&mut tmp) {
+                                if n > 0 {
+                                    pending_bytes.extend_from_slice(&tmp[..n]);
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some((ev, consumed)) = parse_term_input_event(&pending_bytes) {
                     pending_bytes.drain(..consumed);
+                    if ev == TermInputEvent::Ignore {
+                        continue;
+                    }
                     return Some(ev);
                 }
                 let now = Instant::now();
@@ -1148,8 +1224,8 @@ pub fn run_interactive_tty_gfx(
                         continue;
                     }
                 }
-                let mut tmp = [0u8; 32];
-                match stdin.read(&mut tmp) {
+                let mut tmp = [0u8; 128];
+                match read_tty_fd0_unbuffered(&mut tmp) {
                     Ok(0) => return Some(TermInputEvent::Quit),
                     Ok(n) => pending_bytes.extend_from_slice(&tmp[..n]),
                     Err(_) => return None,
@@ -1222,6 +1298,15 @@ mod tests {
         // SGR press `\x1b[<0;24;8M` and release `\x1b[<0;24;8m`
         let (ev_down, n1) = parse_term_input_event(b"\x1b[<0;24;8Mq").unwrap();
         assert_eq!(n1, 10);
+        // Kitty APC `OK` replies and tmux `\x1b[I` focus events are consumed as `Ignore`, not `Quit`
+        assert_eq!(
+            parse_term_input_event(b"\x1b_Gi=77;OK\x1b\\"),
+            Some((TermInputEvent::Ignore, 12))
+        );
+        assert_eq!(
+            parse_term_input_event(b"\x1b[I"),
+            Some((TermInputEvent::Ignore, 3))
+        );
         assert_eq!(
             ev_down,
             TermInputEvent::Pointer {
