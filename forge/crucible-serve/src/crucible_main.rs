@@ -26,7 +26,6 @@ use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::qwen_engine::QwenModel;
 use crucible_runtime::sha256::sha256_bytes;
 use crucible_serve::agent_loop::run_native_agent_task;
-use crucible_serve::cdrom_hw::is_cdrom_lens_path;
 use crucible_serve::cli_ux::{
     build_compact_repo_context, default_state_dir, detect_git_branch, discover_all_models,
     discover_any_model, discover_artifact, discover_model, discover_repo_root, format_size,
@@ -35,6 +34,7 @@ use crucible_serve::cli_ux::{
 };
 use crucible_serve::context_mgmt::resolve_auto_compact_threshold;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
+use crucible_serve::hw_bus::is_hw_bus_spec;
 use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
 use crucible_serve::model_catalog::{
     auto_select_model_and_backend, build_pull_plan, execute_pull_plan,
@@ -1142,10 +1142,10 @@ impl CpuSession {
             } => {
                 let active_ws = self.mgr.active_name().and_then(|n| self.mgr.get(n));
                 if active_ws.is_some_and(|w| w.taint == WorkspaceTaint::UntrustedExternal)
-                    && path.as_deref().is_some_and(is_cdrom_lens_path)
+                    && path.as_deref().is_some_and(is_hw_bus_spec)
                 {
                     return Err(
-                        "TaintEscalationDenied: UntrustedExternal workspace cannot access hardware lens 'hw:cdrom'"
+                        "TaintEscalationDenied: UntrustedExternal workspace cannot access hardware bus"
                             .into(),
                     );
                 }
@@ -1701,10 +1701,10 @@ fn run_gpu_session(
             } => {
                 let active_ws = mgr.active_name().and_then(|n| mgr.get(n));
                 if active_ws.is_some_and(|w| w.taint == WorkspaceTaint::UntrustedExternal)
-                    && path.as_deref().is_some_and(is_cdrom_lens_path)
+                    && path.as_deref().is_some_and(is_hw_bus_spec)
                 {
                     return Err(
-                        "TaintEscalationDenied: UntrustedExternal workspace cannot access hardware lens 'hw:cdrom'"
+                        "TaintEscalationDenied: UntrustedExternal workspace cannot access hardware bus"
                             .into(),
                     );
                 }

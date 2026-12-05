@@ -20,12 +20,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crucible_runtime::sandbox::{
-    inspect_proc_self_maps, ProcessMapsAudit, WasmResourceLimits, WasmStaticInspection,
-    Wasip2Sandbox,
+    inspect_proc_self_maps, HwBusCapability, ProcessMapsAudit, WasmResourceLimits,
+    WasmStaticInspection, Wasip2Sandbox,
 };
 use crucible_runtime::sha256::{digest_to_hex, sha256_bytes};
 use crucible_runtime::sigil::{
@@ -42,6 +42,70 @@ const FORGE_WALL_TIMEOUT_SECS: u64 = 15;
 const MAX_TOOL_TEST_CASES: usize = 32;
 const MAX_INSPECT_SOURCE_LINES: usize = 160;
 const MAX_INSPECT_SOURCE_BYTES: usize = 6_144;
+
+/// Zero-dependency Canonical ABI guest shim for `crucible:hw/bus@0.1.0`, automatically linked into
+/// single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references `crucible_hw`.
+pub const GUEST_CRUCIBLE_HW_SHIM: &str = r#"
+#[allow(dead_code)]
+pub mod crucible_hw {
+    #[used]
+    #[unsafe(link_section = "component-type:crucible:hw:0.1.0")]
+    pub static _COMPONENT_TYPE: [u8; 254] = [0,97,115,109,13,0,1,0,0,25,22,119,105,116,45,99,111,109,112,111,110,101,110,116,45,101,110,99,111,100,105,110,103,4,0,7,153,1,1,65,2,1,65,2,1,66,10,1,106,1,115,1,115,1,64,0,0,0,4,0,4,105,110,102,111,1,1,1,112,125,1,106,1,2,1,115,1,64,2,2,116,120,2,6,114,120,45,108,101,110,121,0,3,4,0,4,120,102,101,114,1,4,1,106,1,121,1,115,1,64,1,7,115,97,109,112,108,101,115,2,0,5,4,0,9,112,99,109,45,119,114,105,116,101,1,6,3,0,21,99,114,117,99,105,98,108,101,58,104,119,47,98,117,115,64,48,46,49,46,48,5,0,4,0,24,99,114,117,99,105,98,108,101,58,104,119,47,100,114,105,118,101,114,64,48,46,49,46,48,4,0,11,12,1,0,6,100,114,105,118,101,114,3,0,0,0,47,9,112,114,111,100,117,99,101,114,115,1,12,112,114,111,99,101,115,115,101,100,45,98,121,1,13,119,105,116,45,99,111,109,112,111,110,101,110,116,7,48,46,50,54,51,46,48];
+
+    #[repr(C, align(4))]
+    struct RetArea([usize; 3]);
+
+    #[link(wasm_import_module = "crucible:hw/bus@0.1.0")]
+    unsafe extern "C" {
+        #[link_name = "info"]
+        fn raw_info(ret: *mut RetArea);
+        #[link_name = "xfer"]
+        fn raw_xfer(tx_ptr: *const u8, tx_len: usize, rx_len: i32, ret: *mut RetArea);
+        #[link_name = "pcm-write"]
+        fn raw_pcm_write(ptr: *const u8, len: usize, ret: *mut RetArea);
+    }
+
+    pub fn info() -> Result<String, String> {
+        let mut r = RetArea([0; 3]);
+        unsafe {
+            raw_info(&mut r);
+            if r.0[0] == 0 {
+                Ok(String::from_raw_parts(r.0[1] as *mut u8, r.0[2], r.0[2]))
+            } else {
+                Err(String::from_raw_parts(r.0[1] as *mut u8, r.0[2], r.0[2]))
+            }
+        }
+    }
+
+    pub fn xfer(tx: &[u8], rx_len: u32) -> Result<Vec<u8>, String> {
+        let mut r = RetArea([0; 3]);
+        unsafe {
+            raw_xfer(tx.as_ptr(), tx.len(), rx_len as i32, &mut r);
+            if r.0[0] == 0 {
+                Ok(Vec::from_raw_parts(r.0[1] as *mut u8, r.0[2], r.0[2]))
+            } else {
+                Err(String::from_raw_parts(r.0[1] as *mut u8, r.0[2], r.0[2]))
+            }
+        }
+    }
+
+    pub fn pcm_write(samples: &[u8]) -> Result<u32, String> {
+        let mut r = RetArea([0; 3]);
+        unsafe {
+            raw_pcm_write(samples.as_ptr(), samples.len(), &mut r);
+            if r.0[0] == 0 {
+                Ok(r.0[1] as u32)
+            } else {
+                Err(String::from_raw_parts(r.0[1] as *mut u8, r.0[2], r.0[2]))
+            }
+        }
+    }
+
+    pub fn pcm_flush() -> Result<u32, String> {
+        pcm_write(b"FLUSH")
+    }
+}
+"#;
 
 /// Deterministic `stdin -> expected stdout substring` regression test case for a `WASIp2` tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,7 +453,14 @@ pub fn compile_rust_to_wasip2_contained(rust_source: &str) -> Result<(Vec<u8>, f
         .map_err(|e| format!("mkdir {}: {e}", work_dir.display()))?;
     let src_path = work_dir.join("tool.rs");
     let out_path = work_dir.join("tool.wasm");
-    fs::write(&src_path, rust_source)
+    let effective_source = if rust_source.contains("crucible_hw")
+        && !rust_source.contains("mod crucible_hw")
+    {
+        format!("{rust_source}\n{GUEST_CRUCIBLE_HW_SHIM}")
+    } else {
+        rust_source.to_string()
+    };
+    fs::write(&src_path, effective_source)
         .map_err(|e| format!("write {}: {e}", src_path.display()))?;
 
     let mut bwrap_args: Vec<String> = vec![
@@ -1092,11 +1163,23 @@ impl WasmToolStore {
             .collect()
     }
 
-    /// Fail-closed verification + warm resident execution of registered `WASIp2` tool `name`.
+    /// Fail-closed verification + warm resident execution of registered `WASIp2` tool `name`
+    /// with zero hardware bus authority.
     pub fn invoke_tool(
         &self,
         name: &str,
         stdin_bytes: &[u8],
+    ) -> Result<WasmToolExecOutcome, String> {
+        self.invoke_tool_with_hw_bus(name, stdin_bytes, None)
+    }
+
+    /// Fail-closed verification + warm resident execution of registered `WASIp2` tool `name`
+    /// with an optional capability-granted [`HwBusCapability`] handle.
+    pub fn invoke_tool_with_hw_bus(
+        &self,
+        name: &str,
+        stdin_bytes: &[u8],
+        hw_bus: Option<Arc<dyn HwBusCapability>>,
     ) -> Result<WasmToolExecOutcome, String> {
         let t_ver = Instant::now();
         validate_tool_name(name)?;
@@ -1125,20 +1208,13 @@ impl WasmToolStore {
         }
         let verify_us = t_ver.elapsed().as_secs_f64() * 1e6;
 
-        // Verified Ed25519-signed tools run with 50M fuel headroom (so 8,000-line / 310 KiB
-        // files like qwen4_sm120.cu or systems.tsx complete in ~1 ms without OutOfFuel) while
-        // still enforcing 16 MiB memory and 500 ms wall-clock caps. Self-tests on freshly forged
-        // tools keep strict 10M default fuel so adversarial infinite-loop bombs trap in < 5 ms.
         let limits = WasmResourceLimits {
             max_fuel: 50_000_000,
             ..WasmResourceLimits::default()
         };
-        let res = self.sandbox.run_tool_with_limits(
-            name,
-            &[],
-            stdin_bytes,
-            limits,
-        )?;
+        let res = self
+            .sandbox
+            .run_tool_with_hw_bus(name, &[], stdin_bytes, limits, hw_bus)?;
         Ok(WasmToolExecOutcome {
             name: entry.name.clone(),
             sha256: entry.sha256.clone(),
@@ -1204,8 +1280,9 @@ impl WasmToolStore {
             e.prev_sha256.as_deref().unwrap_or("(none)")
         ));
         out.push_str(&format!(
-            "wasi_audit: kind={}, net_imports=0, fs_imports=0, imports={}, exports=[{}]\n",
+            "wasi_audit: kind={}, net_imports=0, fs_imports=0, hw_imports=[{}], imports={}, exports=[{}]\n",
             si.kind,
+            si.hw_imports.join(", "),
             si.imports.len(),
             si.exports.join(", ")
         ));

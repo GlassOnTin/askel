@@ -56,10 +56,11 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/crucible-bwrap-test --selfcheck
 
-      - name: Run V45 and V46 hardware advisor and capability lens checks
+      - name: Run V45, V46, and V47 hardware advisor and Wasm-driver bus checks
         run: |
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v45-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v46-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v47-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible models --all
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible pull qwen3-8b --dry-run
 

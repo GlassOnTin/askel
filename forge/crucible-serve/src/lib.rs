@@ -3,11 +3,11 @@
 
 #[allow(dead_code)]
 pub mod agent_loop;
-pub mod cdrom_hw;
 pub mod cli_ux;
 pub mod context_mgmt;
 pub mod cpu_mux;
 pub mod git_worktree;
+pub mod hw_bus;
 pub mod line_editor;
 pub mod model_catalog;
 #[allow(dead_code)]

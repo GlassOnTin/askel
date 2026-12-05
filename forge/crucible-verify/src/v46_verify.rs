@@ -16,14 +16,12 @@ use crucible_engine::prefix_cache::{ServerEngine, ServerPools};
 use crucible_engine::state_tree::GpuSlabPool;
 use crucible_runtime::gguf::{GgufFile, QwenBpeTokenizer};
 use crucible_runtime::qwen4_block::max_abs_diff_f32;
-use crucible_serve::cdrom_hw::{
-    analyze_pcm_chunk, format_mm_ss, is_cdrom_lens_path, probe_cdrom_hardware, CdAudioSession,
-    CdDriveProbe, CdTrackInfo,
-};
 use crucible_serve::cli_ux::{
     build_compact_repo_context, discover_artifact, discover_model, parse_interactive_line,
     SlashCommand,
 };
+use crucible_serve::hw_bus::{is_hw_bus_spec, open_linux_hw_bus, MockPacketBus};
+use crucible_runtime::sandbox::HwBusCapability;
 use crucible_serve::protocol::ParsedToolCall;
 use crucible_serve::resident_tools::{
     build_interactive_system_prompt, execute_resident_tool_call,
@@ -38,12 +36,12 @@ use crucible_serve::workspace_mux::{WorkspaceManager, WorkspaceTaint};
 use serde_json::{json, Value};
 
 fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
-    // 1. CLI `/gfx` parser & `is_cdrom_lens_path` checks
-    if !is_cdrom_lens_path("hw:cdrom")
-        || !is_cdrom_lens_path("HW:CD")
-        || is_cdrom_lens_path("src/lib.rs")
+    // 1. CLI `/gfx` parser & `is_hw_bus_spec` checks
+    if !is_hw_bus_spec("hw:cdrom")
+        || !is_hw_bus_spec("HW:CD")
+        || is_hw_bus_spec("src/lib.rs")
     {
-        return Err("Gate 1 FAIL: is_cdrom_lens_path classification mismatch".into());
+        return Err("Gate 1 FAIL: is_hw_bus_spec classification mismatch".into());
     }
     if parse_interactive_line("/gfx cd_deck kitty hw:cdrom")
         != Some(SlashCommand::Gfx {
@@ -126,7 +124,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    // 3. Clean `read_file("hw:cdrom")` hardware probe verification
+    // 3. Clean `read_file("hw:cdrom")` raw bus descriptor verification
     let clean_out = execute_resident_tool_call(
         &read_call,
         &ws,
@@ -140,80 +138,24 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         .ok_or_else(|| format!("Gate 1 FAIL: missing [hw:cdrom] prefix: {}", clean_out.output))?;
     let hw_doc: Value =
         serde_json::from_str(json_body).map_err(|e| format!("invalid hw:cdrom JSON: {e}"))?;
-    if hw_doc.get("kind").and_then(Value::as_str) != Some("cdrom") {
+    if hw_doc.get("bus").and_then(Value::as_str) != Some("sg_io") {
         return Err(format!("Gate 1 FAIL: unexpected hw:cdrom payload: {hw_doc}"));
     }
 
-    let live_probe = probe_cdrom_hardware();
-    if live_probe.connected && live_probe.disc_present {
-        if live_probe.tracks.is_empty() || !live_probe.dae_ok {
-            return Err(format!(
-                "Gate 1 FAIL: physical CD present on {} ({}) but TOC/DAE failed: {:?}",
-                live_probe.device, live_probe.vendor_model, live_probe.error
-            ));
-        }
-    }
+    let live_bus = open_linux_hw_bus("hw:cdrom");
+    let live_info: Value = serde_json::from_str(&live_bus.info()?).map_err(|e| e.to_string())?;
+    let connected = live_info.get("connected").and_then(Value::as_bool).unwrap_or(false);
 
-    // 4. Deterministic PCM VU/waveform analyzer + `CdAudioSession` state machine verification
-    let mut pcm = Vec::with_capacity(512 * 4);
-    for i in 0..512i32 {
-        let l = ((i * 61) % 16384) as i16;
-        let r = ((i * 37) % 8192) as i16;
-        pcm.extend_from_slice(&l.to_le_bytes());
-        pcm.extend_from_slice(&r.to_le_bytes());
+    // 4. Deterministic `MockPacketBus` check
+    let mock = MockPacketBus::new(r#"{"bus":"sg_io"}"#, |tx, _| {
+        Ok(vec![tx[0]; 8])
+    });
+    if mock.xfer(&[0x12, 0, 0, 0, 8, 0], 8)?.len() != 8 {
+        return Err("Gate 1 FAIL: MockPacketBus xfer mismatch".into());
     }
-    let (pl, pr, [vl, vr], wave) = analyze_pcm_chunk(&pcm);
-    if pl == 0 || pr == 0 || vl <= vr || wave.iter().all(|&b| b == 0) {
-        return Err(format!(
-            "Gate 1 FAIL: PCM VU analyzer unexpected result pl={pl} pr={pr} vu=({vl},{vr})"
-        ));
-    }
-
-    let sim_probe = CdDriveProbe {
-        connected: true,
-        device: "/dev/sr0".into(),
-        vendor_model: "Synthetic Optical CD".into(),
-        usb_path: "usb3/sim".into(),
-        audio_sink: "PipeWire Test".into(),
-        disc_present: true,
-        disc_id: "3802f205".into(),
-        total_frames: 56675,
-        total_duration: format_mm_ss(56675),
-        dae_ok: true,
-        probe_peak_l: pl,
-        probe_peak_r: pr,
-        tracks: vec![
-            CdTrackInfo {
-                num: 1,
-                start_lba: 0,
-                frames: 19679,
-                secs: 262,
-                duration: "04:22".into(),
-                is_audio: true,
-            },
-            CdTrackInfo {
-                num: 2,
-                start_lba: 19679,
-                frames: 13059,
-                secs: 174,
-                duration: "02:54".into(),
-                is_audio: true,
-            },
-        ],
-        error: None,
-    };
-    let sim_sess = CdAudioSession::open_with_probe(sim_probe, false);
-    sim_sess.apply_tool_state(&json!({ "cmd": "toggle", "cmd_seq": 1 }));
-    if !sim_sess.is_playing() {
-        return Err("Gate 1 FAIL: CdAudioSession toggle did not start playback".into());
-    }
-    sim_sess.apply_tool_state(&json!({ "cmd": "next", "cmd_seq": 2 }));
-    if sim_sess.snapshot_json()["track"] != 2 {
-        return Err("Gate 1 FAIL: CdAudioSession next did not advance to track 2".into());
-    }
-    sim_sess.apply_tool_state(&json!({ "cmd": "stop", "cmd_seq": 3 }));
-    if sim_sess.is_playing() {
-        return Err("Gate 1 FAIL: CdAudioSession stop did not halt playback".into());
+    let q_ms = mock.pcm_write(&vec![0u8; 17_640])?;
+    if q_ms != 100 || mock.pcm_write(b"FLUSH")? != 0 || !mock.was_flushed() {
+        return Err("Gate 1 FAIL: MockPacketBus pcm_write/flush mismatch".into());
     }
 
     // 5. `/proc/self/maps` audit: 0 RWX, 0 libcuda, 0 libpython
@@ -223,22 +165,13 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     }
 
     println!(
-        "[Gate 1 PASS] taint_dual_layer=TaintEscalationDenied | hw_probe=(connected={}, disc={}, tracks={}, dae_ok={}) | pcm_vu=({vl},{vr}) | rwxp=0 libcuda=0",
-        live_probe.connected,
-        live_probe.disc_present,
-        live_probe.tracks.len(),
-        live_probe.dae_ok,
+        "[Gate 1 PASS] taint_dual_layer=TaintEscalationDenied | hw_bus=(connected={connected}) | mock_pcm_ms={q_ms} | rwxp=0 libcuda=0",
     );
 
     Ok(json!({
         "gate1_pass": true,
         "taint_blocked_orchestrator_and_floor": true,
-        "live_cd_connected": live_probe.connected,
-        "live_cd_vendor_model": live_probe.vendor_model,
-        "live_cd_disc_present": live_probe.disc_present,
-        "live_cd_tracks": live_probe.tracks.len(),
-        "live_cd_dae_ok": live_probe.dae_ok,
-        "pcm_vu_test": [vl, vr],
+        "live_bus_connected": connected,
         "rwxp_mappings": maps.rwxp_mappings,
         "libcuda_mappings": maps.libcuda_mappings,
     }))

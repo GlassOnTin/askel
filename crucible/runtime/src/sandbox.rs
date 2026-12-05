@@ -40,10 +40,27 @@ impl Default for WasmResourceLimits {
     }
 }
 
+/// Capability-scoped raw hardware packet & PCM ring handle attached to a single `WASIp2`
+/// invocation only when an untainted (`Clean`) caller explicitly grants a hardware target.
+///
+/// Matches the minimal microkernel bus boundary on both Linux (`SG_IO` / `usbfs` / `paplay`)
+/// and bare-metal `vfio-pci` (`MMIO` + IOMMU DMA rings): zero device-specific protocols live
+/// in the host; all SCSI/MMC/USB/sensor framing and UI logic live inside `.wasm` components.
+pub trait HwBusCapability: Send + Sync {
+    /// Minimal JSON bus descriptor (`{"bus":...,"device":...}`), zero protocol parsing.
+    fn info(&self) -> Result<String, String>;
+    /// Send raw command/packet bytes (`tx`) on the granted bus and receive up to `rx_len` bytes.
+    fn xfer(&self, tx: &[u8], rx_len: u32) -> Result<Vec<u8>, String>;
+    /// Push raw 44.1 kHz stereo `s16le` PCM bytes to a bounded host audio ring; returns
+    /// buffered milliseconds (`queued_ms`). Passing `b"FLUSH"` clears queued samples.
+    fn pcm_write(&self, samples: &[u8]) -> Result<u32, String>;
+}
+
 struct SandboxState {
     table: ResourceTable,
     wasi: WasiCtx,
     limits: StoreLimits,
+    hw_bus: Option<Arc<dyn HwBusCapability>>,
 }
 
 impl WasiView for SandboxState {
@@ -64,6 +81,7 @@ pub struct WasmStaticInspection {
     pub exports: Vec<String>,
     pub network_imports: Vec<String>,
     pub filesystem_imports: Vec<String>,
+    pub hw_imports: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +202,54 @@ impl Wasip2Sandbox {
         let mut linker: Linker<SandboxState> = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
             .map_err(|e| format!("add_to_linker_sync failed: {e}"))?;
+        {
+            const DENIED: &str = "CapabilityDenied: no hardware bus attached to this Wasm invocation";
+            let mut hw_inst = linker
+                .instance("crucible:hw/bus@0.1.0")
+                .map_err(|e| format!("linker.instance(crucible:hw/bus@0.1.0) failed: {e}"))?;
+            hw_inst
+                .func_wrap(
+                    "info",
+                    |store: wasmtime::StoreContextMut<'_, SandboxState>,
+                     (): ()|
+                     -> wasmtime::Result<(Result<String, String>,)> {
+                        let out = match store.data().hw_bus.as_ref() {
+                            Some(bus) => bus.info(),
+                            None => Err(DENIED.into()),
+                        };
+                        Ok((out,))
+                    },
+                )
+                .map_err(|e| format!("func_wrap(crucible:hw/bus.info) failed: {e}"))?;
+            hw_inst
+                .func_wrap(
+                    "xfer",
+                    |store: wasmtime::StoreContextMut<'_, SandboxState>,
+                     (tx, rx_len): (Vec<u8>, u32)|
+                     -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
+                        let out = match store.data().hw_bus.as_ref() {
+                            Some(bus) => bus.xfer(&tx, rx_len),
+                            None => Err(DENIED.into()),
+                        };
+                        Ok((out,))
+                    },
+                )
+                .map_err(|e| format!("func_wrap(crucible:hw/bus.xfer) failed: {e}"))?;
+            hw_inst
+                .func_wrap(
+                    "pcm-write",
+                    |store: wasmtime::StoreContextMut<'_, SandboxState>,
+                     (samples,): (Vec<u8>,)|
+                     -> wasmtime::Result<(Result<u32, String>,)> {
+                        let out = match store.data().hw_bus.as_ref() {
+                            Some(bus) => bus.pcm_write(&samples),
+                            None => Err(DENIED.into()),
+                        };
+                        Ok((out,))
+                    },
+                )
+                .map_err(|e| format!("func_wrap(crucible:hw/bus.pcm-write) failed: {e}"))?;
+        }
 
         let epoch_stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&epoch_stop);
@@ -310,8 +376,13 @@ impl Wasip2Sandbox {
 
         let mut network_imports = Vec::new();
         let mut filesystem_imports = Vec::new();
+        let mut hw_imports = Vec::new();
         for imp in &imports {
             let lc = imp.to_ascii_lowercase();
+            if lc.starts_with("crucible:hw/") {
+                hw_imports.push(imp.clone());
+                continue;
+            }
             if lc.contains("sockets")
                 || lc.contains("wasi:http")
                 || lc.contains("tcp")
@@ -334,6 +405,7 @@ impl Wasip2Sandbox {
             exports,
             network_imports,
             filesystem_imports,
+            hw_imports,
         })
     }
 
@@ -349,13 +421,26 @@ impl Wasip2Sandbox {
     }
 
     /// Instantiate and execute a precompiled WASIp2 component with explicit fuel, memory, and wall
-    /// clock epoch limits.
+    /// clock epoch limits (zero hardware bus authority).
     pub fn run_tool_with_limits(
         &self,
         name: &str,
         args: &[&str],
         stdin_bytes: &[u8],
         limits_cfg: WasmResourceLimits,
+    ) -> Result<WasmExecResult, String> {
+        self.run_tool_with_hw_bus(name, args, stdin_bytes, limits_cfg, None)
+    }
+
+    /// Instantiate and execute a precompiled WASIp2 component with an optional capability-granted
+    /// [`HwBusCapability`] handle (`None` denies all `crucible:hw/bus` calls with `CapabilityDenied`).
+    pub fn run_tool_with_hw_bus(
+        &self,
+        name: &str,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        limits_cfg: WasmResourceLimits,
+        hw_bus: Option<Arc<dyn HwBusCapability>>,
     ) -> Result<WasmExecResult, String> {
         let guard = self.tools.lock().map_err(|_| "sandbox lock poisoned".to_string())?;
         let tool = guard
@@ -375,6 +460,11 @@ impl Wasip2Sandbox {
         builder.stderr(stderr.clone());
 
         let mem_cap = (limits_cfg.max_memory_mib as usize) * 1024 * 1024;
+        let wall_ms = if hw_bus.is_some() {
+            limits_cfg.max_wall_ms.max(6_000)
+        } else {
+            limits_cfg.max_wall_ms
+        };
         let state = SandboxState {
             table: ResourceTable::new(),
             wasi: builder.build(),
@@ -383,13 +473,14 @@ impl Wasip2Sandbox {
                 .instances(4)
                 .tables(4)
                 .build(),
+            hw_bus,
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
         store
             .set_fuel(limits_cfg.max_fuel)
             .map_err(|e| format!("set_fuel failed: {e}"))?;
-        let epoch_ticks = (limits_cfg.max_wall_ms as u64 / 5).max(1);
+        let epoch_ticks = (wall_ms as u64 / 5).max(1);
         store.set_epoch_deadline(epoch_ticks);
 
         let t_inst = Instant::now();
@@ -476,6 +567,7 @@ impl Wasip2Sandbox {
                 .instances(4)
                 .tables(4)
                 .build(),
+            hw_bus: None,
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use crucible_runtime::sigil::encode_rgb_png;
 use serde_json::{json, Value};
 
-use crate::cdrom_hw::{is_cdrom_lens_path, probe_cdrom_hardware};
+use crate::hw_bus::{is_hw_bus_spec, open_linux_hw_bus};
 use crate::sandbox_exec::read_workspace_file_nofollow;
 use crate::wasm_tool_store::{validate_tool_name, WasmToolStore};
 
@@ -591,12 +591,8 @@ fn prepare_stdin_payload(
     if let Some(rel) = opt_rel {
         if let Some(obj) = base.as_object_mut() {
             if !obj.contains_key("content") {
-                if is_cdrom_lens_path(rel) {
-                    let hw = probe_cdrom_hardware().to_live_idle_json();
-                    let hw_str = hw.to_string();
-                    obj.insert("path".to_string(), Value::String("hw:cdrom".to_string()));
-                    obj.insert("hw".to_string(), hw);
-                    obj.insert("content".to_string(), Value::String(hw_str));
+                if is_hw_bus_spec(rel) {
+                    obj.insert("path".to_string(), Value::String(rel.to_string()));
                 } else {
                     let ws = active_ws.ok_or_else(|| {
                         format!("workspace path '{rel}' requested without an active workspace")
@@ -648,7 +644,12 @@ fn handle_step_post(
         .map(|i| i.entry.version)
         .unwrap_or(1);
 
-    let out = match store.invoke_tool(tool, &stdin_bytes) {
+    let hw_bus = query
+        .get("path")
+        .map(String::as_str)
+        .filter(|s| is_hw_bus_spec(s))
+        .map(open_linux_hw_bus);
+    let out = match store.invoke_tool_with_hw_bus(tool, &stdin_bytes, hw_bus) {
         Ok(o) => o,
         Err(e) => {
             let _ = write_http_response(
@@ -837,6 +838,12 @@ fn handle_mjpeg_png_stream(
     let mut cur_state = json!({});
     let mut frame_idx: u64 = 0;
 
+    let hw_bus = query
+        .get("path")
+        .map(String::as_str)
+        .filter(|s| is_hw_bus_spec(s))
+        .map(open_linux_hw_bus);
+
     while !stop.load(Ordering::Relaxed) {
         let t0 = Instant::now();
         let ev_type = if frame_idx == 0 { "init" } else { "tick" };
@@ -851,7 +858,7 @@ fn handle_mjpeg_png_stream(
         let Ok(stdin_bytes) = prepare_stdin_payload(req_json.to_string().as_bytes(), query, active_ws) else {
             break;
         };
-        let Ok(out) = store.invoke_tool(tool, &stdin_bytes) else {
+        let Ok(out) = store.invoke_tool_with_hw_bus(tool, &stdin_bytes, hw_bus.clone()) else {
             break;
         };
         if !out.ok {

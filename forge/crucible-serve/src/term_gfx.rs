@@ -20,12 +20,14 @@ use std::env;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crucible_runtime::sandbox::HwBusCapability;
 use crucible_runtime::sigil::encode_rgb_png;
 use serde_json::{json, Value};
 
-use crate::cdrom_hw::{is_cdrom_lens_path, CdAudioSession};
+use crate::hw_bus::{is_hw_bus_spec, open_linux_hw_bus};
 use crate::sandbox_exec::read_workspace_file_nofollow;
 use crate::wasm_tool_store::{validate_tool_name, WasmToolStore};
 use crate::wasm_ui_server::parse_ppm_p6;
@@ -815,6 +817,38 @@ pub fn run_gfx_loop_with_poller<W, F>(
     env_cfg: TermGfxEnv,
     out: &mut W,
     max_frames: Option<u64>,
+    poll_event: F,
+) -> Result<TermGfxSessionStats, String>
+where
+    W: Write,
+    F: FnMut(Duration) -> Option<TermInputEvent>,
+{
+    run_gfx_loop_with_bus(
+        store,
+        tool,
+        opt_rel_path,
+        active_ws,
+        None,
+        env_cfg,
+        out,
+        max_frames,
+        poll_event,
+    )
+}
+
+/// Event-driven `/gfx` runner accepting an optional pre-opened [`HwBusCapability`] (for deterministic
+/// CI/unit testing or explicit capability injection; opens [`open_linux_hw_bus`] when `opt_rel_path`
+/// names a `hw:*` target and `explicit_bus` is `None`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_gfx_loop_with_bus<W, F>(
+    store: &WasmToolStore,
+    tool: &str,
+    opt_rel_path: Option<&str>,
+    active_ws: Option<&Path>,
+    explicit_bus: Option<Arc<dyn HwBusCapability>>,
+    env_cfg: TermGfxEnv,
+    out: &mut W,
+    max_frames: Option<u64>,
     mut poll_event: F,
 ) -> Result<TermGfxSessionStats, String>
 where
@@ -826,10 +860,14 @@ where
         return Err(format!("ToolNotFound: shared WASIp2 tool '{tool}' is not registered"));
     }
 
-    let mut cd_session: Option<CdAudioSession> = None;
+    let mut hw_bus = explicit_bus;
+    let mut hw_path_tag: Option<String> = None;
     let file_content_opt = match opt_rel_path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(rel) if is_cdrom_lens_path(rel) => {
-            cd_session = Some(CdAudioSession::open());
+        Some(rel) if is_hw_bus_spec(rel) => {
+            if hw_bus.is_none() {
+                hw_bus = Some(open_linux_hw_bus(rel));
+            }
+            hw_path_tag = Some(rel.to_string());
             None
         }
         Some(rel) => {
@@ -861,13 +899,9 @@ where
                     "state": cur_state,
                     "event": ev_json,
                 });
-                if let Some(ref cd) = cd_session {
-                    let hw = cd.snapshot_json();
-                    let hw_str = hw.to_string();
+                if let Some(ref rel) = hw_path_tag {
                     if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("path".into(), Value::String("hw:cdrom".into()));
-                        obj.insert("hw".into(), hw);
-                        obj.insert("content".into(), Value::String(hw_str));
+                        obj.insert("path".into(), Value::String(rel.clone()));
                     }
                 } else if let Some((ref rel, ref content)) = file_content_opt {
                     if let Some(obj) = payload.as_object_mut() {
@@ -875,7 +909,11 @@ where
                         obj.insert("content".into(), Value::String(content.clone()));
                     }
                 }
-                let exec = store.invoke_tool(tool, payload.to_string().as_bytes())?;
+                let exec = store.invoke_tool_with_hw_bus(
+                    tool,
+                    payload.to_string().as_bytes(),
+                    hw_bus.clone(),
+                )?;
                 if !exec.ok {
                     return Err(format!(
                         "WASIp2 tool '{tool}' trapped: {:?} {}",
@@ -891,9 +929,6 @@ where
                         if let Ok(parsed) = serde_json::from_str::<Value>(st_s) {
                             cur_state = parsed;
                         }
-                    }
-                    if let Some(ref cd) = cd_session {
-                        cd.apply_tool_state(&cur_state);
                     }
                     last_ui_doc = None;
                     let plain_hdr = format!(
@@ -922,9 +957,6 @@ where
                 } else if let Ok(doc) = serde_json::from_str::<Value>(exec.stdout.trim()) {
                     if let Some(st) = doc.get("state") {
                         cur_state = st.clone();
-                    }
-                    if let Some(ref cd) = cd_session {
-                        cd.apply_tool_state(&cur_state);
                     }
                     target_fps = doc
                         .get("fps")
@@ -961,15 +993,8 @@ where
                 }
             }
 
-            let effective_fps = if target_fps > 0 {
-                target_fps
-            } else if cd_session.as_ref().is_some_and(CdAudioSession::is_playing) {
-                8
-            } else {
-                0
-            };
-            let wait = if effective_fps > 0 {
-                Duration::from_micros(1_000_000 / (effective_fps as u64))
+            let wait = if target_fps > 0 {
+                Duration::from_micros(1_000_000 / (target_fps as u64))
             } else {
                 Duration::from_millis(250)
             };
@@ -1027,8 +1052,8 @@ where
                     }
                 }
                 None => {
-                    if effective_fps > 0 {
-                        let dt = 1.0f64 / (effective_fps as f64);
+                    if target_fps > 0 {
+                        let dt = 1.0f64 / (target_fps as f64);
                         pending_ev = Some(json!({
                             "type": "tick",
                             "frame": frames_rendered,
