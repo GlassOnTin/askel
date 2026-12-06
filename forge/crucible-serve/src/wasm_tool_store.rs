@@ -331,7 +331,10 @@ impl ToolComposer for WasmToolStoreInner {
         let base_limits = if has_cas {
             WasmResourceLimits::compute()
         } else {
-            WasmResourceLimits::default()
+            WasmResourceLimits {
+                max_wall_ms: 2_000,
+                ..WasmResourceLimits::default()
+            }
         };
         let limits = WasmResourceLimits {
             max_fuel: fuel_budget.max(1),
@@ -471,6 +474,26 @@ impl WasmToolStore {
 
     pub fn is_trusted_author(&self, pubkey_hex: &str) -> bool {
         self.trusted_keys.is_trusted(pubkey_hex)
+    }
+
+    pub(crate) fn ensure_tool_prewarmed(
+        &self,
+        name: &str,
+    ) -> Result<(WasmToolEntry, WasmStaticInspection, Vec<u8>, Option<String>), String> {
+        let (entry, insp, wasm_bytes, src) = self.read_verified_tool_bundle(name)?;
+        let already = self
+            .loaded_sha
+            .lock()
+            .ok()
+            .and_then(|g| g.get(name).cloned())
+            .is_some_and(|s| s == entry.sha256);
+        if !already {
+            let _ = self.sandbox.load_component_bytes(name, &wasm_bytes)?;
+            if let Ok(mut g) = self.loaded_sha.lock() {
+                g.insert(name.to_string(), entry.sha256.clone());
+            }
+        }
+        Ok((entry, insp, wasm_bytes, src))
     }
 
     pub fn read_verified_tool_bundle(
@@ -956,7 +979,8 @@ impl WasmToolStore {
             .unwrap_or(false);
 
         if !already_loaded {
-            let _ = self.audit_wasm_bytes(&wasm_bytes)?;
+            let insp = self.audit_wasm_bytes(&wasm_bytes)?;
+            crate::wasm_cartridge::prewarm_composed_callees(self, name, !insp.compose_imports.is_empty(), &wasm_bytes, None);
             let _ = self.sandbox.load_component_bytes(name, &wasm_bytes)?;
             if let Ok(mut g) = self.loaded_sha.lock() {
                 g.insert(name.to_string(), entry.sha256.clone());
@@ -1235,6 +1259,7 @@ impl WasmToolStore {
 
         let selftest_key = format!("__selftest_{name}");
         let _ = self.sandbox.load_component_bytes(&selftest_key, &wasm_bytes)?;
+        crate::wasm_cartridge::prewarm_composed_callees(self, name, !insp.compose_imports.is_empty(), &wasm_bytes, Some(rust_source));
 
         let mut total_selftest_us = 0.0f64;
         let mut max_selftest_fuel = 0u64;
@@ -1246,7 +1271,11 @@ impl WasmToolStore {
                 &selftest_key,
                 &[],
                 tc.input.as_bytes(),
-                WasmResourceLimits { max_fuel: 50_000_000, ..WasmResourceLimits::default() },
+                WasmResourceLimits {
+                    max_fuel: 50_000_000,
+                    max_memory_mib: 64,
+                    max_wall_ms: 5_000,
+                },
                 None,
                 Some(self.composer_handle()),
                 Some(self.blob_reader_handle()),
@@ -1434,6 +1463,7 @@ impl WasmToolStore {
         let insp = self.audit_wasm_bytes(wasm_bytes)?;
         let selftest_key = format!("__import_{name}");
         let _ = self.sandbox.load_component_bytes(&selftest_key, wasm_bytes)?;
+        crate::wasm_cartridge::prewarm_composed_callees(self, name, !insp.compose_imports.is_empty(), wasm_bytes, rust_source);
 
         let mut total_selftest_us = 0.0f64;
         let mut max_selftest_fuel = 0u64;
@@ -1546,83 +1576,33 @@ impl WasmToolStore {
 
         let meta_path = self.meta_dir.join(format!("{prev_sha}.json"));
         let (desc, version, src_sha, older_prev, max_fuel, cases) = if meta_path.is_file() {
-            let raw = fs::read_to_string(&meta_path)
-                .map_err(|e| format!("read {}: {e}", meta_path.display()))?;
-            let doc: Value = serde_json::from_str(&raw)
-                .map_err(|e| format!("parse {}: {e}", meta_path.display()))?;
-            let d = doc
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or(&cur.description)
-                .to_string();
-            let v = doc
-                .get("version")
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| cur.version.saturating_sub(1).max(1) as u64) as u32;
-            let s_sha = doc
-                .get("source_sha256")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let p_sha = doc
-                .get("prev_sha256")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let mf = doc
-                .get("max_selftest_fuel")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let raw = fs::read_to_string(&meta_path).map_err(|e| format!("read {}: {e}", meta_path.display()))?;
+            let doc: Value = serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", meta_path.display()))?;
+            let d = doc.get("description").and_then(Value::as_str).unwrap_or(&cur.description).to_string();
+            let v = doc.get("version").and_then(Value::as_u64).unwrap_or_else(|| cur.version.saturating_sub(1).max(1) as u64) as u32;
+            let s_sha = doc.get("source_sha256").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            let p_sha = doc.get("prev_sha256").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            let mf = doc.get("max_selftest_fuel").and_then(Value::as_u64).unwrap_or(0);
             let tc = Self::parse_test_cases_json(doc.get("test_cases"));
             (d, v, s_sha, p_sha, mf, tc)
         } else {
-            (
-                cur.description.clone(),
-                cur.version.saturating_sub(1).max(1),
-                None,
-                None,
-                0,
-                Vec::new(),
-            )
+            (cur.description.clone(), cur.version.saturating_sub(1).max(1), None, None, 0, Vec::new())
         };
 
         let rust_src = self.verify_and_read_source(name, &prev_sha, src_sha.as_deref())?;
-
-        // Re-verify restored self-tests fail-closed before activating
         let selftest_key = format!("__rollback_{name}");
         let _ = self.sandbox.load_component_bytes(&selftest_key, &wasm_bytes)?;
         for (idx, tc) in cases.iter().enumerate() {
             let r = self.sandbox.run_tool_with_all_caps(
-                &selftest_key,
-                &[],
-                tc.input.as_bytes(),
-                WasmResourceLimits::compute(),
-                None,
-                Some(self.composer_handle()),
-                Some(self.blob_reader_handle()),
-                0,
+                &selftest_key, &[], tc.input.as_bytes(), WasmResourceLimits::compute(),
+                None, Some(self.composer_handle()), Some(self.blob_reader_handle()), 0,
             )?;
-            if !r.ok
-                || (!tc.expected_output_substr.is_empty()
-                    && !r.stdout.contains(&tc.expected_output_substr))
-            {
-                return Err(format!(
-                    "RollbackSelfTestFailed: restored case[{idx}] failed (ok={}, trap={:?})",
-                    r.ok, r.trap
-                ));
+            if !r.ok || (!tc.expected_output_substr.is_empty() && !r.stdout.contains(&tc.expected_output_substr)) {
+                return Err(format!("RollbackSelfTestFailed: restored case[{idx}] failed (ok={}, trap={:?})", r.ok, r.trap));
             }
         }
-
         let (restored, _, _) = self.register_signed_version(
-            name,
-            &desc,
-            &wasm_bytes,
-            rust_src.as_deref(),
-            older_prev,
-            version,
-            max_fuel,
-            &cases,
-            true,
+            name, &desc, &wasm_bytes, rust_src.as_deref(), older_prev, version, max_fuel, &cases, true,
         )?;
         Ok(restored)
     }

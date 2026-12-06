@@ -116,9 +116,10 @@ fn print_main_help() {
          \n\
          Usage:\n\
          \x20 askel [dir]                 open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)\n\
+         \x20 askel tour [--blocks]       zero-model interactive capability tour (< 2s, 0 GGUF, 0 rustc, 0 MiB VRAM)\n\
          \x20 askel models [--all]        inspect hardware fit, local models (#1..#N), and Qwen presets\n\
          \x20 askel pull <preset|url>     download a curated Qwen GGUF (supports multi-shard & --dry-run)\n\
-         \x20 askel tool <subcmd...>      list, find, pipe, inspect, verify, pack, unpack, import, or run WASIp2 tools\n\
+         \x20 askel tool <subcmd...>      list, find, forge, pipe, inspect, verify, pack, unpack, import, or run WASIp2 tools\n\
          \x20 askel pack <tool...>        export a signed single-file .ask stack cartridge (with CAS + proofs)\n\
          \x20 askel unpack <file.ask>     verify and import a signed .ask cartridge (0 rustc, 0 MiB VRAM)\n\
          \x20 askel verify [tool|ask]     re-verify Ed25519 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
@@ -539,6 +540,7 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
         )
     });
 
+    let has_bwrap = bwrap_ver.is_some();
     match bwrap_ver {
         Some(v) => println!("  bwrap:        ok ({v})"),
         None => println!("  bwrap:        missing (/usr/bin/bwrap not found)"),
@@ -661,6 +663,7 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
             }
         }
     }
+    let nv_count = nv_rows.len();
     if nv_rows.is_empty() && vfio_nv.is_empty() {
         println!("  gpus:         none detected (CPU-only mode ready)");
     } else {
@@ -676,6 +679,22 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
             println!("    - {bdf} (vfio-pci isolated)");
         }
     }
+
+    let starter_count = crucible_serve::tour_doctor::starter_orchestra_count();
+    let forge_tier = crucible_serve::hw_setting::passive_forge_tier_label();
+    let tiers = crucible_serve::tour_doctor::format_doctor_readiness_tiers(
+        &crucible_serve::tour_doctor::DoctorTierInputs {
+            has_bwrap,
+            has_wasm_orchestrator: resolve_wasm(cfg).is_some(),
+            starter_tool_count: starter_count,
+            forge_tier_label: forge_tier,
+            default_cpu_model: default_cpu.as_ref(),
+            default_gpu_model: default_gpu.as_ref(),
+            has_cubin: resolve_cubin(cfg).is_some(),
+            nvidia_gpu_count: nv_count,
+        },
+    );
+    print!("{tiers}");
 
     Ok(())
 }
@@ -2451,10 +2470,10 @@ fn run_demo(cfg: &CliConfig, auto: bool) -> Result<(), String> {
 
 fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), String> {
     if prompt.trim().is_empty() {
-        return Err("usage: crucible ask <prompt...>".into());
+        return Err("usage: askel ask <prompt...>".into());
     }
     if cfg.prefer_gpu {
-        return Err("single-shot `crucible ask` currently runs on 0 MiB VRAM CPU; omit --gpu or use interactive `crucible --gpu`".into());
+        return Err("single-shot `askel ask` currently runs on 0 MiB VRAM CPU; omit --gpu or use interactive `askel --gpu`".into());
     }
     let state_dir = resolve_state_dir(cfg);
     let mut session = CpuSession::boot(cfg, state_dir, true)?;
@@ -2669,7 +2688,7 @@ pub(crate) fn run() -> Result<(), String> {
                     Ok(())
                 }
                 _ => Err(
-                    "usage: crucible gfx <tool> [kitty|iterm2|sixel|blocks] [path_or_hw:cdrom]"
+                    "usage: askel gfx <tool> [kitty|iterm2|sixel|blocks] [path_or_hw:cdrom]"
                         .into(),
                 ),
             }
@@ -2682,6 +2701,7 @@ pub(crate) fn run() -> Result<(), String> {
             let extra_ref: Vec<&str> = passthrough.iter().map(String::as_str).collect();
             run_contained_test_dir(&dir, &extra_ref)
         }
+        Some("tour") => crucible_serve::tour_doctor::run_zero_model_tour(VERSION, &pos[1..]),
         Some("demo") => run_demo(&cfg, demo_auto),
         Some("ask") => {
             let prompt = pos[1..].join(" ");
@@ -2691,7 +2711,7 @@ pub(crate) fn run() -> Result<(), String> {
             let dir = PathBuf::from(dir_str);
             if !dir.is_dir() {
                 return Err(format!(
-                    "unknown command or missing directory '{dir_str}' (run `crucible --help` or `crucible models`)"
+                    "unknown command or missing directory '{dir_str}' (run `askel --help`, `askel tour`, or `askel models`)"
                 ));
             }
             run_interactive_entry(&cfg, &dir)

@@ -160,7 +160,7 @@ fn discover_cas_digests_in_bytes(haystack: &[u8], store: &WasmToolStore, out: &m
 }
 
 /// Discover composed tool names referenced in `.rs` source or `.wasm` data sections.
-fn discover_composed_callees(
+pub(crate) fn discover_composed_callees(
     self_name: &str,
     has_compose_import: bool,
     wasm_bytes: &[u8],
@@ -197,6 +197,38 @@ fn discover_composed_callees(
         }
     }
     deps.into_iter().collect()
+}
+
+/// Pre-compile composed callees into `store`'s `Wasip2Sandbox` BEFORE arming a caller's guest
+/// execution `epoch_deadline`, so host Cranelift JIT time is never charged against guest wall timeouts.
+pub(crate) fn prewarm_composed_callees(
+    store: &WasmToolStore,
+    self_name: &str,
+    has_compose_import: bool,
+    wasm_bytes: &[u8],
+    rust_source: Option<&str>,
+) {
+    if !has_compose_import {
+        return;
+    }
+    let known: BTreeSet<String> = store.list_tool_names().into_iter().collect();
+    let mut queue = discover_composed_callees(self_name, true, wasm_bytes, rust_source, &known);
+    let mut visited = BTreeSet::new();
+    visited.insert(self_name.to_string());
+    while let Some(callee) = queue.pop() {
+        if !visited.insert(callee.clone()) {
+            continue;
+        }
+        if let Ok((_entry, insp, c_bytes, c_src)) = store.ensure_tool_prewarmed(&callee) {
+            if !insp.compose_imports.is_empty() {
+                for sub in discover_composed_callees(&callee, true, &c_bytes, c_src.as_deref(), &known) {
+                    if !visited.contains(&sub) {
+                        queue.push(sub);
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct RawToolNode {

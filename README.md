@@ -48,6 +48,8 @@ git clone https://github.com/GlassOnTin/askel.git
 cd askel
 cargo build --release --bin askel
 export PATH="$PWD/target/release:$PATH"
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour (0 GGUF, 0 MiB VRAM)
+askel doctor              # check Tier 1-3 readiness on this machine
 askel models
 askel pull qwen2.5-1.5b   # or: askel pull qwen4
 askel --auto
@@ -74,4 +76,4 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 - Local model capability is bounded by your RAM and VRAM; prefill leads `llama.cpp` by `18-73%` and CPU decode sits within `0-3%`, while 3-GPU `125B` pipeline-parallel decode trails `llama.cpp` by ~`8%` (`88.2` vs `96.3 tok/s`).
 - Tools are self-contained `WASIp2` components and do not wrap mutable desktop apps or host shell scripts.
 
-Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V58](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V59](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).

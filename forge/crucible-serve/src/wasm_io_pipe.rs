@@ -423,7 +423,7 @@ pub fn run_tool_cli_subcommand(
                 WasmResourceLimits {
                     max_fuel: 100_000_000,
                     max_memory_mib: 64,
-                    max_wall_ms: 2_000,
+                    max_wall_ms: 5_000,
                 }
             };
             let arg_refs: Vec<&str> = tool_args.iter().map(String::as_str).collect();

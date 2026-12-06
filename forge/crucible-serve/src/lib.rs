@@ -24,6 +24,7 @@ pub mod protocol;
 pub mod resident_tools;
 pub mod sandbox_exec;
 pub mod term_gfx;
+pub mod tour_doctor;
 pub mod wasm_cartridge;
 pub mod wasm_cas;
 pub mod wasm_guest_shims;
