@@ -631,18 +631,31 @@ fn pcm_capture_loop(state: Arc<(Mutex<PcmRxState>, Condvar)>) {
     if let Ok(fixture_path) = std::env::var("CRUCIBLE_HW_PCM_CAPTURE_FILE") {
         let trimmed = fixture_path.trim();
         if !trimmed.is_empty() {
-            if let Ok(bytes) = fs::read(trimmed) {
-                let pcm = strip_wav_header_if_present(&bytes);
-                for chunk in pcm.chunks(4096) {
-                    if !push_captured_bytes(&state, chunk) {
-                        return;
+            let loaded = fs::read(trimmed).ok();
+            let (lock, cvar) = &*state;
+            if let Ok(mut g) = lock.lock() {
+                if !g.stop {
+                    if let Some(ref bytes) = loaded {
+                        let pcm = strip_wav_header_if_present(bytes);
+                        if pcm.len() >= PCM_RING_CAP_BYTES {
+                            g.ring.clear();
+                            g.ring.extend(&pcm[pcm.len() - PCM_RING_CAP_BYTES..]);
+                        } else {
+                            let overflow =
+                                (g.ring.len() + pcm.len()).saturating_sub(PCM_RING_CAP_BYTES);
+                            if overflow > 0 {
+                                let fb = g.fmt.frame_bytes();
+                                let drop_aligned = overflow.div_ceil(fb) * fb;
+                                let actual_drop = drop_aligned.min(g.ring.len());
+                                g.ring.drain(..actual_drop);
+                            }
+                            g.ring.extend(pcm);
+                        }
                     }
+                    g.eof = true;
+                    g.capturing = false;
                 }
-            }
-            if let Ok(mut g) = state.0.lock() {
-                g.eof = true;
-                g.capturing = false;
-                state.1.notify_all();
+                cvar.notify_all();
             }
             return;
         }
