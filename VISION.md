@@ -18,7 +18,7 @@ Crucible is a resident tensor substrate for single-owner Linux workstations. Lic
    - `O(1)` copy-on-write hybrid `SSM + KV` state trees tiered across VRAM, DDR5 hugepages, and NVMe.
    - Token-level grammar masking on logits.
    - A `W^X` `WASIp2` host enforcing fuel, memory, taint, and capability limits (including capability-gated raw hardware packet/DMA bus `crucible:hw/bus@0.1.0` so device drivers live in `WASIp2`, not native code).
-3. Everything above the floor lives in KV+SSM state and `W^X` `WASIp2` components.
+3. Everything above the floor lives in KV+SSM state and `W^X` `WASIp2` components: the model knows its hardware setting and existing tool inventory, builds new tools or drivers on demand, and reuses them naturally in context without accumulating host software bloat.
 4. Thin Linux remains the permanent supervisor for hardware housekeeping: UEFI, IOMMU, USB4/Thunderbolt tunnels, NVMe HMB, networking, and PCIe FLR.
 5. External coding harnesses are temporary day-1 bootstrappers, retired once Crucible self-hosts.
 
