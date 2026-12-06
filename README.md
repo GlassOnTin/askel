@@ -32,13 +32,13 @@ This is how a plain-language request grows into a device driver, a physics simul
 
 **Deterministic bounds.** Write-xor-execute (`W^X`) machine code with hard fuel and memory limits. Bad code traps in milliseconds as structured feedback instead of hanging the machine.
 
-**Microsecond composition.** Roughly `10` to `20 µs` per instantiation, thousands of times lighter than containers or Python processes. Composing dozens of small tools costs almost nothing.
+**Microsecond composition.** Roughly `10` to `20 µs` per instantiation, and verified tools call each other directly through `crucible:tools/compose` in under a millisecond without routing intermediate data back through token generation.
 
 **Bare-metal portability.** The same `.wasm` binary runs over a thin Linux supervisor today and a bare-metal kernel (`Plane D`) tomorrow.
 
 ## Install
 
-x86_64 Linux, from source:
+Linux (`x86_64` and `aarch64`), from source:
 
 ```sh
 # Install git, bubblewrap, and rustup first.
@@ -51,23 +51,25 @@ crucible pull qwen2.5-1.5b   # or: crucible pull qwen4
 crucible --auto
 ```
 
+To deploy without a Rust compiler on target hosts (`rustc` is only needed when forging new `.wasm` tools), package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` (SHA-256 verified before extraction).
+
 ## Pros and cons vs. a conventional OS + agent
 
 A conventional OS gives an agent thousands of pre-installed apps, drivers, mutable files, and your full shell permissions. Crucible starts nearly empty on the hardware floor and builds pure WebAssembly tools as needed.
 
 **Pros**
 
-- Pure, content-addressed tools with enforced capabilities, regression proofs, and hash rollback.
+- Pure, content-addressed tools with enforced capabilities, regression proofs, direct `WASIp2`-to-`WASIp2` composition, and hash rollback.
 - Complex systems assemble from small verified parts, so active context stays flat as systems grow.
-- Copy-on-write state tree rewinds world state and model memory together; parked sessions hold `0 MiB` VRAM and wake in ~0.5 s.
+- Copy-on-write state tree rewinds world state and model memory together; parked sessions hold `0 MiB` VRAM and wake in ~0.25-0.5 s.
 - Hardware and pixel feedback (`0 MiB` extra VRAM) let the model check its own work against reality, and finished tools run standalone without the model.
 
 **Cons**
 
-- Linux x86_64 source build today (`rustc` 1.97.1 + `bubblewrap`); the bare-metal microVM path currently covers GPU compute queues while everyday host housekeeping runs on Linux.
-- GPU acceleration currently requires NVIDIA Blackwell (`sm_120`); other hardware runs CPU mode (`Qwen2.5`/`Qwen3`).
-- Raw hardware passthrough currently covers Linux `SG_IO` packet devices (`/dev/sr*`, `/dev/sg*`); raw USB, serial, and GPIO are still to come.
-- Local model capability is bounded by your RAM and VRAM, and long-context decode runs ~7-20% behind `llama.cpp`.
-- Tools are self-contained rather than wrapping desktop apps or internet scripts.
+- Linux only (`x86_64` and `aarch64`, plus `bubblewrap`); the bare-metal microVM path covers GPU compute queues while everyday host housekeeping stays on Linux. Forging new `.wasm` tools still invokes `rustc` (`wasm32-wasip2`), and `aarch64` has been verified under `qemu-aarch64` rather than benchmarked on physical ARM silicon.
+- `Qwen2.5`, `Qwen3`, and `Qwen4` run on CPU at `0 MiB` VRAM, and `qwen4_cuda.fatbin` builds native SASS for NVIDIA `sm_80` through `sm_120` (`Ampere` to `Blackwell`), though physical GPU benchmarks so far are on `sm_120` (`RTX 5090`). AMD and Apple GPUs are unsupported.
+- Raw hardware passthrough (`crucible:hw/bus`) covers `SG_IO`, `usbfs` control/bulk/interrupt, `hidraw`, `termios` serial, `gpiochip` v2, framebuffers, cameras, and PCM audio; `I2C`, `SPI`, and isochronous USB transfers are not wired yet.
+- Local model capability is bounded by your RAM and VRAM; prefill leads `llama.cpp` by `18-73%` and CPU decode sits within `0-3%`, while 3-GPU `125B` pipeline-parallel decode trails `llama.cpp` by ~`8%` (`88.2` vs `96.3 tok/s`).
+- Tools are self-contained `WASIp2` components and do not wrap mutable desktop apps or host shell scripts.
 
-Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V48](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V53](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).

@@ -28,7 +28,7 @@ Concrete reference hardware bring-up logs live in `forge/verification/` and `hos
 
 1. **Minimal floor.** Native code owns only silicon hot paths and state invariants; device protocols, solvers, parsers, and interfaces live in `WASIp2`.
 2. **State is a tree.** Every session and candidate design is a copy-on-write branch that forks, parks to RAM, wakes from NVMe, or rolls back bit-for-bit alongside the model's memory.
-3. **Functional composition.** Systems grow bottom-up from small, stateless, content-addressed `WASIp2` functions locked behind a monotonic regression ratchet; once verified, internals leave active context and higher layers compose against compact interfaces.
+3. **Functional composition.** Systems grow bottom-up from small, stateless, content-addressed `WASIp2` functions locked behind a monotonic regression ratchet; once verified, internals leave active context and higher layers compose directly against compact interfaces (`crucible:tools/compose@0.1.0`) without routing intermediate buffers through token generation.
 4. **Zero ambient authority.** Synthesized components run in `W^X` `WASIp2` with deterministic fuel/memory caps and zero network or filesystem imports; hardware access requires an explicit `crucible:hw/bus` capability on an untainted branch. Host builds and tests run offline inside unprivileged `bwrap` with immutable verifier paths.
 5. **Closed sensory loop.** CPU/GPU/`WASIp2` traps, bus sense bytes, and rendered `P6` frames return directly to the model (projecting pixels through native `mmproj` + 2D M-RoPE into self-attention at `0 MiB` extra GPU VRAM), so it checks its own work against reality.
 6. **Empirical closure.** No layer is retired without a parity test and a controlled benchmark against the reference stack.
@@ -79,7 +79,7 @@ Structural invariants:
 - **Horizon 2 (Direct Dispatch):** Version-pinned GSP-RM init, GPU page tables, `< 1 us` user-mode doorbell dispatch, `< 1 s` MMU fault recovery.
 - **Horizon 3 (State Trees & `WASIp2` Agency):** `O(1)` CoW hybrid `SSM + KV` trees, DDR5/NVMe parking with `0.000e0` cold wake, `W^X` `WASIp2` turn orchestration, zero Python or user-space CUDA in `crucible-runtime`.
 - **Horizon 4 (Self-Hosting):** Multi-project `crucible-mux` and `WASIp2` agents reliably editing, testing, and verifying real multi-file repositories (including Crucible itself) on both CPU laptops and multi-GPU workstations, retiring external harnesses.
-- **Horizon 5 (Functional Synthesis & Closed Sensory Loop):** Content-addressed `WASIp2` tool ratchets (`10-20 µs` instantiation, `O(1)` hash rollback), capability-gated `crucible:hw/bus` device drivers in WebAssembly, standalone `0 MiB`-VRAM `P6` interfaces, and closed-loop `mmproj` visual self-correction.
+- **Horizon 5 (Functional Synthesis & Closed Sensory Loop):** Content-addressed `WASIp2` tool ratchets (`10-20 µs` instantiation, sub-millisecond `crucible:tools/compose` DAG calls, `O(1)` hash rollback), capability-gated `crucible:hw/bus` device drivers in WebAssembly (`SG_IO`, `usbfs`, `hidraw`, `termios` serial, `gpiochip` v2, PCM audio), standalone `0 MiB`-VRAM `P6` interfaces, and closed-loop `mmproj` visual self-correction.
 
 ## Repository Layout
 
