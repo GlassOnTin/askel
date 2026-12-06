@@ -1,33 +1,40 @@
 # Crucible
 
-Crucible is a small runtime close to bare-metal hardware.
-It starts nearly empty: a local model, resident memory, a raw hardware bus, and a WebAssembly sandbox.
-Ask in plain words. Crucible uses an existing tool or builds the driver and screen interface it needs.
-You need no coding knowledge. The model handles code out of sight.
+Minimal runtime for hardware-resident language models. AGPL-3.0-or-later.
 
-## What you can do
+It starts nearly empty close to bare-metal hardware: a local model, a copy-on-write memory tree, a raw hardware bus, and a WebAssembly sandbox. Describe what you want in plain language; the model writes small WebAssembly tools, tests them, and composes them into working systems.
 
-- Play an audio CD from a plugged-in USB drive, with touch controls.
-- Chart readings or other data.
-- Inspect a statement and explain what it contains.
-- Build a small controller for attached hardware.
+No coding knowledge required. Deep engineering stays available when you want it.
 
-Crucible knows the attached hardware and its inventory of tools.
-Tools are tiny, stateless WebAssembly components with zero ambient permissions.
-They live in the model's normal context and copy-on-write memory tree, ready for new work without weighing the machine down.
+The model is the interface. Verified tools are the product.
 
-Hardware replies and rendered screen pixels return directly to the model.
-Pixels enter its visual layers with 0 MiB extra GPU VRAM.
-It sees its own output and corrects mistakes before handing the result to you.
+## Scaling to complex engineering
 
-```text
-You: Make a CD player for the connected USB audio CD.
-Crucible: Found ASUS optical drive (5 tracks). Building disc driver and touch screen...
-Crucible: Text rendered mirrored on first pass; fixed glyph layout and active track badge.
-Crucible: Ready. Tap PLAY, |<<, >>|, or any track on screen.
-You: Launch the player again later without loading the model.
-$ crucible gfx cd_deck kitty hw:cdrom
-```
+Large codebases fail when a model must hold thousands of mutable lines in context at once. Crucible avoids that ceiling by building like a functional programming language for a language model.
+
+Each tool is a small, stateless, verified function: a packet codec, an FFT, an FEM solver, a parser, a renderer, an instrument controller.
+
+Tools are content-addressed. A monotonic regression ratchet rejects any upgrade that breaks a prior test, and any version rolls back by hash.
+
+Once verified, a tool's internals leave active context. The model remembers the compact interface and tool inventory, then composes higher layers from trusted parts without growing prompt clutter.
+
+Competing designs run on copy-on-write state branches. Dead branches discard both their state and the model's memory of them cleanly; surviving branches carry their proofs forward.
+
+Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output. Finished tools also run standalone at `0 MiB` VRAM without the model loaded.
+
+This is how a plain-language request grows into a device driver, a physics simulation, a signal chain, or a full instrument stack. Small proofs, composed.
+
+## Why WebAssembly
+
+`WASIp2` is the contract that makes functional tooling hold on real hardware.
+
+**Enforced purity.** Zero ambient memory, filesystem, network, or hardware access. A call receives only the capabilities explicitly passed to it, such as `crucible:hw/bus`. Tools behave as pure functions and cannot pollute host state across rollbacks.
+
+**Deterministic bounds.** Write-xor-execute (`W^X`) machine code with hard fuel and memory limits. Bad code traps in milliseconds as structured feedback instead of hanging the machine.
+
+**Microsecond composition.** Roughly `10` to `20 µs` per instantiation, thousands of times lighter than containers or Python processes. Composing dozens of small tools costs almost nothing.
+
+**Bare-metal portability.** The same `.wasm` binary runs over a thin Linux supervisor today and a bare-metal kernel (`Plane D`) tomorrow.
 
 ## Install
 
@@ -44,24 +51,23 @@ crucible pull qwen2.5-1.5b   # or: crucible pull qwen4
 crucible --auto
 ```
 
-## Pros and cons
+## Pros and cons vs. a conventional OS + agent
 
-A conventional OS gives an agent thousands of pre-installed apps, drivers, services, and your full shell permissions.
-Crucible keeps a minimal hardware floor and builds sandboxed WebAssembly tools and drivers only as needed.
+A conventional OS gives an agent thousands of pre-installed apps, drivers, mutable files, and your full shell permissions. Crucible starts nearly empty on the hardware floor and builds pure WebAssembly tools as needed.
 
 **Pros**
 
-- Less pre-installed software and zero ambient network or filesystem authority inside tools.
-- Little tool clutter: capabilities stay small, stateless, and part of the model's normal context.
-- Direct hardware and visual pixel feedback (`0 MiB` extra VRAM) so it spots and fixes its own bugs.
-- Undo rewinds state and model memory together; parked sessions hold `0 MiB` VRAM and wake in ~0.5 s.
+- Pure, content-addressed tools with enforced capabilities, regression proofs, and hash rollback.
+- Complex systems assemble from small verified parts, so active context stays flat as systems grow.
+- Copy-on-write state tree rewinds world state and model memory together; parked sessions hold `0 MiB` VRAM and wake in ~0.5 s.
+- Hardware and pixel feedback (`0 MiB` extra VRAM) let the model check its own work against reality, and finished tools run standalone without the model.
 
 **Cons**
 
-- Today it builds from source on x86_64 Linux (`rustc` 1.97.1 + `bubblewrap`); the bare-metal microVM path currently covers GPU compute queues.
-- GPU acceleration currently requires NVIDIA Blackwell (`sm_120`); other machines run CPU mode (`Qwen2.5`/`Qwen3`).
-- The raw hardware bus currently covers Linux `SG_IO` packet devices (such as optical and block drives); raw USB, serial, and GPIO are still to come.
-- Local model capability is bounded by your RAM and VRAM, and long-context decode is ~7-20% behind `llama.cpp`.
+- Linux x86_64 source build today (`rustc` 1.97.1 + `bubblewrap`); the bare-metal microVM path currently covers GPU compute queues while everyday host housekeeping runs on Linux.
+- GPU acceleration currently requires NVIDIA Blackwell (`sm_120`); other hardware runs CPU mode (`Qwen2.5`/`Qwen3`).
+- Raw hardware passthrough currently covers Linux `SG_IO` packet devices (`/dev/sr*`, `/dev/sg*`); raw USB, serial, and GPIO are still to come.
+- Local model capability is bounded by your RAM and VRAM, and long-context decode runs ~7-20% behind `llama.cpp`.
 - Tools are self-contained rather than wrapping desktop apps or internet scripts.
 
 Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V48](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
