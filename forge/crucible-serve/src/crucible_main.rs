@@ -449,7 +449,9 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
         (Some(v), Some(p)) => println!("  rustc:        ok ({v}; pin {p})"),
         (Some(v), None) => println!("  rustc:        ok ({v})"),
         (None, Some(p)) => println!("  rustc:        missing (required pin {p})"),
-        (None, None) => println!("  rustc:        missing"),
+        (None, None) => {
+            println!("  rustc:        optional (not installed; needed only to forge new .wasm tools)")
+        }
     }
     let has_prlimit = Path::new("/usr/bin/prlimit").is_file();
     if has_systemd {

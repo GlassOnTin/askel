@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Package a precompiled Crucible Linux release tarball + SHA256SUMS.txt entry.
+# Usage: ./host/package-release.sh <target> <version> <out_dir> [bin_dir]
+set -euo pipefail
+
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+    echo "usage: $0 <target> <version> <out_dir> [bin_dir]" >&2
+    exit 2
+fi
+
+TARGET="$1"
+VERSION="$2"
+OUT_DIR="$3"
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [ "$#" -eq 4 ]; then
+    BIN_DIR="$4"
+elif [ -d "${REPO_ROOT}/target/${TARGET}/release" ] && [ -x "${REPO_ROOT}/target/${TARGET}/release/crucible" ]; then
+    BIN_DIR="${REPO_ROOT}/target/${TARGET}/release"
+else
+    BIN_DIR="${REPO_ROOT}/target/release"
+fi
+
+if [ ! -x "${BIN_DIR}/crucible" ]; then
+    echo "error: missing executable ${BIN_DIR}/crucible" >&2
+    exit 1
+fi
+
+for wasm in agent-orchestrator.wasm code-outline.wasm; do
+    if [ ! -f "${REPO_ROOT}/artifacts/${wasm}" ]; then
+        echo "error: missing ${REPO_ROOT}/artifacts/${wasm}" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+
+PKG_NAME="crucible-${VERSION}-${TARGET}"
+STAGE_ROOT="$(mktemp -d)"
+trap 'rm -rf "${STAGE_ROOT}"' EXIT
+
+STAGE="${STAGE_ROOT}/${PKG_NAME}"
+mkdir -p "${STAGE}/bin" "${STAGE}/share/crucible/artifacts"
+
+for bin in crucible crucible-runtime crucible-serve crucible-mux crucible-agent crucible-bwrap-test; do
+    if [ -x "${BIN_DIR}/${bin}" ]; then
+        install -m 0755 "${BIN_DIR}/${bin}" "${STAGE}/bin/${bin}"
+    fi
+done
+
+install -m 0644 "${REPO_ROOT}/artifacts/agent-orchestrator.wasm" "${STAGE}/share/crucible/artifacts/agent-orchestrator.wasm"
+install -m 0644 "${REPO_ROOT}/artifacts/code-outline.wasm" "${STAGE}/share/crucible/artifacts/code-outline.wasm"
+
+if [ -f "${REPO_ROOT}/target/qwen4_cuda.fatbin" ]; then
+    install -m 0644 "${REPO_ROOT}/target/qwen4_cuda.fatbin" "${STAGE}/share/crucible/artifacts/qwen4_cuda.fatbin"
+fi
+
+if [ -f "${REPO_ROOT}/LICENSE" ]; then
+    install -m 0644 "${REPO_ROOT}/LICENSE" "${STAGE}/LICENSE"
+fi
+
+TARBALL="${OUT_DIR}/${PKG_NAME}.tar.gz"
+tar -C "${STAGE_ROOT}" --owner=0 --group=0 --numeric-owner -czf "${TARBALL}" "${PKG_NAME}"
+
+SHA_FILE="${OUT_DIR}/SHA256SUMS.txt"
+HASH="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+BASE="$(basename "${TARBALL}")"
+
+if [ -f "${SHA_FILE}" ]; then
+    grep -v "  ${BASE}\$" "${SHA_FILE}" > "${SHA_FILE}.tmp" || true
+    mv "${SHA_FILE}.tmp" "${SHA_FILE}"
+fi
+printf "%s  %s\n" "${HASH}" "${BASE}" >> "${SHA_FILE}"
+
+echo "packaged ${TARBALL} (sha256=${HASH})"

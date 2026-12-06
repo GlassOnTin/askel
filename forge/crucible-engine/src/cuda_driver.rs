@@ -249,7 +249,7 @@ impl CudaContext {
         let mut dev: CUdevice = 0;
         cu_check(unsafe { (api.cu_device_get)(&mut dev, ordinal) }, "cuDeviceGet")?;
 
-        let mut name_buf = [0i8; 128];
+        let mut name_buf = [0 as c_char; 128];
         cu_check(
             unsafe { (api.cu_device_get_name)(name_buf.as_mut_ptr(), 128, dev) },
             "cuDeviceGetName",
@@ -258,7 +258,7 @@ impl CudaContext {
             .to_string_lossy()
             .into_owned();
 
-        let mut pci_buf = [0i8; 32];
+        let mut pci_buf = [0 as c_char; 32];
         cu_check(
             unsafe { (api.cu_device_get_pci)(pci_buf.as_mut_ptr(), 32, dev) },
             "cuDeviceGetPCIBusId",

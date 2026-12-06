@@ -482,11 +482,11 @@ mod tests {
         let (max_s, top_s) = mask_and_score_logits_scalar(&logits, &bias, &mask, &mut out_scalar, 8);
 
         let mut out_simd = vec![0.0f32; VOCAB];
-        let (backend, max_v, top_v) =
+        let (_backend, max_v, top_v) =
             mask_and_score_logits(&logits, &bias, &mask, &mut out_simd, 8);
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx512f") {
-            assert_eq!(backend, "avx512f");
+            assert_eq!(_backend, "avx512f");
         }
         assert_eq!(max_s.to_bits(), max_v.to_bits());
         assert_eq!(top_s, top_v);

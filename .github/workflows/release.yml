@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for workflow_dispatch artifacts"
+        required: false
+        default: "v0.1.0-ci"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-tarballs:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            cross_apt: ""
+          - target: aarch64-unknown-linux-gnu
+            cross_apt: "gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap ${{ matrix.cross_apt }}
+
+      - name: Install pinned Rust toolchain and targets
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustup target add wasm32-wasip2 "${{ matrix.target }}"
+
+      - name: Build verified WASIp2 tools
+        run: |
+          for tool in agent-orchestrator code-outline; do
+            cargo build --manifest-path "crucible/wasm-tools/${tool}/Cargo.toml" \
+              --target wasm32-wasip2 --release --locked
+            cp "crucible/wasm-tools/${tool}/target/wasm32-wasip2/release/${tool}.wasm" "artifacts/${tool}.wasm"
+          done
+
+      - name: Build release binaries (${{ matrix.target }})
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            -p crucible-runtime -p crucible-serve
+
+      - name: Package release tarball and verify zero-compiler install
+        run: |
+          VER="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          fi
+          chmod +x host/package-release.sh install.sh
+          ./host/package-release.sh "${{ matrix.target }}" "${VER}" dist \
+            "target/${{ matrix.target }}/release"
+          TMP_HOME="$(mktemp -d)"
+          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
+            env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" \
+              ./install.sh --from-tarball "dist/crucible-${VER}-${{ matrix.target }}.tar.gz" \
+              --sha256-file dist/SHA256SUMS.txt --prefix "${TMP_HOME}/.local"
+            env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" CUDA_VISIBLE_DEVICES="" \
+              "${TMP_HOME}/.local/bin/crucible" doctor
+          else
+            env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" \
+              ./install.sh --arch aarch64 \
+              --from-tarball "dist/crucible-${VER}-${{ matrix.target }}.tar.gz" \
+              --sha256-file dist/SHA256SUMS.txt --prefix "${TMP_HOME}/.local"
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "${TMP_HOME}/.local/bin/crucible" models --all
+          fi
+          rm -rf "${TMP_HOME}"
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-tarballs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts-in
+
+      - name: Merge tarballs and SHA256SUMS.txt
+        run: |
+          mkdir -p release-out
+          find artifacts-in -name '*.tar.gz' -exec cp {} release-out/ \;
+          (cd release-out && sha256sum *.tar.gz | sort -k2 > SHA256SUMS.txt)
+          cat release-out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-out/*.tar.gz
+            release-out/SHA256SUMS.txt
+          generate_release_notes: true

@@ -391,16 +391,15 @@ fn linear_batch(
                     for r in r0..r1 {
                         let wr = &w_slice[r * mat.row_bytes..(r + 1) * mat.row_bytes];
                         let b = bias[r];
+                        #[allow(unused_mut)]
                         let mut t0 = t_blk;
+                        #[cfg(target_arch = "x86_64")]
                         while has_avx512 && t0 + 4 <= t_end {
                             let x0 = &x[t0 * in_dim..(t0 + 1) * in_dim];
                             let x1 = &x[(t0 + 1) * in_dim..(t0 + 2) * in_dim];
                             let x2 = &x[(t0 + 2) * in_dim..(t0 + 3) * in_dim];
                             let x3 = &x[(t0 + 3) * in_dim..(t0 + 4) * in_dim];
-                            #[cfg(target_arch = "x86_64")]
                             let ds = unsafe { dot4_bf16_f32_avx512(wr, x0, x1, x2, x3) };
-                            #[cfg(not(target_arch = "x86_64"))]
-                            let ds = [0.0f32; 4];
                             for k in 0..4 {
                                 let v = b + ds[k];
                                 unsafe {
@@ -410,6 +409,8 @@ fn linear_batch(
                             }
                             t0 += 4;
                         }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        let _ = has_avx512;
                         for t in t0..t_end {
                             let xt = &x[t * in_dim..(t + 1) * in_dim];
                             let v = b + dot_row_f32(mat.ggml_type, wr, xt);

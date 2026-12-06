@@ -163,6 +163,8 @@ impl HardwareProfile {
             "AVX-512 VNNI"
         } else if self.avx2 {
             "AVX2"
+        } else if cfg!(target_arch = "aarch64") {
+            "NEON"
         } else {
             "scalar"
         };

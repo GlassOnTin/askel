@@ -328,7 +328,7 @@ impl NvmlProbe {
             if unsafe { (self.get_handle)(idx, &mut dev) } != NVML_SUCCESS {
                 continue;
             }
-            let mut name_buf = [0i8; 96];
+            let mut name_buf = [0 as c_char; 96];
             let name = if unsafe { (self.get_name)(dev, name_buf.as_mut_ptr(), 96) } == NVML_SUCCESS
             {
                 unsafe { CStr::from_ptr(name_buf.as_ptr()) }

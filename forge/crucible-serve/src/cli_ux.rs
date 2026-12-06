@@ -630,8 +630,9 @@ pub fn discover_any_model(
     discover_model_in_dirs(prefer_gpu, None, None, &dirs)
 }
 
-/// Locate a repository artifact (e.g. `artifacts/agent-orchestrator.wasm` or
-/// `target/qwen4_sm120.cubin`) via env override, CWD, or `current_exe()` ancestor search.
+/// Locate a repository or installed artifact (e.g. `artifacts/agent-orchestrator.wasm` or
+/// `target/qwen4_cuda.fatbin`) via env override, CWD, `<prefix>/share/crucible/<rel_path>`,
+/// `${XDG_DATA_HOME:-$HOME/.local/share}/crucible/<rel_path>`, or `current_exe()` ancestor search.
 pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
     if let Ok(val) = env::var(env_var) {
         let trimmed = val.trim();
@@ -649,6 +650,13 @@ pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
         }
     }
     if let Ok(exe) = env::current_exe() {
+        // Installed prefix layout (`<prefix>/bin/crucible` -> `<prefix>/share/crucible/<rel_path>`)
+        if let Some(prefix) = exe.parent().and_then(|b| b.parent()) {
+            let cand = prefix.join("share/crucible").join(rel_path);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
         let mut cur = exe.parent();
         for _ in 0..6 {
             let Some(dir) = cur else { break };
@@ -657,6 +665,23 @@ pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
                 return Some(cand);
             }
             cur = dir.parent();
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
+        let t = xdg.trim();
+        if !t.is_empty() {
+            let cand = PathBuf::from(t).join("crucible").join(rel_path);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    } else if let Ok(home) = env::var("HOME") {
+        let t = home.trim();
+        if !t.is_empty() {
+            let cand = PathBuf::from(t).join(".local/share/crucible").join(rel_path);
+            if cand.is_file() {
+                return Some(cand);
+            }
         }
     }
     None
