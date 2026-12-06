@@ -24,6 +24,6 @@ These templates are **not installed automatically**. They pin CUDA device orderi
    ```
 4. Confirm `0000:49:00.0` holds zero tenants before running the live 20-cycle FLR gate:
    ```bash
-   ./target/release/crucible-host audit
-   sudo ./target/release/crucible-host flr-gate --bdf 0000:49:00.0 --rebar-gib 32 --cycles 20
+   ./target/release/askel-host audit
+   sudo ./target/release/askel-host flr-gate --bdf 0000:49:00.0 --rebar-gib 32 --cycles 20
    ```

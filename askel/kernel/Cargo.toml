@@ -1,0 +1,23 @@
+[package]
+name = "askel-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Minimal no_std x86_64 bare-metal KVM kernel with IDT JSON fault telemetry and GB202 BAR0/BAR1/GSP bring-up"
+
+[dependencies]
+askel-gb202 = { path = "../gb202" }
+
+[[bin]]
+name = "askel-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1

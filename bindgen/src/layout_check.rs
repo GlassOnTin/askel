@@ -2,7 +2,7 @@
 //!
 //! Compiles a C probe directly against the pinned `NVIDIA/open-gpu-kernel-modules`
 //! `595.99.02` headers and asserts bit-exact `sizeof` and `offsetof` parity
-//! against `crucible_gb202::bindings_595_99_02`.
+//! against `askel_gb202::bindings_595_99_02`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -10,7 +10,7 @@ use std::mem::{offset_of, size_of};
 use std::path::Path;
 use std::process::Command;
 
-use crucible_gb202::bindings_595_99_02 as b;
+use askel_gb202::bindings_595_99_02 as b;
 
 #[derive(Debug, Clone)]
 pub struct LayoutCheckReport {

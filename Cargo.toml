@@ -3,17 +3,17 @@ resolver = "2"
 members = [
     "host",
     "bindgen",
-    "crucible/gb202",
-    "crucible/runtime",
+    "askel/gb202",
+    "askel/runtime",
     "forge/trajectories",
-    "forge/crucible-engine",
-    "forge/crucible-serve",
-    "forge/crucible-verify",
+    "forge/askel-engine",
+    "forge/askel-serve",
+    "forge/askel-verify",
 ]
 exclude = [
-    "crucible/kernel",
-    "crucible/wasm-statement",
-    "crucible/wasm-tools/agent-orchestrator",
+    "askel/kernel",
+    "askel/wasm-statement",
+    "askel/wasm-tools/agent-orchestrator",
     "forge/wasip2-guest",
     "forge/wasip2-host",
 ]

@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
-use crucible_bindgen::{
+use askel_bindgen::{
     extract_rpc_bindings, layout_check, pack, verify_local_pin, HORIZON2_REQUIRED_HEADER_DIRS,
     LOCAL_DKMS_SOURCE_DIR, PINNED_CHIP_FAMILY, PINNED_DRIVER_VERSION, PINNED_GSP_FIRMWARE_BYTES,
     PINNED_GSP_FIRMWARE_PATH, PINNED_GSP_FIRMWARE_SHA256, PINNED_PCI_DEVICE_ID,

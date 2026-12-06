@@ -1,0 +1,40 @@
+[package]
+name = "askel-serve"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Askel CLI, loopback HTTP server, and contained WASIp2 coding agent"
+default-run = "askel"
+
+[lib]
+name = "askel_serve"
+path = "src/lib.rs"
+
+[[bin]]
+name = "askel"
+path = "src/askel_main.rs"
+
+[[bin]]
+name = "askel-serve"
+path = "src/main.rs"
+
+[[bin]]
+name = "askel-agent"
+path = "src/agent_main.rs"
+
+[[bin]]
+name = "askel-mux"
+path = "src/mux_main.rs"
+
+[[bin]]
+name = "askel-bwrap-test"
+path = "src/bwrap_test_main.rs"
+
+[dependencies]
+askel-engine = { path = "../askel-engine" }
+askel-runtime = { path = "../../askel/runtime" }
+askel-trajectories = { path = "../trajectories" }
+serde_json = "1"
+wasm-encoder = "0.263.0"
+wit-component = { version = "0.263.0", default-features = false }
+wit-parser = "0.263.0"

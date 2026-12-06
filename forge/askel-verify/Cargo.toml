@@ -1,0 +1,182 @@
+[package]
+name = "askel-verify"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Dedicated empirical verification harnesses for Crucible (separated from production askel-serve)"
+
+[[bin]]
+name = "askel-v18-verify"
+path = "src/v18_verify.rs"
+
+[[bin]]
+name = "askel-v21-verify"
+path = "src/v21_verify.rs"
+
+[[bin]]
+name = "askel-v22-verify"
+path = "src/v22_verify.rs"
+
+[[bin]]
+name = "askel-v23-verify"
+path = "src/v23_verify.rs"
+
+[[bin]]
+name = "askel-v24-verify"
+path = "src/v24_verify.rs"
+
+[[bin]]
+name = "askel-v25-verify"
+path = "src/v25_verify.rs"
+
+[[bin]]
+name = "askel-v26-verify"
+path = "src/v26_verify.rs"
+
+[[bin]]
+name = "askel-v27-verify"
+path = "src/v27_verify.rs"
+
+[[bin]]
+name = "askel-v28-verify"
+path = "src/v28_verify.rs"
+
+[[bin]]
+name = "askel-v29-verify"
+path = "src/v29_verify.rs"
+
+[[bin]]
+name = "askel-v30-verify"
+path = "src/v30_verify.rs"
+
+[[bin]]
+name = "askel-v31-verify"
+path = "src/v31_verify.rs"
+
+[[bin]]
+name = "askel-v32-verify"
+path = "src/v32_verify.rs"
+
+[[bin]]
+name = "askel-v33-verify"
+path = "src/v33_verify.rs"
+
+[[bin]]
+name = "askel-v34-verify"
+path = "src/v34_verify.rs"
+
+[[bin]]
+name = "askel-v35-verify"
+path = "src/v35_verify.rs"
+
+[[bin]]
+name = "askel-v36-verify"
+path = "src/v36_verify.rs"
+
+[[bin]]
+name = "askel-v37-verify"
+path = "src/v37_verify.rs"
+
+[[bin]]
+name = "askel-v38-verify"
+path = "src/v38_verify.rs"
+
+[[bin]]
+name = "askel-v39-verify"
+path = "src/v39_verify.rs"
+
+[[bin]]
+name = "askel-v40-verify"
+path = "src/v40_verify.rs"
+
+[[bin]]
+name = "askel-v41-verify"
+path = "src/v41_verify.rs"
+
+[[bin]]
+name = "askel-v42-verify"
+path = "src/v42_verify.rs"
+
+[[bin]]
+name = "askel-v43-verify"
+path = "src/v43_verify.rs"
+
+[[bin]]
+name = "askel-v44-verify"
+path = "src/v44_verify.rs"
+
+[[bin]]
+name = "askel-v45-verify"
+path = "src/v45_verify.rs"
+
+[[bin]]
+name = "askel-v46-verify"
+path = "src/v46_verify.rs"
+
+[[bin]]
+name = "askel-v47-verify"
+path = "src/v47_verify.rs"
+
+[[bin]]
+name = "askel-v48-verify"
+path = "src/v48_verify.rs"
+
+[[bin]]
+name = "askel-v49-verify"
+path = "src/v49_verify.rs"
+
+[[bin]]
+name = "askel-v50-verify"
+path = "src/v50_verify.rs"
+
+[[bin]]
+name = "askel-v51-verify"
+path = "src/v51_verify.rs"
+
+[[bin]]
+name = "askel-v52-verify"
+path = "src/v52_verify.rs"
+
+[[bin]]
+name = "askel-v53-verify"
+path = "src/v53_verify.rs"
+
+[[bin]]
+name = "askel-v54-verify"
+path = "src/v54_verify.rs"
+
+[[bin]]
+name = "askel-v55-verify"
+path = "src/v55_verify.rs"
+
+[[bin]]
+name = "askel-v56-verify"
+path = "src/v56_verify.rs"
+
+[[bin]]
+name = "askel-v57-verify"
+path = "src/v57_verify.rs"
+
+[[bin]]
+name = "askel-v58-verify"
+path = "src/v58_verify.rs"
+
+[[bin]]
+name = "askel-v59-verify"
+path = "src/v59_verify.rs"
+
+[[bin]]
+name = "askel-v60-verify"
+path = "src/v60_verify.rs"
+
+[[bin]]
+name = "askel-v61-verify"
+path = "src/v61_verify.rs"
+
+[dependencies]
+askel-engine = { path = "../askel-engine" }
+askel-gb202 = { path = "../../askel/gb202" }
+askel-runtime = { path = "../../askel/runtime" }
+askel-serve = { path = "../askel-serve" }
+askel-trajectories = { path = "../trajectories" }
+serde_json = "1"

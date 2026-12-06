@@ -10,7 +10,7 @@ Work is done when these all pass in sequence, run from the repo root:
 ```bash
 cargo build --release --workspace
 cargo test --workspace
-./target/release/crucible-bwrap-test --selfcheck
+./target/release/askel-bwrap-test --selfcheck
 ```
 
 `--selfcheck` runs the whole workspace with the session bus scrubbed; a suite
@@ -22,11 +22,11 @@ that only passes with a desktop session attached is broken, not done.
   >= 1.97.0 and the distro `/usr/bin/rustc` (1.93.1) fails at resolution. Use a
   rustup shim; `RUSTUP_TOOLCHAIN=1.97.1` also works.
 - Headless shells may have no reachable user bus. `run_contained_cargo_test`
-  (`forge/crucible-serve/src/sandbox_exec.rs`) resolves the user bus with a
+  (`forge/askel-serve/src/sandbox_exec.rs`) resolves the user bus with a
   `unix:path=` address, probes a no-op `systemd-run --user --scope -- /bin/true`,
   and falls back to bare `bwrap` when the probe fails. Keep any new gate working
   in both modes. Do not restore a `--version`-only gate.
-- GPU gates (`crucible-v*-verify`) assert `0 MiB` on isolated GPUs and fail
+- GPU gates (`askel-v*-verify`) assert `0 MiB` on isolated GPUs and fail
   while any resident host GPU service holds VRAM. Do not stop or restart host
   services autonomously; request explicit human approval before stopping a
   resident GPU daemon for a gate window.
@@ -43,7 +43,7 @@ that only passes with a desktop session attached is broken, not done.
   "fully tested" is not.
 - Falsifying a README or V-report claim with evidence is an expected finding,
   not a failure: record it, fix the doc or the code, whichever is wrong.
-- Milestones follow house style: extend `forge/crucible-verify` with
+- Milestones follow house style: extend `forge/askel-verify` with
   pre-registered gates and write the single-run evidence log to
   `forge/verification/V<N>.md` before landing. No milestone ships without its
   gate run.
@@ -57,8 +57,8 @@ that only passes with a desktop session attached is broken, not done.
   self-attention (`V48`) while keeping `ledger.jsonl` text-clean; do not add
   separate visual-inspection tool names or external font/asset dependencies to
   the native floor.
-- Keep `forge/crucible-engine/src/engine.rs` `< 2,500` LOC and
-  `forge/crucible-serve/src/agent_loop.rs` `< 1,050` LOC.
+- Keep `forge/askel-engine/src/engine.rs` `< 2,500` LOC and
+  `forge/askel-serve/src/agent_loop.rs` `< 1,050` LOC.
 
 ## Services
 

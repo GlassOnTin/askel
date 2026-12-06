@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process;
 
-use crucible_trajectories::{validate_jsonl, TrajectoryRecord};
+use askel_trajectories::{validate_jsonl, TrajectoryRecord};
 
 fn usage() {
     eprintln!(

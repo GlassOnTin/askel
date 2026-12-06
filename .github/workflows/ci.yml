@@ -31,9 +31,9 @@ jobs:
       - name: Rebuild agent-orchestrator.wasm, code-outline.wasm, and svg-render.wasm from source and audit WASI imports
         run: |
           for tool in agent-orchestrator code-outline svg-render; do
-            cargo build --manifest-path "crucible/wasm-tools/${tool}/Cargo.toml" \
+            cargo build --manifest-path "askel/wasm-tools/${tool}/Cargo.toml" \
               --target wasm32-wasip2 --release --locked
-            BUILT="crucible/wasm-tools/${tool}/target/wasm32-wasip2/release/${tool}.wasm"
+            BUILT="askel/wasm-tools/${tool}/target/wasm32-wasip2/release/${tool}.wasm"
             python3 - "$BUILT" "$tool" <<'PY'
           import sys
           data = open(sys.argv[1], "rb").read()
@@ -54,27 +54,27 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Run headless bwrap selfcheck
-        run: ./target/release/crucible-bwrap-test --selfcheck
+        run: ./target/release/askel-bwrap-test --selfcheck
 
       - name: Run V45-V61 CPU-safe verification checks
         run: |
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v45-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v46-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v47-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v48-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v49-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v50-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v51-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v52-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v53-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v54-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v55-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v56-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v57-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v58-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v59-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v60-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v61-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v45-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v46-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v47-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v48-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v49-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v50-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v51-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v52-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v53-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v54-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v55-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v56-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v57-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v58-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v59-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v60-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v61-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
           CUDA_VISIBLE_DEVICES="" ./target/release/askel doctor
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tour --no-gfx
@@ -84,27 +84,27 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tool find "pcm -> csv"
 
       - name: Run V20 security hardening verification
-        run: ./target/release/crucible-runtime verify-v20
+        run: ./target/release/askel-runtime verify-v20
 
       - name: Run V18 sandbox and policy verification
-        run: ./target/release/crucible-runtime verify-v18
+        run: ./target/release/askel-runtime verify-v18
 
       - name: Validate V28 Contract #4 preference trajectory
-        run: ./target/release/crucible-traj validate forge/trajectories/horizon4-v28-git-rollback.jsonl
+        run: ./target/release/askel-traj validate forge/trajectories/horizon4-v28-git-rollback.jsonl
 
-      - name: Audit crucible-runtime dynamic library purity
+      - name: Audit askel-runtime dynamic library purity
         run: |
-          ldd target/release/crucible-runtime
-          if ldd target/release/crucible-runtime | grep -E 'libcuda|libpython|libssl|libstdc'; then
-            echo "ERROR: forbidden dynamic dependency linked into crucible-runtime"
+          ldd target/release/askel-runtime
+          if ldd target/release/askel-runtime | grep -E 'libcuda|libpython|libssl|libstdc'; then
+            echo "ERROR: forbidden dynamic dependency linked into askel-runtime"
             exit 1
           fi
 
       - name: Audit source and documentation portability
         run: |
           if grep -rnE '/home/[a-zA-Z0-9_.-]+' \
-            forge/crucible-serve/src/ \
-            crucible/runtime/src/qwen_engine.rs \
+            forge/askel-serve/src/ \
+            askel/runtime/src/qwen_engine.rs \
             .github/ \
             README.md SECURITY.md VISION.md AGENTS.md CLAUDE.md; then
             echo "ERROR: hardcoded user home path found"

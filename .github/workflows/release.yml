@@ -43,10 +43,10 @@ jobs:
       - name: Build verified WASIp2 tools
         run: |
           for entry in \
-            "agent-orchestrator:crucible/wasm-tools/agent-orchestrator/Cargo.toml" \
-            "code-outline:crucible/wasm-tools/code-outline/Cargo.toml" \
-            "svg-render:crucible/wasm-tools/svg-render/Cargo.toml" \
-            "statement-parse:crucible/wasm-statement/Cargo.toml"; do
+            "agent-orchestrator:askel/wasm-tools/agent-orchestrator/Cargo.toml" \
+            "code-outline:askel/wasm-tools/code-outline/Cargo.toml" \
+            "svg-render:askel/wasm-tools/svg-render/Cargo.toml" \
+            "statement-parse:askel/wasm-statement/Cargo.toml"; do
             tool="${entry%%:*}"
             manifest="${entry#*:}"
             dir="$(dirname "${manifest}")"
@@ -60,7 +60,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           cargo build --release --locked --target "${{ matrix.target }}" \
-            -p crucible-runtime -p crucible-serve
+            -p askel-runtime -p askel-serve
 
       - name: Package release tarball and verify zero-compiler install
         run: |

@@ -7,7 +7,7 @@ use crate::json::JsonValue;
 use crate::sysfs::normalize_bdf;
 
 pub const DEFAULT_KERNEL_ELF: &str =
-    "crucible/kernel/target/x86_64-unknown-none/release/crucible-kernel";
+    "askel/kernel/target/x86_64-unknown-none/release/askel-kernel";
 
 #[derive(Debug, Clone)]
 pub struct KvmRunOptions {
@@ -515,7 +515,7 @@ impl KvmRunReport {
     }
 }
 
-/// Minimal key extractor for flat JSON objects emitted by `crucible-kernel`.
+/// Minimal key extractor for flat JSON objects emitted by `askel-kernel`.
 fn extract_json_str(line: &str, key: &str) -> Option<String> {
     let needle = format!("\"{key}\":\"");
     let start = line.find(&needle)? + needle.len();
@@ -826,7 +826,7 @@ pub fn parse_kernel_events(
 pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
     if !Path::new(&opts.kernel).is_file() {
         return Err(format!(
-            "kernel ELF not found at '{}'; build with `cargo build --release --manifest-path crucible/kernel/Cargo.toml`",
+            "kernel ELF not found at '{}'; build with `cargo build --release --manifest-path askel/kernel/Cargo.toml`",
             opts.kernel.display()
         ));
     }
@@ -1237,7 +1237,7 @@ mod tests {
     fn parses_kernel_json_telemetry_including_gb202_and_traps() {
         let lines = vec![
             "Booting from ROM..".to_string(),
-            r#"{"event":"boot","kernel":"crucible-kernel","arch":"x86_64","mode":"pvh-long-mode","cmdline":"require_gpu"}"#.to_string(),
+            r#"{"event":"boot","kernel":"askel-kernel","arch":"x86_64","mode":"pvh-long-mode","cmdline":"require_gpu"}"#.to_string(),
             r#"{"event":"idt","status":"loaded","entries":256}"#.to_string(),
             r##"{"event":"trap","vector":0,"name":"#DE","error_code":"0x0","cr2":"0x0","rip":"0x10159b","rsp":"0x11ddd0","recovered":true}"##.to_string(),
             r##"{"event":"trap","vector":6,"name":"#UD","error_code":"0x0","cr2":"0x0","rip":"0x1015ab","rsp":"0x11ddd0","recovered":true}"##.to_string(),

@@ -30,6 +30,69 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "askel-bindgen"
+version = "0.1.0"
+dependencies = [
+ "askel-gb202",
+]
+
+[[package]]
+name = "askel-engine"
+version = "0.1.0"
+dependencies = [
+ "askel-runtime",
+]
+
+[[package]]
+name = "askel-gb202"
+version = "0.1.0"
+
+[[package]]
+name = "askel-host"
+version = "0.1.0"
+
+[[package]]
+name = "askel-runtime"
+version = "0.1.0"
+dependencies = [
+ "askel-gb202",
+ "askel-trajectories",
+ "ed25519-dalek",
+ "serde_json",
+ "wasmtime",
+ "wasmtime-wasi",
+]
+
+[[package]]
+name = "askel-serve"
+version = "0.1.0"
+dependencies = [
+ "askel-engine",
+ "askel-runtime",
+ "askel-trajectories",
+ "serde_json",
+ "wasm-encoder",
+ "wit-component",
+ "wit-parser",
+]
+
+[[package]]
+name = "askel-trajectories"
+version = "0.1.0"
+
+[[package]]
+name = "askel-verify"
+version = "0.1.0"
+dependencies = [
+ "askel-engine",
+ "askel-gb202",
+ "askel-runtime",
+ "askel-serve",
+ "askel-trajectories",
+ "serde_json",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -293,69 +356,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "crucible-bindgen"
-version = "0.1.0"
-dependencies = [
- "crucible-gb202",
-]
-
-[[package]]
-name = "crucible-engine"
-version = "0.1.0"
-dependencies = [
- "crucible-runtime",
-]
-
-[[package]]
-name = "crucible-gb202"
-version = "0.1.0"
-
-[[package]]
-name = "crucible-host"
-version = "0.1.0"
-
-[[package]]
-name = "crucible-runtime"
-version = "0.1.0"
-dependencies = [
- "crucible-gb202",
- "crucible-trajectories",
- "ed25519-dalek",
- "serde_json",
- "wasmtime",
- "wasmtime-wasi",
-]
-
-[[package]]
-name = "crucible-serve"
-version = "0.1.0"
-dependencies = [
- "crucible-engine",
- "crucible-runtime",
- "crucible-trajectories",
- "serde_json",
- "wasm-encoder",
- "wit-component",
- "wit-parser",
-]
-
-[[package]]
-name = "crucible-trajectories"
-version = "0.1.0"
-
-[[package]]
-name = "crucible-verify"
-version = "0.1.0"
-dependencies = [
- "crucible-engine",
- "crucible-gb202",
- "crucible-runtime",
- "crucible-serve",
- "crucible-trajectories",
- "serde_json",
 ]
 
 [[package]]

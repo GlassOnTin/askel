@@ -6,7 +6,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NVCC="${NVCC:-/usr/local/cuda/bin/nvcc}"
-CU_SRC="$ROOT/crucible/gb202/kernels/qwen4_sm120.cu"
+CU_SRC="$ROOT/askel/gb202/kernels/qwen4_sm120.cu"
 OUT_DIR="${1:-$ROOT/target}"
 mkdir -p "$OUT_DIR"
 

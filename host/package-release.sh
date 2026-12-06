@@ -43,7 +43,7 @@ trap 'rm -rf "${STAGE_ROOT}"' EXIT
 STAGE="${STAGE_ROOT}/${PKG_NAME}"
 mkdir -p "${STAGE}/bin" "${STAGE}/share/askel/artifacts"
 
-for bin in askel askel-serve askel-mux askel-agent askel-bwrap-test crucible crucible-runtime crucible-serve crucible-mux crucible-agent crucible-bwrap-test; do
+for bin in askel askel-runtime askel-traj askel-serve askel-mux askel-agent askel-bwrap-test; do
     if [ -x "${BIN_DIR}/${bin}" ]; then
         install -m 0755 "${BIN_DIR}/${bin}" "${STAGE}/bin/${bin}"
     fi

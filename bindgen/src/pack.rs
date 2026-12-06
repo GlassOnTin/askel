@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crucible_gb202::bundle::{
+use askel_gb202::bundle::{
     FwBundleHeader, SassKernelDesc, FW_BUNDLE_MAGIC, FW_BUNDLE_VERSION, STAGE_C_KERNEL_COUNT,
     STAGE_C_KERNEL_NAMES,
 };
@@ -438,13 +438,13 @@ pub fn pack_gb202_firmware_bundle(
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or_else(|| "cannot resolve repo root".to_string())?;
-    let ptx_b_path = repo_root.join("crucible/gb202/kernels/sm120_kernels.ptx");
+    let ptx_b_path = repo_root.join("askel/gb202/kernels/sm120_kernels.ptx");
     let stage_b_compiled = assemble_sm120_ptx(
         &ptx_b_path,
         &["crucible_axpy", "crucible_gemm_tiled", "crucible_fault_trigger"],
         Some(&repo_root.join(".cache/sm120_kernels.cubin")),
     )?;
-    let ptx_c_path = repo_root.join("crucible/gb202/kernels/sm120_stage_c.ptx");
+    let ptx_c_path = repo_root.join("askel/gb202/kernels/sm120_stage_c.ptx");
     let stage_c_compiled = assemble_sm120_ptx(
         &ptx_c_path,
         &STAGE_C_KERNEL_NAMES,

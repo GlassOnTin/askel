@@ -1,0 +1,6 @@
+[package]
+name = "askel-gb202"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "no_std ComputeLimb trait, pinned 595.99.02 GB202 bindings, and bare-metal Blackwell GSP bring-up"

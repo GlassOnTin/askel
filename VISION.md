@@ -77,7 +77,7 @@ Structural invariants:
 - **Horizon 0 (Isolation & FLR):** Tenancy masks, USB4/TB `BAR1` expansion, 20-cycle `vfio-pci` + FLR stability.
 - **Horizon 1 (KVM Harness):** `no_std` kernel booting in `< 150 ms` against `vfio-pci` with structured trap telemetry and `WASIp2` export.
 - **Horizon 2 (Direct Dispatch):** Version-pinned GSP-RM init, GPU page tables, `< 1 us` user-mode doorbell dispatch, `< 1 s` MMU fault recovery.
-- **Horizon 3 (State Trees & `WASIp2` Agency):** `O(1)` CoW hybrid `SSM + KV` trees, DDR5/NVMe parking with `0.000e0` cold wake, `W^X` `WASIp2` turn orchestration, zero Python or user-space CUDA in `crucible-runtime`.
+- **Horizon 3 (State Trees & `WASIp2` Agency):** `O(1)` CoW hybrid `SSM + KV` trees, DDR5/NVMe parking with `0.000e0` cold wake, `W^X` `WASIp2` turn orchestration, zero Python or user-space CUDA in `askel-runtime`.
 - **Horizon 4 (Self-Hosting):** Multi-project workspace mux and `WASIp2` agents reliably editing, testing, and verifying real multi-file repositories (including Askel itself) on both CPU laptops and multi-GPU workstations, retiring external harnesses.
 - **Horizon 5 (Functional Synthesis & Closed Sensory Loop):** Content-addressed `WASIp2` tool ratchets (`10-20 µs` instantiation, `SIMD128` compute, 9-tool Starter Orchestra `Prelude`, zero-`rustc` in-process `pipe:`/`stream:`/`shader:` `WASIp2` forging alongside `bwrap` `rustc` `wasm32-wasip2`, memoized `askel:tools/compose` DAG calls, QuickCheck property shrinking, `in -> out` Hoogle signature lookup and typed pipes, read-only `askel:blobs/cas` weight streaming, `O(1)` hash rollback, automatic CoW forge-context folding, model-driven `cow_branch` design tournaments, and signed single-file `.ask` stack cartridges via `askel pack` / `unpack` / `verify`), passive `/sys` hardware setting discovery (`askel hw`), capability-gated `askel:hw/bus` device drivers in WebAssembly (`SG_IO`, `usbfs`, `hidraw`, `termios` serial, `gpiochip` v2, symmetric PCM audio, and deterministic `--record` / `hw:replay:` effect transcripts), generic `.wasm` I/O pipes (`/pipe`), standalone `0 MiB`-VRAM `P6` interfaces, `0 MiB`-VRAM `Unlimited-SVG` raster-to-SVG tracing (`askel trace` + raster `read_file`), and closed-loop `mmproj` visual self-correction.
 
@@ -86,7 +86,7 @@ Structural invariants:
 ```text
 host/        # Thin Linux scripts: ReBAR resize, tenancy masks, vfio-pci, FLR
 bindgen/     # Version-pinned open-gpu-kernel-modules header extractor
-crucible/    # Minimal native floor: bare-metal queues, SIMD math, state tree, WASIp2 host
-forge/       # crucible-engine, crucible-mux, crucible-agent, crucible-serve, crucible-verify
+askel/    # Minimal native floor: bare-metal queues, SIMD math, state tree, WASIp2 host
+forge/       # askel-engine, askel-mux, askel-agent, askel-serve, askel-verify
 artifacts/   # Portable W^X WASIp2 .wasm components
 ```
