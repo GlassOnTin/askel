@@ -1089,18 +1089,7 @@ where
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct LinuxTermios {
-    c_iflag: u32,
-    c_oflag: u32,
-    c_cflag: u32,
-    c_lflag: u32,
-    c_line: u8,
-    c_cc: [u8; 32],
-    c_ispeed: u32,
-    c_ospeed: u32,
-}
+use crate::line_editor::LinuxTermios;
 
 #[cfg(target_os = "linux")]
 #[repr(C)]
@@ -1115,10 +1104,10 @@ struct LinuxWinsize {
 #[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct LinuxPollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
+pub(crate) struct LinuxPollFd {
+    pub(crate) fd: i32,
+    pub(crate) events: i16,
+    pub(crate) revents: i16,
 }
 
 #[cfg(target_os = "linux")]

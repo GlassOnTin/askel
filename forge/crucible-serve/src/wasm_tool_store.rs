@@ -104,6 +104,89 @@ pub mod crucible_hw {
     pub fn pcm_flush() -> Result<u32, String> {
         pcm_write(b"FLUSH")
     }
+
+    pub fn usb_descriptors(max_len: u32) -> Result<Vec<u8>, String> {
+        xfer(&[0x00], max_len.clamp(18, 4096))
+    }
+
+    pub fn usb_control_in(
+        req_type: u8,
+        req: u8,
+        w_value: u16,
+        w_index: u16,
+        rx_len: u16,
+    ) -> Result<Vec<u8>, String> {
+        let [vl, vh] = w_value.to_le_bytes();
+        let [il, ih] = w_index.to_le_bytes();
+        xfer(&[0x01, req_type | 0x80, req, vl, vh, il, ih], rx_len as u32)
+    }
+
+    pub fn usb_control_out(
+        req_type: u8,
+        req: u8,
+        w_value: u16,
+        w_index: u16,
+        data: &[u8],
+    ) -> Result<u32, String> {
+        let [vl, vh] = w_value.to_le_bytes();
+        let [il, ih] = w_index.to_le_bytes();
+        let mut pkt = Vec::with_capacity(7 + data.len());
+        pkt.extend_from_slice(&[0x01, req_type & !0x80, req, vl, vh, il, ih]);
+        pkt.extend_from_slice(data);
+        let b = xfer(&pkt, 4)?;
+        Ok(if b.len() >= 4 {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            0
+        })
+    }
+
+    pub fn usb_bulk_in(ep: u8, rx_len: u32) -> Result<Vec<u8>, String> {
+        xfer(&[0x02, ep | 0x80], rx_len)
+    }
+
+    pub fn usb_bulk_out(ep: u8, data: &[u8]) -> Result<u32, String> {
+        let mut pkt = Vec::with_capacity(2 + data.len());
+        pkt.push(0x02);
+        pkt.push(ep & !0x80);
+        pkt.extend_from_slice(data);
+        let b = xfer(&pkt, 4)?;
+        Ok(if b.len() >= 4 {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            0
+        })
+    }
+
+    pub fn gpio_chip_info() -> Result<Vec<u8>, String> {
+        xfer(&[0x01], 68)
+    }
+
+    pub fn gpio_line_info(offset: u32) -> Result<Vec<u8>, String> {
+        let [b0, b1, b2, b3] = offset.to_le_bytes();
+        xfer(&[0x02, b0, b1, b2, b3], 256)
+    }
+
+    pub fn gpio_read_lines(offsets: &[u32]) -> Result<u64, String> {
+        if offsets.is_empty() || offsets.len() > 64 {
+            return Err("expected 1..=64 GPIO line offsets".into());
+        }
+        let mut pkt = Vec::with_capacity(2 + offsets.len() * 4);
+        pkt.push(0x03);
+        pkt.push(offsets.len() as u8);
+        for &off in offsets {
+            pkt.extend_from_slice(&off.to_le_bytes());
+        }
+        let b = xfer(&pkt, 8)?;
+        if b.len() < 8 {
+            return Err("short GPIO read response".into());
+        }
+        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+
+    pub fn hid_report_descriptor(max_len: u32) -> Result<Vec<u8>, String> {
+        xfer(&[0x00], max_len.clamp(1, 4096))
+    }
 }
 "#;
 

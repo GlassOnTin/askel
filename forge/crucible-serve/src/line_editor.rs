@@ -49,15 +49,15 @@ pub enum ReadOutcome {
 #[cfg(target_os = "linux")]
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct LinuxTermios {
-    c_iflag: u32,
-    c_oflag: u32,
-    c_cflag: u32,
-    c_lflag: u32,
-    c_line: u8,
-    c_cc: [u8; 32],
-    c_ispeed: u32,
-    c_ospeed: u32,
+pub(crate) struct LinuxTermios {
+    pub(crate) c_iflag: u32,
+    pub(crate) c_oflag: u32,
+    pub(crate) c_cflag: u32,
+    pub(crate) c_lflag: u32,
+    pub(crate) c_line: u8,
+    pub(crate) c_cc: [u8; 32],
+    pub(crate) c_ispeed: u32,
+    pub(crate) c_ospeed: u32,
 }
 
 #[cfg(target_os = "linux")]
