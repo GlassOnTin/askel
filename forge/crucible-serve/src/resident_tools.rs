@@ -11,7 +11,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
+use crucible_engine::unlimited_svg::{
+    decode_raster_image_bytes, discover_unlimited_svg_dir, UnlimitedSvgEngine,
+};
 use serde_json::{json, Value};
 
 use crate::agent_loop::run_workspace_cargo_test_cancellable;
@@ -28,6 +32,96 @@ use crate::wasm_orchestrator::WasmTurnOrchestrator;
 use crate::wasm_tool_store::{WasmToolStore, WasmToolTestCase};
 use crate::wasm_ui_server::parse_ppm_p6;
 use crate::workspace_mux::WorkspaceTaint;
+
+const MAX_RASTER_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+fn is_raster_image_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.ends_with(".png") || lower.ends_with(".ppm") || lower.ends_with(".p6")
+}
+
+fn shared_unlimited_svg_engine() -> &'static Mutex<Option<UnlimitedSvgEngine>> {
+    static CELL: OnceLock<Mutex<Option<UnlimitedSvgEngine>>> = OnceLock::new();
+    CELL.get_or_init(|| {
+        if crate::askel_env("UNLIMITED_SVG")
+            .ok()
+            .map(|v| v.trim().eq_ignore_ascii_case("none"))
+            .unwrap_or(false)
+        {
+            return Mutex::new(None);
+        }
+        let eng = discover_unlimited_svg_dir().and_then(|d| UnlimitedSvgEngine::load(&d, 0).ok());
+        Mutex::new(eng)
+    })
+}
+
+fn read_workspace_raster_image(workspace_root: &Path, rel: &str) -> SingleToolOutcome {
+    let abs = match resolve_workspace_path_no_symlinks(workspace_root, rel) {
+        Ok(p) => p,
+        Err(e) => return SingleToolOutcome::msg("read_file", format!("ERROR: {e}")),
+    };
+    let meta = match fs::metadata(&abs) {
+        Ok(m) => m,
+        Err(e) => return SingleToolOutcome::msg("read_file", format!("ERROR: stat {rel}: {e}")),
+    };
+    if meta.len() > MAX_RASTER_READ_BYTES {
+        return SingleToolOutcome::msg(
+            "read_file",
+            format!(
+                "ERROR: raster image '{rel}' exceeds {} MiB limit",
+                MAX_RASTER_READ_BYTES / (1024 * 1024)
+            ),
+        );
+    }
+    let bytes = match fs::read(&abs) {
+        Ok(b) => b,
+        Err(e) => return SingleToolOutcome::msg("read_file", format!("ERROR: read {rel}: {e}")),
+    };
+    let (w, h, rgb) = match decode_raster_image_bytes(&bytes) {
+        Ok(v) => v,
+        Err(e) => return SingleToolOutcome::msg("read_file", format!("ERROR: decode {rel}: {e}")),
+    };
+    let trace_disabled = crate::askel_env("UNLIMITED_SVG")
+        .ok()
+        .map(|v| v.trim().eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
+    let mut msg = format!(
+        "[{rel}] ({w}x{h} raster attached to visual self-attention; Unlimited-SVG weights not active)"
+    );
+    if !trace_disabled {
+        if let Ok(guard) = shared_unlimited_svg_engine().lock() {
+            if let Some(ref eng) = *guard {
+                let sz = crate::askel_env("SVG_TRACE_SIZE")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1024);
+                let max_tok = crate::askel_env("SVG_TRACE_MAX_TOKENS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1536);
+                match eng.trace_rgb(w, h, &rgb, sz, max_tok) {
+                    Ok(tr) => {
+                        msg = format!(
+                            "[{rel}] ({w}x{h} raster -> editable SVG via 0-VRAM Unlimited-SVG: {} tok, {:.1} tok/s; original pixels also attached to visual self-attention)\n{}",
+                            tr.generated_tokens, tr.decode_tok_s, tr.svg
+                        );
+                    }
+                    Err(e) => {
+                        msg = format!(
+                            "[{rel}] ({w}x{h} raster attached to visual self-attention; Unlimited-SVG trace error: {e})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    SingleToolOutcome {
+        tool_name: "read_file".into(),
+        output: msg,
+        visual_p6: Some((w, h, rgb)),
+        ..SingleToolOutcome::default()
+    }
+}
 
 const IGNORED_WORKSPACE_DIRS: &[&str] = &[
     "target",
@@ -929,6 +1023,9 @@ pub fn execute_resident_tool_call_cancellable(
                     .unwrap_or_else(|e| format!("{{\"error\":{e:?}}}"));
                 return SingleToolOutcome::msg(call.name.clone(), format!("[{path}]\n{info_str}"));
             }
+            if is_raster_image_path(path) {
+                return read_workspace_raster_image(workspace_root, path);
+            }
             let start = parse_opt_usize(call.input.get("start_line"));
             let end = parse_opt_usize(call.input.get("end_line"));
             let output = match read_workspace_file_ranged(workspace_root, path, start, end) {
@@ -1101,7 +1198,7 @@ pub fn execute_resident_tool_call_cancellable(
                             Ok(hits) => hits
                                 .into_iter()
                                 .map(|(t, sig)| {
-                                    let short = &t.sha256[..12.min(t.sha256.len())];
+                                    let short = &t.sha256[..t.sha256.len().min(12)];
                                     format!("- {} :: {} (v{}, {short}): {}", t.name, sig, t.version, t.description)
                                 })
                                 .collect::<Vec<_>>()
@@ -1747,5 +1844,61 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&store_dir);
+    }
+
+    #[test]
+    fn read_file_raster_attaches_visual_p6_and_blocks_traversal() {
+        use std::env;
+        let root = std::env::temp_dir().join(format!(
+            "crucible-v56-raster-read-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut p6 = b"P6\n2 2\n255\n".to_vec();
+        p6.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        fs::write(root.join("panel.ppm"), &p6).unwrap();
+
+        // Keep unit test fast & deterministic without loading 6.2 GiB weights
+        let prev = env::var_os("CRUCIBLE_UNLIMITED_SVG");
+        env::set_var("CRUCIBLE_UNLIMITED_SVG", "none");
+
+        let imm = crate::sandbox_exec::interactive_immutable_rel_paths();
+        let ok_out = execute_resident_tool_call(
+            &ParsedToolCall {
+                id: "r1".into(),
+                name: "read_file".into(),
+                input: json!({"path": "panel.ppm"}),
+            },
+            &root,
+            &imm,
+            WorkspaceTaint::UntrustedExternal,
+            None,
+        );
+        assert!(ok_out.output.contains("[panel.ppm] (2x2"), "{}", ok_out.output);
+        let (w, h, rgb) = ok_out.visual_p6.expect("visual_p6 attached");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgb.len(), 12);
+
+        let bad_out = execute_resident_tool_call(
+            &ParsedToolCall {
+                id: "r2".into(),
+                name: "read_file".into(),
+                input: json!({"path": "../outside.png"}),
+            },
+            &root,
+            &imm,
+            WorkspaceTaint::Clean,
+            None,
+        );
+        assert!(bad_out.output.contains("ERROR:"), "{}", bad_out.output);
+        assert!(bad_out.visual_p6.is_none());
+
+        if let Some(v) = prev {
+            env::set_var("CRUCIBLE_UNLIMITED_SVG", v);
+        } else {
+            env::remove_var("CRUCIBLE_UNLIMITED_SVG");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -229,7 +229,7 @@ fn layernorm_row(src: &[f32], w: &[f32], b: &[f32], eps: f32, dst: &mut [f32]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn dot4_bf16_f32_avx512(
+pub(crate) unsafe fn dot4_bf16_f32_avx512(
     w_bytes: &[u8],
     x0: &[f32],
     x1: &[f32],
@@ -274,7 +274,7 @@ unsafe fn dot4_bf16_f32_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn dot_bf16_f32_avx512(w_bytes: &[u8], x: &[f32]) -> f32 {
+pub(crate) unsafe fn dot_bf16_f32_avx512(w_bytes: &[u8], x: &[f32]) -> f32 {
     use core::arch::x86_64::*;
     let n = x.len();
     let mut i = 0usize;

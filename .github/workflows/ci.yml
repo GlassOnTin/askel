@@ -56,7 +56,7 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/crucible-bwrap-test --selfcheck
 
-      - name: Run V45-V60 CPU-safe verification checks
+      - name: Run V45-V61 CPU-safe verification checks
         run: |
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v45-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v46-verify
@@ -74,6 +74,7 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v58-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v59-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v60-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v61-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
           CUDA_VISIBLE_DEVICES="" ./target/release/askel doctor
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tour --no-gfx

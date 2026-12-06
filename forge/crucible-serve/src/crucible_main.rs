@@ -124,6 +124,7 @@ fn print_main_help() {
          \x20 askel unpack <file.ask>     verify and import a signed .ask cartridge (0 rustc, 0 MiB VRAM)\n\
          \x20 askel verify [tool|ask]     re-verify Ed25519 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
          \x20 askel hw                    passive /sys hardware capability scan (0 /dev opens)\n\
+         \x20 askel trace <img.png|ppm>   trace raster image into editable SVG at 0 MiB VRAM (Unlimited-SVG)\n\
          \x20 askel gfx <tool> [args]     run a shared WASIp2 graphical app in terminal (0 MiB VRAM)\n\
          \x20 askel demo [--auto]         guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)\n\
          \x20 askel test [dir]            run contained bwrap `cargo test --offline` (no model needed)\n\
@@ -580,6 +581,10 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
             println!("  cubin:        ok ({}, {})", p.display(), format_size(sz));
         }
         None => println!("  cubin:        not found (CPU mode needs no cubin)"),
+    }
+    match crucible_engine::unlimited_svg::discover_unlimited_svg_dir() {
+        Some(d) => println!("  svg-trace:    ok ({}, 0 MiB VRAM)", d.display()),
+        None => println!("  svg-trace:    not installed (optional baidu/Unlimited-SVG)"),
     }
 
     // 5. Discovered GGUF models (single scan, then resolve default-cpu / default-gpu)
@@ -2668,6 +2673,7 @@ pub(crate) fn run() -> Result<(), String> {
             print!("{}", build_detailed_hw_scan_report(None));
             Ok(())
         }
+        Some("trace") => run_trace_command(&pos[1..], cfg.threads),
         Some("gfx") => {
             let cmd_line = format!("/gfx {}", pos[1..].join(" "));
             match parse_interactive_line(&cmd_line) {
@@ -2718,6 +2724,80 @@ pub(crate) fn run() -> Result<(), String> {
         }
         None => run_interactive_entry(&cfg, Path::new(".")),
     }
+}
+
+fn run_trace_command(args: &[String], threads: usize) -> Result<(), String> {
+    use crucible_engine::unlimited_svg::{discover_unlimited_svg_dir, UnlimitedSvgEngine};
+
+    let mut image_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut model_dir: Option<PathBuf> = None;
+    let mut image_size = 1024usize;
+    let mut max_tokens = 2048usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--size" if i + 1 < args.len() => {
+                image_size = args[i + 1]
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --size: {e}"))?;
+                i += 2;
+            }
+            "--max-tokens" if i + 1 < args.len() => {
+                max_tokens = args[i + 1]
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-tokens: {e}"))?;
+                i += 2;
+            }
+            "--out" | "-o" if i + 1 < args.len() => {
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--svg-model" if i + 1 < args.len() => {
+                model_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{other}'; usage: askel trace <image.png|ppm> [--size 1024|2048] [--max-tokens N] [--out out.svg]"
+                ));
+            }
+            other => {
+                image_path = Some(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+    let img = image_path.ok_or(
+        "usage: askel trace <image.png|ppm> [--size 1024|2048] [--max-tokens N] [--out out.svg]",
+    )?;
+    let dir = model_dir.or_else(discover_unlimited_svg_dir).ok_or(
+        "Unlimited-SVG weights not found (set ASKEL_UNLIMITED_SVG or download baidu/Unlimited-SVG to ~/models/Unlimited-SVG)",
+    )?;
+    let bytes = fs::read(&img).map_err(|e| format!("read {}: {e}", img.display()))?;
+    let t_load = Instant::now();
+    let engine = UnlimitedSvgEngine::load(&dir, threads)?;
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let (w, h, _rgb, tr) = engine.trace_image_bytes(&bytes, image_size, max_tokens)?;
+    eprintln!(
+        "askel trace (0 MiB VRAM): {} ({w}x{h} -> {}x{}, {} vis tok) | load={load_ms:.0}ms vis={:.0}ms pf={:.0}ms dec={:.0}ms ({} tok, {:.1} tok/s)",
+        img.display(),
+        tr.image_size,
+        tr.image_size,
+        tr.vision_tokens,
+        tr.vision_ms,
+        tr.prefill_ms,
+        tr.decode_ms,
+        tr.generated_tokens,
+        tr.decode_tok_s
+    );
+    if let Some(op) = out_path {
+        fs::write(&op, &tr.svg).map_err(|e| format!("write {}: {e}", op.display()))?;
+        eprintln!("wrote {} ({} B)", op.display(), tr.svg.len());
+    } else {
+        println!("{}", tr.svg);
+    }
+    Ok(())
 }
 
 fn main() {

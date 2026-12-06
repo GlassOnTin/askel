@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 
-const MAX_PIXELS: usize = 640 * 480;
+const MAX_PIXELS: usize = 360 * 240;
 const DEFAULT_W: usize = 320;
 const DEFAULT_H: usize = 200;
 const MAX_SUBPATH_PTS: usize = 4096;
@@ -413,6 +413,30 @@ impl Canvas {
                 c.a,
             )
         });
+        let grad_info = match paint {
+            Paint::Grad(id) => grads.get(id).map(|g| {
+                let (gx1, gy1, gx2, gy2) = if g.user_space {
+                    let (p1x, p1y) = view_xf.apply(g.x1, g.y1);
+                    let (p2x, p2y) = view_xf.apply(g.x2, g.y2);
+                    (p1x, p1y, p2x, p2y)
+                } else {
+                    let bw = (bbox.2 - bbox.0).max(1e-4);
+                    let bh = (bbox.3 - bbox.1).max(1e-4);
+                    (
+                        bbox.0 + g.x1 * bw,
+                        bbox.1 + g.y1 * bh,
+                        bbox.0 + g.x2 * bw,
+                        bbox.1 + g.y2 * bh,
+                    )
+                };
+                let dx = gx2 - gx1;
+                let dy = gy2 - gy1;
+                let denom = dx * dx + dy * dy;
+                let inv_den = if denom <= 1e-6 { 0.0 } else { 1.0 / denom };
+                (g, gx1, gy1, dx, dy, inv_den)
+            }),
+            _ => None,
+        };
         for py in iy0..=iy1 {
             let dy = py as f32 + 0.5 - cy;
             let dy2 = dy * dy;
@@ -429,16 +453,9 @@ impl Canvas {
                 };
                 if let Some((sr, sg, sb, sa)) = solid_rgb {
                     self.blend_rgb_u8(px, py, sr, sg, sb, sa * cov);
-                } else {
-                    let col = Self::resolve_paint_color(
-                        paint,
-                        grads,
-                        px as f32 + 0.5,
-                        py as f32 + 0.5,
-                        bbox,
-                        view_xf,
-                        alpha_mul,
-                    );
+                } else if let Some((g, gx1, gy1, gdx, gdy, inv_den)) = grad_info {
+                    let t = ((px as f32 + 0.5 - gx1) * gdx + (py as f32 + 0.5 - gy1) * gdy) * inv_den;
+                    let col = g.sample(t).with_alpha(alpha_mul);
                     self.blend(px, py, col, cov);
                 }
             }
@@ -526,6 +543,21 @@ impl Canvas {
         if matches!(paint, Paint::None) || alpha_mul <= 1e-4 {
             return;
         }
+        // Fast path for a single 4-vertex axis-aligned rectangle (e.g. `<path d="M0 0H1024V1024H0Z"/>`)
+        if subpaths.len() == 1 && subpaths[0].len() == 4 {
+            let p = &subpaths[0];
+            let eps = 1e-3;
+            let is_aa = ((p[0].0 - p[1].0).abs() < eps && (p[1].1 - p[2].1).abs() < eps && (p[2].0 - p[3].0).abs() < eps && (p[3].1 - p[0].1).abs() < eps)
+                || ((p[0].1 - p[1].1).abs() < eps && (p[1].0 - p[2].0).abs() < eps && (p[2].1 - p[3].1).abs() < eps && (p[3].0 - p[0].0).abs() < eps);
+            if is_aa {
+                let x0 = p[0].0.min(p[1].0).min(p[2].0).min(p[3].0);
+                let x1 = p[0].0.max(p[1].0).max(p[2].0).max(p[3].0);
+                let y0 = p[0].1.min(p[1].1).min(p[2].1).min(p[3].1);
+                let y1 = p[0].1.max(p[1].1).max(p[2].1).max(p[3].1);
+                self.fill_axis_aligned_rect(x0, y0, x1, y1, paint, grads, view_xf, alpha_mul);
+                return;
+            }
+        }
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -557,9 +589,9 @@ impl Canvas {
                     continue;
                 }
                 if y0 < y1 {
-                    edges.push((x0, y0, x1, y1, 1));
+                    edges.push((x0, y0, y1, (x1 - x0) / (y1 - y0), 1));
                 } else {
-                    edges.push((x1, y1, x0, y0, -1));
+                    edges.push((x1, y1, y0, (x0 - x1) / (y0 - y1), -1));
                 }
             }
         }
@@ -575,23 +607,146 @@ impl Canvas {
             return;
         }
         let row_len = (x_hi - x_lo + 1) as usize;
-        let mut cov = vec![0.0f32; row_len];
         let mut hits: Vec<(f32, i32)> = Vec::with_capacity(32);
-        let sub_offsets = [0.25f32, 0.75f32];
         let solid_fast = match paint {
             Paint::Solid(c) => Some(c.with_alpha(alpha_mul)),
             _ => None,
         };
+
+        let solid_rgb_u8 = solid_fast.map(|sc| {
+            (
+                (sc.r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (sc.g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (sc.b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                sc.a,
+            )
+        });
+
+        let is_large = edges.len() > 20 || (y_end - y_start + 1) as usize * row_len > 10_000;
+        let use_fast_1x = is_large
+            && (solid_rgb_u8.map(|(_, _, _, sa)| sa >= 0.999).unwrap_or(false)
+                || matches!(paint, Paint::Grad(_)));
+        if use_fast_1x {
+            let w_i = self.w as i32;
+            let solid_c = solid_rgb_u8.filter(|(_, _, _, sa)| *sa >= 0.999);
+            let grad_info = match paint {
+                Paint::Grad(id) => grads.get(id).map(|g| {
+                    let (gx1, gy1, gx2, gy2) = if g.user_space {
+                        let (p1x, p1y) = view_xf.apply(g.x1, g.y1);
+                        let (p2x, p2y) = view_xf.apply(g.x2, g.y2);
+                        (p1x, p1y, p2x, p2y)
+                    } else {
+                        let bw = (bbox.2 - bbox.0).max(1e-4);
+                        let bh = (bbox.3 - bbox.1).max(1e-4);
+                        (
+                            bbox.0 + g.x1 * bw,
+                            bbox.1 + g.y1 * bh,
+                            bbox.0 + g.x2 * bw,
+                            bbox.1 + g.y2 * bh,
+                        )
+                    };
+                    let dx = gx2 - gx1;
+                    let dy = gy2 - gy1;
+                    let denom = dx * dx + dy * dy;
+                    let inv_den = if denom <= 1e-6 { 0.0 } else { 1.0 / denom };
+                    (g, gx1, gy1, dx, dy, inv_den)
+                }),
+                _ => None,
+            };
+            for py in y_start..=y_end {
+                let sy = py as f32 + 0.5;
+                hits.clear();
+                for &(x0, y0, y1, dx_dy, dir) in &edges {
+                    if sy >= y0 && sy < y1 {
+                        hits.push((x0 + (sy - y0) * dx_dy, dir));
+                    }
+                }
+                if hits.len() < 2 {
+                    continue;
+                }
+                hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut draw_span = |mut x0: f32, mut x1: f32| {
+                    if x1 < x0 {
+                        std::mem::swap(&mut x0, &mut x1);
+                    }
+                    let ix0 = (x0.round() as i32).max(0).min(w_i) as usize;
+                    let ix1 = (x1.round() as i32).max(0).min(w_i) as usize;
+                    if ix0 >= ix1 {
+                        return;
+                    }
+                    if let Some((sr, sg, sb, _)) = solid_c {
+                        let row = &mut self.buf[(py as usize * self.w + ix0) * 3..(py as usize * self.w + ix1) * 3];
+                        for px in row.chunks_exact_mut(3) {
+                            px[0] = sr;
+                            px[1] = sg;
+                            px[2] = sb;
+                        }
+                    } else if let Some((g, gx1, gy1, gdx, gdy, inv_den)) = grad_info {
+                        let step_x = gdx * inv_den;
+                        let mut t = ((ix0 as f32 + 0.5 - gx1) * gdx + (sy - gy1) * gdy) * inv_den;
+                        if step_x.abs() < 1e-6 {
+                            let col = g.sample(t).with_alpha(alpha_mul);
+                            let sr = (col.r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            let sg = (col.g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            let sb = (col.b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            if col.a >= 0.999 {
+                                let row = &mut self.buf[(py as usize * self.w + ix0) * 3..(py as usize * self.w + ix1) * 3];
+                                for px in row.chunks_exact_mut(3) {
+                                    px[0] = sr;
+                                    px[1] = sg;
+                                    px[2] = sb;
+                                }
+                            } else {
+                                for px in ix0..ix1 {
+                                    self.blend_rgb_u8(px as i32, py, sr, sg, sb, col.a);
+                                }
+                            }
+                        } else {
+                            for px in ix0..ix1 {
+                                let col = g.sample(t).with_alpha(alpha_mul);
+                                self.blend(px as i32, py, col, 1.0);
+                                t += step_x;
+                            }
+                        }
+                    }
+                };
+                match rule {
+                    FillRule::EvenOdd => {
+                        let mut i = 0;
+                        while i + 1 < hits.len() {
+                            draw_span(hits[i].0, hits[i + 1].0);
+                            i += 2;
+                        }
+                    }
+                    FillRule::NonZero => {
+                        let mut winding = 0i32;
+                        let mut span_start = 0.0f32;
+                        for &(hx, dir) in &hits {
+                            let prev = winding;
+                            winding += dir;
+                            if prev == 0 && winding != 0 {
+                                span_start = hx;
+                            } else if prev != 0 && winding == 0 {
+                                draw_span(span_start, hx);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut cov = vec![0.0f32; row_len];
+        let sub_offsets = [0.25f32, 0.75f32];
 
         for py in y_start..=y_end {
             cov.fill(0.0);
             for &dy in &sub_offsets {
                 let sy = py as f32 + dy;
                 hits.clear();
-                for &(x0, y0, x1, y1, dir) in &edges {
+                for &(x0, y0, y1, dx_dy, dir) in &edges {
                     if sy >= y0 && sy < y1 {
-                        let t = (sy - y0) / (y1 - y0);
-                        hits.push((x0 + t * (x1 - x0), dir));
+                        hits.push((x0 + (sy - y0) * dx_dy, dir));
                     }
                 }
                 if hits.len() < 2 {
@@ -621,13 +776,37 @@ impl Canvas {
                     }
                 }
             }
-            for (i, &c) in cov.iter().enumerate() {
-                if c > 1e-4 {
-                    let px = x_lo + i as i32;
-                    let col = if let Some(sc) = solid_fast {
-                        sc
-                    } else {
-                        Self::resolve_paint_color(
+            if let Some((sr, sg, sb, sa)) = solid_rgb_u8 {
+                let row_base = (py as usize * self.w + x_lo as usize) * 3;
+                if sa >= 0.999 {
+                    for (i, &c) in cov.iter().enumerate() {
+                        if c <= 1e-4 {
+                            continue;
+                        }
+                        let idx = row_base + i * 3;
+                        if c >= 0.999 {
+                            self.buf[idx] = sr;
+                            self.buf[idx + 1] = sg;
+                            self.buf[idx + 2] = sb;
+                        } else {
+                            let inv = 1.0 - c;
+                            self.buf[idx] = (sr as f32 * c + self.buf[idx] as f32 * inv + 0.5) as u8;
+                            self.buf[idx + 1] = (sg as f32 * c + self.buf[idx + 1] as f32 * inv + 0.5) as u8;
+                            self.buf[idx + 2] = (sb as f32 * c + self.buf[idx + 2] as f32 * inv + 0.5) as u8;
+                        }
+                    }
+                } else {
+                    for (i, &c) in cov.iter().enumerate() {
+                        if c > 1e-4 {
+                            self.blend_rgb_u8(x_lo + i as i32, py, sr, sg, sb, sa * c);
+                        }
+                    }
+                }
+            } else {
+                for (i, &c) in cov.iter().enumerate() {
+                    if c > 1e-4 {
+                        let px = x_lo + i as i32;
+                        let col = Self::resolve_paint_color(
                             paint,
                             grads,
                             px as f32 + 0.5,
@@ -635,9 +814,9 @@ impl Canvas {
                             bbox,
                             view_xf,
                             alpha_mul,
-                        )
-                    };
-                    self.blend(px, py, col, c);
+                        );
+                        self.blend(px, py, col, c);
+                    }
                 }
             }
         }
@@ -2003,7 +2182,16 @@ fn build_text_polylines(
 // Shape Builders & Recursive Renderer
 // ============================================================================
 
-fn collect_defs(node: &XmlNode, grads: &mut HashMap<String, LinearGradient>) {
+fn collect_defs<'a>(
+    node: &'a XmlNode,
+    grads: &mut HashMap<String, LinearGradient>,
+    symbols: &mut HashMap<String, &'a XmlNode>,
+) {
+    if let Some(id) = node.attr("id") {
+        if node.tag != "lineargradient" && node.tag != "radialgradient" {
+            symbols.insert(id.to_string(), node);
+        }
+    }
     if node.tag == "lineargradient" {
         if let Some(id) = node.attr("id") {
             let user_space = node
@@ -2060,7 +2248,7 @@ fn collect_defs(node: &XmlNode, grads: &mut HashMap<String, LinearGradient>) {
         }
     }
     for ch in &node.children {
-        collect_defs(ch, grads);
+        collect_defs(ch, grads, symbols);
     }
 }
 
@@ -2111,7 +2299,9 @@ fn render_node(
     parent_style: &Style,
     canvas: &mut Canvas,
     grads: &HashMap<String, LinearGradient>,
+    symbols: &HashMap<String, &XmlNode>,
     view_xf: Affine,
+    use_depth: usize,
 ) {
     if matches!(node.tag.as_str(), "defs" | "title" | "desc" | "metadata" | "style" | "lineargradient" | "radialgradient" | "stop") {
         return;
@@ -2138,7 +2328,23 @@ fn render_node(
     match node.tag.as_str() {
         "svg" | "g" | "a" => {
             for ch in &node.children {
-                render_node(ch, &st, canvas, grads, view_xf);
+                render_node(ch, &st, canvas, grads, symbols, view_xf, use_depth);
+            }
+        }
+        "use" => {
+            if use_depth < 4 {
+                if let Some(href) = node.attr("href") {
+                    let id = href.trim().trim_start_matches('#');
+                    if let Some(&target) = symbols.get(id) {
+                        let ux = node.attr("x").and_then(parse_num_unit).unwrap_or(0.0);
+                        let uy = node.attr("y").and_then(parse_num_unit).unwrap_or(0.0);
+                        let mut use_st = st.clone();
+                        if ux != 0.0 || uy != 0.0 {
+                            use_st.transform = use_st.transform.mul(Affine::translate(ux, uy));
+                        }
+                        render_node(target, &use_st, canvas, grads, symbols, view_xf, use_depth + 1);
+                    }
+                }
             }
         }
         "rect" => {
@@ -2257,7 +2463,7 @@ fn render_node(
         }
         _ => {
             for ch in &node.children {
-                render_node(ch, &st, canvas, grads, view_xf);
+                render_node(ch, &st, canvas, grads, symbols, view_xf, use_depth);
             }
         }
     }
@@ -2523,7 +2729,8 @@ fn render_svg_to_p6(raw: &str) -> Result<Vec<u8>, String> {
     };
 
     let mut grads = HashMap::new();
-    collect_defs(&root, &mut grads);
+    let mut symbols = HashMap::new();
+    collect_defs(&root, &mut grads, &mut symbols);
 
     let bg = root
         .attr("data-bg")
@@ -2532,7 +2739,7 @@ fn render_svg_to_p6(raw: &str) -> Result<Vec<u8>, String> {
     let mut canvas = Canvas::new(out_w, out_h, bg);
     let mut base_style = Style::default();
     base_style.transform = view_xf;
-    render_node(&root, &base_style, &mut canvas, &grads, view_xf);
+    render_node(&root, &base_style, &mut canvas, &grads, &symbols, view_xf, 0);
 
     let mut header = String::from("P6\n");
     if let Some(st) = req.state_header {

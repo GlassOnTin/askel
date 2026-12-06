@@ -1828,6 +1828,160 @@ pub fn decode_sigil_png(png_bytes: &[u8]) -> Result<CapabilityCapsule, String> {
     CapabilityCapsule::from_json_bytes(&json_bytes)
 }
 
+/// Pure-Rust bounded PNG decoder returning `(width, height, rgb8)` with transparent pixels
+/// composited onto white (`255, 255, 255`). Supports 8-bit non-interlaced Grayscale (0),
+/// RGB (2), Indexed Palette (3), Grayscale+Alpha (4), and RGBA (6).
+pub fn decode_png_to_rgb(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if png_bytes.len() < 8 || png_bytes[0..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Err("invalid PNG signature".into());
+    }
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut interlace = 0u8;
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+
+    while pos + 12 <= png_bytes.len() {
+        let len = u32::from_be_bytes(png_bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let ctype: [u8; 4] = png_bytes[pos + 4..pos + 8].try_into().unwrap();
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len).ok_or("PNG chunk overflow")?;
+        if data_end + 4 > png_bytes.len() {
+            return Err("truncated PNG chunk".into());
+        }
+        let data = &png_bytes[data_start..data_end];
+        match &ctype {
+            b"IHDR" => {
+                if data.len() < 13 {
+                    return Err("truncated IHDR".into());
+                }
+                width = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                bit_depth = data[8];
+                color_type = data[9];
+                interlace = data[12];
+            }
+            b"PLTE" => {
+                for ch in data.chunks_exact(3) {
+                    palette.push([ch[0], ch[1], ch[2]]);
+                }
+            }
+            b"tRNS" => {
+                trns.extend_from_slice(data);
+            }
+            b"IDAT" => {
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err(format!("unsupported PNG dimensions {width}x{height}"));
+    }
+    if bit_depth != 8 || interlace != 0 {
+        return Err(format!(
+            "unsupported PNG format (bit_depth={bit_depth}, interlace={interlace})"
+        ));
+    }
+    let bpp = match color_type {
+        0 => 1usize, // Gray
+        2 => 3usize, // RGB
+        3 => 1usize, // Palette
+        4 => 2usize, // Gray+Alpha
+        6 => 4usize, // RGBA
+        other => return Err(format!("unsupported PNG color_type={other}")),
+    };
+    let stride = (width as usize) * bpp;
+    let expected = (stride + 1)
+        .checked_mul(height as usize)
+        .ok_or("PNG size overflow")?;
+    let raw = zlib_decompress_bounded(&idat, expected.max(64 * 1024 * 1024))?;
+    if raw.len() < expected {
+        return Err(format!("PNG IDAT too short: {} < {expected}", raw.len()));
+    }
+
+    let paeth = |a: u8, b: u8, c: u8| -> u8 {
+        let a = a as i32;
+        let b = b as i32;
+        let c = c as i32;
+        let p = a + b - c;
+        let pa = (p - a).abs();
+        let pb = (p - b).abs();
+        let pc = (p - c).abs();
+        if pa <= pb && pa <= pc {
+            a as u8
+        } else if pb <= pc {
+            b as u8
+        } else {
+            c as u8
+        }
+    };
+
+    let mut prev = vec![0u8; stride];
+    let mut cur = vec![0u8; stride];
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+
+    for y in 0..height as usize {
+        let row = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
+        let ftype = row[0];
+        let src = &row[1..];
+        for x in 0..stride {
+            let a = if x >= bpp { cur[x - bpp] } else { 0 };
+            let b = prev[x];
+            let c = if x >= bpp { prev[x - bpp] } else { 0 };
+            cur[x] = match ftype {
+                0 => src[x],
+                1 => src[x].wrapping_add(a),
+                2 => src[x].wrapping_add(b),
+                3 => src[x].wrapping_add((((a as u16) + (b as u16)) >> 1) as u8),
+                4 => src[x].wrapping_add(paeth(a, b, c)),
+                other => return Err(format!("invalid PNG filter type {other}")),
+            };
+        }
+        match color_type {
+            0 => {
+                for &g in &cur {
+                    rgb.extend_from_slice(&[g, g, g]);
+                }
+            }
+            2 => rgb.extend_from_slice(&cur),
+            3 => {
+                for &idx in &cur {
+                    let [r, g, b] = palette.get(idx as usize).copied().unwrap_or([0, 0, 0]);
+                    let a = trns.get(idx as usize).copied().unwrap_or(255) as u16;
+                    let blend = |ch: u8| -> u8 { ((ch as u16 * a + 255 * (255 - a) + 127) / 255) as u8 };
+                    rgb.extend_from_slice(&[blend(r), blend(g), blend(b)]);
+                }
+            }
+            4 => {
+                for px in cur.chunks_exact(2) {
+                    let g = px[0] as u16;
+                    let a = px[1] as u16;
+                    let v = ((g * a + 255 * (255 - a) + 127) / 255) as u8;
+                    rgb.extend_from_slice(&[v, v, v]);
+                }
+            }
+            6 => {
+                for px in cur.chunks_exact(4) {
+                    let a = px[3] as u16;
+                    let blend = |ch: u8| -> u8 { ((ch as u16 * a + 255 * (255 - a) + 127) / 255) as u8 };
+                    rgb.extend_from_slice(&[blend(px[0]), blend(px[1]), blend(px[2])]);
+                }
+            }
+            _ => unreachable!(),
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    Ok((width, height, rgb))
+}
+
 #[derive(Debug, Clone)]
 pub struct PngChunkSummary {
     pub chunk_type: String,

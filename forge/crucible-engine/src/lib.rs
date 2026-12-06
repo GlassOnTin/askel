@@ -29,6 +29,7 @@ pub mod hot_cache;
 #[allow(dead_code)]
 pub(crate) mod kernels;
 pub mod mmproj;
+pub mod unlimited_svg;
 #[allow(dead_code)]
 pub mod moe_pool;
 pub mod nvml;

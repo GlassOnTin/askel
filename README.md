@@ -110,4 +110,4 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 - **Cartridge trust:** `askel unpack <file.ask>` verifies Ed25519 + SHA-256 integrity (`PayloadTampered` on any byte flip), rejects unknown external keys by default (`UntrustedAuthor` unless `--trust-pubkey <64hex>` or `--trust-author` is passed), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access (`--hw <spec>` remains explicit at runtime).
 - **License boundary:** The Askel host runtime is `AGPL-3.0-or-later`. Independent `.wasm` tools and `.ask` cartridges that you build and exchange over standard `WASIp2` / stdio interfaces carry your own chosen license.
 
-Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V60](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V61](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
