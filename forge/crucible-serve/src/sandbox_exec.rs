@@ -517,7 +517,7 @@ pub fn run_contained_cargo_test_cancellable(
     timeout_secs: u64,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<ContainedCargoTestOutcome, String> {
-    let allow_systemd = std::env::var("CRUCIBLE_DISABLE_SYSTEMD_SCOPE")
+    let allow_systemd = crate::askel_env("DISABLE_SYSTEMD_SCOPE")
         .map(|v| v != "1")
         .unwrap_or(true);
     run_contained_cargo_test_inner(

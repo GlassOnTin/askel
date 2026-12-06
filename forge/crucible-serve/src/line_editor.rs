@@ -1046,14 +1046,14 @@ fn redraw_tty_line<W: Write>(
     redraw_tty_line_with_cols(out, prompt, state, cols, layout)
 }
 
-/// Resolve default persistent history file path (`${XDG_STATE_HOME:-$HOME/.local/state}/crucible/history`).
+/// Resolve default persistent history file path (`${XDG_STATE_HOME:-$HOME/.local/state}/askel/history`).
 pub fn default_history_path(state_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = state_dir {
         return Some(dir.join("history"));
     }
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
         if !xdg.trim().is_empty() {
-            return Some(PathBuf::from(xdg).join("crucible").join("history"));
+            return Some(PathBuf::from(xdg).join("askel").join("history"));
         }
     }
     std::env::var("HOME")
@@ -1063,7 +1063,7 @@ pub fn default_history_path(state_dir: Option<&Path>) -> Option<PathBuf> {
             PathBuf::from(h)
                 .join(".local")
                 .join("state")
-                .join("crucible")
+                .join("askel")
                 .join("history")
         })
 }

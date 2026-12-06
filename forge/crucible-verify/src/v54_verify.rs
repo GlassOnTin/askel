@@ -218,8 +218,8 @@ fn main() {{
         "selftest",
         "ears_selftest_ok:energy=32000",
     )?;
-    if ears_forged.inspection.blob_imports != vec!["crucible:blobs/cas@0.1.0".to_string()]
-        || ears_forged.inspection.hw_imports != vec!["crucible:hw/bus@0.1.0".to_string()]
+    if ears_forged.inspection.blob_imports != vec!["askel:blobs/cas@0.1.0".to_string()]
+        || ears_forged.inspection.hw_imports != vec!["askel:hw/bus@0.1.0".to_string()]
         || !ears_forged.inspection.filesystem_imports.is_empty()
         || !ears_forged.inspection.network_imports.is_empty()
     {
@@ -581,8 +581,8 @@ fn run_gate2_live_qwen4_audio_wasm(tmp: &Path) -> Result<Value, String> {
         ));
     }
     let insp = store.inspect_tool("audio_scope")?;
-    if insp.static_inspection.blob_imports != vec!["crucible:blobs/cas@0.1.0".to_string()]
-        || insp.static_inspection.hw_imports != vec!["crucible:hw/bus@0.1.0".to_string()]
+    if insp.static_inspection.blob_imports != vec!["askel:blobs/cas@0.1.0".to_string()]
+        || insp.static_inspection.hw_imports != vec!["askel:hw/bus@0.1.0".to_string()]
     {
         return Err(format!(
             "Gate 2 FAIL: audio_scope imports mismatch: blob={:?} hw={:?}",

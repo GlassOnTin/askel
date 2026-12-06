@@ -87,7 +87,7 @@ fn passive_usb_summary() -> Vec<String> {
 }
 
 fn passive_terminal_gfx_label() -> &'static str {
-    if let Ok(v) = env::var("CRUCIBLE_TERM_GFX") {
+    if let Ok(v) = crate::askel_env("TERM_GFX") {
         let low = v.trim().to_ascii_lowercase();
         if low == "off" || low == "0" || low == "none" {
             return "headless (P6 via /ui or mmproj)";
@@ -154,7 +154,7 @@ pub fn build_passive_setting_summary(tool_store: Option<&WasmToolStore>) -> Stri
 
     let pcm_play = count_sys_entries_matching("/sys/class/sound", "pcmC", Some("p")).len();
     let pcm_cap = count_sys_entries_matching("/sys/class/sound", "pcmC", Some("c")).len();
-    let pcm_fix = env::var_os("CRUCIBLE_HW_PCM_CAPTURE_FILE").is_some();
+    let pcm_fix = crate::askel_env_os("HW_PCM_CAPTURE_FILE").is_some();
 
     let mut buses: Vec<String> = Vec::new();
     if pcm_play > 0 || pcm_cap > 0 || pcm_fix {
@@ -251,7 +251,7 @@ fn append_inventory_line(
 }
 
 fn passive_disk_tool_inventory() -> Option<(usize, Vec<crate::wasm_cas::CasBlobInfo>)> {
-    let dir = if let Ok(custom) = env::var("CRUCIBLE_TOOLS_DIR") {
+    let dir = if let Ok(custom) = crate::askel_env("TOOLS_DIR") {
         let t = custom.trim();
         if t.is_empty() {
             return None;
@@ -262,13 +262,13 @@ fn passive_disk_tool_inventory() -> Option<(usize, Vec<crate::wasm_cas::CasBlobI
         if t.is_empty() {
             return None;
         }
-        std::path::PathBuf::from(t).join("crucible/tools")
+        std::path::PathBuf::from(t).join("askel/tools")
     } else if let Ok(home) = env::var("HOME") {
         let t = home.trim();
         if t.is_empty() {
             return None;
         }
-        std::path::PathBuf::from(t).join(".local/share/crucible/tools")
+        std::path::PathBuf::from(t).join(".local/share/askel/tools")
     } else {
         return None;
     };
@@ -306,13 +306,13 @@ pub fn is_bare_empty_workspace(ws_dir: &Path) -> bool {
 /// Build an actionable passive `/sys` + `/proc` hardware capability table (`crucible hw` / `/hw`)
 /// listing detected buses and exact `--hw <spec>` capability grants with `0` `/dev/*` opens and `0` subprocesses.
 pub fn build_detailed_hw_scan_report(tool_store: Option<&WasmToolStore>) -> String {
-    let mut out = String::from("=== Crucible Passive Hardware & Capability Map (0 /dev opens) ===\n");
+    let mut out = String::from("=== Askel Passive Hardware & Capability Map (0 /dev opens) ===\n");
     out.push_str(&build_passive_setting_summary(tool_store));
-    out.push_str("\nCapability specs (attach explicitly via `crucible tool run <tool> --hw <spec>` or `/pipe`):\n");
+    out.push_str("\nCapability specs (attach explicitly via `askel tool run <tool> --hw <spec>` or `/pipe`):\n");
 
     let pcm_play = count_sys_entries_matching("/sys/class/sound", "pcmC", Some("p"));
     let pcm_cap = count_sys_entries_matching("/sys/class/sound", "pcmC", Some("c"));
-    let has_fix = env::var_os("CRUCIBLE_HW_PCM_CAPTURE_FILE").is_some();
+    let has_fix = crate::askel_env_os("HW_PCM_CAPTURE_FILE").is_some();
     out.push_str(&format!(
         "  {:<26} PipeWire/ALSA PCM playback ({} stream(s)) & capture ({} stream(s){})\n",
         "hw:pcm / hw:mic",

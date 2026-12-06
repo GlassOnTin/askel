@@ -1198,7 +1198,7 @@ function renderJsonSurface(data) {{
     const key = (data.sha256 || '') + ':' + data.html.length;
     if (activeHtmlSha !== key) {{
       activeHtmlSha = key;
-      const bridge = `<script>window.crucible={{step:(event,tool)=>new Promise((res,rej)=>{{const id=Math.random().toString(36).slice(2);const h=(e)=>{{if(e.data&&e.data.__crucibleReply===id){{window.removeEventListener('message',h);e.data.error?rej(new Error(e.data.error)):res(e.data.payload);}}}};window.addEventListener('message',h);parent.postMessage({{__crucibleStep:id,tool,event}},'*');}})}};<\/script>`;
+      const bridge = `<script>window.askel={{step:(event,tool)=>new Promise((res,rej)=>{{const id=Math.random().toString(36).slice(2);const h=(e)=>{{if(e.data&&e.data.__crucibleReply===id){{window.removeEventListener('message',h);e.data.error?rej(new Error(e.data.error)):res(e.data.payload);}}}};window.addEventListener('message',h);parent.postMessage({{__crucibleStep:id,tool,event}},'*');}})}};window.crucible=window.askel;<\/script>`;
       surf.innerHTML = '<iframe id="custom" sandbox="allow-scripts"></iframe>';
       document.getElementById('custom').srcdoc = bridge + data.html;
     }}

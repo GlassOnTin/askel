@@ -39,12 +39,12 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    let tarball = dist_dir.join("crucible-v0.1.0-v52-x86_64-unknown-linux-gnu.tar.gz");
+    let tarball = dist_dir.join("askel-v0.1.0-v52-x86_64-unknown-linux-gnu.tar.gz");
     let sums = dist_dir.join("SHA256SUMS.txt");
     let tarball_bytes = fs::metadata(&tarball).map_err(|e| e.to_string())?.len();
 
     // 1. Tamper rejection: flip 1 byte in a copy of the tarball and verify `install.sh` refuses it!
-    let corrupt_tar = tmp.join("crucible-v0.1.0-v52-x86_64-unknown-linux-gnu.tar.gz");
+    let corrupt_tar = tmp.join("askel-v0.1.0-v52-x86_64-unknown-linux-gnu.tar.gz");
     let mut raw = fs::read(&tarball).map_err(|e| e.to_string())?;
     let mid = raw.len() / 2;
     raw[mid] ^= 0x5A;
@@ -108,10 +108,10 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    let installed_crucible = prefix.join("bin/crucible");
+    let installed_crucible = prefix.join("bin/askel");
     let installed_runtime = prefix.join("bin/crucible-runtime");
-    let installed_orch_wasm = prefix.join("share/crucible/artifacts/agent-orchestrator.wasm");
-    let installed_outline_wasm = prefix.join("share/crucible/artifacts/code-outline.wasm");
+    let installed_orch_wasm = prefix.join("share/askel/artifacts/agent-orchestrator.wasm");
+    let installed_outline_wasm = prefix.join("share/askel/artifacts/code-outline.wasm");
     for req in [
         &installed_crucible,
         &installed_runtime,
@@ -152,7 +152,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let doc_text = String::from_utf8_lossy(&doc_out.stdout);
     if !doc_out.status.success()
         || !doc_text.contains("rustc:        optional (not installed")
-        || !doc_text.contains("share/crucible/artifacts/agent-orchestrator.wasm")
+        || !doc_text.contains("share/askel/artifacts/agent-orchestrator.wasm")
     {
         return Err(format!(
             "Gate 1 FAIL: standalone crucible doctor output unexpected:\n{doc_text}\nstderr={}",
@@ -290,7 +290,7 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
     }
 
     let arm_bin_dir = repo_root.join("target/aarch64-unknown-linux-gnu/release");
-    let arm_crucible = arm_bin_dir.join("crucible");
+    let arm_crucible = arm_bin_dir.join("askel");
     let hdr = fs::read(&arm_crucible).map_err(|e| e.to_string())?;
     if hdr.len() < 20 || &hdr[0..4] != b"\x7fELF" {
         return Err("Gate 2 FAIL: invalid ELF magic on aarch64 crucible binary".into());
@@ -322,7 +322,7 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    let arm_tar = dist_arm.join("crucible-v0.1.0-v52-aarch64-unknown-linux-gnu.tar.gz");
+    let arm_tar = dist_arm.join("askel-v0.1.0-v52-aarch64-unknown-linux-gnu.tar.gz");
     let arm_sums = dist_arm.join("SHA256SUMS.txt");
     let arm_tar_bytes = fs::metadata(&arm_tar).map_err(|e| e.to_string())?.len();
 
@@ -367,7 +367,7 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
         .args([
             "-L",
             "/usr/aarch64-linux-gnu",
-            arm_prefix.join("bin/crucible").to_str().unwrap(),
+            arm_prefix.join("bin/askel").to_str().unwrap(),
             "models",
             "--all",
         ])

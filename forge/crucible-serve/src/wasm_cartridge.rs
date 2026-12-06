@@ -1,24 +1,24 @@
-//! Signed Single-File `.crb` (`CRUCCRB1`) `WASIp2` Stack Cartridges & Live Proof Auditor (`V56`).
+//! Signed Single-File `.ask` (`ASKELCB1`) `WASIp2` Stack Cartridges & Live Proof Auditor (`V56`).
 //!
-//! Packages a verified `WASIp2` tool (and its transitive `crucible:tools/compose` callees,
-//! referenced `crucible:blobs/cas` weight blobs, optional `.rs` provenance sources, and
-//! cumulative regression test cases) into a single tamper-evident, Ed25519-signed `.crb` file:
+//! Packages a verified `WASIp2` tool (and its transitive `askel:tools/compose` callees,
+//! referenced `askel:blobs/cas` weight blobs, optional `.rs` provenance sources, and
+//! cumulative regression test cases) into a single tamper-evident, Ed25519-signed `.ask` file:
 //!
 //! - **Binary layout (`148`-byte header + JSON manifest + raw immutable blobs):**
-//!   - `0..8`: `b"CRUCCRB1"`
+//!   - `0..8`: `b"ASKELCB1"`
 //!   - `8..12`: `version: u32 = 1` (LE)
 //!   - `12..44`: `author_pubkey: [u8; 32]` (Ed25519 public key)
 //!   - `44..108`: `signature: [u8; 64]` (Ed25519 signature over
-//!     `b"crucible-cartridge-v1\n" || manifest_sha256 || payload_sha256`)
+//!     `b"askel-cartridge-v1\n" || manifest_sha256 || payload_sha256`)
 //!   - `108..140`: `payload_sha256: [u8; 32]` (`SHA-256` over `manifest_bytes || blob_section`)
 //!   - `140..148`: `manifest_len: u64` (LE, `<= 4 MiB`)
 //!   - `148 .. 148 + manifest_len`: UTF-8 JSON manifest
 //!   - `148 + manifest_len .. EOF`: concatenated immutable `.wasm`, `.rs`, and `CAS` blobs
 //!
-//! - **Zero ambient authority on import:** Importing a `.crb` cartridge verifies Ed25519 origin,
+//! - **Zero ambient authority on import:** Importing a `.ask` cartridge verifies Ed25519 origin,
 //!   recomputes every `SHA-256` digest, audits `0` `wasi:filesystem`/`wasi:sockets`/`wasi:http`
 //!   imports, restores `CAS` blobs, and re-executes every regression test inside `Wasip2Sandbox`
-//!   with `hw_bus = None`. Hardware capabilities (`crucible:hw/bus@0.1.0`) are reported as
+//!   with `hw_bus = None`. Hardware capabilities (`askel:hw/bus@0.1.0`) are reported as
 //!   advisory requirements and NEVER granted by cartridge import.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,13 +41,13 @@ use serde_json::{json, Value};
 use crate::wasm_cas::normalize_sha256_hex;
 use crate::wasm_tool_store::{validate_tool_name, WasmToolStore, WasmToolTestCase};
 
-pub const CARTRIDGE_MAGIC: [u8; 8] = *b"CRUCCRB1";
+pub const CARTRIDGE_MAGIC: [u8; 8] = *b"ASKELCB1";
 pub const CARTRIDGE_VERSION: u32 = 1;
 pub const CARTRIDGE_HEADER_BYTES: usize = 148;
 const MAX_CARTRIDGE_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CARTRIDGE_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 
-/// Author trust policy when importing a `.crb` cartridge onto a host.
+/// Author trust policy when importing a `.ask` cartridge onto a host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CartridgeTrustPolicy {
     /// Accept only cartridges signed by this host's `owner.key` or a key already in `TrustedKeyStore`.
@@ -127,7 +127,7 @@ pub struct ToolVerifyReceipt {
 
 fn canonical_cartridge_sign_message(manifest_sha: &[u8; 32], payload_sha: &[u8; 32]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(24 + 64);
-    msg.extend_from_slice(b"crucible-cartridge-v1\n");
+    msg.extend_from_slice(b"askel-cartridge-v1\n");
     msg.extend_from_slice(manifest_sha);
     msg.extend_from_slice(payload_sha);
     msg
@@ -249,7 +249,7 @@ fn topo_order_tools(nodes: &BTreeMap<String, RawToolNode>) -> Vec<String> {
 }
 
 /// Export one or more root `WASIp2` tools (plus transitive `compose` callees and `CAS` blobs)
-/// into an Ed25519-signed `CRUCCRB1` binary cartridge in memory.
+/// into an Ed25519-signed `ASKELCB1` binary cartridge in memory.
 pub fn export_cartridge_bytes(
     store: &WasmToolStore,
     root_tools: &[String],
@@ -403,7 +403,7 @@ pub fn export_cartridge_bytes(
     let req_caps: Vec<String> = all_caps.into_iter().collect();
     let author_hex = store.owner_pubkey_hex();
     let manifest_doc = json!({
-        "schema": "crucible-cartridge-v1",
+        "schema": "askel-cartridge-v1",
         "entry_tool": entry_tool,
         "author_pubkey_hex": author_hex,
         "required_capabilities": req_caps,
@@ -454,7 +454,7 @@ pub fn export_cartridge_bytes(
     Ok((out, receipt))
 }
 
-/// Export a signed `.crb` cartridge atomically to `dst_path`.
+/// Export a signed `.ask` cartridge atomically to `dst_path`.
 pub fn export_cartridge_file(
     store: &WasmToolStore,
     root_tools: &[String],
@@ -468,7 +468,7 @@ pub fn export_cartridge_file(
                 .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
         }
     }
-    let tmp = dst_path.with_extension(format!("crb.tmp.{}", std::process::id()));
+    let tmp = dst_path.with_extension(format!("ask.tmp.{}", std::process::id()));
     fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, dst_path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -485,13 +485,13 @@ struct ParsedCartridge<'a> {
 
 fn parse_and_verify_cartridge<'a>(raw: &'a [u8]) -> Result<ParsedCartridge<'a>, String> {
     if raw.len() < CARTRIDGE_HEADER_BYTES {
-        return Err("InvalidCartridge: file shorter than 148-byte CRUCCRB1 header".into());
+        return Err("InvalidCartridge: file shorter than 148-byte ASKELCB1 header".into());
     }
     if raw.len() > MAX_CARTRIDGE_TOTAL_BYTES {
         return Err("CartridgeTooLarge: exceeds 512 MiB limit".into());
     }
     if &raw[0..8] != &CARTRIDGE_MAGIC {
-        return Err("InvalidCartridge: bad magic (expected CRUCCRB1)".into());
+        return Err("InvalidCartridge: bad magic (expected ASKELCB1)".into());
     }
     let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
     if ver != CARTRIDGE_VERSION {
@@ -769,7 +769,7 @@ fn parse_and_verify_cartridge<'a>(raw: &'a [u8]) -> Result<ParsedCartridge<'a>, 
     })
 }
 
-/// Cryptographically verify and inspect a `.crb` cartridge without modifying local state.
+/// Cryptographically verify and inspect a `.ask` cartridge without modifying local state.
 pub fn inspect_cartridge_bytes(raw: &[u8]) -> Result<CartridgeInspection, String> {
     Ok(parse_and_verify_cartridge(raw)?.inspection)
 }
@@ -781,7 +781,7 @@ pub fn inspect_cartridge_file(path: &Path) -> Result<CartridgeInspection, String
 
 pub fn format_cartridge_inspection(insp: &CartridgeInspection) -> String {
     let mut out = format!(
-        "=== Crucible Signed Cartridge (CRUCCRB1) ===\n\
+        "=== Askel Signed Cartridge (ASKELCB1) ===\n\
          entry_tool:      {}\n\
          total_bytes:     {} B\n\
          author_pubkey:   {} (Ed25519 signature VERIFIED)\n\
@@ -820,7 +820,7 @@ pub fn format_cartridge_inspection(insp: &CartridgeInspection) -> String {
     out
 }
 
-/// Verify and import a `.crb` cartridge into `store`: enforces `trust_policy`, writes `CAS` blobs
+/// Verify and import a `.ask` cartridge into `store`: enforces `trust_policy`, writes `CAS` blobs
 /// first, then imports tools in topological dependency order (re-running all regression tests
 /// inside `Wasip2Sandbox` with `hw_bus = None`).
 pub fn import_cartridge_bytes(
@@ -836,7 +836,7 @@ pub fn import_cartridge_bytes(
         CartridgeTrustPolicy::LocalOrTrustedOnly => {
             if !locally_trusted {
                 return Err(format!(
-                    "UntrustedAuthor: cartridge signed by external Ed25519 key '{author}' (inspect with `crucible cartridge inspect <file.crb>`, then pass `--trust-pubkey {author}` or `--trust-author`)"
+                    "UntrustedAuthor: cartridge signed by external Ed25519 key '{author}' (inspect with `askel cartridge inspect <file.ask>`, then pass `--trust-pubkey {author}` or `--trust-author`)"
                 ));
             }
         }
@@ -979,7 +979,7 @@ pub fn verify_all_tool_proofs(store: &WasmToolStore) -> Result<Vec<ToolVerifyRec
 
 pub fn format_verify_receipts(receipts: &[ToolVerifyReceipt]) -> String {
     let mut out = format!(
-        "=== Crucible WASIp2 Proof Audit ({} tool(s), Ed25519 + SHA-256 + 0-net/0-FS + sandbox replay) ===\n",
+        "=== Askel WASIp2 Proof Audit ({} tool(s), Ed25519 + SHA-256 + 0-net/0-FS + sandbox replay) ===\n",
         receipts.len()
     );
     for r in receipts {
@@ -1039,7 +1039,7 @@ mod tests {
             .unwrap();
 
         // Export ONLY `composed_top` -> must automatically bundle `cas_leaf` AND the CAS blob!
-        let crb_path = base.join("stack.crb");
+        let crb_path = base.join("stack.ask");
         let exp = export_cartridge_file(&store_a, &[String::from("composed_top")], &[], &crb_path)
             .unwrap();
         assert_eq!(exp.tools_packed, vec!["cas_leaf", "composed_top"]);

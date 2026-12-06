@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package a precompiled Crucible Linux release tarball + SHA256SUMS.txt entry.
+# Package a precompiled Askel Linux release tarball + SHA256SUMS.txt entry.
 # Usage: ./host/package-release.sh <target> <version> <out_dir> [bin_dir]
 set -euo pipefail
 
@@ -15,14 +15,14 @@ OUT_DIR="$3"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ "$#" -eq 4 ]; then
     BIN_DIR="$4"
-elif [ -d "${REPO_ROOT}/target/${TARGET}/release" ] && [ -x "${REPO_ROOT}/target/${TARGET}/release/crucible" ]; then
+elif [ -d "${REPO_ROOT}/target/${TARGET}/release" ] && [ -x "${REPO_ROOT}/target/${TARGET}/release/askel" ]; then
     BIN_DIR="${REPO_ROOT}/target/${TARGET}/release"
 else
     BIN_DIR="${REPO_ROOT}/target/release"
 fi
 
-if [ ! -x "${BIN_DIR}/crucible" ]; then
-    echo "error: missing executable ${BIN_DIR}/crucible" >&2
+if [ ! -x "${BIN_DIR}/askel" ]; then
+    echo "error: missing executable ${BIN_DIR}/askel" >&2
     exit 1
 fi
 
@@ -36,29 +36,29 @@ done
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
-PKG_NAME="crucible-${VERSION}-${TARGET}"
+PKG_NAME="askel-${VERSION}-${TARGET}"
 STAGE_ROOT="$(mktemp -d)"
 trap 'rm -rf "${STAGE_ROOT}"' EXIT
 
 STAGE="${STAGE_ROOT}/${PKG_NAME}"
-mkdir -p "${STAGE}/bin" "${STAGE}/share/crucible/artifacts"
+mkdir -p "${STAGE}/bin" "${STAGE}/share/askel/artifacts"
 
-for bin in crucible crucible-runtime crucible-serve crucible-mux crucible-agent crucible-bwrap-test; do
+for bin in askel askel-serve askel-mux askel-agent askel-bwrap-test crucible crucible-runtime crucible-serve crucible-mux crucible-agent crucible-bwrap-test; do
     if [ -x "${BIN_DIR}/${bin}" ]; then
         install -m 0755 "${BIN_DIR}/${bin}" "${STAGE}/bin/${bin}"
     fi
 done
 
-install -m 0644 "${REPO_ROOT}/artifacts/agent-orchestrator.wasm" "${STAGE}/share/crucible/artifacts/agent-orchestrator.wasm"
-install -m 0644 "${REPO_ROOT}/artifacts/code-outline.wasm" "${STAGE}/share/crucible/artifacts/code-outline.wasm"
+install -m 0644 "${REPO_ROOT}/artifacts/agent-orchestrator.wasm" "${STAGE}/share/askel/artifacts/agent-orchestrator.wasm"
+install -m 0644 "${REPO_ROOT}/artifacts/code-outline.wasm" "${STAGE}/share/askel/artifacts/code-outline.wasm"
 for opt_wasm in svg-render.wasm statement-parse.wasm; do
     if [ -f "${REPO_ROOT}/artifacts/${opt_wasm}" ]; then
-        install -m 0644 "${REPO_ROOT}/artifacts/${opt_wasm}" "${STAGE}/share/crucible/artifacts/${opt_wasm}"
+        install -m 0644 "${REPO_ROOT}/artifacts/${opt_wasm}" "${STAGE}/share/askel/artifacts/${opt_wasm}"
     fi
 done
 
 if [ -f "${REPO_ROOT}/target/qwen4_cuda.fatbin" ]; then
-    install -m 0644 "${REPO_ROOT}/target/qwen4_cuda.fatbin" "${STAGE}/share/crucible/artifacts/qwen4_cuda.fatbin"
+    install -m 0644 "${REPO_ROOT}/target/qwen4_cuda.fatbin" "${STAGE}/share/askel/artifacts/qwen4_cuda.fatbin"
 fi
 
 if [ -f "${REPO_ROOT}/LICENSE" ]; then

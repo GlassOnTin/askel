@@ -259,11 +259,11 @@ impl Wasip2Sandbox {
         let mut linker: Linker<SandboxState> = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
             .map_err(|e| format!("add_to_linker_sync failed: {e}"))?;
-        {
+        for hw_ns in ["askel:hw/bus@0.1.0", "crucible:hw/bus@0.1.0"] {
             const DENIED: &str = "CapabilityDenied: no hardware bus attached to this Wasm invocation";
             let mut hw_inst = linker
-                .instance("crucible:hw/bus@0.1.0")
-                .map_err(|e| format!("linker.instance(crucible:hw/bus@0.1.0) failed: {e}"))?;
+                .instance(hw_ns)
+                .map_err(|e| format!("linker.instance({hw_ns}) failed: {e}"))?;
             hw_inst
                 .func_wrap(
                     "info",
@@ -277,7 +277,7 @@ impl Wasip2Sandbox {
                         Ok((out,))
                     },
                 )
-                .map_err(|e| format!("func_wrap(crucible:hw/bus.info) failed: {e}"))?;
+                .map_err(|e| format!("func_wrap({hw_ns}.info) failed: {e}"))?;
             hw_inst
                 .func_wrap(
                     "xfer",
@@ -291,7 +291,7 @@ impl Wasip2Sandbox {
                         Ok((out,))
                     },
                 )
-                .map_err(|e| format!("func_wrap(crucible:hw/bus.xfer) failed: {e}"))?;
+                .map_err(|e| format!("func_wrap({hw_ns}.xfer) failed: {e}"))?;
             hw_inst
                 .func_wrap(
                     "pcm-write",
@@ -305,12 +305,12 @@ impl Wasip2Sandbox {
                         Ok((out,))
                     },
                 )
-                .map_err(|e| format!("func_wrap(crucible:hw/bus.pcm-write) failed: {e}"))?;
+                .map_err(|e| format!("func_wrap({hw_ns}.pcm-write) failed: {e}"))?;
         }
-        {
+        for comp_ns in ["askel:tools/compose@0.1.0", "crucible:tools/compose@0.1.0"] {
             let mut comp_inst = linker
-                .instance("crucible:tools/compose@0.1.0")
-                .map_err(|e| format!("linker.instance(crucible:tools/compose@0.1.0) failed: {e}"))?;
+                .instance(comp_ns)
+                .map_err(|e| format!("linker.instance({comp_ns}) failed: {e}"))?;
             comp_inst
                 .func_wrap(
                     "call",
@@ -355,12 +355,12 @@ impl Wasip2Sandbox {
                         }
                     },
                 )
-                .map_err(|e| format!("func_wrap(crucible:tools/compose.call) failed: {e}"))?;
+                .map_err(|e| format!("func_wrap({comp_ns}.call) failed: {e}"))?;
         }
-        {
+        for blob_ns in ["askel:blobs/cas@0.1.0", "crucible:blobs/cas@0.1.0"] {
             let mut blob_inst = linker
-                .instance("crucible:blobs/cas@0.1.0")
-                .map_err(|e| format!("linker.instance(crucible:blobs/cas@0.1.0) failed: {e}"))?;
+                .instance(blob_ns)
+                .map_err(|e| format!("linker.instance({blob_ns}) failed: {e}"))?;
             blob_inst
                 .func_wrap(
                     "get",
@@ -406,7 +406,7 @@ impl Wasip2Sandbox {
                         Ok((res,))
                     },
                 )
-                .map_err(|e| format!("func_wrap(crucible:blobs/cas.get) failed: {e}"))?;
+                .map_err(|e| format!("func_wrap({blob_ns}.get) failed: {e}"))?;
         }
 
         let epoch_stop = Arc::new(AtomicBool::new(false));
@@ -539,15 +539,15 @@ impl Wasip2Sandbox {
         let mut blob_imports = Vec::new();
         for imp in &imports {
             let lc = imp.to_ascii_lowercase();
-            if lc.starts_with("crucible:hw/") {
+            if lc.starts_with("askel:hw/") || lc.starts_with("crucible:hw/") {
                 hw_imports.push(imp.clone());
                 continue;
             }
-            if lc.starts_with("crucible:tools/") {
+            if lc.starts_with("askel:tools/") || lc.starts_with("crucible:tools/") {
                 compose_imports.push(imp.clone());
                 continue;
             }
-            if lc.starts_with("crucible:blobs/") {
+            if lc.starts_with("askel:blobs/") || lc.starts_with("crucible:blobs/") {
                 blob_imports.push(imp.clone());
                 continue;
             }

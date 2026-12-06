@@ -238,15 +238,21 @@ pub fn default_model_search_dirs() -> Vec<(PathBuf, &'static str, bool)> {
         .filter(|s| !s.trim().is_empty());
 
     let mut dirs = Vec::new();
-    if let Ok(custom) = env::var("CRUCIBLE_MODELS_DIR") {
+    if let Ok(custom) = crate::askel_env("MODELS_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             dirs.push((PathBuf::from(trimmed), "models-env", true));
         }
     }
     if let Some(c) = xdg_cache {
+        dirs.push((PathBuf::from(&c).join("askel/models"), "xdg-cache", true));
         dirs.push((PathBuf::from(c).join("crucible/models"), "xdg-cache", true));
     } else if let Some(ref h) = home {
+        dirs.push((
+            PathBuf::from(h).join(".cache/askel/models"),
+            "xdg-cache",
+            true,
+        ));
         dirs.push((
             PathBuf::from(h).join(".cache/crucible/models"),
             "xdg-cache",
@@ -255,8 +261,14 @@ pub fn default_model_search_dirs() -> Vec<(PathBuf, &'static str, bool)> {
     }
 
     if let Some(d) = xdg_data {
+        dirs.push((PathBuf::from(&d).join("askel/models"), "xdg-data", true));
         dirs.push((PathBuf::from(d).join("crucible/models"), "xdg-data", true));
     } else if let Some(ref h) = home {
+        dirs.push((
+            PathBuf::from(h).join(".local/share/askel/models"),
+            "xdg-data",
+            true,
+        ));
         dirs.push((
             PathBuf::from(h).join(".local/share/crucible/models"),
             "xdg-data",
@@ -272,19 +284,19 @@ pub fn default_model_search_dirs() -> Vec<(PathBuf, &'static str, bool)> {
     dirs
 }
 
-/// Default persistent session directory (`${XDG_STATE_HOME:-$HOME/.local/state}/crucible/sessions`).
+/// Default persistent session directory (`${XDG_STATE_HOME:-$HOME/.local/state}/askel/sessions`).
 pub fn default_state_dir() -> PathBuf {
     if let Ok(state) = env::var("XDG_STATE_HOME") {
         if !state.trim().is_empty() {
-            return PathBuf::from(state).join("crucible/sessions");
+            return PathBuf::from(state).join("askel/sessions");
         }
     }
     if let Ok(home) = env::var("HOME") {
         if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".local/state/crucible/sessions");
+            return PathBuf::from(home).join(".local/state/askel/sessions");
         }
     }
-    env::temp_dir().join("crucible-sessions")
+    env::temp_dir().join("askel-sessions")
 }
 
 fn collect_gguf_paths_depth(dir: &Path, max_depth: usize, out: &mut Vec<PathBuf>) {
@@ -321,15 +333,15 @@ fn collect_ggufs_in_dir(dir: &Path, source: &'static str, recurse: bool) -> Vec<
 pub fn missing_model_hint(prefer_gpu: bool) -> String {
     if prefer_gpu {
         "No compatible GPU GGUF model (qwen4exp) found.\n\
-         Drop a model into ~/.cache/crucible/models/ or pass --model <path> (or CRUCIBLE_MODEL).\n\
-         For zero-GPU CPU mode, drop a Qwen2.5 or Qwen3 GGUF (Q4_K_M recommended) into ~/.cache/crucible/models/.\n\
-         Note: `crucible test` and `crucible doctor` work immediately with no model."
+         Drop a model into ~/.cache/askel/models/ or pass --model <path> (or ASKEL_MODEL).\n\
+         For zero-GPU CPU mode, drop a Qwen2.5 or Qwen3 GGUF (Q4_K_M recommended) into ~/.cache/askel/models/.\n\
+         Note: `askel test` and `askel doctor` work immediately with no model."
             .to_string()
     } else {
         "No compatible CPU GGUF model (qwen2/qwen3) found.\n\
-         Drop a Qwen2.5 or Qwen3 GGUF (e.g. qwen2.5-1.5b-q4_k_m.gguf) into ~/.cache/crucible/models/.\n\
-         Or specify one directly via --model <path> or CRUCIBLE_MODEL=<path>.\n\
-         Note: `crucible test` and `crucible doctor` work immediately with no model."
+         Drop a Qwen2.5 or Qwen3 GGUF (e.g. qwen2.5-1.5b-q4_k_m.gguf) into ~/.cache/askel/models/.\n\
+         Or specify one directly via --model <path> or ASKEL_MODEL=<path>.\n\
+         Note: `askel test` and `askel doctor` work immediately with no model."
             .to_string()
     }
 }
@@ -452,7 +464,7 @@ pub fn discover_model(
     prefer_gpu: bool,
     explicit: Option<&Path>,
 ) -> Result<DiscoveredModel, String> {
-    let env_model = env::var("CRUCIBLE_MODEL").ok();
+    let env_model = crate::askel_env("MODEL").ok();
     let dirs = default_model_search_dirs();
     discover_model_in_dirs(prefer_gpu, explicit, env_model.as_deref(), &dirs)
 }
@@ -484,7 +496,7 @@ pub fn discover_all_models_in_dirs(
 
 /// Discover all compatible GGUF models across standard directories (for `crucible doctor`).
 pub fn discover_all_models() -> Vec<DiscoveredModel> {
-    let env_model = env::var("CRUCIBLE_MODEL").ok();
+    let env_model = crate::askel_env("MODEL").ok();
     let dirs = default_model_search_dirs();
     discover_all_models_in_dirs(env_model.as_deref(), &dirs)
 }
@@ -526,7 +538,7 @@ pub fn resolve_any_model_spec_in_dirs(
                     return Ok(chosen);
                 }
                 return Err(format!(
-                    "model index #{idx} out of range ({} local model(s) installed; run `crucible models`)",
+                    "model index #{idx} out of range ({} local model(s) installed; run `askel models`)",
                     all.len()
                 ));
             }
@@ -597,13 +609,13 @@ pub fn resolve_any_model_spec_in_dirs(
         let q = raw.trim();
         if let Some(preset) = crate::model_catalog::find_preset(q) {
             return Err(format!(
-                "model '{}' is not installed locally.\nDownload it with: crucible pull {}\nOr inspect installed models with: crucible models",
+                "model '{}' is not installed locally.\nDownload it with: askel pull {}\nOr inspect installed models with: askel models",
                 q, preset.id
             ));
         }
     }
     Err(format!(
-        "model not found: {} (run `crucible models` to list local and downloadable Qwen models)",
+        "model not found: {} (run `askel models` to list local and downloadable Qwen models)",
         spec.display()
     ))
 }
@@ -613,7 +625,7 @@ pub fn discover_any_model(
     prefer_gpu: bool,
     explicit: Option<&Path>,
 ) -> Result<DiscoveredModel, String> {
-    let env_model = env::var("CRUCIBLE_MODEL").ok();
+    let env_model = crate::askel_env("MODEL").ok();
     let dirs = default_model_search_dirs();
     if let Some(p) = explicit {
         return resolve_any_model_spec_in_dirs(p, "explicit", prefer_gpu, env_model.as_deref(), &dirs);
@@ -631,10 +643,17 @@ pub fn discover_any_model(
 }
 
 /// Locate a repository or installed artifact (e.g. `artifacts/agent-orchestrator.wasm` or
-/// `target/qwen4_cuda.fatbin`) via env override, CWD, `<prefix>/share/crucible/<rel_path>`,
-/// `${XDG_DATA_HOME:-$HOME/.local/share}/crucible/<rel_path>`, or `current_exe()` ancestor search.
+/// `target/qwen4_cuda.fatbin`) via env override, CWD, `<prefix>/share/askel/<rel_path>`,
+/// `${XDG_DATA_HOME:-$HOME/.local/share}/askel/<rel_path>`, or `current_exe()` ancestor search.
 pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
-    if let Ok(val) = env::var(env_var) {
+    let env_val = if let Some(suf) = env_var.strip_prefix("ASKEL_") {
+        crate::askel_env(suf)
+    } else if let Some(suf) = env_var.strip_prefix("CRUCIBLE_") {
+        crate::askel_env(suf)
+    } else {
+        env::var(env_var)
+    };
+    if let Ok(val) = env_val {
         let trimmed = val.trim();
         if !trimmed.is_empty() {
             let pb = PathBuf::from(trimmed);
@@ -650,11 +669,12 @@ pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
         }
     }
     if let Ok(exe) = env::current_exe() {
-        // Installed prefix layout (`<prefix>/bin/crucible` -> `<prefix>/share/crucible/<rel_path>`)
         if let Some(prefix) = exe.parent().and_then(|b| b.parent()) {
-            let cand = prefix.join("share/crucible").join(rel_path);
-            if cand.is_file() {
-                return Some(cand);
+            for ns in ["share/askel", "share/crucible"] {
+                let cand = prefix.join(ns).join(rel_path);
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
         let mut cur = exe.parent();
@@ -670,17 +690,21 @@ pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
     if let Ok(xdg) = env::var("XDG_DATA_HOME") {
         let t = xdg.trim();
         if !t.is_empty() {
-            let cand = PathBuf::from(t).join("crucible").join(rel_path);
-            if cand.is_file() {
-                return Some(cand);
+            for ns in ["askel", "crucible"] {
+                let cand = PathBuf::from(t).join(ns).join(rel_path);
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
     } else if let Ok(home) = env::var("HOME") {
         let t = home.trim();
         if !t.is_empty() {
-            let cand = PathBuf::from(t).join(".local/share/crucible").join(rel_path);
-            if cand.is_file() {
-                return Some(cand);
+            for ns in [".local/share/askel", ".local/share/crucible"] {
+                let cand = PathBuf::from(t).join(ns).join(rel_path);
+                if cand.is_file() {
+                    return Some(cand);
+                }
             }
         }
     }
@@ -960,20 +984,20 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
             [] | ["--all"] | ["all"] => {
                 Some(SlashCommand::Tools(ToolsSubcommand::Verify(None)))
             }
-            [p] if p.ends_with(".crb") => Some(SlashCommand::Tools(
+            [p] if p.ends_with(".ask") || p.ends_with(".crb") => Some(SlashCommand::Tools(
                 ToolsSubcommand::InspectCartridge(PathBuf::from(p)),
             )),
             [name] => Some(SlashCommand::Tools(ToolsSubcommand::Verify(Some(
                 (*name).to_string(),
             )))),
             _ => Some(SlashCommand::Unknown(
-                "usage: /verify [tool_name | --all | file.crb]".into(),
+                "usage: /verify [tool_name | --all | file.ask]".into(),
             )),
         },
         "/pack" => match rest.as_slice() {
             [tool] => Some(SlashCommand::Tools(ToolsSubcommand::Pack {
                 tools: vec![(*tool).to_string()],
-                out_path: PathBuf::from(format!("{tool}.crb")),
+                out_path: PathBuf::from(format!("{tool}.ask")),
             })),
             [tool, "-o", out] | [tool, "--out", out] | [tool, out] => {
                 Some(SlashCommand::Tools(ToolsSubcommand::Pack {
@@ -982,7 +1006,7 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
                 }))
             }
             _ => Some(SlashCommand::Unknown(
-                "usage: /pack <tool> [out.crb]".into(),
+                "usage: /pack <tool> [out.ask]".into(),
             )),
         },
         "/unpack" => match rest.as_slice() {
@@ -1002,7 +1026,7 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
                 trust_pubkey: Some((*pk).to_string()),
             })),
             _ => Some(SlashCommand::Unknown(
-                "usage: /unpack <file.crb> [--trust-pubkey <64hex> | --trust-author]".into(),
+                "usage: /unpack <file.ask> [--trust-pubkey <64hex> | --trust-author]".into(),
             )),
         },
         "/models" => match rest.as_slice() {
@@ -1023,7 +1047,7 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
             )))),
             ["pack", tool] => Some(SlashCommand::Tools(ToolsSubcommand::Pack {
                 tools: vec![(*tool).to_string()],
-                out_path: PathBuf::from(format!("{tool}.crb")),
+                out_path: PathBuf::from(format!("{tool}.ask")),
             })),
             ["pack", tool, out] => Some(SlashCommand::Tools(ToolsSubcommand::Pack {
                 tools: vec![(*tool).to_string()],
@@ -1048,14 +1072,20 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
                     trust_pubkey: Some((*pk).to_string()),
                 }))
             }
-            ["inspect-crb", path] | ["inspect", path] if path.ends_with(".crb") => Some(
-                SlashCommand::Tools(ToolsSubcommand::InspectCartridge(PathBuf::from(path))),
-            ),
+            ["inspect-ask", path]
+            | ["inspect-crb", path]
+            | ["inspect", path]
+                if path.ends_with(".ask") || path.ends_with(".crb") =>
+            {
+                Some(SlashCommand::Tools(ToolsSubcommand::InspectCartridge(
+                    PathBuf::from(path),
+                )))
+            }
             ["rollback", name] => Some(SlashCommand::Tools(ToolsSubcommand::Rollback(
                 (*name).to_string(),
             ))),
             ["rollback"] => Some(SlashCommand::Unknown(
-                "usage: /tools [name | verify [name] | pack <tool> [out.crb] | unpack <file.crb> | rollback <name> | import <name> <file.wasm> [desc]]".into(),
+                "usage: /tools [name | verify [name] | pack <tool> [out.ask] | unpack <file.ask> | rollback <name> | import <name> <file.wasm> [desc]]".into(),
             )),
             ["import", name, path, tail @ ..] => {
                 let desc = if tail.is_empty() {
@@ -1072,12 +1102,12 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
             ["import", ..] => Some(SlashCommand::Unknown(
                 "usage: /tools import <name> <file.wasm> [description]".into(),
             )),
-            [p] if p.ends_with(".crb") => Some(SlashCommand::Tools(
+            [p] if p.ends_with(".ask") || p.ends_with(".crb") => Some(SlashCommand::Tools(
                 ToolsSubcommand::InspectCartridge(PathBuf::from(p)),
             )),
             [name] => Some(SlashCommand::Tools(ToolsSubcommand::Inspect((*name).to_string()))),
             _ => Some(SlashCommand::Unknown(
-                "usage: /tools [name | verify [name] | pack <tool> [out.crb] | unpack <file.crb> | rollback <name> | import <name> <file.wasm> [desc]]".into(),
+                "usage: /tools [name | verify [name] | pack <tool> [out.ask] | unpack <file.ask> | rollback <name> | import <name> <file.wasm> [desc]]".into(),
             )),
         },
         "/pipe" => match rest.as_slice() {
@@ -1465,9 +1495,9 @@ mod tests {
         fs::remove_dir_all(&xdg_data).unwrap();
         let err = discover_model_in_dirs(false, None, None, &dirs).unwrap_err();
         assert_eq!(err.lines().count(), 4);
-        assert!(err.contains("~/.cache/crucible/models/"));
-        assert!(err.contains("crucible test"));
-        assert!(err.contains("crucible doctor"));
+        assert!(err.contains("~/.cache/askel/models/"));
+        assert!(err.contains("askel test"));
+        assert!(err.contains("askel doctor"));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1552,16 +1582,16 @@ mod tests {
             Some(SlashCommand::Tools(ToolsSubcommand::Verify(None)))
         );
         assert_eq!(
-            parse_interactive_line("/pack rc_scope scope.crb"),
+            parse_interactive_line("/pack rc_scope scope.ask"),
             Some(SlashCommand::Tools(ToolsSubcommand::Pack {
                 tools: vec!["rc_scope".into()],
-                out_path: PathBuf::from("scope.crb"),
+                out_path: PathBuf::from("scope.ask"),
             }))
         );
         assert_eq!(
-            parse_interactive_line("/unpack scope.crb --trust-author"),
+            parse_interactive_line("/unpack scope.ask --trust-author"),
             Some(SlashCommand::Tools(ToolsSubcommand::Unpack {
-                path: PathBuf::from("scope.crb"),
+                path: PathBuf::from("scope.ask"),
                 trust_author: true,
                 trust_pubkey: None,
             }))
@@ -1810,7 +1840,7 @@ mod tests {
         let pull_hint =
             resolve_any_model_spec_in_dirs(Path::new("qwen3-8b"), "explicit", false, None, &dirs)
                 .unwrap_err();
-        assert!(pull_hint.contains("crucible pull qwen3-8b"), "{pull_hint}");
+        assert!(pull_hint.contains("askel pull qwen3-8b"), "{pull_hint}");
 
         assert_eq!(parse_interactive_line("/models"), Some(SlashCommand::Models));
         assert_eq!(parse_interactive_line("/model"), Some(SlashCommand::Models));

@@ -1032,7 +1032,7 @@ pub fn format_models_catalog_report(
     show_all_presets: bool,
 ) -> String {
     let mut out = String::new();
-    out.push_str(&format!("crucible {version} · hardware-aware Qwen model advisor\n"));
+    out.push_str(&format!("askel {version} · hardware-aware Qwen model advisor\n"));
     for line in hw.format_summary_lines() {
         out.push_str(&line);
         out.push('\n');
@@ -1049,7 +1049,7 @@ pub fn format_models_catalog_report(
     if let Some((ref best_m, use_gpu)) = best_auto {
         let mode_flag = if use_gpu { " --gpu" } else { "" };
         out.push_str(&format!(
-            "  recommended:  {} (`crucible{mode_flag}` or `crucible --auto`)\n",
+            "  recommended:  {} (`askel{mode_flag}` or `askel --auto`)\n",
             best_m.display_name
         ));
     }
@@ -1058,7 +1058,7 @@ pub fn format_models_catalog_report(
     out.push('\n');
     if reports.is_empty() {
         out.push_str("Installed local models: 0 found\n");
-        out.push_str("  Use `crucible pull <preset>` below to download a Qwen GGUF matched to this host.\n");
+        out.push_str("  Use `askel pull <preset>` below to download a Qwen GGUF matched to this host.\n");
     } else {
         out.push_str(&format!(
             "Installed local models ({} discovered; select via `--model <# | name>` or `/model <# | name>`):\n",
@@ -1104,10 +1104,10 @@ pub fn format_models_catalog_report(
 
     out.push('\n');
     if show_all_presets {
-        out.push_str("Curated Qwen GGUF catalog (`crucible pull <preset>`):\n");
+        out.push_str("Curated Qwen GGUF catalog (`askel pull <preset>`):\n");
     } else {
         out.push_str(
-            "Recommended Qwen GGUF presets for this hardware (`crucible models --all` for full catalog):\n",
+            "Recommended Qwen GGUF presets for this hardware (`askel models --all` for full catalog):\n",
         );
     }
 
@@ -1135,7 +1135,7 @@ pub fn format_models_catalog_report(
                 || fit.note.contains("CPU sweet spot"))
         {
             out.push_str(&format!(
-                "      pull: crucible pull {}   # {}\n",
+                "      pull: askel pull {}   # {}\n",
                 p.id, p.summary
             ));
         }

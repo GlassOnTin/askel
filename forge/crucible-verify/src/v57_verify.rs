@@ -51,19 +51,19 @@ fn count_lines(rel: &str) -> Result<usize, String> {
 fn locate_crucible_bin() -> Result<PathBuf, String> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("crucible");
+            let sibling = dir.join("askel");
             if sibling.is_file() {
                 return Ok(sibling);
             }
         }
     }
-    for cand in ["target/release/crucible", "target/debug/crucible"] {
+    for cand in ["target/release/askel", "target/debug/askel"] {
         let p = PathBuf::from(cand);
         if p.is_file() {
             return fs::canonicalize(&p).map_err(|e| e.to_string());
         }
     }
-    Err("could not locate compiled `crucible` CLI binary alongside crucible-v57-verify".into())
+    Err("could not locate compiled `askel` CLI binary alongside crucible-v57-verify".into())
 }
 
 fn run_crucible_cmd(
@@ -74,8 +74,8 @@ fn run_crucible_cmd(
 ) -> Result<(i32, Vec<u8>, String), String> {
     let mut cmd = Command::new(bin);
     cmd.env("CUDA_VISIBLE_DEVICES", "")
-        .env("CRUCIBLE_TERM_GFX", "off")
-        .env("CRUCIBLE_TOOLS_DIR", tools_dir)
+        .env("ASKEL_TERM_GFX", "off")
+        .env("ASKEL_TOOLS_DIR", tools_dir)
         .args(args);
     for &(k, v) in extra_env {
         cmd.env(k, v);

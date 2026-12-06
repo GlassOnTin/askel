@@ -119,7 +119,7 @@ pub struct ForgeOutcome {
 
 /// Resolve the default shared WASIp2 tool store directory without hardcoded user paths.
 pub fn default_tools_dir() -> PathBuf {
-    if let Ok(v) = env::var("CRUCIBLE_TOOLS_DIR") {
+    if let Ok(v) = crate::askel_env("TOOLS_DIR") {
         let t = v.trim();
         if !t.is_empty() {
             return PathBuf::from(t);
@@ -128,16 +128,16 @@ pub fn default_tools_dir() -> PathBuf {
     if let Ok(xdg) = env::var("XDG_DATA_HOME") {
         let t = xdg.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join("crucible/tools");
+            return PathBuf::from(t).join("askel/tools");
         }
     }
     if let Ok(home) = env::var("HOME") {
         let t = home.trim();
         if !t.is_empty() {
-            return PathBuf::from(t).join(".local/share/crucible/tools");
+            return PathBuf::from(t).join(".local/share/askel/tools");
         }
     }
-    env::temp_dir().join("crucible-tools")
+    env::temp_dir().join("askel-tools")
 }
 
 /// Validate a shared tool name (`[a-z0-9_-]{1,48}`, leading ASCII alphanumeric).
@@ -267,8 +267,10 @@ impl ToolComposer for WasmToolStoreInner {
                     opt_name
                 };
                 let wasm_bytes = store.verify_and_read_blob(label, &sha_lc)?;
-                let cas_flag = wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
-                let pure_flag = !wasm_bytes.windows(16).any(|w| w == b"crucible:hw/bus@");
+                let cas_flag = wasm_bytes.windows(16).any(|w| w == b"askel:blobs/cas@")
+                    || wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
+                let pure_flag = !wasm_bytes.windows(13).any(|w| w == b"askel:hw/bus@")
+                    && !wasm_bytes.windows(16).any(|w| w == b"crucible:hw/bus@");
                 let key = format!("@blob_{sha_lc}");
                 let already = self
                     .loaded_sha
@@ -293,8 +295,10 @@ impl ToolComposer for WasmToolStoreInner {
                 })?;
                 store.verify_entry_signature(entry)?;
                 let wasm_bytes = store.verify_and_read_blob(t, &entry.sha256)?;
-                let cas_flag = wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
-                let pure_flag = !wasm_bytes.windows(16).any(|w| w == b"crucible:hw/bus@");
+                let cas_flag = wasm_bytes.windows(16).any(|w| w == b"askel:blobs/cas@")
+                    || wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
+                let pure_flag = !wasm_bytes.windows(13).any(|w| w == b"askel:hw/bus@")
+                    && !wasm_bytes.windows(16).any(|w| w == b"crucible:hw/bus@");
                 let already = self
                     .loaded_sha
                     .lock()

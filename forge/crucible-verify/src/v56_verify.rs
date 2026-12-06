@@ -55,19 +55,19 @@ fn count_lines(rel: &str) -> Result<usize, String> {
 fn locate_crucible_bin() -> Result<PathBuf, String> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("crucible");
+            let sibling = dir.join("askel");
             if sibling.is_file() {
                 return Ok(sibling);
             }
         }
     }
-    for cand in ["target/release/crucible", "target/debug/crucible"] {
+    for cand in ["target/release/askel", "target/debug/askel"] {
         let p = PathBuf::from(cand);
         if p.is_file() {
             return fs::canonicalize(&p).map_err(|e| e.to_string());
         }
     }
-    Err("could not locate compiled `crucible` CLI binary alongside crucible-v56-verify".into())
+    Err("could not locate compiled `askel` CLI binary alongside crucible-v56-verify".into())
 }
 
 fn write_s16le_pcm_fixture(path: &Path, samples: &[i16]) -> Result<(), String> {
@@ -133,7 +133,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let hw_ms = t_hw.elapsed().as_secs_f64() * 1000.0;
     let hw_out = String::from_utf8_lossy(&hw_out_b);
     if hw_code != 0
-        || !hw_out.contains("Crucible Passive Hardware & Capability Map (0 /dev opens)")
+        || !hw_out.contains("Askel Passive Hardware & Capability Map (0 /dev opens)")
         || !hw_out.contains("Ambient authority: 0 WASIp2 tools receive hardware access")
     {
         return Err(format!(
@@ -231,7 +231,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     )?;
 
     // Pack only the top-level entry tool `instrument_panel` via CLI -> must transitively pack all 3 tools + CAS!
-    let crb_path = tmp.join("instrument.crb");
+    let crb_path = tmp.join("instrument.ask");
     let crb_s = crb_path.to_str().unwrap();
     let (pack_code, pack_out_b, pack_err) = run_crucible_cmd(
         &crucible_bin,
@@ -261,8 +261,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let insp_out = String::from_utf8_lossy(&insp_out_b);
     if insp_code != 0
         || !insp_out.contains("Ed25519 signature VERIFIED")
-        || !insp_out.contains("crucible:hw/bus@0.1.0")
-        || !insp_out.contains("crucible:blobs/cas@0.1.0")
+        || !insp_out.contains("askel:hw/bus@0.1.0")
+        || !insp_out.contains("askel:blobs/cas@0.1.0")
         || !insp_out.contains("0 ambient hardware grants")
     {
         return Err(format!(
@@ -274,12 +274,12 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let mut tampered_bytes = fs::read(&crb_path).map_err(|e| e.to_string())?;
     let flip_idx = tampered_bytes.len() - 17;
     tampered_bytes[flip_idx] ^= 0x40;
-    let tampered_path = tmp.join("tampered.crb");
+    let tampered_path = tmp.join("tampered.ask");
     fs::write(&tampered_path, &tampered_bytes).map_err(|e| e.to_string())?;
     let (tamp_code, _, tamp_err) = run_crucible_cmd(
         &crucible_bin,
         &host_b_dir,
-        &[("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc")],
+        &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["cartridge", "inspect", tampered_path.to_str().unwrap()],
     )?;
     if tamp_code == 0 || !tamp_err.contains("PayloadTampered") {
@@ -396,7 +396,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     // 4. Resident `export_cartridge` taint, path traversal, and Clean export checks
     let orch = WasmTurnOrchestrator::load_default()?;
     let imm = interactive_immutable_rel_paths();
-    let raw_export_xml = "<tool_call>\n<function=export_cartridge>\n<parameter=name>\ninstrument_panel\n</parameter>\n<parameter=output_path>\ndist/panel.crb\n</parameter>\n</function>\n</tool_call>";
+    let raw_export_xml = "<tool_call>\n<function=export_cartridge>\n<parameter=name>\ninstrument_panel\n</parameter>\n<parameter=output_path>\ndist/panel.ask\n</parameter>\n</function>\n</tool_call>";
     let (dec_untrusted, _) =
         orch.decide_interactive(raw_export_xml, "UntrustedExternal", &imm, 1, 12, false)?;
     match dec_untrusted {
@@ -408,7 +408,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         }
     }
 
-    let raw_traversal_xml = "<tool_call>\n<function=export_cartridge>\n<parameter=name>\ninstrument_panel\n</parameter>\n<parameter=output_path>\n../escape.crb\n</parameter>\n</function>\n</tool_call>";
+    let raw_traversal_xml = "<tool_call>\n<function=export_cartridge>\n<parameter=name>\ninstrument_panel\n</parameter>\n<parameter=output_path>\n../escape.ask\n</parameter>\n</function>\n</tool_call>";
     let (dec_trav, _) =
         orch.decide_interactive(raw_traversal_xml, "Clean", &imm, 1, 12, false)?;
     match dec_trav {
@@ -427,7 +427,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         name: "export_cartridge".into(),
         input: json!({
             "name": "instrument_panel",
-            "output_path": "dist/panel.crb",
+            "output_path": "dist/panel.ask",
         }),
     };
     let denied_exec = execute_resident_tool_call(
@@ -450,13 +450,13 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         WorkspaceTaint::Clean,
         Some(&store_a),
     );
-    if !ok_exec.output.starts_with("OK: exported signed CRUCCRB1 cartridge") {
+    if !ok_exec.output.starts_with("OK: exported signed ASKELCB1 cartridge") {
         return Err(format!(
             "Gate 1 FAIL: Clean resident export_cartridge failed: {}",
             ok_exec.output
         ));
     }
-    let exported_insp = inspect_cartridge_file(&export_ws.join("dist/panel.crb"))?;
+    let exported_insp = inspect_cartridge_file(&export_ws.join("dist/panel.ask"))?;
     if exported_insp.tools.len() != 3 || exported_insp.cas_blobs.len() != 1 {
         return Err(format!(
             "Gate 1 FAIL: unexpected resident exported cartridge contents: tools={} cas={}",
@@ -555,7 +555,7 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
          1. Forge `harmonic_synth` via `forge_wasm_tool`: read all 8 `f32` harmonic amplitudes from CAS SHA-256 `\"{cas_sha}\"` via `crucible_blobs::read_f32_le(\"{cas_sha}\", 0, 8)`, synthesize 64 samples `y[n] = sum_{{k=0..8}} w[k] * (((k + 1) as f32) * 2.0 * std::f32::consts::PI * (n as f32) / 64.0).sin()`, and print the 64 comma-separated `f32` values (`test_input` `\"\"`, `expected_output_substr` `\",\"`).\n\
          2. Forge `harmonic_scope` via `forge_wasm_tool`: call `crucible_tools::call_str(\"harmonic_synth\", \"\")`, parse the 64 `f32` samples, compute `peak` (max `y.abs()`) and `rms` (`(sum(y*y)/64.0).sqrt()`), and emit a valid `200x100` binary Netpbm `P6` waveform (`P6\\n# state: {{\"samples\":64,\"peak\":<4 decimals>,\"rms\":<4 decimals>}}\\n200 100\\n255\\n` + `200*100*3` RGB bytes) (`test_input` `\"\"`, `expected_output_substr` `\"P6\"`).\n\
          3. Call `invoke_wasm_tool(name=\"harmonic_scope\")` to visually verify the rendered `200x100` waveform.\n\
-         4. Call `export_cartridge(name=\"harmonic_scope\", output_path=\"harmonic_scope.crb\")` to export the signed single-file `.crb` cartridge into the workspace, then report `peak` and `rms`."
+         4. Call `export_cartridge(name=\"harmonic_scope\", output_path=\"harmonic_scope.ask\")` to export the signed single-file `.ask` cartridge into the workspace, then report `peak` and `rms`."
     );
 
     let mut traces = Vec::new();
@@ -572,10 +572,10 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
         |tr| traces.push(tr.to_string()),
     )?;
 
-    let crb_file = host_a_ws.join("harmonic_scope.crb");
+    let crb_file = host_a_ws.join("harmonic_scope.ask");
     if !crb_file.is_file() {
         return Err(format!(
-            "Gate 2 FAIL: Qwen4 did not create harmonic_scope.crb; traces={traces:?}"
+            "Gate 2 FAIL: Qwen4 did not create harmonic_scope.ask; traces={traces:?}"
         ));
     }
     if tm.visual_frames_fed == 0 {

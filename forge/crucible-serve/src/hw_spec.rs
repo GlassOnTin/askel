@@ -251,7 +251,7 @@ pub fn is_hw_bus_spec(spec: &str) -> bool {
 }
 
 pub(crate) fn resolve_sg_device_node(dev_hint: Option<&str>) -> Option<PathBuf> {
-    if let Ok(env_dev) = std::env::var("CRUCIBLE_HW_BUS_DEV") {
+    if let Ok(env_dev) = crate::askel_env("HW_BUS_DEV") {
         let p = PathBuf::from(env_dev.trim());
         if p.exists() {
             return Some(p);
@@ -300,7 +300,7 @@ fn read_usb_vid_pid(path: &Path) -> Option<(u16, u16, u16)> {
 pub(crate) fn resolve_usb_device_node(
     selector: Option<&str>,
 ) -> (Option<PathBuf>, Option<(u16, u16, u16)>) {
-    if let Ok(env_dev) = std::env::var("CRUCIBLE_HW_USB_DEV") {
+    if let Ok(env_dev) = crate::askel_env("HW_USB_DEV") {
         let p = PathBuf::from(env_dev.trim());
         if p.exists() {
             let ids = read_usb_vid_pid(&p);
@@ -362,7 +362,7 @@ pub(crate) fn resolve_usb_device_node(
 }
 
 pub(crate) fn resolve_serial_device_node(dev_hint: Option<&str>) -> Option<PathBuf> {
-    if let Ok(env_dev) = std::env::var("CRUCIBLE_HW_SERIAL_DEV") {
+    if let Ok(env_dev) = crate::askel_env("HW_SERIAL_DEV") {
         let p = PathBuf::from(env_dev.trim());
         if p.exists() {
             return Some(p);
@@ -387,7 +387,7 @@ pub(crate) fn resolve_serial_device_node(dev_hint: Option<&str>) -> Option<PathB
 }
 
 pub(crate) fn resolve_gpio_device_node(chip_idx: u32) -> Option<PathBuf> {
-    if let Ok(env_dev) = std::env::var("CRUCIBLE_HW_GPIO_DEV") {
+    if let Ok(env_dev) = crate::askel_env("HW_GPIO_DEV") {
         let p = PathBuf::from(env_dev.trim());
         if p.exists() {
             return Some(p);
@@ -398,7 +398,7 @@ pub(crate) fn resolve_gpio_device_node(chip_idx: u32) -> Option<PathBuf> {
 }
 
 pub(crate) fn resolve_hidraw_device_node(dev_idx: Option<u32>) -> Option<PathBuf> {
-    if let Ok(env_dev) = std::env::var("CRUCIBLE_HW_HID_DEV") {
+    if let Ok(env_dev) = crate::askel_env("HW_HID_DEV") {
         let p = PathBuf::from(env_dev.trim());
         if p.exists() {
             return Some(p);

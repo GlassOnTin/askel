@@ -142,7 +142,7 @@ fn main() {
         || !insp.static_inspection.filesystem_imports.is_empty()
         || !insp.static_inspection.hw_imports.is_empty()
         || insp.static_inspection.compose_imports
-            != vec!["crucible:tools/compose@0.1.0".to_string()]
+            != vec!["askel:tools/compose@0.1.0".to_string()]
     {
         return Err(format!(
             "Gate 1 FAIL: unexpected imports on peak_report: {:?}",
@@ -468,7 +468,7 @@ Build a 3-layer composed signal-analysis stack in WASIp2 bottom-up using `forge_
     let scope_insp = store.inspect_tool("spectrum_scope")?;
     if thd_insp.static_inspection.compose_imports != vec!["crucible:tools/compose@0.1.0".to_string()]
         || scope_insp.static_inspection.compose_imports
-            != vec!["crucible:tools/compose@0.1.0".to_string()]
+            != vec!["askel:tools/compose@0.1.0".to_string()]
     {
         return Err(format!(
             "Gate 2 FAIL: thd_stats/spectrum_scope did not link crucible:tools/compose@0.1.0: thd={:?} scope={:?}",

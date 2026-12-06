@@ -1,6 +1,8 @@
-# Crucible
+# Askel
 
 Minimal runtime for hardware-resident language models. AGPL-3.0-or-later.
+
+*Askel* comes from Old Norse *Áskell* (the root of *Haskell*, meaning cauldron or crucible) and Finnish *askel* (a step).
 
 It starts nearly empty close to bare-metal hardware: a local model, a copy-on-write memory tree, a raw hardware bus, and a WebAssembly sandbox. Describe what you want in plain language; the model writes small WebAssembly tools, tests them, and composes them into working systems.
 
@@ -10,17 +12,17 @@ The model is the interface. Verified tools are the product.
 
 ## Scaling to complex engineering
 
-Large codebases fail when a model must hold thousands of mutable lines in context at once. Crucible avoids that ceiling by building like a functional programming language for a language model.
+Large codebases fail when a model must hold thousands of mutable lines in context at once. Askel avoids that ceiling by building like a functional programming language for a language model.
 
 Each tool is a small, stateless, verified function: a packet codec, an FFT, an FEM solver, a parser, a renderer, an instrument controller.
 
-Tools are content-addressed with compact `in -> out` port signatures (`crucible tool find` / `pipe`). A monotonic regression and QuickCheck property ratchet (with automatic counterexample shrinking) rejects any upgrade that breaks a prior test or algebraic law, and any version rolls back by hash.
+Tools are content-addressed with compact `in -> out` port signatures (`askel tool find` / `pipe`). A monotonic regression and QuickCheck property ratchet (with automatic counterexample shrinking) rejects any upgrade that breaks a prior test or algebraic law, and any version rolls back by hash.
 
 Once verified, a tool's internals leave active context. The model remembers the compact interface and tool inventory, then composes higher layers from trusted parts without growing prompt clutter.
 
 Competing designs run on copy-on-write state branches. Dead branches discard both their state and the model's memory of them cleanly; surviving branches carry their proofs forward.
 
-Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output. Finished tools also import, run standalone at `0 MiB` VRAM without the model loaded, pack into signed single-file `.crb` cartridges (carrying transitive `compose` callees, `CAS` blobs, and regression proofs with `0` `rustc` required on target hosts), or attach as live input and output pipes such as voice and ears.
+Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output. Finished tools also import, run standalone at `0 MiB` VRAM without the model loaded, pack into signed single-file `.ask` cartridges (carrying transitive `compose` callees, `CAS` blobs, and regression proofs with `0` `rustc` required on target hosts), or attach as live input and output pipes such as voice and ears.
 
 This is how a plain-language request grows into a device driver, a physics simulation, a signal chain, or a full instrument stack. Small proofs, composed.
 
@@ -28,11 +30,11 @@ This is how a plain-language request grows into a device driver, a physics simul
 
 `WASIp2` is the contract that makes functional tooling hold on real hardware.
 
-**Enforced purity.** Zero ambient memory, filesystem, network, or hardware access. A call receives only the capabilities explicitly passed to it, such as `crucible:hw/bus` for raw I/O or `crucible:blobs/cas` for read-only weight tables. Tools behave as pure functions and cannot pollute host state across rollbacks.
+**Enforced purity.** Zero ambient memory, filesystem, network, or hardware access. A call receives only the capabilities explicitly passed to it, such as `askel:hw/bus` for raw I/O or `askel:blobs/cas` for read-only weight tables. Tools behave as pure functions and cannot pollute host state across rollbacks.
 
 **Deterministic bounds.** Write-xor-execute (`W^X`) machine code with hard fuel and memory limits. Bad code traps in milliseconds as structured feedback instead of hanging the machine.
 
-**Microsecond composition.** Roughly `10` to `20 µs` per instantiation, and verified tools call each other directly through `crucible:tools/compose` in under a millisecond (with automatic `(epoch, sha256, input)` memoization on pure tools) without routing intermediate data back through token generation.
+**Microsecond composition.** Roughly `10` to `20 µs` per instantiation, and verified tools call each other directly through `askel:tools/compose` in under a millisecond (with automatic `(epoch, sha256, input)` memoization on pure tools) without routing intermediate data back through token generation.
 
 **Bare-metal portability.** The same `.wasm` binary runs over a thin Linux supervisor today and a bare-metal kernel (`Plane D`) tomorrow.
 
@@ -42,20 +44,20 @@ Linux (`x86_64` and `aarch64`), from source:
 
 ```sh
 # Install git, bubblewrap, and rustup first.
-git clone https://github.com/GlassOnTin/crucible.git
-cd crucible
-cargo build --release --bin crucible
+git clone https://github.com/GlassOnTin/askel.git
+cd askel
+cargo build --release --bin askel
 export PATH="$PWD/target/release:$PATH"
-crucible models
-crucible pull qwen2.5-1.5b   # or: crucible pull qwen4
-crucible --auto
+askel models
+askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel --auto
 ```
 
 To deploy without a Rust compiler on target hosts (`rustc` is only needed when forging new `.wasm` tools), package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` (SHA-256 verified before extraction).
 
 ## Pros and cons vs. a conventional OS + agent
 
-A conventional OS gives an agent thousands of pre-installed apps, drivers, mutable files, and your full shell permissions. Crucible starts nearly empty on the hardware floor and builds pure WebAssembly tools as needed.
+A conventional OS gives an agent thousands of pre-installed apps, drivers, mutable files, and your full shell permissions. Askel starts nearly empty on the hardware floor and builds pure WebAssembly tools as needed.
 
 **Pros**
 
@@ -68,7 +70,7 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 
 - Linux only (`x86_64` and `aarch64`, plus `bubblewrap`); the bare-metal microVM path covers GPU compute queues while everyday host housekeeping stays on Linux. Forging new `.wasm` tools still invokes `rustc` (`wasm32-wasip2`), and `aarch64` has been verified under `qemu-aarch64` rather than benchmarked on physical ARM silicon.
 - `Qwen2.5`, `Qwen3`, and `Qwen4` run on CPU at `0 MiB` VRAM, and `qwen4_cuda.fatbin` builds native SASS for NVIDIA `sm_80` through `sm_120` (`Ampere` to `Blackwell`), though physical GPU benchmarks so far are on `sm_120` (`RTX 5090`). AMD and Apple GPUs are unsupported.
-- Raw hardware passthrough (`crucible:hw/bus`) covers `SG_IO`, `usbfs` control/bulk/interrupt, `hidraw`, `termios` serial, `gpiochip` v2, framebuffers, cameras, and PCM audio capture and playback; `I2C`, `SPI`, and isochronous USB transfers are not wired yet.
+- Raw hardware passthrough (`askel:hw/bus`) covers `SG_IO`, `usbfs` control/bulk/interrupt, `hidraw`, `termios` serial, `gpiochip` v2, framebuffers, cameras, and PCM audio capture and playback; `I2C`, `SPI`, and isochronous USB transfers are not wired yet.
 - Local model capability is bounded by your RAM and VRAM; prefill leads `llama.cpp` by `18-73%` and CPU decode sits within `0-3%`, while 3-GPU `125B` pipeline-parallel decode trails `llama.cpp` by ~`8%` (`88.2` vs `96.3 tok/s`).
 - Tools are self-contained `WASIp2` components and do not wrap mutable desktop apps or host shell scripts.
 

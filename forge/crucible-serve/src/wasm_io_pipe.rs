@@ -1,7 +1,7 @@
 //! Generic model-agnostic `WASIp2` REPL I/O pipes (`/pipe`, `/listen`) and standalone
-//! `crucible tool` CLI subcommands (`list`, `inspect`, `import`, `run`, `rollback`, `blob-put`, `blobs`).
+//! `askel tool` CLI subcommands (`list`, `find`, `pipe`, `inspect`, `import`, `run`, `rollback`, `blob-put`, `blobs`).
 //!
-//! Keeps Crucible 100% free of built-in speech/TTS/STT/protocol dependencies while letting a user
+//! Keeps Askel 100% free of built-in speech/TTS/STT/protocol dependencies while letting a user
 //! attach any verified `.wasm` component as "ears" (`hw:mic` -> `ears.wasm` -> prompt) or "voice"
 //! (assistant reply -> `voice.wasm` -> `hw:pcm`), or run/import external `.wasm` tools standalone
 //! at `0 MiB` GPU VRAM (`V54`).
@@ -125,7 +125,7 @@ impl ReplIoPipes {
                 if let (Some(st), Some(ep)) = (store, ep_opt.as_ref()) {
                     if !st.has_tool(&ep.tool) {
                         return Err(format!(
-                            "WASIp2 tool '{}' is not registered (use `/tools` or `crucible tool import`)",
+                            "WASIp2 tool '{}' is not registered (use `/tools` or `askel tool import`)",
                             ep.tool
                         ));
                     }
@@ -137,7 +137,7 @@ impl ReplIoPipes {
                 if let (Some(st), Some(ep)) = (store, ep_opt.as_ref()) {
                     if !st.has_tool(&ep.tool) {
                         return Err(format!(
-                            "WASIp2 tool '{}' is not registered (use `/tools` or `crucible tool import`)",
+                            "WASIp2 tool '{}' is not registered (use `/tools` or `askel tool import`)",
                             ep.tool
                         ));
                     }
@@ -238,7 +238,7 @@ impl ReplIoPipes {
     }
 }
 
-/// Standalone `crucible tool ...` CLI dispatcher (`0 MiB` GPU VRAM, no model load required).
+/// Standalone `askel tool ...` CLI dispatcher (`0 MiB` GPU VRAM, no model load required).
 pub fn run_tool_cli_subcommand(
     store: &WasmToolStore,
     args: &[String],
@@ -275,7 +275,7 @@ pub fn run_tool_cli_subcommand(
         "inspect" => {
             let name = args
                 .get(1)
-                .ok_or_else(|| "usage: crucible tool inspect <name>".to_string())?;
+                .ok_or_else(|| "usage: askel tool inspect <name>".to_string())?;
             let report = store.format_tool_inspection(name, None, None)?;
             print!("{report}");
             Ok(())
@@ -283,7 +283,7 @@ pub fn run_tool_cli_subcommand(
         "rollback" => {
             let name = args
                 .get(1)
-                .ok_or_else(|| "usage: crucible tool rollback <name>".to_string())?;
+                .ok_or_else(|| "usage: askel tool rollback <name>".to_string())?;
             let restored = store.rollback_tool(name)?;
             let short = &restored.sha256[..restored.sha256.len().min(12)];
             println!(
@@ -294,11 +294,11 @@ pub fn run_tool_cli_subcommand(
         }
         "import" => {
             let name = args.get(1).ok_or_else(|| {
-                "usage: crucible tool import <name> <file.wasm> [--desc <text>] [--test-in <s1> --test-expect <s2>]"
+                "usage: askel tool import <name> <file.wasm> [--desc <text>] [--test-in <s1> --test-expect <s2>]"
                     .to_string()
             })?;
             let file_s = args.get(2).ok_or_else(|| {
-                "usage: crucible tool import <name> <file.wasm> [--desc <text>]".to_string()
+                "usage: askel tool import <name> <file.wasm> [--desc <text>]".to_string()
             })?;
             let mut desc = format!("Imported WASIp2 component {name}");
             let mut test_in: Option<String> = None;
@@ -346,7 +346,7 @@ pub fn run_tool_cli_subcommand(
         }
         "run" => {
             let name = args.get(1).ok_or_else(|| {
-                "usage: crucible tool run <name> [--hw <spec>] [--record <trace.hwjsonl>] [--compute] [--input <text>] [-- <args...>]"
+                "usage: askel tool run <name> [--hw <spec>] [--record <trace.hwjsonl>] [--compute] [--input <text>] [-- <args...>]"
                     .to_string()
             })?;
             let mut hw_spec: Option<String> = None;
@@ -453,7 +453,7 @@ pub fn run_tool_cli_subcommand(
         "blob-put" => {
             let file_s = args
                 .get(1)
-                .ok_or_else(|| "usage: crucible tool blob-put <path>".to_string())?;
+                .ok_or_else(|| "usage: askel tool blob-put <path>".to_string())?;
             let info = store.cas().put_file(Path::new(file_s))?;
             println!("{}  {} B", info.sha256, info.byte_len);
             Ok(())
@@ -503,7 +503,7 @@ pub fn run_tool_cli_subcommand(
             }
             if chain.len() < 2 {
                 return Err(
-                    "usage: crucible tool pipe <tool1> <tool2> [tool3...] [--input <text>]".into(),
+                    "usage: askel tool pipe <tool1> <tool2> [tool3...] [--input <text>]".into(),
                 );
             }
             // Type-check every adjacent arrow `t_k -> t_{k+1}` BEFORE executing!
@@ -552,12 +552,12 @@ pub fn run_tool_cli_subcommand(
         "unpack" | "import-cartridge" => run_unpack_cli(store, &args[1..]),
         "inspect-cartridge" | "cartridge" => run_cartridge_cli(store, &args[1..]),
         other => Err(format!(
-            "unknown `crucible tool` subcommand '{other}' (expected: list, find, pipe, inspect, verify, pack, unpack, import, run, rollback, blob-put, blobs)"
+            "unknown `askel tool` subcommand '{other}' (expected: list, find, pipe, inspect, verify, pack, unpack, import, run, rollback, blob-put, blobs)"
         )),
     }
 }
 
-/// Export a signed `.crb` (`CRUCCRB1`) cartridge from one or more registered `WASIp2` tools.
+/// Export a signed `.ask` (`ASKELCB1`) cartridge from one or more registered `WASIp2` tools.
 pub fn run_pack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String> {
     let mut tools: Vec<String> = Vec::new();
     let mut blobs: Vec<String> = Vec::new();
@@ -575,11 +575,14 @@ pub fn run_pack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String
             }
             tok if tok.starts_with('-') => {
                 return Err(format!(
-                    "unknown flag '{tok}'; usage: crucible pack <tool...> [-o <out.crb>] [--blob <sha256>]"
+                    "unknown flag '{tok}'; usage: askel pack <tool...> [-o <out.ask>] [--blob <sha256>]"
                 ));
             }
             tok => {
-                if out_path.is_none() && !tools.is_empty() && tok.ends_with(".crb") {
+                if out_path.is_none()
+                    && !tools.is_empty()
+                    && (tok.ends_with(".ask") || tok.ends_with(".crb"))
+                {
                     out_path = Some(PathBuf::from(tok));
                 } else {
                     tools.push(tok.to_string());
@@ -590,10 +593,10 @@ pub fn run_pack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String
     }
     if tools.is_empty() {
         return Err(
-            "usage: crucible pack <tool1> [tool2...] [-o <out.crb>] [--blob <sha256>]".into(),
+            "usage: askel pack <tool1> [tool2...] [-o <out.ask>] [--blob <sha256>]".into(),
         );
     }
-    let dst = out_path.unwrap_or_else(|| PathBuf::from(format!("{}.crb", tools[0])));
+    let dst = out_path.unwrap_or_else(|| PathBuf::from(format!("{}.ask", tools[0])));
     let receipt = export_cartridge_file(store, &tools, &blobs, &dst)?;
     let pk12 = &receipt.author_pubkey_hex[..12.min(receipt.author_pubkey_hex.len())];
     let pay12 = &receipt.payload_sha256[..12.min(receipt.payload_sha256.len())];
@@ -608,7 +611,7 @@ pub fn run_pack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String
     Ok(())
 }
 
-/// Verify and unpack a signed `.crb` (`CRUCCRB1`) cartridge into `store` (`0` `rustc`, `0 MiB` VRAM).
+/// Verify and unpack a signed `.ask` (`ASKELCB1`) cartridge into `store` (`0` `rustc`, `0 MiB` VRAM).
 pub fn run_unpack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String> {
     let mut crb_path: Option<PathBuf> = None;
     let mut trust_author = false;
@@ -626,7 +629,7 @@ pub fn run_unpack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
             }
             tok if tok.starts_with('-') => {
                 return Err(format!(
-                    "unknown flag '{tok}'; usage: crucible unpack <file.crb> [--trust-pubkey <64hex> | --trust-author]"
+                    "unknown flag '{tok}'; usage: askel unpack <file.ask> [--trust-pubkey <64hex> | --trust-author]"
                 ));
             }
             tok => {
@@ -634,7 +637,7 @@ pub fn run_unpack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
                     crb_path = Some(PathBuf::from(tok));
                 } else {
                     return Err(
-                        "usage: crucible unpack <file.crb> [--trust-pubkey <64hex> | --trust-author]"
+                        "usage: askel unpack <file.ask> [--trust-pubkey <64hex> | --trust-author]"
                             .into(),
                     );
                 }
@@ -643,7 +646,7 @@ pub fn run_unpack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
         }
     }
     let path = crb_path.ok_or_else(|| {
-        "usage: crucible unpack <file.crb> [--trust-pubkey <64hex> | --trust-author]".to_string()
+        "usage: askel unpack <file.ask> [--trust-pubkey <64hex> | --trust-author]".to_string()
     })?;
     let policy = if trust_author {
         CartridgeTrustPolicy::TrustAnyValidAuthor
@@ -666,7 +669,7 @@ pub fn run_unpack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
         .required_capabilities
         .iter()
         .map(String::as_str)
-        .filter(|c| c.starts_with("crucible:hw/"))
+        .filter(|c| c.starts_with("askel:hw/") || c.starts_with("crucible:hw/"))
         .collect();
     if !hw_caps.is_empty() {
         println!(
@@ -677,7 +680,7 @@ pub fn run_unpack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
     Ok(())
 }
 
-/// Live cryptographic + sandbox regression proof verifier (`crucible verify [tool|--all|file.crb]`).
+/// Live cryptographic + sandbox regression proof verifier (`askel verify [tool|--all|file.ask]`).
 pub fn run_verify_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         None | Some("--all") | Some("all") => {
@@ -685,7 +688,11 @@ pub fn run_verify_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
             print!("{}", format_verify_receipts(&receipts));
             Ok(())
         }
-        Some(target) if target.ends_with(".crb") || Path::new(target).is_file() => {
+        Some(target)
+            if target.ends_with(".ask")
+                || target.ends_with(".crb")
+                || Path::new(target).is_file() =>
+        {
             let insp = inspect_cartridge_file(Path::new(target))?;
             print!("{}", format_cartridge_inspection(&insp));
             Ok(())
@@ -708,7 +715,7 @@ pub fn run_verify_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
                     }
                     other => {
                         return Err(format!(
-                            "unknown verify flag '{other}'; usage: crucible verify <tool> [--quickcheck <law>] [--cases N]"
+                            "unknown verify flag '{other}'; usage: askel verify <tool> [--quickcheck <law>] [--cases N]"
                         ));
                     }
                 }
@@ -728,26 +735,26 @@ pub fn run_verify_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
     }
 }
 
-/// `crucible cartridge <inspect|pack|unpack> ...` dispatcher.
+/// `askel cartridge <inspect|pack|unpack> ...` dispatcher.
 pub fn run_cartridge_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("inspect") | Some("verify") => {
             let file = args
                 .get(1)
-                .ok_or_else(|| "usage: crucible cartridge inspect <file.crb>".to_string())?;
+                .ok_or_else(|| "usage: askel cartridge inspect <file.ask>".to_string())?;
             let insp = inspect_cartridge_file(Path::new(file))?;
             print!("{}", format_cartridge_inspection(&insp));
             Ok(())
         }
         Some("pack") | Some("export") => run_pack_cli(store, &args[1..]),
         Some("unpack") | Some("import") => run_unpack_cli(store, &args[1..]),
-        Some(file) if file.ends_with(".crb") => {
+        Some(file) if file.ends_with(".ask") || file.ends_with(".crb") => {
             let insp = inspect_cartridge_file(Path::new(file))?;
             print!("{}", format_cartridge_inspection(&insp));
             Ok(())
         }
         _ => Err(
-            "usage: crucible cartridge <inspect <file.crb> | pack <tool...> [-o out.crb] | unpack <file.crb> [--trust-pubkey <hex>|--trust-author]>"
+            "usage: askel cartridge <inspect <file.ask> | pack <tool...> [-o out.ask] | unpack <file.ask> [--trust-pubkey <hex>|--trust-author]>"
                 .into(),
         ),
     }

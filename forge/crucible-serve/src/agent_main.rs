@@ -38,8 +38,8 @@ fn parse_cli() -> Result<AgentCli, String> {
     let mut max_turns = 12usize;
     let mut max_tokens = 512usize;
     let mut max_ctx = MAX_SEQ_LEN;
-    let mut model_path = std::env::var("CRUCIBLE_MODEL").unwrap_or_default();
-    let mut cubin_path = std::env::var("CRUCIBLE_CUBIN")
+    let mut model_path = crucible_serve::askel_env("MODEL").unwrap_or_default();
+    let mut cubin_path = crucible_serve::askel_env("CUBIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_CUBIN_PATH.to_string());

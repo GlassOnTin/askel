@@ -1,6 +1,6 @@
 # Vision
 
-Crucible is a minimal runtime for hardware-resident language models: a thin native floor where a local model builds, verifies, and composes pure WebAssembly tools and drivers on demand. Licensed AGPL-3.0-or-later.
+Askel is a minimal runtime for hardware-resident language models: a thin native floor where a local model builds, verifies, and composes pure WebAssembly tools and drivers on demand. Licensed AGPL-3.0-or-later.
 
 ## Lineage
 
@@ -17,10 +17,10 @@ Crucible is a minimal runtime for hardware-resident language models: a thin nati
    - Direct GPU and wide-SIMD tensor execution (including zero-VRAM host vision projection and 2D M-RoPE).
    - `O(1)` copy-on-write hybrid `SSM + KV` state trees tiered across VRAM, DDR5 hugepages, and NVMe.
    - Token-level grammar masking on logits.
-   - A `W^X` `WASIp2` host enforcing fuel, memory, taint, and capability limits (including capability-gated raw hardware packet/DMA bus `crucible:hw/bus@0.1.0` so device drivers live in `WASIp2`, not native code).
+   - A `W^X` `WASIp2` host enforcing fuel, memory, taint, and capability limits (including capability-gated raw hardware packet/DMA bus `askel:hw/bus@0.1.0` so device drivers live in `WASIp2`, not native code).
 3. Everything above the floor lives in KV+SSM state and `W^X` `WASIp2` components: complex systems assemble functionally from small, stateless, verified building blocks whose internals leave active context once proven.
 4. Thin Linux remains the permanent supervisor for hardware housekeeping: UEFI, IOMMU, USB4/Thunderbolt tunnels, NVMe HMB, networking, and PCIe FLR.
-5. External coding harnesses are temporary day-1 bootstrappers, retired once Crucible self-hosts.
+5. External coding harnesses are temporary day-1 bootstrappers, retired once Askel self-hosts.
 
 Concrete reference hardware bring-up logs live in `forge/verification/` and `host/`.
 
@@ -28,17 +28,17 @@ Concrete reference hardware bring-up logs live in `forge/verification/` and `hos
 
 1. **Minimal floor.** Native code owns only silicon hot paths and state invariants; device protocols, solvers, parsers, and interfaces live in `WASIp2`.
 2. **State is a tree.** Every session and candidate design is a copy-on-write branch that forks, parks to RAM, wakes from NVMe, or rolls back bit-for-bit alongside the model's memory.
-3. **Functional composition.** Systems grow bottom-up from small, stateless, content-addressed `WASIp2` functions with `in -> out` port signatures locked behind a monotonic regression and QuickCheck property ratchet; once verified, internals leave active context and higher layers compose directly against compact interfaces (`crucible:tools/compose@0.1.0`, with referentially transparent memoization on pure calls) without routing intermediate buffers through token generation.
-4. **Zero ambient authority.** Synthesized components run in `W^X` `WASIp2` with deterministic fuel/memory caps and zero network or filesystem imports; hardware access requires an explicit `crucible:hw/bus` capability on an untainted branch. Host builds and tests run offline inside unprivileged `bwrap` with immutable verifier paths.
+3. **Functional composition.** Systems grow bottom-up from small, stateless, content-addressed `WASIp2` functions with `in -> out` port signatures locked behind a monotonic regression and QuickCheck property ratchet; once verified, internals leave active context and higher layers compose directly against compact interfaces (`askel:tools/compose@0.1.0`, with referentially transparent memoization on pure calls) without routing intermediate buffers through token generation.
+4. **Zero ambient authority.** Synthesized components run in `W^X` `WASIp2` with deterministic fuel/memory caps and zero network or filesystem imports; hardware access requires an explicit `askel:hw/bus` capability on an untainted branch. Host builds and tests run offline inside unprivileged `bwrap` with immutable verifier paths.
 5. **Closed sensory loop.** CPU/GPU/`WASIp2` traps, bus sense bytes, and rendered `P6` frames return directly to the model (projecting pixels through native `mmproj` + 2D M-RoPE into self-attention at `0 MiB` extra GPU VRAM), so it checks its own work against reality.
 6. **Empirical closure.** No layer is retired without a parity test and a controlled benchmark against the reference stack.
-7. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm` (portable across thin Linux and bare-metal `Plane D`), Ed25519-signed single-file `.crb` stack cartridges (`0` `rustc`, `0` ambient hardware grants), GGUF/safetensors, JSONL ledgers, terminal `P6`/Kitty streams, and `MCP`/HTTP interfaces.
+7. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm` (portable across thin Linux and bare-metal `Plane D`), Ed25519-signed single-file `.ask` stack cartridges (`0` `rustc`, `0` ambient hardware grants), GGUF/safetensors, JSONL ledgers, terminal `P6`/Kitty streams, and `MCP`/HTTP interfaces.
 
 ## Non-Goals
 
-- Crucible is not a `llama-server` or `ollama` clone built to sit behind external Node.js harnesses.
-- Crucible is not a vector-RAG wrapper over cloud APIs.
-- Crucible does not replace Linux, desktop compositors, web browsers, `rustc`, Git, or authenticated banking sessions.
+- Askel is not a `llama-server` or `ollama` clone built to sit behind external Node.js harnesses.
+- Askel is not a vector-RAG wrapper over cloud APIs.
+- Askel does not replace Linux, desktop compositors, web browsers, `rustc`, Git, or authenticated banking sessions.
 - Studio templates and PNG Sigils are secondary experimental demos, not the core product.
 
 ## Split-Plane Model
@@ -48,7 +48,7 @@ Consumer workstations are asymmetric. Architecture follows real bus physics.
 - **Plane A (Human & Web Edge):** Desktop and mobile terminals (`Kitty`/`Sixel` touch over SSH), browser UIs, authenticated web/banking sessions, hardware 2FA.
 - **Plane B (Thin Linux Supervisor):** Permanent hardware housekeeping (`iommu=pt`, `vfio-pci`, USB4/TB tunnels, NVMe HMB, networking, FLR).
 - **Plane C (Resident Tensor Forge):** Compute GPUs plus host DDR5 hugepages. High-bandwidth internal PCIe holds hot expert caches; bandwidth-constrained USB4/TB eGPUs carry compact pipeline activations; wide-SIMD host cores run spilled MoE experts.
-- **Plane D (Bare-Metal Crucible):** Optional `vfio-pci` GPU inside a `KVM` microVM for `no_std` queue bring-up, fault injection, and bare-metal execution of the same `WASIp2` components.
+- **Plane D (Bare-Metal Askel):** Optional `vfio-pci` GPU inside a `KVM` microVM for `no_std` queue bring-up, fault injection, and bare-metal execution of the same `WASIp2` components.
 
 ## Trust & Consent
 
@@ -78,8 +78,8 @@ Structural invariants:
 - **Horizon 1 (KVM Harness):** `no_std` kernel booting in `< 150 ms` against `vfio-pci` with structured trap telemetry and `WASIp2` export.
 - **Horizon 2 (Direct Dispatch):** Version-pinned GSP-RM init, GPU page tables, `< 1 us` user-mode doorbell dispatch, `< 1 s` MMU fault recovery.
 - **Horizon 3 (State Trees & `WASIp2` Agency):** `O(1)` CoW hybrid `SSM + KV` trees, DDR5/NVMe parking with `0.000e0` cold wake, `W^X` `WASIp2` turn orchestration, zero Python or user-space CUDA in `crucible-runtime`.
-- **Horizon 4 (Self-Hosting):** Multi-project `crucible-mux` and `WASIp2` agents reliably editing, testing, and verifying real multi-file repositories (including Crucible itself) on both CPU laptops and multi-GPU workstations, retiring external harnesses.
-- **Horizon 5 (Functional Synthesis & Closed Sensory Loop):** Content-addressed `WASIp2` tool ratchets (`10-20 µs` instantiation, `SIMD128` compute, memoized `crucible:tools/compose` DAG calls, QuickCheck property shrinking, `in -> out` Hoogle signature lookup and typed pipes, read-only `crucible:blobs/cas` weight streaming, `O(1)` hash rollback, automatic CoW forge-context folding, model-driven `cow_branch` design tournaments, and signed single-file `.crb` stack cartridges via `crucible pack` / `unpack` / `verify`), passive `/sys` hardware setting discovery (`crucible hw`), capability-gated `crucible:hw/bus` device drivers in WebAssembly (`SG_IO`, `usbfs`, `hidraw`, `termios` serial, `gpiochip` v2, symmetric PCM audio, and deterministic `--record` / `hw:replay:` effect transcripts), generic `.wasm` I/O pipes (`/pipe`), standalone `0 MiB`-VRAM `P6` interfaces, and closed-loop `mmproj` visual self-correction.
+- **Horizon 4 (Self-Hosting):** Multi-project workspace mux and `WASIp2` agents reliably editing, testing, and verifying real multi-file repositories (including Askel itself) on both CPU laptops and multi-GPU workstations, retiring external harnesses.
+- **Horizon 5 (Functional Synthesis & Closed Sensory Loop):** Content-addressed `WASIp2` tool ratchets (`10-20 µs` instantiation, `SIMD128` compute, memoized `askel:tools/compose` DAG calls, QuickCheck property shrinking, `in -> out` Hoogle signature lookup and typed pipes, read-only `askel:blobs/cas` weight streaming, `O(1)` hash rollback, automatic CoW forge-context folding, model-driven `cow_branch` design tournaments, and signed single-file `.ask` stack cartridges via `askel pack` / `unpack` / `verify`), passive `/sys` hardware setting discovery (`askel hw`), capability-gated `askel:hw/bus` device drivers in WebAssembly (`SG_IO`, `usbfs`, `hidraw`, `termios` serial, `gpiochip` v2, symmetric PCM audio, and deterministic `--record` / `hw:replay:` effect transcripts), generic `.wasm` I/O pipes (`/pipe`), standalone `0 MiB`-VRAM `P6` interfaces, and closed-loop `mmproj` visual self-correction.
 
 ## Repository Layout
 

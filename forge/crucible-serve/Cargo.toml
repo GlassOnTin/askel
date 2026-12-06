@@ -3,11 +3,16 @@ name = "crucible-serve"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "Loopback HTTP server and contained native coding agent backed by crucible-engine"
+description = "Askel CLI, loopback HTTP server, and contained WASIp2 coding agent"
+default-run = "askel"
 
 [lib]
 name = "crucible_serve"
 path = "src/lib.rs"
+
+[[bin]]
+name = "askel"
+path = "src/askel_main.rs"
 
 [[bin]]
 name = "crucible"

@@ -5,8 +5,6 @@
 //! automatic pre-turn context threshold resolution, and active GPU branch memory calculation
 //! so `workspace_mux.rs` and `cpu_mux.rs` share 100% of context-management logic.
 
-use std::env;
-
 use crucible_engine::paged_kv::compute_context_memory_plan;
 use crucible_runtime::gguf::QwenBpeTokenizer;
 use serde_json::Value;
@@ -43,7 +41,7 @@ pub struct CompactMetrics {
 /// - Positive integer overrides the default threshold (`Some(n)`).
 /// - Unset or invalid falls back to `49_152` on GPU and `12_288` on CPU.
 pub fn resolve_auto_compact_threshold(is_gpu: bool) -> Option<usize> {
-    if let Ok(raw) = env::var("CRUCIBLE_AUTO_COMPACT_TOKENS") {
+    if let Ok(raw) = crate::askel_env("AUTO_COMPACT_TOKENS") {
         let t = raw.trim();
         if let Ok(val) = t.parse::<usize>() {
             return if val == 0 { None } else { Some(val) };
@@ -576,7 +574,7 @@ mod tests {
     #[test]
     fn auto_compact_threshold_defaults_are_expected() {
         // Only check pure defaults when env var is not explicitly set in test env
-        if env::var_os("CRUCIBLE_AUTO_COMPACT_TOKENS").is_none() {
+        if crate::askel_env_os("AUTO_COMPACT_TOKENS").is_none() {
             assert_eq!(resolve_auto_compact_threshold(true), Some(49_152));
             assert_eq!(resolve_auto_compact_threshold(false), Some(12_288));
         }

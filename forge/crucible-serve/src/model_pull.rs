@@ -1,4 +1,4 @@
-//! Resumable Hugging Face GGUF pull planner and header-verified downloader (`crucible pull`).
+//! Resumable Hugging Face GGUF pull planner and header-verified downloader (`askel pull`).
 
 use std::env;
 use std::fs;
@@ -31,9 +31,9 @@ pub struct PullPlan {
     pub fit: Option<ModelFit>,
 }
 
-/// Default writable model download directory (`$CRUCIBLE_MODELS_DIR` or `${XDG_CACHE_HOME:-~/.cache}/crucible/models`).
+/// Default writable model download directory (`$ASKEL_MODELS_DIR` or `${XDG_CACHE_HOME:-~/.cache}/askel/models`).
 pub fn default_pull_dir() -> PathBuf {
-    if let Ok(custom) = env::var("CRUCIBLE_MODELS_DIR") {
+    if let Ok(custom) = crate::askel_env("MODELS_DIR") {
         let t = custom.trim();
         if !t.is_empty() {
             return PathBuf::from(t);
@@ -43,10 +43,10 @@ pub fn default_pull_dir() -> PathBuf {
         .into_iter()
         .next()
         .map(|(p, _, _)| p)
-        .unwrap_or_else(|| env::temp_dir().join("crucible-models"))
+        .unwrap_or_else(|| env::temp_dir().join("askel-models"))
 }
 
-/// Resolve a `crucible pull` target (`preset_id`, `org/repo:file1.gguf[,file2.gguf]`, or `https://.../*.gguf`).
+/// Resolve a `askel pull` target (`preset_id`, `org/repo:file1.gguf[,file2.gguf]`, or `https://.../*.gguf`).
 pub fn build_pull_plan(
     target: &str,
     explicit_dir: Option<&Path>,
@@ -55,14 +55,14 @@ pub fn build_pull_plan(
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err(
-            "usage: crucible pull <preset | org/repo:file.gguf | https://.../*.gguf> [--dir <path>] [--dry-run]"
+            "usage: askel pull <preset | org/repo:file.gguf | https://.../*.gguf> [--dir <path>] [--dry-run]"
                 .into(),
         );
     }
     let dest_root = explicit_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(default_pull_dir);
-    let hf_base = env::var("CRUCIBLE_HF_ENDPOINT")
+    let hf_base = crate::askel_env("HF_ENDPOINT")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://huggingface.co".to_string());
@@ -206,7 +206,7 @@ pub fn execute_pull_plan(plan: &PullPlan, dry_run: bool, force: bool) -> Result<
         );
         if !fit.tier.is_runnable() && !dry_run && !force {
             return Err(format!(
-                "preset '{}' is '{}' on this hardware ({}). Pass --force to download anyway or run `crucible models` for fitted presets.",
+                "preset '{}' is '{}' on this hardware ({}). Pass --force to download anyway or run `askel models` for fitted presets.",
                 plan.label,
                 fit.tier.label(),
                 fit.note
@@ -360,7 +360,7 @@ pub fn execute_pull_plan(plan: &PullPlan, dry_run: bool, force: bool) -> Result<
     if let Some(m) = peek_gguf_model(primary, "xdg-cache") {
         let run_flag = if m.is_gpu_compatible() { " --gpu" } else { "" };
         println!(
-            "ready: {} ({}, {}) · run: crucible{} --model {}",
+            "ready: {} ({}, {}) · run: askel{} --model {}",
             m.display_name,
             m.arch,
             format_size(m.file_bytes),

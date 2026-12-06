@@ -71,8 +71,10 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v55-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v56-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v57-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible models --all
-          CUDA_VISIBLE_DEVICES="" ./target/release/crucible pull qwen3-8b --dry-run
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel models --all
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel pull qwen3-8b --dry-run
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel hw
 
       - name: Run V20 security hardening verification
         run: ./target/release/crucible-runtime verify-v20

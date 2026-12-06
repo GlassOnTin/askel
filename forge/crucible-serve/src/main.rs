@@ -104,13 +104,13 @@ impl Default for ServerConfig {
         Self {
             bind: "127.0.0.1:18790".into(),
             allow_non_loopback: false,
-            auth_token: std::env::var("CRUCIBLE_AUTH_TOKEN")
+            auth_token: crucible_serve::askel_env("AUTH_TOKEN")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
             gpus: "0,1".into(),
             max_ctx: MAX_SEQ_LEN,
-            model_path: std::env::var("CRUCIBLE_MODEL").unwrap_or_default(),
-            cubin_path: std::env::var("CRUCIBLE_CUBIN")
+            model_path: crucible_serve::askel_env("MODEL").unwrap_or_default(),
+            cubin_path: crucible_serve::askel_env("CUBIN")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| DEFAULT_CUBIN_PATH.into()),

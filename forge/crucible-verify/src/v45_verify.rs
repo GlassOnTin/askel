@@ -299,7 +299,7 @@ fn run_gate1() -> Result<(), String> {
     }
     let report_txt = format_models_catalog_report("0.1.0", &pool, &hw_2x5080, Some(&pool[5].path), true);
     if !report_txt.contains("[loaded, best-for-hw, default-gpu]")
-        || !report_txt.contains("crucible pull qwen2.5-7b-coder")
+        || !report_txt.contains("askel pull qwen2.5-7b-coder")
         || !report_txt.contains("2x GPU (0,1)")
     {
         return Err(format!("unexpected catalog report:\n{report_txt}"));

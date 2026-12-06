@@ -1,4 +1,4 @@
-# Agent rails for crucible sessions
+# Agent rails for Askel sessions
 
 Rules for any agent (human- or AI-driven) working in this repository. If your
 harness reads a different context file, point it here.
@@ -51,7 +51,7 @@ that only passes with a desktop session attached is broken, not done.
 ## Architectural rails
 
 - Device drivers, binary protocol parsers, and interactive UIs belong in `W^X`
-  `WASIp2` components over `crucible:hw/bus@0.1.0` and `PPM P6`/JSON stdio,
+  `WASIp2` components over `askel:hw/bus@0.1.0` and `PPM P6`/JSON stdio,
   never as per-device shims in native Rust (`cdrom_hw.rs` was retired in `V47`).
 - Rendered `P6` tool frames automatically feed native `mmproj` visual
   self-attention (`V48`) while keeping `ledger.jsonl` text-clean; do not add

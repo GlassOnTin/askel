@@ -96,7 +96,7 @@ pub fn detect_term_gfx_env(explicit: Option<TermGfxProtocol>) -> TermGfxEnv {
         .unwrap_or(false);
     let in_tmux = env::var_os("TMUX").is_some();
     let tmux_passthrough_enabled = if in_tmux {
-        env::var("CRUCIBLE_TMUX_PASSTHROUGH")
+        crate::askel_env("TMUX_PASSTHROUGH")
             .map(|v| matches!(v.trim(), "1" | "true" | "on"))
             .unwrap_or_else(|_| probe_tmux_allow_passthrough())
     } else {
@@ -107,7 +107,7 @@ pub fn detect_term_gfx_env(explicit: Option<TermGfxProtocol>) -> TermGfxEnv {
 
     let protocol = if let Some(p) = explicit {
         p
-    } else if let Ok(v) = env::var("CRUCIBLE_TERM_GFX") {
+    } else if let Ok(v) = crate::askel_env("TERM_GFX") {
         TermGfxProtocol::parse(&v).unwrap_or(TermGfxProtocol::Kitty)
     } else if in_tmux && !tmux_passthrough_enabled {
         // Without `tmux set -g allow-passthrough on`, tmux swallows APC/OSC/DCS graphics;
@@ -139,9 +139,9 @@ pub fn detect_term_gfx_env(explicit: Option<TermGfxProtocol>) -> TermGfxEnv {
 }
 
 /// Returns `true` when automatic inline graphics in chat turns have not been disabled via
-/// `CRUCIBLE_TERM_GFX=off|0|none`.
+/// `ASKEL_TERM_GFX=off|0|none` (`CRUCIBLE_TERM_GFX` fallback).
 pub fn inline_chat_gfx_enabled() -> bool {
-    match env::var("CRUCIBLE_TERM_GFX") {
+    match crate::askel_env("TERM_GFX") {
         Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "off" | "0" | "false" | "none"

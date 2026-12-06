@@ -72,7 +72,7 @@ pub(crate) fn detect_audio_sink_name() -> String {
 }
 
 pub(crate) fn detect_audio_source_name() -> String {
-    if let Ok(p) = std::env::var("CRUCIBLE_HW_PCM_CAPTURE_FILE") {
+    if let Ok(p) = crate::askel_env("HW_PCM_CAPTURE_FILE") {
         if !p.trim().is_empty() {
             return "file-fixture".into();
         }
@@ -628,7 +628,7 @@ fn push_captured_bytes(state: &Arc<(Mutex<PcmRxState>, Condvar)>, data: &[u8]) -
 }
 
 fn pcm_capture_loop(state: Arc<(Mutex<PcmRxState>, Condvar)>) {
-    if let Ok(fixture_path) = std::env::var("CRUCIBLE_HW_PCM_CAPTURE_FILE") {
+    if let Ok(fixture_path) = crate::askel_env("HW_PCM_CAPTURE_FILE") {
         let trimmed = fixture_path.trim();
         if !trimmed.is_empty() {
             let loaded = fs::read(trimmed).ok();

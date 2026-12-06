@@ -315,7 +315,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let insp = store.inspect_tool("multi_bus_probe")?;
     if !insp.static_inspection.network_imports.is_empty()
         || !insp.static_inspection.filesystem_imports.is_empty()
-        || insp.static_inspection.hw_imports != vec!["crucible:hw/bus@0.1.0".to_string()]
+        || insp.static_inspection.hw_imports != vec!["askel:hw/bus@0.1.0".to_string()]
     {
         return Err(format!(
             "Gate 1 FAIL: unexpected imports on multi_bus_probe: {:?}",
@@ -565,7 +565,7 @@ Then call `forge_wasm_tool` to create a zero-dependency Rust WASIp2 graphical ha
     let insp = store.inspect_tool("hw_bench")?;
     if !insp.static_inspection.network_imports.is_empty()
         || !insp.static_inspection.filesystem_imports.is_empty()
-        || insp.static_inspection.hw_imports != vec!["crucible:hw/bus@0.1.0".to_string()]
+        || insp.static_inspection.hw_imports != vec!["askel:hw/bus@0.1.0".to_string()]
     {
         return Err(format!(
             "Gate 2 FAIL: unexpected imports on hw_bench: {:?}",

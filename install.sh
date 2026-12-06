@@ -1,14 +1,14 @@
 #!/bin/sh
-# Minimal checksum-verified binary installer for Crucible (Linux x86_64 & aarch64).
-# Installs `crucible` and verified WASIp2 tools with zero Rust compiler required on the host.
+# Minimal checksum-verified binary installer for Askel (Linux x86_64 & aarch64).
+# Installs `askel` and verified WASIp2 tools with zero Rust compiler required on the host.
 set -eu
 
-REPO="${CRUCIBLE_RELEASE_REPO:-GlassOnTin/crucible}"
-VERSION="${CRUCIBLE_VERSION:-latest}"
-PREFIX="${CRUCIBLE_PREFIX:-${HOME}/.local}"
+REPO="${ASKEL_RELEASE_REPO:-${CRUCIBLE_RELEASE_REPO:-GlassOnTin/askel}}"
+VERSION="${ASKEL_VERSION:-${CRUCIBLE_VERSION:-latest}}"
+PREFIX="${ASKEL_PREFIX:-${CRUCIBLE_PREFIX:-${HOME}/.local}}"
 FROM_TARBALL=""
 SHA256_FILE=""
-ARCH_OVERRIDE="${CRUCIBLE_ARCH_OVERRIDE:-}"
+ARCH_OVERRIDE="${ASKEL_ARCH_OVERRIDE:-${CRUCIBLE_ARCH_OVERRIDE:-}}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -43,7 +43,7 @@ Usage: install.sh [options]
 Options:
   --prefix <dir>          Install prefix (default: $HOME/.local)
   --version <tag>         Release tag to download (default: latest)
-  --repo <owner/repo>     GitHub repository (default: GlassOnTin/crucible)
+  --repo <owner/repo>     GitHub repository (default: GlassOnTin/askel)
   --from-tarball <path>   Install from a local release tarball (offline mode)
   --sha256-file <path>    Path to SHA256SUMS.txt for --from-tarball
   --arch <x86_64|aarch64> Override detected CPU architecture
@@ -59,7 +59,7 @@ done
 
 OS_NAME="$(uname -s)"
 if [ "${OS_NAME}" != "Linux" ]; then
-    echo "error: Crucible requires Linux (detected ${OS_NAME})" >&2
+    echo "error: Askel requires Linux (detected ${OS_NAME})" >&2
     exit 1
 fi
 
@@ -126,7 +126,7 @@ else
             exit 1
         fi
     fi
-    TAR_BASE="crucible-${VERSION}-${TARGET}.tar.gz"
+    TAR_BASE="askel-${VERSION}-${TARGET}.tar.gz"
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
     TAR_PATH="${WORK_DIR}/${TAR_BASE}"
     SUMS_PATH="${WORK_DIR}/SHA256SUMS.txt"
@@ -151,12 +151,12 @@ mkdir -p "${EXTRACT_DIR}"
 tar -xzf "${TAR_PATH}" -C "${EXTRACT_DIR}"
 
 SRC_DIR="$(find "${EXTRACT_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-if [ -z "${SRC_DIR}" ] || [ ! -x "${SRC_DIR}/bin/crucible" ]; then
+if [ -z "${SRC_DIR}" ] || [ ! -x "${SRC_DIR}/bin/askel" ]; then
     echo "error: invalid archive layout in ${TAR_BASE}" >&2
     exit 1
 fi
 
-mkdir -p "${PREFIX}/bin" "${PREFIX}/share/crucible/artifacts"
+mkdir -p "${PREFIX}/bin" "${PREFIX}/share/askel/artifacts"
 
 for b in "${SRC_DIR}/bin/"*; do
     if [ -f "$b" ]; then
@@ -165,15 +165,15 @@ for b in "${SRC_DIR}/bin/"*; do
     fi
 done
 
-for a in "${SRC_DIR}/share/crucible/artifacts/"*; do
+for a in "${SRC_DIR}/share/askel/artifacts/"*; do
     if [ -f "$a" ]; then
-        cp "$a" "${PREFIX}/share/crucible/artifacts/$(basename "$a")"
-        chmod 0644 "${PREFIX}/share/crucible/artifacts/$(basename "$a")"
+        cp "$a" "${PREFIX}/share/askel/artifacts/$(basename "$a")"
+        chmod 0644 "${PREFIX}/share/askel/artifacts/$(basename "$a")"
     fi
 done
 
-echo "installed crucible (${TARGET}, sha256=${ACTUAL_SHA}) -> ${PREFIX}/bin/crucible"
+echo "installed askel (${TARGET}, sha256=${ACTUAL_SHA}) -> ${PREFIX}/bin/askel"
 case ":${PATH:-}:" in
     *":${PREFIX}/bin:"*) ;;
-    *) echo "note: add ${PREFIX}/bin to your PATH to run 'crucible' directly" ;;
+    *) echo "note: add ${PREFIX}/bin to your PATH to run 'askel' directly" ;;
 esac

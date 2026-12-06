@@ -112,33 +112,33 @@ impl Default for CliConfig {
 
 fn print_main_help() {
     println!(
-        "crucible {VERSION} - resident tensor workspace runtime\n\
+        "askel {VERSION} - resident tensor workspace runtime\n\
          \n\
          Usage:\n\
-         \x20 crucible [dir]              open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)\n\
-         \x20 crucible models [--all]     inspect hardware fit, local models (#1..#N), and Qwen presets\n\
-         \x20 crucible pull <preset|url>  download a curated Qwen GGUF (supports multi-shard & --dry-run)\n\
-         \x20 crucible tool <subcmd...>   list, inspect, verify, pack, unpack, import, or run WASIp2 tools\n\
-         \x20 crucible pack <tool...>     export a signed single-file .crb stack cartridge (with CAS + proofs)\n\
-         \x20 crucible unpack <file.crb>  verify and import a signed .crb cartridge (0 rustc, 0 MiB VRAM)\n\
-         \x20 crucible verify [tool|crb]  re-verify Ed25519 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
-         \x20 crucible hw                 passive /sys hardware capability scan (0 /dev opens)\n\
-         \x20 crucible gfx <tool> [args]  run a shared WASIp2 graphical app in terminal (0 MiB VRAM)\n\
-         \x20 crucible demo [--auto]      guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)\n\
-         \x20 crucible test [dir]         run contained bwrap `cargo test --offline` (no model needed)\n\
-         \x20 crucible ask <prompt...>    stream a single answer against the current workspace\n\
-         \x20 crucible doctor             check bwrap, rustc, containment, wasm, models, and GPUs\n\
+         \x20 askel [dir]                 open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)\n\
+         \x20 askel models [--all]        inspect hardware fit, local models (#1..#N), and Qwen presets\n\
+         \x20 askel pull <preset|url>     download a curated Qwen GGUF (supports multi-shard & --dry-run)\n\
+         \x20 askel tool <subcmd...>      list, find, pipe, inspect, verify, pack, unpack, import, or run WASIp2 tools\n\
+         \x20 askel pack <tool...>        export a signed single-file .ask stack cartridge (with CAS + proofs)\n\
+         \x20 askel unpack <file.ask>     verify and import a signed .ask cartridge (0 rustc, 0 MiB VRAM)\n\
+         \x20 askel verify [tool|ask]     re-verify Ed25519 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
+         \x20 askel hw                    passive /sys hardware capability scan (0 /dev opens)\n\
+         \x20 askel gfx <tool> [args]     run a shared WASIp2 graphical app in terminal (0 MiB VRAM)\n\
+         \x20 askel demo [--auto]         guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)\n\
+         \x20 askel test [dir]            run contained bwrap `cargo test --offline` (no model needed)\n\
+         \x20 askel ask <prompt...>       stream a single answer against the current workspace\n\
+         \x20 askel doctor                check bwrap, rustc, containment, wasm, models, and GPUs\n\
          \n\
          Options:\n\
          \x20 --auto, --auto-model        auto-select best Qwen model & backend (GPU sm_120 vs CPU) for this host\n\
          \x20 --gpu                       use GPU qwen4exp backend (auto 3-GPU/2-GPU/1-GPU) instead of 0 MiB VRAM CPU\n\
          \x20 --gpus <list>               explicit GPU ordinals (e.g. 0, 0,2, or 0,1,2; implies --gpu)\n\
          \x20 --model <#|alias|path>      model index (#1), alias (0.5b, 1.5b, 8b, qwen4, qwen4-q8, 125b), or path\n\
-         \x20 --ple <path>                explicit PLE / Engram companion GGUF path (overrides CRUCIBLE_PLE)\n\
-         \x20 --dir <dir>                 destination directory for `crucible pull` (default: ~/.cache/crucible/models)\n\
+         \x20 --ple <path>                explicit PLE / Engram companion GGUF path (overrides ASKEL_PLE)\n\
+         \x20 --dir <dir>                 destination directory for `askel pull` (default: ~/.cache/askel/models)\n\
          \x20 --dry-run                   print resolved download URLs and shard paths without network traffic\n\
          \x20 --threads <n>               CPU worker threads (default: physical cores / 2, max 16)\n\
-         \x20 --state-dir <dir>           session directory (default: ~/.local/state/crucible/sessions)\n\
+         \x20 --state-dir <dir>           session directory (default: ~/.local/state/askel/sessions)\n\
          \x20 --pipe-in <tool[@hw:*]>     bind a WASIp2 input pipe for `/listen` (e.g. ears@hw:mic)\n\
          \x20 --pipe-out <tool[@hw:*]>    bind a WASIp2 output pipe on replies (e.g. voice@hw:pcm)\n\
          \x20 --no-save                   disable automatic NVMe session save/wake\n\
@@ -153,16 +153,16 @@ fn print_slash_help() {
          \x20 /models | /model <#|name>   inspect hardware fit or live-swap Qwen model (keeps ledgers & tools)\n\
          \x20 /open <dir> [--untrusted]   open another workspace (parks current to DDR5)\n\
          \x20 /switch <name>              instant DDR5 workspace switch\n\
-         \x20 /fork <label>               O(1) CoW fork + git worktree (crucible/<label>)\n\
+         \x20 /fork <label>               O(1) CoW fork + git worktree (askel/<label>)\n\
          \x20 /test                       run contained bwrap `cargo test --offline`\n\
          \x20 /diff                       show git diff on active workspace\n\
          \x20 /rollback                   revert files/worktree and CoW model state\n\
-         \x20 /promote [commit message]   commit edits to crucible/<label> (blocks untrusted)\n\
+         \x20 /promote [commit message]   commit edits to worktree branch (blocks untrusted)\n\
          \x20 /list | /status | /hw       list workspaces, active status, or passive /sys capability map\n\
-         \x20 /tools [name|verify|pack|unpack|import|rollback] inspect, verify, pack/unpack .crb, or manage WASIp2 tools\n\
-         \x20 /pack <tool> [out.crb]      export signed single-file .crb cartridge (with transitive compose + CAS)\n\
-         \x20 /unpack <file.crb>          verify and import signed .crb cartridge (--trust-author for external keys)\n\
-         \x20 /verify [tool | file.crb]   re-verify WASIp2 tool proofs or inspect a signed .crb cartridge\n\
+         \x20 /tools [name|verify|pack|unpack|import|rollback] inspect, verify, pack/unpack .ask, or manage WASIp2 tools\n\
+         \x20 /pack <tool> [out.ask]      export signed single-file .ask cartridge (with transitive compose + CAS)\n\
+         \x20 /unpack <file.ask>          verify and import signed .ask cartridge (--trust-author for external keys)\n\
+         \x20 /verify [tool | file.ask]   re-verify WASIp2 tool proofs or inspect a signed .ask cartridge\n\
          \x20 /pipe [in|out <tool> [hw:*]] bind WASIp2 input (`/listen`) or output I/O pipes (e.g. hw:mic / hw:pcm)\n\
          \x20 /gfx <tool> [proto] [path]  interactive terminal graphics (kitty|iterm2|sixel|blocks + touch)\n\
          \x20 /ui [tool [path] | stop]    serve interactive WASIp2 UI & /stream/<tool> video on 127.0.0.1\n\
@@ -503,7 +503,7 @@ fn probe_systemd_scope_available() -> bool {
 }
 
 fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
-    println!("crucible {VERSION} · doctor (0 MiB VRAM)");
+    println!("askel {VERSION} · doctor (0 MiB VRAM)");
 
     let repo_root = discover_repo_root();
     let pin = repo_root
@@ -606,10 +606,10 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
     let default_cpu = pick_by_tier(false);
     let default_gpu = pick_by_tier(true);
     if models.is_empty() {
-        println!("  models:       none found (run `crucible models` or `crucible pull <preset>`)");
+        println!("  models:       none found (run `askel models` or `askel pull <preset>`)");
     } else {
         println!(
-            "  models:       {} discovered (run `crucible models` for hardware fit & pull presets)",
+            "  models:       {} discovered (run `askel models` for hardware fit & pull presets)",
             models.len()
         );
         for m in &models {
@@ -713,7 +713,9 @@ enum SessionOutcome {
 
 fn resolve_startup_model_and_backend(cfg: &CliConfig) -> Result<(DiscoveredModel, bool), String> {
     let hw = detect_host_profile(cfg);
-    let env_model = env::var("CRUCIBLE_MODEL").ok().filter(|s| !s.trim().is_empty());
+    let env_model = crucible_serve::askel_env("MODEL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
     if cfg.explicit_model.is_some() || env_model.is_some() {
         let m = discover_any_model(cfg.prefer_gpu, cfg.explicit_model.as_deref())?;
@@ -1003,7 +1005,7 @@ impl CpuSession {
             .unwrap_or_default();
         let wake_tag = if woke { " · restored" } else { "" };
         println!(
-            "crucible {VERSION} · cpu · {} · 0 MiB VRAM",
+            "askel {VERSION} · cpu · {} · 0 MiB VRAM",
             self.discovered.display_name
         );
         println!(
@@ -1022,7 +1024,7 @@ impl CpuSession {
         editor.set_model_completions(current_model_completion_names());
         let mut outcome = SessionOutcome::Quit;
         loop {
-            let active = self.mgr.active_name().unwrap_or("crucible");
+            let active = self.mgr.active_name().unwrap_or("askel");
             let prompt = format!("{active}> ");
             let ws_names: Vec<String> = self
                 .mgr
@@ -1681,7 +1683,7 @@ fn run_gpu_session(
         .unwrap_or_default();
     let wake_tag = if woke { " · restored" } else { "" };
     println!(
-        "crucible {VERSION} · gpu · {} · {} · {} hot slots{}",
+        "askel {VERSION} · gpu · {} · {} · {} hot slots{}",
         discovered.display_name,
         topo.label(),
         engine.hot_cache_occupied(),
@@ -1697,7 +1699,7 @@ fn run_gpu_session(
     editor.set_model_completions(current_model_completion_names());
     let mut outcome = SessionOutcome::Quit;
     loop {
-        let active = mgr.active_name().unwrap_or("crucible");
+        let active = mgr.active_name().unwrap_or("askel");
         let prompt = format!("{active}> ");
         let ws_names: Vec<String> = mgr
             .list_workspaces()
@@ -2291,7 +2293,7 @@ fn run_demo(cfg: &CliConfig, auto: bool) -> Result<(), String> {
     let res = (|| -> Result<(), String> {
         let mut session = CpuSession::boot(cfg, state_dir, false)?;
         println!(
-            "crucible {VERSION} · demo · cpu · {} · 0 MiB VRAM",
+            "askel {VERSION} · demo · cpu · {} · 0 MiB VRAM",
             session.discovered.display_name
         );
 
@@ -2509,7 +2511,7 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
 // Argument Parsing & Entrypoint
 // ---------------------------------------------------------------------------
 
-fn run() -> Result<(), String> {
+pub(crate) fn run() -> Result<(), String> {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let mut cfg = CliConfig::default();
     let mut pos: Vec<String> = Vec::new();
@@ -2529,7 +2531,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("crucible {VERSION}");
+                println!("askel {VERSION}");
                 return Ok(());
             }
             "--gpu" => {

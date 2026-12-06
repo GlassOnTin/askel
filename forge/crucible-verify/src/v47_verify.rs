@@ -228,7 +228,7 @@ fn main() {
     let insp = store.inspect_tool("scsi_probe")?;
     if !insp.static_inspection.network_imports.is_empty()
         || !insp.static_inspection.filesystem_imports.is_empty()
-        || insp.static_inspection.hw_imports != vec!["crucible:hw/bus@0.1.0".to_string()]
+        || insp.static_inspection.hw_imports != vec!["askel:hw/bus@0.1.0".to_string()]
     {
         return Err(format!(
             "Gate 1 FAIL: unexpected WASI/HW imports on scsi_probe: {:?}",
@@ -443,7 +443,7 @@ Now forge a self-contained WASIp2 optical CD hardware driver + 240x160 Netpbm P6
     let inspect = store.inspect_tool("cd_deck")?;
     if !inspect.static_inspection.network_imports.is_empty()
         || !inspect.static_inspection.filesystem_imports.is_empty()
-        || inspect.static_inspection.hw_imports != vec!["crucible:hw/bus@0.1.0".to_string()]
+        || inspect.static_inspection.hw_imports != vec!["askel:hw/bus@0.1.0".to_string()]
     {
         return Err(format!(
             "Gate 2 FAIL: unexpected imports in Qwen4-forged cd_deck: {:?}",

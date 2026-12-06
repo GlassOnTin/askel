@@ -1122,7 +1122,7 @@ impl WorkspaceManager {
         max_tokens: usize,
         on_piece: F,
     ) -> Result<AskMetrics, String> {
-        let use_mtp = engine.has_mtp() && std::env::var_os("CRUCIBLE_DISABLE_MTP").is_none();
+        let use_mtp = engine.has_mtp() && crate::askel_env_os("DISABLE_MTP").is_none();
         self.ask_streaming_opts(prompt, engine, pools, tok, max_tokens, use_mtp, on_piece)
     }
 
@@ -1369,7 +1369,7 @@ impl WorkspaceManager {
             .active_name
             .clone()
             .ok_or_else(|| "no active GPU workspace; run `open` first".to_string())?;
-        let use_mtp = engine.has_mtp() && std::env::var_os("CRUCIBLE_DISABLE_MTP").is_none();
+        let use_mtp = engine.has_mtp() && crate::askel_env_os("DISABLE_MTP").is_none();
 
         let (ws_root, imm_paths, taint, pre_ledger_len, pre_parked) = {
             let entry = self

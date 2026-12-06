@@ -1,5 +1,6 @@
-//! Zero-dependency Canonical ABI guest shims (`crucible_hw`, `crucible_tools`, `crucible_blobs`)
-//! and contained offline `bwrap` `rustc --target=wasm32-wasip2` compiler (`+simd128`, `opt-level=3`).
+//! Zero-dependency Canonical ABI guest shims (`askel_hw`, `askel_tools`, `askel_blobs`, with
+//! `crucible_*` compatibility aliases) and contained offline `bwrap` `rustc --target=wasm32-wasip2`
+//! compiler (`+simd128`, `opt-level=3`).
 
 use std::env;
 use std::fs;
@@ -22,19 +23,20 @@ pub struct WasmToolchain {
     pub sysroot: PathBuf,
 }
 
-/// Zero-dependency Canonical ABI guest shim for `crucible:hw/bus@0.1.0`, automatically linked into
-/// single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references `crucible_hw`.
-pub const GUEST_CRUCIBLE_HW_SHIM: &str = r#"
+/// Zero-dependency Canonical ABI guest shim for `askel:hw/bus@0.1.0`, automatically linked into
+/// single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references `askel_hw`
+/// or `crucible_hw`.
+pub const GUEST_ASKEL_HW_SHIM: &str = r#"
 #[allow(dead_code)]
-pub mod crucible_hw {
+pub mod askel_hw {
     #[used]
-    #[unsafe(link_section = "component-type:crucible:hw:0.1.0")]
-    pub static _COMPONENT_TYPE: [u8; 254] = [0,97,115,109,13,0,1,0,0,25,22,119,105,116,45,99,111,109,112,111,110,101,110,116,45,101,110,99,111,100,105,110,103,4,0,7,153,1,1,65,2,1,65,2,1,66,10,1,106,1,115,1,115,1,64,0,0,0,4,0,4,105,110,102,111,1,1,1,112,125,1,106,1,2,1,115,1,64,2,2,116,120,2,6,114,120,45,108,101,110,121,0,3,4,0,4,120,102,101,114,1,4,1,106,1,121,1,115,1,64,1,7,115,97,109,112,108,101,115,2,0,5,4,0,9,112,99,109,45,119,114,105,116,101,1,6,3,0,21,99,114,117,99,105,98,108,101,58,104,119,47,98,117,115,64,48,46,49,46,48,5,0,4,0,24,99,114,117,99,105,98,108,101,58,104,119,47,100,114,105,118,101,114,64,48,46,49,46,48,4,0,11,12,1,0,6,100,114,105,118,101,114,3,0,0,0,47,9,112,114,111,100,117,99,101,114,115,1,12,112,114,111,99,101,115,115,101,100,45,98,121,1,13,119,105,116,45,99,111,109,112,111,110,101,110,116,7,48,46,50,54,51,46,48];
+    #[unsafe(link_section = "component-type:askel:hw:0.1.0")]
+    pub static _COMPONENT_TYPE: [u8; 248] = [0,97,115,109,13,0,1,0,0,25,22,119,105,116,45,99,111,109,112,111,110,101,110,116,45,101,110,99,111,100,105,110,103,4,0,7,147,1,1,65,2,1,65,2,1,66,10,1,106,1,115,1,115,1,64,0,0,0,4,0,4,105,110,102,111,1,1,1,112,125,1,106,1,2,1,115,1,64,2,2,116,120,2,6,114,120,45,108,101,110,121,0,3,4,0,4,120,102,101,114,1,4,1,106,1,121,1,115,1,64,1,7,115,97,109,112,108,101,115,2,0,5,4,0,9,112,99,109,45,119,114,105,116,101,1,6,3,0,18,97,115,107,101,108,58,104,119,47,98,117,115,64,48,46,49,46,48,5,0,4,0,21,97,115,107,101,108,58,104,119,47,100,114,105,118,101,114,64,48,46,49,46,48,4,0,11,12,1,0,6,100,114,105,118,101,114,3,0,0,0,47,9,112,114,111,100,117,99,101,114,115,1,12,112,114,111,99,101,115,115,101,100,45,98,121,1,13,119,105,116,45,99,111,109,112,111,110,101,110,116,7,48,46,50,54,51,46,48];
 
     #[repr(C, align(4))]
     struct RetArea([usize; 3]);
 
-    #[link(wasm_import_module = "crucible:hw/bus@0.1.0")]
+    #[link(wasm_import_module = "askel:hw/bus@0.1.0")]
     unsafe extern "C" {
         #[link_name = "info"]
         fn raw_info(ret: *mut RetArea);
@@ -192,22 +194,25 @@ pub mod crucible_hw {
         xfer(&[0x00], max_len.clamp(1, 4096))
     }
 }
+#[allow(unused_imports)]
+pub use askel_hw as crucible_hw;
 "#;
+pub const GUEST_CRUCIBLE_HW_SHIM: &str = GUEST_ASKEL_HW_SHIM;
 
-/// Zero-dependency Canonical ABI guest shim for `crucible:tools/compose@0.1.0`, automatically
+/// Zero-dependency Canonical ABI guest shim for `askel:tools/compose@0.1.0`, automatically
 /// linked into single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references
-/// `crucible_tools` (`V50`).
-pub const GUEST_CRUCIBLE_TOOLS_SHIM: &str = r#"
+/// `askel_tools` or `crucible_tools` (`V50`).
+pub const GUEST_ASKEL_TOOLS_SHIM: &str = r#"
 #[allow(dead_code)]
-pub mod crucible_tools {
+pub mod askel_tools {
     #[used]
-    #[unsafe(link_section = "component-type:crucible:tools:0.1.0")]
-    pub static _COMPONENT_TYPE: [u8; 212] = [0,97,115,109,13,0,1,0,0,25,22,119,105,116,45,99,111,109,112,111,110,101,110,116,45,101,110,99,111,100,105,110,103,4,0,7,112,1,65,2,1,65,2,1,66,4,1,112,125,1,106,1,0,1,115,1,64,2,6,116,97,114,103,101,116,115,5,105,110,112,117,116,0,0,1,4,0,4,99,97,108,108,1,2,3,0,28,99,114,117,99,105,98,108,101,58,116,111,111,108,115,47,99,111,109,112,111,115,101,64,48,46,49,46,48,5,0,4,0,27,99,114,117,99,105,98,108,101,58,116,111,111,108,115,47,99,97,108,108,101,114,64,48,46,49,46,48,4,0,11,12,1,0,6,99,97,108,108,101,114,3,0,0,0,47,9,112,114,111,100,117,99,101,114,115,1,12,112,114,111,99,101,115,115,101,100,45,98,121,1,13,119,105,116,45,99,111,109,112,111,110,101,110,116,7,48,46,50,54,51,46,48];
+    #[unsafe(link_section = "component-type:askel:tools:0.1.0")]
+    pub static _COMPONENT_TYPE: [u8; 206] = [0,97,115,109,13,0,1,0,0,25,22,119,105,116,45,99,111,109,112,111,110,101,110,116,45,101,110,99,111,100,105,110,103,4,0,7,106,1,65,2,1,65,2,1,66,4,1,112,125,1,106,1,0,1,115,1,64,2,6,116,97,114,103,101,116,115,5,105,110,112,117,116,0,0,1,4,0,4,99,97,108,108,1,2,3,0,25,97,115,107,101,108,58,116,111,111,108,115,47,99,111,109,112,111,115,101,64,48,46,49,46,48,5,0,4,0,24,97,115,107,101,108,58,116,111,111,108,115,47,99,97,108,108,101,114,64,48,46,49,46,48,4,0,11,12,1,0,6,99,97,108,108,101,114,3,0,0,0,47,9,112,114,111,100,117,99,101,114,115,1,12,112,114,111,99,101,115,115,101,100,45,98,121,1,13,119,105,116,45,99,111,109,112,111,110,101,110,116,7,48,46,50,54,51,46,48];
 
     #[repr(C, align(4))]
     struct RetArea([usize; 3]);
 
-    #[link(wasm_import_module = "crucible:tools/compose@0.1.0")]
+    #[link(wasm_import_module = "askel:tools/compose@0.1.0")]
     unsafe extern "C" {
         #[link_name = "call"]
         fn raw_call(
@@ -242,22 +247,25 @@ pub mod crucible_tools {
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 }
+#[allow(unused_imports)]
+pub use askel_tools as crucible_tools;
 "#;
+pub const GUEST_CRUCIBLE_TOOLS_SHIM: &str = GUEST_ASKEL_TOOLS_SHIM;
 
-/// Zero-dependency Canonical ABI guest shim for `crucible:blobs/cas@0.1.0`, automatically linked
+/// Zero-dependency Canonical ABI guest shim for `askel:blobs/cas@0.1.0`, automatically linked
 /// into single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references
-/// `crucible_blobs` (`V54`).
-pub const GUEST_CRUCIBLE_BLOBS_SHIM: &str = r#"
+/// `askel_blobs` or `crucible_blobs` (`V54`).
+pub const GUEST_ASKEL_BLOBS_SHIM: &str = r#"
 #[allow(dead_code)]
-pub mod crucible_blobs {
+pub mod askel_blobs {
     #[used]
-    #[unsafe(link_section = "component-type:crucible:blobs:0.1.0")]
-    pub static _COMPONENT_TYPE: [u8; 205] = [0,97,115,109,13,0,1,0,0,25,22,119,105,116,45,99,111,109,112,111,110,101,110,116,45,101,110,99,111,100,105,110,103,4,0,7,105,1,65,2,1,65,2,1,66,4,1,112,125,1,106,1,0,1,115,1,64,2,6,115,104,97,50,53,54,115,3,114,101,113,0,0,1,4,0,3,103,101,116,1,2,3,0,24,99,114,117,99,105,98,108,101,58,98,108,111,98,115,47,99,97,115,64,48,46,49,46,48,5,0,4,0,27,99,114,117,99,105,98,108,101,58,98,108,111,98,115,47,114,101,97,100,101,114,64,48,46,49,46,48,4,0,11,12,1,0,6,114,101,97,100,101,114,3,0,0,0,47,9,112,114,111,100,117,99,101,114,115,1,12,112,114,111,99,101,115,115,101,100,45,98,121,1,13,119,105,116,45,99,111,109,112,111,110,101,110,116,7,48,46,50,54,51,46,48];
+    #[unsafe(link_section = "component-type:askel:blobs:0.1.0")]
+    pub static _COMPONENT_TYPE: [u8; 199] = [0,97,115,109,13,0,1,0,0,25,22,119,105,116,45,99,111,109,112,111,110,101,110,116,45,101,110,99,111,100,105,110,103,4,0,7,99,1,65,2,1,65,2,1,66,4,1,112,125,1,106,1,0,1,115,1,64,2,6,115,104,97,50,53,54,115,3,114,101,113,0,0,1,4,0,3,103,101,116,1,2,3,0,21,97,115,107,101,108,58,98,108,111,98,115,47,99,97,115,64,48,46,49,46,48,5,0,4,0,24,97,115,107,101,108,58,98,108,111,98,115,47,114,101,97,100,101,114,64,48,46,49,46,48,4,0,11,12,1,0,6,114,101,97,100,101,114,3,0,0,0,47,9,112,114,111,100,117,99,101,114,115,1,12,112,114,111,99,101,115,115,101,100,45,98,121,1,13,119,105,116,45,99,111,109,112,111,110,101,110,116,7,48,46,50,54,51,46,48];
 
     #[repr(C, align(4))]
     struct RetArea([usize; 3]);
 
-    #[link(wasm_import_module = "crucible:blobs/cas@0.1.0")]
+    #[link(wasm_import_module = "askel:blobs/cas@0.1.0")]
     unsafe extern "C" {
         #[link_name = "get"]
         fn raw_get(
@@ -311,7 +319,10 @@ pub mod crucible_blobs {
         Ok(out)
     }
 }
+#[allow(unused_imports)]
+pub use askel_blobs as crucible_blobs;
 "#;
+pub const GUEST_CRUCIBLE_BLOBS_SHIM: &str = GUEST_ASKEL_BLOBS_SHIM;
 
 fn check_rustc_has_wasip2(rustc: &Path) -> Option<WasmToolchain> {
     if !rustc.is_file() {
@@ -333,15 +344,15 @@ fn check_rustc_has_wasip2(rustc: &Path) -> Option<WasmToolchain> {
 }
 
 /// Dynamically locate a `rustc` binary + sysroot containing `lib/rustlib/wasm32-wasip2`.
-/// Checks `CRUCIBLE_WASM_RUSTC`, active `rustc`, `$RUSTUP_HOME/toolchains/*`, and `/usr`.
+/// Checks `ASKEL_WASM_RUSTC` (`CRUCIBLE_WASM_RUSTC`), active `rustc`, `$RUSTUP_HOME/toolchains/*`, and `/usr`.
 pub fn discover_wasm_rustc() -> Result<WasmToolchain, String> {
-    if let Ok(explicit) = env::var("CRUCIBLE_WASM_RUSTC") {
+    if let Ok(explicit) = crate::askel_env("WASM_RUSTC") {
         let p = PathBuf::from(explicit.trim());
         if let Some(tc) = check_rustc_has_wasip2(&p) {
             return Ok(tc);
         }
         return Err(format!(
-            "CRUCIBLE_WASM_RUSTC='{}' does not have lib/rustlib/wasm32-wasip2",
+            "ASKEL_WASM_RUSTC='{}' does not have lib/rustlib/wasm32-wasip2",
             p.display()
         ));
     }
@@ -411,7 +422,7 @@ pub fn discover_wasm_rustc() -> Result<WasmToolchain, String> {
         return Ok(tc);
     }
 
-    Err("no rustc toolchain with lib/rustlib/wasm32-wasip2 found (install via `rustup target add wasm32-wasip2` or set CRUCIBLE_WASM_RUSTC)".into())
+    Err("no rustc toolchain with lib/rustlib/wasm32-wasip2 found (install via `rustup target add wasm32-wasip2` or set ASKEL_WASM_RUSTC)".into())
 }
 
 fn systemd_user_scope_available() -> bool {
@@ -498,17 +509,26 @@ pub fn compile_rust_to_wasip2_contained(
     let src_path = work_dir.join("tool.rs");
     let out_path = work_dir.join("tool.wasm");
     let mut effective_source = rust_source.to_string();
-    if rust_source.contains("crucible_hw") && !rust_source.contains("mod crucible_hw") {
+    if (rust_source.contains("askel_hw") || rust_source.contains("crucible_hw"))
+        && !rust_source.contains("mod askel_hw")
+        && !rust_source.contains("mod crucible_hw")
+    {
         effective_source.push('\n');
-        effective_source.push_str(GUEST_CRUCIBLE_HW_SHIM);
+        effective_source.push_str(GUEST_ASKEL_HW_SHIM);
     }
-    if rust_source.contains("crucible_tools") && !rust_source.contains("mod crucible_tools") {
+    if (rust_source.contains("askel_tools") || rust_source.contains("crucible_tools"))
+        && !rust_source.contains("mod askel_tools")
+        && !rust_source.contains("mod crucible_tools")
+    {
         effective_source.push('\n');
-        effective_source.push_str(GUEST_CRUCIBLE_TOOLS_SHIM);
+        effective_source.push_str(GUEST_ASKEL_TOOLS_SHIM);
     }
-    if rust_source.contains("crucible_blobs") && !rust_source.contains("mod crucible_blobs") {
+    if (rust_source.contains("askel_blobs") || rust_source.contains("crucible_blobs"))
+        && !rust_source.contains("mod askel_blobs")
+        && !rust_source.contains("mod crucible_blobs")
+    {
         effective_source.push('\n');
-        effective_source.push_str(GUEST_CRUCIBLE_BLOBS_SHIM);
+        effective_source.push_str(GUEST_ASKEL_BLOBS_SHIM);
     }
     fs::write(&src_path, effective_source)
         .map_err(|e| format!("write {}: {e}", src_path.display()))?;

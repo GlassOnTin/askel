@@ -1286,7 +1286,7 @@ pub fn execute_resident_tool_call_cancellable(
             if taint != WorkspaceTaint::Clean {
                 return SingleToolOutcome::msg(
                     call.name.clone(),
-                    "ERROR: TaintEscalationDenied: UntrustedExternal workspace cannot export .crb cartridges"
+                    "ERROR: TaintEscalationDenied: UntrustedExternal workspace cannot export .ask cartridges"
                         .to_string(),
                 );
             }
@@ -1317,17 +1317,18 @@ pub fn execute_resident_tool_call_cancellable(
                 .trim();
             let default_rel = root_tools
                 .first()
-                .map(|t| format!("{t}.crb"))
+                .map(|t| format!("{t}.ask"))
                 .unwrap_or_default();
             let out_rel = if out_rel_raw.is_empty() {
                 default_rel.as_str()
             } else {
                 out_rel_raw
             };
-            if !out_rel.to_ascii_lowercase().ends_with(".crb") {
+            let out_lc = out_rel.to_ascii_lowercase();
+            if !out_lc.ends_with(".ask") && !out_lc.ends_with(".crb") {
                 return SingleToolOutcome::msg(
                     call.name.clone(),
-                    format!("ERROR: InvalidCartridgePath: output_path '{out_rel}' must end with .crb"),
+                    format!("ERROR: InvalidCartridgePath: output_path '{out_rel}' must end with .ask"),
                 );
             }
             if is_hw_bus_spec(out_rel) || is_immutable_rel_path(out_rel, immutable_rel_paths) {
@@ -1358,7 +1359,7 @@ pub fn execute_resident_tool_call_cancellable(
                             SingleToolOutcome {
                                 tool_name: call.name.clone(),
                                 output: format!(
-                                    "OK: exported signed CRUCCRB1 cartridge '{out_rel}' ({} B, entry={}, tools={:?}, cas_blobs={}, author={pk12}, sha256={pay12}, 0 ambient hw grants)",
+                                    "OK: exported signed ASKELCB1 cartridge '{out_rel}' ({} B, entry={}, tools={:?}, cas_blobs={}, author={pk12}, sha256={pay12}, 0 ambient hw grants)",
                                     receipt.total_bytes,
                                     receipt.entry_tool,
                                     receipt.tools_packed,

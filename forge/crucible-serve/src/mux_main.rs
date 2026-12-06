@@ -657,9 +657,9 @@ fn dispatch_cpu_line(
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut backend_mode = BackendMode::Auto;
-    let mut model_path = std::env::var("CRUCIBLE_MODEL").unwrap_or_default();
+    let mut model_path = crucible_serve::askel_env("MODEL").unwrap_or_default();
     let mut cubin_path = PathBuf::from(
-        std::env::var("CRUCIBLE_CUBIN")
+        crucible_serve::askel_env("CUBIN")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_CUBIN_PATH.to_string()),
