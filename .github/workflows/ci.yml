@@ -63,6 +63,7 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v47-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v48-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v49-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v50-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible models --all
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible pull qwen3-8b --dry-run
 

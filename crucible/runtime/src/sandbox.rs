@@ -56,11 +56,34 @@ pub trait HwBusCapability: Send + Sync {
     fn pcm_write(&self, samples: &[u8]) -> Result<u32, String>;
 }
 
+/// Maximum nested `crucible:tools/compose@0.1.0` call depth within a single `WASIp2` execution.
+pub const MAX_COMPOSE_DEPTH: u32 = 8;
+
+/// Capability-scoped direct `WASIp2`-to-`WASIp2` functional composition broker (`V50`).
+///
+/// Allows a `WASIp2` component to invoke verified content-addressed or registered `WASIp2`
+/// functions (`"name"`, `"name@sha256"`, or `"@sha256"`) in microseconds without LLM token
+/// round-trips, enforcing shared fuel conservation, bounded call depth, and zero ambient
+/// hardware escalation.
+pub trait ToolComposer: Send + Sync {
+    /// Invoke `target` with `input` on `stdin`, bounded by `fuel_budget` and `depth`.
+    /// Returns `(stdout_bytes, fuel_used)`.
+    fn call_composed(
+        &self,
+        target: &str,
+        input: &[u8],
+        fuel_budget: u64,
+        depth: u32,
+    ) -> Result<(Vec<u8>, u64), String>;
+}
+
 struct SandboxState {
     table: ResourceTable,
     wasi: WasiCtx,
     limits: StoreLimits,
     hw_bus: Option<Arc<dyn HwBusCapability>>,
+    composer: Option<Arc<dyn ToolComposer>>,
+    compose_depth: u32,
 }
 
 impl WasiView for SandboxState {
@@ -82,6 +105,7 @@ pub struct WasmStaticInspection {
     pub network_imports: Vec<String>,
     pub filesystem_imports: Vec<String>,
     pub hw_imports: Vec<String>,
+    pub compose_imports: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -191,10 +215,10 @@ impl Wasip2Sandbox {
         cfg.epoch_interruption(true);
         cfg.cranelift_opt_level(wasmtime::OptLevel::Speed);
         let mut pool = PoolingAllocationConfig::default();
-        pool.total_component_instances(4);
-        pool.total_core_instances(8);
-        pool.total_memories(8);
-        pool.total_tables(8);
+        pool.total_component_instances(24);
+        pool.total_core_instances(64);
+        pool.total_memories(24);
+        pool.total_tables(64);
         pool.max_memory_size(16 * 1024 * 1024);
         cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
 
@@ -249,6 +273,56 @@ impl Wasip2Sandbox {
                     },
                 )
                 .map_err(|e| format!("func_wrap(crucible:hw/bus.pcm-write) failed: {e}"))?;
+        }
+        {
+            let mut comp_inst = linker
+                .instance("crucible:tools/compose@0.1.0")
+                .map_err(|e| format!("linker.instance(crucible:tools/compose@0.1.0) failed: {e}"))?;
+            comp_inst
+                .func_wrap(
+                    "call",
+                    |mut store: wasmtime::StoreContextMut<'_, SandboxState>,
+                     (target, input): (String, Vec<u8>)|
+                     -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
+                        let depth = store.data().compose_depth;
+                        if depth >= MAX_COMPOSE_DEPTH {
+                            let rem = store.get_fuel().unwrap_or(0);
+                            let _ = store.set_fuel(rem.saturating_sub(5_000));
+                            return Ok((Err(format!(
+                                "ComposeDepthExceeded: depth {depth} >= max {MAX_COMPOSE_DEPTH}"
+                            )),));
+                        }
+                        let Some(composer) = store.data().composer.clone() else {
+                            return Ok((Err(
+                                "CapabilityDenied: no tool composer attached to this Wasm invocation"
+                                    .into(),
+                            ),));
+                        };
+                        let rem_fuel = store.get_fuel().unwrap_or(0);
+                        if rem_fuel <= 2_000 {
+                            let _ = store.set_fuel(0);
+                            return Ok((Err("ResourceLimitExceeded::OutOfFuel".into()),));
+                        }
+                        let budget = rem_fuel - 1_000;
+                        match composer.call_composed(&target, &input, budget, depth + 1) {
+                            Ok((out_bytes, callee_fuel)) => {
+                                let charge = callee_fuel.max(1_000).min(rem_fuel);
+                                let _ = store.set_fuel(rem_fuel - charge);
+                                Ok((Ok(out_bytes),))
+                            }
+                            Err(err_msg) => {
+                                let charge = if err_msg.contains("OutOfFuel") {
+                                    budget.min(rem_fuel)
+                                } else {
+                                    10_000.min(rem_fuel)
+                                };
+                                let _ = store.set_fuel(rem_fuel - charge);
+                                Ok((Err(err_msg),))
+                            }
+                        }
+                    },
+                )
+                .map_err(|e| format!("func_wrap(crucible:tools/compose.call) failed: {e}"))?;
         }
 
         let epoch_stop = Arc::new(AtomicBool::new(false));
@@ -377,10 +451,15 @@ impl Wasip2Sandbox {
         let mut network_imports = Vec::new();
         let mut filesystem_imports = Vec::new();
         let mut hw_imports = Vec::new();
+        let mut compose_imports = Vec::new();
         for imp in &imports {
             let lc = imp.to_ascii_lowercase();
             if lc.starts_with("crucible:hw/") {
                 hw_imports.push(imp.clone());
+                continue;
+            }
+            if lc.starts_with("crucible:tools/") {
+                compose_imports.push(imp.clone());
                 continue;
             }
             if lc.contains("sockets")
@@ -406,6 +485,7 @@ impl Wasip2Sandbox {
             network_imports,
             filesystem_imports,
             hw_imports,
+            compose_imports,
         })
     }
 
@@ -442,10 +522,32 @@ impl Wasip2Sandbox {
         limits_cfg: WasmResourceLimits,
         hw_bus: Option<Arc<dyn HwBusCapability>>,
     ) -> Result<WasmExecResult, String> {
-        let guard = self.tools.lock().map_err(|_| "sandbox lock poisoned".to_string())?;
-        let tool = guard
-            .get(name)
-            .ok_or_else(|| format!("WASIp2 tool '{name}' is not loaded"))?;
+        self.run_tool_with_caps(name, args, stdin_bytes, limits_cfg, hw_bus, None, 0)
+    }
+
+    /// Instantiate and execute a precompiled WASIp2 component with optional hardware bus and
+    /// direct `WASIp2`-to-`WASIp2` [`ToolComposer`] capabilities (`V50`).
+    pub fn run_tool_with_caps(
+        &self,
+        name: &str,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        limits_cfg: WasmResourceLimits,
+        hw_bus: Option<Arc<dyn HwBusCapability>>,
+        composer: Option<Arc<dyn ToolComposer>>,
+        compose_depth: u32,
+    ) -> Result<WasmExecResult, String> {
+        let cmd_pre = {
+            let guard = self
+                .tools
+                .lock()
+                .map_err(|_| "sandbox lock poisoned".to_string())?;
+            guard
+                .get(name)
+                .ok_or_else(|| format!("WASIp2 tool '{name}' is not loaded"))?
+                .cmd_pre
+                .clone()
+        };
 
         let stdout = MemoryOutputPipe::new(2 * 1024 * 1024);
         let stderr = MemoryOutputPipe::new(64 * 1024);
@@ -474,6 +576,8 @@ impl Wasip2Sandbox {
                 .tables(4)
                 .build(),
             hw_bus,
+            composer,
+            compose_depth,
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -484,8 +588,7 @@ impl Wasip2Sandbox {
         store.set_epoch_deadline(epoch_ticks);
 
         let t_inst = Instant::now();
-        let command = tool
-            .cmd_pre
+        let command = cmd_pre
             .instantiate(&mut store)
             .map_err(|e| format!("WASIp2 instantiate({name}) failed: {e}"))?;
         let instantiate_us = t_inst.elapsed().as_secs_f64() * 1_000_000.0;
@@ -568,6 +671,8 @@ impl Wasip2Sandbox {
                 .tables(4)
                 .build(),
             hw_bus: None,
+            composer: None,
+            compose_depth: 0,
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);

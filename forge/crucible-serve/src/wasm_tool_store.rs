@@ -16,15 +16,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io::Read;
+use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crucible_runtime::sandbox::{
-    inspect_proc_self_maps, HwBusCapability, ProcessMapsAudit, WasmResourceLimits,
+    inspect_proc_self_maps, HwBusCapability, ProcessMapsAudit, ToolComposer, WasmResourceLimits,
     WasmStaticInspection, Wasip2Sandbox,
 };
 use crucible_runtime::sha256::{digest_to_hex, sha256_bytes};
@@ -186,6 +187,56 @@ pub mod crucible_hw {
 
     pub fn hid_report_descriptor(max_len: u32) -> Result<Vec<u8>, String> {
         xfer(&[0x00], max_len.clamp(1, 4096))
+    }
+}
+"#;
+
+/// Zero-dependency Canonical ABI guest shim for `crucible:tools/compose@0.1.0`, automatically
+/// linked into single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references
+/// `crucible_tools` (`V50`).
+pub const GUEST_CRUCIBLE_TOOLS_SHIM: &str = r#"
+#[allow(dead_code)]
+pub mod crucible_tools {
+    #[used]
+    #[unsafe(link_section = "component-type:crucible:tools:0.1.0")]
+    pub static _COMPONENT_TYPE: [u8; 212] = [0,97,115,109,13,0,1,0,0,25,22,119,105,116,45,99,111,109,112,111,110,101,110,116,45,101,110,99,111,100,105,110,103,4,0,7,112,1,65,2,1,65,2,1,66,4,1,112,125,1,106,1,0,1,115,1,64,2,6,116,97,114,103,101,116,115,5,105,110,112,117,116,0,0,1,4,0,4,99,97,108,108,1,2,3,0,28,99,114,117,99,105,98,108,101,58,116,111,111,108,115,47,99,111,109,112,111,115,101,64,48,46,49,46,48,5,0,4,0,27,99,114,117,99,105,98,108,101,58,116,111,111,108,115,47,99,97,108,108,101,114,64,48,46,49,46,48,4,0,11,12,1,0,6,99,97,108,108,101,114,3,0,0,0,47,9,112,114,111,100,117,99,101,114,115,1,12,112,114,111,99,101,115,115,101,100,45,98,121,1,13,119,105,116,45,99,111,109,112,111,110,101,110,116,7,48,46,50,54,51,46,48];
+
+    #[repr(C, align(4))]
+    struct RetArea([usize; 3]);
+
+    #[link(wasm_import_module = "crucible:tools/compose@0.1.0")]
+    unsafe extern "C" {
+        #[link_name = "call"]
+        fn raw_call(
+            t_ptr: *const u8,
+            t_len: usize,
+            in_ptr: *const u8,
+            in_len: usize,
+            ret: *mut RetArea,
+        );
+    }
+
+    pub fn call(target: &str, input: &[u8]) -> Result<Vec<u8>, String> {
+        let mut r = RetArea([0; 3]);
+        unsafe {
+            raw_call(
+                target.as_ptr(),
+                target.len(),
+                input.as_ptr(),
+                input.len(),
+                &mut r,
+            );
+            if r.0[0] == 0 {
+                Ok(Vec::from_raw_parts(r.0[1] as *mut u8, r.0[2], r.0[2]))
+            } else {
+                Err(String::from_raw_parts(r.0[1] as *mut u8, r.0[2], r.0[2]))
+            }
+        }
+    }
+
+    pub fn call_str(target: &str, input: &str) -> Result<String, String> {
+        let out = call(target, input.as_bytes())?;
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 }
 "#;
@@ -537,13 +588,15 @@ pub fn compile_rust_to_wasip2_contained(rust_source: &str) -> Result<(Vec<u8>, f
         .map_err(|e| format!("mkdir {}: {e}", work_dir.display()))?;
     let src_path = work_dir.join("tool.rs");
     let out_path = work_dir.join("tool.wasm");
-    let effective_source = if rust_source.contains("crucible_hw")
-        && !rust_source.contains("mod crucible_hw")
-    {
-        format!("{rust_source}\n{GUEST_CRUCIBLE_HW_SHIM}")
-    } else {
-        rust_source.to_string()
-    };
+    let mut effective_source = rust_source.to_string();
+    if rust_source.contains("crucible_hw") && !rust_source.contains("mod crucible_hw") {
+        effective_source.push('\n');
+        effective_source.push_str(GUEST_CRUCIBLE_HW_SHIM);
+    }
+    if rust_source.contains("crucible_tools") && !rust_source.contains("mod crucible_tools") {
+        effective_source.push('\n');
+        effective_source.push_str(GUEST_CRUCIBLE_TOOLS_SHIM);
+    }
     fs::write(&src_path, effective_source)
         .map_err(|e| format!("write {}: {e}", src_path.display()))?;
 
@@ -767,7 +820,13 @@ fn builtin_seed_specs() -> &'static [SeededBuiltinCache] {
 }
 
 /// Shared content-addressed, Ed25519-signed `W^X` `WASIp2` tool store.
+#[derive(Clone)]
 pub struct WasmToolStore {
+    inner: Arc<WasmToolStoreInner>,
+}
+
+pub struct WasmToolStoreInner {
+    self_weak: Weak<WasmToolStoreInner>,
     root_dir: PathBuf,
     blobs_dir: PathBuf,
     sources_dir: PathBuf,
@@ -779,6 +838,111 @@ pub struct WasmToolStore {
     /// Maps loaded tool name -> precompiled SHA-256 hex inside `self.sandbox`.
     loaded_sha: Mutex<HashMap<String, String>>,
     forge_count: AtomicU64,
+}
+
+impl Deref for WasmToolStore {
+    type Target = WasmToolStoreInner;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl ToolComposer for WasmToolStoreInner {
+    fn call_composed(
+        &self,
+        target: &str,
+        input: &[u8],
+        fuel_budget: u64,
+        depth: u32,
+    ) -> Result<(Vec<u8>, u64), String> {
+        let store = WasmToolStore {
+            inner: self
+                .self_weak
+                .upgrade()
+                .ok_or_else(|| "ToolStoreDropped".to_string())?,
+        };
+        let t = target.trim();
+        if t.is_empty() {
+            return Err("InvalidComposeTarget: empty target".into());
+        }
+        let sandbox_key = if let Some((opt_name, sha)) = t.split_once('@') {
+            if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "InvalidComposeDigest: expected 64-char hex sha256 after '@', got '{sha}'"
+                ));
+            }
+            let sha_lc = sha.to_ascii_lowercase();
+            let label = if opt_name.is_empty() {
+                "@blob"
+            } else {
+                validate_tool_name(opt_name)?;
+                opt_name
+            };
+            let wasm_bytes = store.verify_and_read_blob(label, &sha_lc)?;
+            let key = format!("@blob_{sha_lc}");
+            let already = self
+                .loaded_sha
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&key).cloned())
+                .map(|s| s == sha_lc)
+                .unwrap_or(false);
+            if !already {
+                let _ = store.audit_wasm_bytes(&wasm_bytes)?;
+                let _ = self.sandbox.load_component_bytes(&key, &wasm_bytes)?;
+                if let Ok(mut g) = self.loaded_sha.lock() {
+                    g.insert(key.clone(), sha_lc);
+                }
+            }
+            key
+        } else {
+            validate_tool_name(t)?;
+            let map = store.read_index_map()?;
+            let entry = map.get(t).ok_or_else(|| {
+                format!("ToolNotFound: shared WASIp2 tool '{t}' is not registered")
+            })?;
+            store.verify_entry_signature(entry)?;
+            let wasm_bytes = store.verify_and_read_blob(t, &entry.sha256)?;
+            let already = self
+                .loaded_sha
+                .lock()
+                .ok()
+                .and_then(|g| g.get(t).cloned())
+                .map(|s| s == entry.sha256)
+                .unwrap_or(false);
+            if !already {
+                let _ = store.audit_wasm_bytes(&wasm_bytes)?;
+                let _ = self.sandbox.load_component_bytes(t, &wasm_bytes)?;
+                if let Ok(mut g) = self.loaded_sha.lock() {
+                    g.insert(t.to_string(), entry.sha256.clone());
+                }
+            }
+            t.to_string()
+        };
+
+        let limits = WasmResourceLimits {
+            max_fuel: fuel_budget.max(1),
+            ..WasmResourceLimits::default()
+        };
+        // Zero ambient hardware escalation: composed inner calls never inherit `hw_bus`.
+        let res = self.sandbox.run_tool_with_caps(
+            &sandbox_key,
+            &[],
+            input,
+            limits,
+            None,
+            Some(store.composer_handle()),
+            depth,
+        )?;
+        if !res.ok {
+            return Err(format!(
+                "ComposedToolTrapped({t}): trap={:?} stderr={}",
+                res.trap,
+                res.stderr.trim()
+            ));
+        }
+        Ok((res.stdout_bytes, res.fuel_used))
+    }
 }
 
 impl WasmToolStore {
@@ -833,19 +997,26 @@ impl WasmToolStore {
         let sandbox = Wasip2Sandbox::new()?;
         let index_path = root_dir.join("index.json");
         let store = Self {
-            root_dir,
-            blobs_dir,
-            sources_dir,
-            meta_dir,
-            index_path,
-            keypair,
-            trusted_keys,
-            sandbox,
-            loaded_sha: Mutex::new(HashMap::new()),
-            forge_count: AtomicU64::new(0),
+            inner: Arc::new_cyclic(|weak| WasmToolStoreInner {
+                self_weak: weak.clone(),
+                root_dir,
+                blobs_dir,
+                sources_dir,
+                meta_dir,
+                index_path,
+                keypair,
+                trusted_keys,
+                sandbox,
+                loaded_sha: Mutex::new(HashMap::new()),
+                forge_count: AtomicU64::new(0),
+            }),
         };
         store.seed_builtin_artifacts();
         Ok(store)
+    }
+
+    pub fn composer_handle(&self) -> Arc<dyn ToolComposer> {
+        Arc::clone(&self.inner) as Arc<dyn ToolComposer>
     }
 
     pub fn open_default() -> Result<Self, String> {
@@ -1296,9 +1467,15 @@ impl WasmToolStore {
             max_fuel: 50_000_000,
             ..WasmResourceLimits::default()
         };
-        let res = self
-            .sandbox
-            .run_tool_with_hw_bus(name, &[], stdin_bytes, limits, hw_bus)?;
+        let res = self.sandbox.run_tool_with_caps(
+            name,
+            &[],
+            stdin_bytes,
+            limits,
+            hw_bus,
+            Some(self.composer_handle()),
+            0,
+        )?;
         Ok(WasmToolExecOutcome {
             name: entry.name.clone(),
             sha256: entry.sha256.clone(),
@@ -1364,9 +1541,10 @@ impl WasmToolStore {
             e.prev_sha256.as_deref().unwrap_or("(none)")
         ));
         out.push_str(&format!(
-            "wasi_audit: kind={}, net_imports=0, fs_imports=0, hw_imports=[{}], imports={}, exports=[{}]\n",
+            "wasi_audit: kind={}, net_imports=0, fs_imports=0, hw_imports=[{}], compose_imports=[{}], imports={}, exports=[{}]\n",
             si.kind,
             si.hw_imports.join(", "),
+            si.compose_imports.join(", "),
             si.imports.len(),
             si.exports.join(", ")
         ));
@@ -1524,11 +1702,14 @@ impl WasmToolStore {
         let mut last_ppm: Option<(u32, u32, Vec<u8>)> = None;
 
         for (idx, tc) in cumulative.iter().enumerate() {
-            let st_res = self.sandbox.run_tool_with_limits(
+            let st_res = self.sandbox.run_tool_with_caps(
                 &selftest_key,
                 &[],
                 tc.input.as_bytes(),
                 WasmResourceLimits::default(),
+                None,
+                Some(self.composer_handle()),
+                0,
             )?;
             total_selftest_us += st_res.instantiate_us + st_res.run_us;
             max_selftest_fuel = max_selftest_fuel.max(st_res.fuel_used);
