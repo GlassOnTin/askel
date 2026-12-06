@@ -33,8 +33,13 @@ impl DiscoveredModel {
     pub fn is_gpu_compatible(&self) -> bool {
         matches!(
             self.arch.as_str(),
-            "qwen4" | "qwen4exp" | "qwen35" | "qwen3_5"
+            "qwen4" | "qwen4exp" | "qwen35" | "qwen3_5" | "qwen35moe"
         )
+    }
+
+    /// True for any Qwen GGUF runnable on the zero-GPU `QwenModel` CPU floor (`qwen2`, `qwen3`, `qwen4`, `qwen4exp`, `qwen35`).
+    pub fn is_cpu_runnable(&self) -> bool {
+        self.is_cpu_compatible() || self.is_gpu_compatible()
     }
 }
 
@@ -655,6 +660,15 @@ pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Locate Crucible's compiled CUDA kernel module, preferring the multi-arch `sm_80..sm_120` + PTX
+/// `qwen4_cuda.fatbin` (`target/` or `artifacts/`) and falling back to `target/qwen4_sm120.cubin`.
+pub fn discover_cuda_module() -> Option<PathBuf> {
+    discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_cuda.fatbin")
+        .or_else(|| discover_artifact("CRUCIBLE_CUBIN", "artifacts/qwen4_cuda.fatbin"))
+        .or_else(|| discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin"))
+        .or_else(|| discover_artifact("CRUCIBLE_CUBIN", "artifacts/qwen4_sm120.cubin"))
 }
 
 /// Locate the Crucible repository root (`rust-toolchain.toml` + `Cargo.toml`) from CWD or `current_exe()`.

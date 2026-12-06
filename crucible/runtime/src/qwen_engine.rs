@@ -1038,6 +1038,7 @@ pub struct QwenModel {
     out_mat: QuantMatrix,
     output_norm: Vec<f32>,
     layers: Vec<LayerWeights>,
+    hybrid: Option<Box<crate::qwen4_full::Qwen4FullModel>>,
 }
 
 impl QwenModel {
@@ -1056,9 +1057,55 @@ impl QwenModel {
             .and_then(GgufValue::as_str)
             .ok_or("missing general.architecture")?
             .to_string();
+        if matches!(
+            arch.as_str(),
+            "qwen4" | "qwen4exp" | "qwen35" | "qwen3_5" | "qwen35moe"
+        ) {
+            let threads = threads.max(1);
+            let h = crate::qwen4_full::Qwen4FullModel::from_gguf(Arc::clone(&gguf), threads)?;
+            let c4 = &h.cfg;
+            let cfg = QwenConfig {
+                arch,
+                name: c4.name.clone(),
+                n_layer: h.n_kv_layers,
+                n_embd: c4.n_embd,
+                n_ff: c4.n_ff_exp.max(c4.n_ff_shexp),
+                n_head: c4.n_head,
+                n_head_kv: c4.n_head_kv,
+                head_dim: c4.head_dim,
+                n_q_embd: c4.n_head * c4.head_dim,
+                n_kv_embd: c4.n_head_kv * c4.head_dim,
+                vocab_size: c4.vocab_size,
+                rope_freq_base: c4.rope_freq_base,
+                rms_eps: c4.rms_eps,
+            };
+            let embd = QuantMatrix {
+                off: 0,
+                len: 0,
+                ggml_type: GgmlType::F32,
+                n_rows: 0,
+                n_cols: 0,
+                row_bytes: 0,
+                repacked: None,
+            };
+            let out_mat = embd.clone();
+            return Ok(Self {
+                gguf,
+                cfg,
+                threads,
+                repack_ms: 0.0,
+                repack_bytes: 0,
+                pool: CpuMatmulPool::new(1),
+                embd,
+                out_mat,
+                output_norm: Vec::new(),
+                layers: Vec::new(),
+                hybrid: Some(Box::new(h)),
+            });
+        }
         if arch != "qwen2" && arch != "qwen3" {
             return Err(format!(
-                "QwenModel expects architecture 'qwen2' or 'qwen3', got '{arch}'"
+                "QwenModel expects architecture 'qwen2', 'qwen3', or 'qwen4'/'qwen4exp', got '{arch}'"
             ));
         }
         let get_u = |k: &str| -> Result<usize, String> {
@@ -1221,6 +1268,7 @@ impl QwenModel {
             out_mat,
             output_norm,
             layers,
+            hybrid: None,
         })
     }
 
@@ -1357,6 +1405,17 @@ impl QwenModel {
         compute_logits: bool,
         sc: &mut DecodeScratch,
     ) -> Result<(), String> {
+        if let Some(ref h) = self.hybrid {
+            let hb = kv.hybrid.get_or_insert_with(|| {
+                Box::new(crate::qwen4_full::Qwen4FullBranch::new(
+                    Arc::clone(&kv.slabs),
+                    h,
+                ))
+            });
+            sc.logits = h.forward_token_logits_only(token_id, compute_logits, hb)?;
+            kv.tokens_committed = hb.tokens_committed;
+            return Ok(());
+        }
         let raw = self.gguf.raw_bytes();
         let c = &self.cfg;
         if (token_id as usize) >= c.vocab_size {
@@ -1672,8 +1731,18 @@ impl QwenModel {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        if tokens.len() == 1 {
-            return self.forward_token_ex(tokens[0], kv, compute_last_logits);
+        if self.hybrid.is_some() || tokens.len() == 1 {
+            let last_idx = tokens.len() - 1;
+            let mut sc = DecodeScratch::new(&self.cfg);
+            for (i, &tid) in tokens.iter().enumerate() {
+                self.forward_token_with_scratch(
+                    tid,
+                    kv,
+                    compute_last_logits && i == last_idx,
+                    &mut sc,
+                )?;
+            }
+            return Ok(sc.logits);
         }
 
         let raw = self.gguf.raw_bytes();
@@ -2293,6 +2362,7 @@ pub struct NeuralKvBranch {
     tail_k: Vec<Vec<f32>>,
     tail_v: Vec<Vec<f32>>,
     tail_tokens: Vec<usize>,
+    pub hybrid: Option<Box<crate::qwen4_full::Qwen4FullBranch>>,
 }
 
 impl NeuralKvBranch {
@@ -2310,6 +2380,7 @@ impl NeuralKvBranch {
                 .map(|_| Vec::with_capacity(KV_PAGE_TOKENS * n_kv_embd))
                 .collect(),
             tail_tokens: vec![0; n_layer],
+            hybrid: None,
         }
     }
 
@@ -2341,6 +2412,9 @@ impl NeuralKvBranch {
     /// Seal any partial tail KV buffers into immutable content-addressed slabs inside `SlabStore`
     /// (DDR5 hugepage + `io_uring` NVMe) so `fork()` is strictly O(1) zero-copy!
     pub fn commit_all_tails(&mut self) -> Result<(), String> {
+        if let Some(ref mut hb) = self.hybrid {
+            hb.commit_state()?;
+        }
         for l in 0..self.n_layer {
             self.flush_layer_tail(l)?;
         }
@@ -2352,6 +2426,10 @@ impl NeuralKvBranch {
     /// byte copies.
     pub fn fork(&mut self) -> Result<Self, String> {
         self.commit_all_tails()?;
+        let forked_hybrid = match self.hybrid.as_mut() {
+            Some(hb) => Some(Box::new(hb.fork()?)),
+            None => None,
+        };
         for layer_pages in &self.pages {
             for &(sid, _) in layer_pages.iter() {
                 self.slabs.retain(sid)?;
@@ -2370,12 +2448,16 @@ impl NeuralKvBranch {
                 .map(|_| Vec::with_capacity(KV_PAGE_TOKENS * self.n_kv_embd))
                 .collect(),
             tail_tokens: vec![0; self.n_layer],
+            hybrid: forked_hybrid,
         })
     }
 
     /// Release all slab references held by this branch (O(1) rollback reclamation).
     pub fn release_all(&mut self) -> Result<u64, String> {
         let mut reclaimed = 0u64;
+        if let Some(mut hb) = self.hybrid.take() {
+            reclaimed += hb.release_all()?;
+        }
         for layer_pages in &mut self.pages {
             for &(sid, _) in layer_pages.iter() {
                 if self.slabs.release(sid)? {
@@ -2394,7 +2476,13 @@ impl NeuralKvBranch {
     }
 
     pub fn total_committed_slabs(&self) -> usize {
-        self.pages.iter().map(|p| p.len()).sum()
+        let dense: usize = self.pages.iter().map(|p| p.len()).sum();
+        let hyb: usize = self
+            .hybrid
+            .as_ref()
+            .map(|h| h.total_committed_slabs())
+            .unwrap_or(0);
+        dense + hyb
     }
 
     /// Resolve all committed KV slabs + active tail for `layer` into zero-copy read-only

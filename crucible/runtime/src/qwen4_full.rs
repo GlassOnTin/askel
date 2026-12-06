@@ -15,19 +15,18 @@
 //! - O(1) Copy-on-Write Hybrid `36×SSM + 12×KV` State Tree stored in `SlabStore` (`0` extra slabs
 //!   copied at `fork()`, `0.0` bit-exact diff across all `248,320` LM-head logits).
 
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::gguf::{GgmlType, GgufFile, GgufValue};
-use crate::quant_k::{dequant_iq4_nl_row, gemv_ggml, row_byte_stride};
+use crate::quant_k::{dequant_row_ggml, gemv_ggml, row_byte_stride};
 use crate::qwen4_block::{current_vm_rss_mib, Qwen4Config};
 use crate::qwen_engine::{argmax_f32, f16_to_f32};
 use crate::slab::{SlabId, SlabKind, SlabStore};
 
-const Q8_0_BLOCK_ELEMS: usize = 32;
-const Q8_0_BLOCK_BYTES: usize = 34;
-const IQ4_NL_BLOCK_ELEMS: usize = 32;
-const IQ4_NL_BLOCK_BYTES: usize = 18;
 const KV_PAGE_TOKENS: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
@@ -45,10 +44,22 @@ impl TensorView {
 }
 
 struct HcMixerViews {
-    norm: Vec<f32>,              // [hc * n_embd] = [10240] F32
-    down: TensorView,            // [10240, 320]
-    up: TensorView,              // [320, 10240]
-    inject: Option<TensorView>,  // [10240, 4]
+    norm: Vec<f32>,              // [hc * n_embd] F32
+    down: Option<TensorView>,    // None when hc_mult == 1 standard RMSNorm
+    up: Option<TensorView>,
+    inject: Option<TensorView>,
+}
+
+struct DenseFfnViews {
+    gate: TensorView,
+    up: TensorView,
+    down: TensorView,
+    n_ff: usize,
+}
+
+enum FfnViews {
+    Moe(MoeViews),
+    Dense(DenseFfnViews),
 }
 
 struct MoeViews {
@@ -75,17 +86,17 @@ struct SsmViews {
 }
 
 struct FullAttnViews {
-    attn_q: TensorView,          // [2560, 12288] (interleaved [Q(256)|Gate(256)] × 24 heads)
-    attn_k: TensorView,          // [2560, 512]
-    attn_v: TensorView,          // [2560, 512]
-    attn_q_norm: Vec<f32>,       // [256] F32
-    attn_k_norm: Vec<f32>,       // [256] F32
-    attn_output: TensorView,     // [6144, 2560]
-    indexer_q_proj: TensorView,  // [2560, 512] BF16
-    indexer_k_proj: TensorView,  // [2560, 128] BF16
-    indexer_q_norm: Vec<f32>,    // [128] F32
-    indexer_k_norm: Vec<f32>,    // [128] F32
-    compress_ratio: usize,       // 4 for QSA layers, 0 for dense MTP
+    attn_q: TensorView,          // [n_embd, 2 * q_dim] (interleaved [Q|Gate] per head)
+    attn_k: TensorView,
+    attn_v: TensorView,
+    attn_q_norm: Vec<f32>,
+    attn_k_norm: Vec<f32>,
+    attn_output: TensorView,
+    indexer_q_proj: Option<TensorView>,
+    indexer_k_proj: Option<TensorView>,
+    indexer_q_norm: Vec<f32>,
+    indexer_k_norm: Vec<f32>,
+    compress_ratio: usize,
 }
 
 struct PleConfig {
@@ -99,13 +110,15 @@ struct PleConfig {
     multipliers: Vec<u64>,
     head_offsets: Vec<u64>,
     head_vocab_sizes: Vec<u64>,
-    table: TensorView,           // per_layer_token_embd.weight [160, 320001536] IQ4_NL
-    ple_key: TensorView,         // [2560, 10240]
-    ple_value: TensorView,       // [2560, 2560]
-    ple_norm_key: Vec<f32>,      // [10240]
-    ple_norm_query: Vec<f32>,    // [10240]
-    ple_norm_conv: Vec<f32>,     // [10240]
-    ple_conv1d: Vec<f32>,        // [4, 10240]
+    table_gguf: Arc<GgufFile>,
+    table: TensorView,
+    row_bytes: usize,
+    ple_key: TensorView,
+    ple_value: TensorView,
+    ple_norm_key: Vec<f32>,
+    ple_norm_query: Vec<f32>,
+    ple_norm_conv: Vec<f32>,
+    ple_conv1d: Vec<f32>,
 }
 
 enum MixerKind {
@@ -118,17 +131,17 @@ struct LayerBlock {
     hc_attn: HcMixerViews,
     mixer: MixerKind,
     hc_ffn: HcMixerViews,
-    moe: MoeViews,
+    ffn: FfnViews,
 }
 
 struct MtpHeadViews {
-    enorm: Vec<f32>,             // [2560]
-    hnorm: Vec<f32>,             // [10240]
-    eh_proj: TensorView,         // [5120, 2560] Q4_K
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    eh_proj: TensorView,
     block: LayerBlock,
 }
 
-/// Telemetry returned by a full 48-layer + LM-head + MTP token step.
+/// Telemetry returned by a full trunk + LM-head + optional MTP token step.
 #[derive(Debug, Clone)]
 pub struct Qwen4FullStepReport {
     pub logits: Vec<f32>,
@@ -144,7 +157,7 @@ pub struct Qwen4FullStepReport {
     pub indexer_blocks_scored: usize,
 }
 
-/// Full 48-layer (`36×SSM + 12×KV`) + `blk.1` PLE + `blk.48` MTP zero-copy `Qwen3.8-Flash-Next` engine.
+/// Full hybrid (`SSM + KV + MoE/Dense + PLE + MTP`) zero-copy CPU engine for `qwen4` / `qwen4exp`.
 pub struct Qwen4FullModel {
     pub gguf: Arc<GgufFile>,
     pub cfg: Qwen4Config,
@@ -158,37 +171,46 @@ pub struct Qwen4FullModel {
     pub threads: usize,
     pub evict_cold_pages: bool,
     token_embd: TensorView,
+    token_embd_row_bytes: usize,
     output_hc: HcMixerViews,
     output_weight: TensorView,
     ple: Option<PleConfig>,
-    layers: Vec<LayerBlock>,     // 48 trunk layers (0..47)
-    mtp: MtpHeadViews,           // blk.48
+    layers: Vec<LayerBlock>,
+    mtp: Option<MtpHeadViews>,
 }
 
 // ===========================================================================
 // Exact Low-Level Operators (Matching `qwen4exp.cpp` & `delta-net-base.cpp`)
 // ===========================================================================
 
-fn read_f32_vec(bytes: &[u8]) -> Vec<f32> {
-    let n = bytes.len() / 4;
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        out.push(f32::from_le_bytes(
-            bytes[i * 4..i * 4 + 4].try_into().unwrap(),
-        ));
-    }
-    out
-}
-
-fn dequant_q8_0_row(row_q8: &[u8], out: &mut [f32]) {
-    let nb = out.len() / Q8_0_BLOCK_ELEMS;
-    for b in 0..nb {
-        let off = b * Q8_0_BLOCK_BYTES;
-        let d = f16_to_f32(u16::from_le_bytes([row_q8[off], row_q8[off + 1]]));
-        let qs = &row_q8[off + 2..off + 34];
-        for j in 0..32 {
-            out[b * 32 + j] = d * (qs[j] as i8 as f32);
+fn read_f32_tensor(gguf: &GgufFile, name: &str) -> Result<Vec<f32>, String> {
+    let (info, bytes) = gguf.tensor_bytes(name)?;
+    match info.ggml_type {
+        GgmlType::F32 => {
+            let mut out = Vec::with_capacity(bytes.len() / 4);
+            for c in bytes.chunks_exact(4) {
+                out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            Ok(out)
         }
+        GgmlType::F16 => {
+            let mut out = Vec::with_capacity(bytes.len() / 2);
+            for c in bytes.chunks_exact(2) {
+                out.push(f16_to_f32(u16::from_le_bytes([c[0], c[1]])));
+            }
+            Ok(out)
+        }
+        GgmlType::Bf16 => {
+            let mut out = Vec::with_capacity(bytes.len() / 2);
+            for c in bytes.chunks_exact(2) {
+                let u = u16::from_le_bytes([c[0], c[1]]);
+                out.push(f32::from_bits((u as u32) << 16));
+            }
+            Ok(out)
+        }
+        other => Err(format!(
+            "tensor '{name}' unsupported norm/conv type {other:?} (expected F32, F16, or Bf16)"
+        )),
     }
 }
 
@@ -354,38 +376,183 @@ fn view_of(gguf: &GgufFile, name: &str) -> Result<TensorView, String> {
     })
 }
 
+fn split_view_pair(
+    gguf: &GgufFile,
+    merged_name: &str,
+    n_cols: usize,
+    rows_a: usize,
+    rows_b: usize,
+) -> Result<(TensorView, TensorView), String> {
+    let v = view_of(gguf, merged_name)?;
+    let rb = row_byte_stride(v.ggml_type, n_cols)?;
+    let len_a = rows_a.checked_mul(rb).ok_or("split_view_pair overflow a")?;
+    let len_b = rows_b.checked_mul(rb).ok_or("split_view_pair overflow b")?;
+    if v.len < len_a + len_b {
+        return Err(format!(
+            "fused tensor '{merged_name}' len {} < {}",
+            v.len,
+            len_a + len_b
+        ));
+    }
+    Ok((
+        TensorView {
+            off: v.off,
+            len: len_a,
+            ggml_type: v.ggml_type,
+        },
+        TensorView {
+            off: v.off + len_a,
+            len: len_b,
+            ggml_type: v.ggml_type,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_hc_mixer(
     gguf: &GgufFile,
     norm_name: &str,
+    alt_norm_name: Option<&str>,
     down_name: &str,
     up_name: &str,
     inject_name: Option<&str>,
+    hc_dim: usize,
+    hc_low_rank: usize,
+    hc_mult: usize,
 ) -> Result<HcMixerViews, String> {
-    let (_, nb) = gguf.tensor_bytes(norm_name)?;
-    let inject = match inject_name {
-        Some(n) => Some(view_of(gguf, n)?),
-        None => None,
-    };
+    if !gguf.tensors.contains_key(norm_name) {
+        if let Some(alt) = alt_norm_name {
+            if hc_mult == 1 && gguf.tensors.contains_key(alt) {
+                return Ok(HcMixerViews {
+                    norm: read_f32_tensor(gguf, alt)?,
+                    down: None,
+                    up: None,
+                    inject: None,
+                });
+            }
+        }
+    }
+    let norm = read_f32_tensor(gguf, norm_name)?;
+    let up = Some(view_of(gguf, up_name)?);
+    if inject_name.is_some() {
+        let di = down_name.replace("_down.weight", "_down_inject.weight");
+        if di != down_name && gguf.tensors.contains_key(&di) {
+            let (down, inject) = split_view_pair(gguf, &di, hc_dim, hc_low_rank, hc_mult)?;
+            return Ok(HcMixerViews {
+                norm,
+                down: Some(down),
+                up,
+                inject: Some(inject),
+            });
+        }
+    }
     Ok(HcMixerViews {
-        norm: read_f32_vec(nb),
-        down: view_of(gguf, down_name)?,
-        up: view_of(gguf, up_name)?,
-        inject,
+        norm,
+        down: Some(view_of(gguf, down_name)?),
+        up,
+        inject: match inject_name {
+            Some(n) => Some(view_of(gguf, n)?),
+            None => None,
+        },
     })
 }
 
-fn load_moe(gguf: &GgufFile, blk: usize) -> Result<MoeViews, String> {
-    let (_, shexp_gi) = gguf.tensor_bytes(&format!("blk.{blk}.ffn_gate_inp_shexp.weight"))?;
-    Ok(MoeViews {
+fn load_ffn(
+    gguf: &GgufFile,
+    blk: usize,
+    expert_count: usize,
+    n_ff_dense: usize,
+) -> Result<FfnViews, String> {
+    if expert_count == 0 {
+        return Ok(FfnViews::Dense(DenseFfnViews {
+            gate: view_of(gguf, &format!("blk.{blk}.ffn_gate.weight"))?,
+            up: view_of(gguf, &format!("blk.{blk}.ffn_up.weight"))?,
+            down: view_of(gguf, &format!("blk.{blk}.ffn_down.weight"))?,
+            n_ff: n_ff_dense,
+        }));
+    }
+    let shexp_gi = read_f32_tensor(gguf, &format!("blk.{blk}.ffn_gate_inp_shexp.weight"))?;
+    Ok(FfnViews::Moe(MoeViews {
         gate_inp: view_of(gguf, &format!("blk.{blk}.ffn_gate_inp.weight"))?,
         gate_exps: view_of(gguf, &format!("blk.{blk}.ffn_gate_exps.weight"))?,
         up_exps: view_of(gguf, &format!("blk.{blk}.ffn_up_exps.weight"))?,
         down_exps: view_of(gguf, &format!("blk.{blk}.ffn_down_exps.weight"))?,
-        shexp_gate_inp: read_f32_vec(shexp_gi),
+        shexp_gate_inp: shexp_gi,
         shexp_gate: view_of(gguf, &format!("blk.{blk}.ffn_gate_shexp.weight"))?,
         shexp_up: view_of(gguf, &format!("blk.{blk}.ffn_up_shexp.weight"))?,
         shexp_down: view_of(gguf, &format!("blk.{blk}.ffn_down_shexp.weight"))?,
-    })
+    }))
+}
+
+fn split_shard2_path(main_path: &Path) -> Option<PathBuf> {
+    let fname = main_path.file_name()?.to_str()?;
+    let needle = "-00001-of-";
+    let idx = fname.rfind(needle)?;
+    let suffix = &fname[idx + needle.len()..];
+    if !suffix.ends_with(".gguf") {
+        return None;
+    }
+    Some(main_path.with_file_name(format!("{}-00002-of-{}", &fname[..idx], suffix)))
+}
+
+fn discover_ple_gguf(
+    main_gguf: &Arc<GgufFile>,
+    explicit_ple: Option<&Path>,
+) -> Result<Option<Arc<GgufFile>>, String> {
+    if let Some(p) = explicit_ple {
+        return Ok(Some(Arc::new(GgufFile::open(p)?)));
+    }
+    if let Ok(env_p) = env::var("CRUCIBLE_PLE") {
+        let t = env_p.trim();
+        if !t.is_empty() {
+            return Ok(Some(Arc::new(GgufFile::open(Path::new(t))?)));
+        }
+    }
+    if main_gguf.tensors.contains_key("per_layer_token_embd.weight") {
+        return Ok(Some(Arc::clone(main_gguf)));
+    }
+    if let Some(ref mp) = main_gguf.path {
+        if let Some(cand) = split_shard2_path(mp) {
+            if cand.is_file() {
+                return Ok(Some(Arc::new(GgufFile::open(&cand)?)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn should_evict_cold_pages(gguf_bytes: usize) -> bool {
+    // Evict cold mmap pages when model exceeds 60% of MemAvailable or active cgroup MemoryMax.
+    let mut mem_avail_bytes: u64 = 16 * 1024 * 1024 * 1024;
+    if let Ok(txt) = fs::read_to_string("/proc/meminfo") {
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kib) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                    mem_avail_bytes = kib * 1024;
+                }
+            }
+        }
+    }
+    if let Ok(cg) = fs::read_to_string("/proc/self/cgroup") {
+        for line in cg.lines() {
+            if let Some(rel) = line.strip_prefix("0::") {
+                let t = rel.trim().trim_start_matches('/');
+                let mp = if t.is_empty() {
+                    PathBuf::from("/sys/fs/cgroup/memory.max")
+                } else {
+                    PathBuf::from("/sys/fs/cgroup").join(t).join("memory.max")
+                };
+                if let Ok(v) = fs::read_to_string(mp) {
+                    if let Ok(cap) = v.trim().parse::<u64>() {
+                        if cap > 0 && cap < (1u64 << 50) {
+                            mem_avail_bytes = mem_avail_bytes.min(cap);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (gguf_bytes as u64) > (mem_avail_bytes * 60 / 100)
 }
 
 fn read_u64_meta_arr(gguf: &GgufFile, key: &str) -> Result<Vec<u64>, String> {
@@ -427,86 +594,146 @@ fn read_u64_meta_arr(gguf: &GgufFile, key: &str) -> Result<Vec<u64>, String> {
 }
 
 impl Qwen4FullModel {
-    /// Load metadata & zero-copy tensor views for ALL `49` blocks (`0..47` trunk + `48` MTP)
-    /// without faulting the `106 GiB` weight body into RAM.
+    /// Load metadata & zero-copy tensor views for `qwen4` / `qwen4exp` / `qwen35` / `qwen3_5`
+    /// checkpoints (`Qwen4-35B-A3B` 2-shard split, dense `Qwen4`, and `Qwen3.8-Flash-Next` 125B).
     pub fn from_gguf(gguf: Arc<GgufFile>, threads: usize) -> Result<Self, String> {
+        Self::from_gguf_with_ple(gguf, None, threads)
+    }
+
+    pub fn from_gguf_with_ple(
+        gguf: Arc<GgufFile>,
+        explicit_ple: Option<&Path>,
+        threads: usize,
+    ) -> Result<Self, String> {
         let arch = gguf
             .metadata
             .get("general.architecture")
             .and_then(GgufValue::as_str)
-            .ok_or("missing general.architecture")?;
-        if arch != "qwen4exp" {
-            return Err(format!("Qwen4FullModel expects 'qwen4exp', got '{arch}'"));
+            .ok_or("missing general.architecture")?
+            .to_string();
+        if !matches!(
+            arch.as_str(),
+            "qwen4" | "qwen4exp" | "qwen35" | "qwen3_5" | "qwen35moe"
+        ) {
+            return Err(format!(
+                "Qwen4FullModel expects 'qwen4'/'qwen4exp'/'qwen35', got '{arch}'"
+            ));
         }
         let get_u = |k: &str, default: Option<usize>| -> Result<usize, String> {
             match gguf
                 .metadata
-                .get(&format!("qwen4exp.{k}"))
+                .get(&format!("{arch}.{k}"))
+                .or_else(|| gguf.metadata.get(&format!("qwen4exp.{k}")))
                 .and_then(GgufValue::as_u64)
             {
                 Some(v) => Ok(v as usize),
-                None => default.ok_or_else(|| format!("missing qwen4exp.{k}")),
+                None => default.ok_or_else(|| format!("missing {arch}.{k}")),
             }
         };
+        let get_f32 = |k: &str, default: f32| -> f32 {
+            gguf.metadata
+                .get(&format!("{arch}.{k}"))
+                .or_else(|| gguf.metadata.get(&format!("qwen4exp.{k}")))
+                .and_then(GgufValue::as_f32)
+                .unwrap_or(default)
+        };
+        let get_arr = |k: &str| -> Result<Vec<u64>, String> {
+            read_u64_meta_arr(&gguf, &format!("{arch}.{k}"))
+                .or_else(|_| read_u64_meta_arr(&gguf, &format!("qwen4exp.{k}")))
+        };
 
-        let block_count = get_u("block_count", None)?; // 49 (48 trunk + 1 MTP)
-        let nextn_predict_layers = get_u("nextn_predict_layers", Some(1))?;
+        let block_count = get_u("block_count", None)?;
+        let nextn_predict_layers = match gguf
+            .metadata
+            .get(&format!("{arch}.nextn_predict_layers"))
+            .or_else(|| gguf.metadata.get("qwen4exp.nextn_predict_layers"))
+            .and_then(GgufValue::as_u64)
+        {
+            Some(v) => v as usize,
+            None => {
+                if block_count > 1
+                    && gguf
+                        .tensors
+                        .contains_key(&format!("blk.{}.nextn.eh_proj.weight", block_count - 1))
+                {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
         let n_trunk = block_count.saturating_sub(nextn_predict_layers);
         let n_embd = get_u("embedding_length", None)?;
         let n_head = get_u("attention.head_count", None)?;
         let n_head_kv = get_u("attention.head_count_kv", None)?;
         let head_dim = get_u("attention.key_length", Some(256))?;
         let rope_dim = get_u("rope.dimension_count", Some(64))?;
-        let expert_count = get_u("expert_count", Some(512))?;
-        let expert_used_count = get_u("expert_used_count", Some(10))?;
+        let expert_count = get_u("expert_count", Some(0))?;
+        let expert_used_count = if expert_count == 0 {
+            0
+        } else {
+            get_u("expert_used_count", Some(10))?
+        };
         let n_ff_exp = get_u("expert_feed_forward_length", Some(640))?;
         let n_ff_shexp = get_u("expert_shared_feed_forward_length", Some(640))?;
+        let n_ff_dense = get_u("feed_forward_length", Some(n_ff_shexp))?;
         let ssm_conv_kernel = get_u("ssm.conv_kernel", Some(4))?;
         let ssm_state_size = get_u("ssm.state_size", Some(128))?;
         let ssm_group_count = get_u("ssm.group_count", Some(16))?;
         let ssm_time_step_rank = get_u("ssm.time_step_rank", Some(48))?;
         let ssm_inner_size = get_u("ssm.inner_size", Some(6144))?;
         let full_attn_interval = get_u("full_attention_interval", Some(4))?;
-        let hc_mult = get_u("hyper_connection.count", Some(4))?;
+        let hc_mult = get_u(
+            "hyper_connection.count",
+            Some(if gguf.tensors.contains_key("blk.0.hc_attn_norm.weight") {
+                4
+            } else {
+                1
+            }),
+        )?;
         let hc_low_rank = get_u("hyper_connection.low_rank", Some(320))?;
         let indexer_n_head = get_u("attention.indexer.head_count", Some(4))?;
         let indexer_head_size = get_u("attention.indexer.key_length", Some(128))?;
         let indexer_top_k = get_u("attention.indexer.top_k", Some(2048))?;
 
-        let rope_freq_base = gguf
-            .metadata
-            .get("qwen4exp.rope.freq_base")
-            .and_then(GgufValue::as_f32)
-            .unwrap_or(10_000_000.0) as f64;
-        let rms_eps = gguf
-            .metadata
-            .get("qwen4exp.attention.layer_norm_rms_epsilon")
-            .and_then(GgufValue::as_f32)
-            .unwrap_or(1e-6);
+        let rope_freq_base = get_f32("rope.freq_base", 10_000_000.0) as f64;
+        let rms_eps = get_f32("attention.layer_norm_rms_epsilon", 1e-6);
         let name = gguf
             .metadata
             .get("general.name")
             .and_then(GgufValue::as_str)
-            .unwrap_or("Qwen3.8-Flash-Next")
+            .unwrap_or("Qwen4")
             .to_string();
 
-        let compress_ratios = read_u64_meta_arr(&gguf, "qwen4exp.attention.compress_ratios")
+        let compress_ratios = get_arr("attention.compress_ratios")
             .unwrap_or_else(|_| vec![0; block_count]);
 
         let (embd_info, _) = gguf.tensor_bytes("token_embd.weight")?;
         let vocab_size = *embd_info.dims.get(1).ok_or("token_embd missing vocab dim")? as usize;
         let token_embd = view_of(&gguf, "token_embd.weight")?;
-        let output_weight = view_of(&gguf, "output.weight")?;
+        let token_embd_row_bytes = row_byte_stride(token_embd.ggml_type, n_embd)?;
+        let output_weight = if gguf.tensors.contains_key("output.weight") {
+            view_of(&gguf, "output.weight")?
+        } else {
+            token_embd
+        };
+        let hc_dim = hc_mult * n_embd;
+        let qkv_dim = 2 * ssm_group_count * ssm_state_size + ssm_inner_size;
+
         let output_hc = load_hc_mixer(
             &gguf,
             "output_hc_norm.weight",
+            Some("output_norm.weight"),
             "output_hc_down.weight",
             "output_hc_up.weight",
             None,
+            hc_dim,
+            hc_low_rank,
+            hc_mult,
         )?;
 
-        // Load optional PLE (`blk.1` in Qwen3.8-Flash-Next)
-        let ple = if let Ok(ple_layers) = read_u64_meta_arr(&gguf, "qwen4exp.ple.layers") {
+        // Load optional PLE (`blk.1` in Qwen4 / Qwen3.8-Flash-Next, including split shard-2)
+        let ple = if let Ok(ple_layers) = get_arr("ple.layers") {
             if let Some(&il_u64) = ple_layers.first() {
                 let il = il_u64 as usize;
                 let ngram_size = get_u("ple.ngram_size", Some(3))?;
@@ -514,13 +741,14 @@ impl Qwen4FullModel {
                 let head_dim_ple = get_u("embedding_length_per_layer_input", Some(160))?;
                 let conv_kernel = get_u("ple.conv_kernel", Some(4))?;
                 let eos_token_id = get_u("ple.eos_token_id", Some(248044))? as u32;
-                let multipliers = read_u64_meta_arr(&gguf, "qwen4exp.ple.layer_multipliers")?;
-                let head_offsets = read_u64_meta_arr(&gguf, "qwen4exp.ple.head_offsets")?;
-                let head_vocab_sizes = read_u64_meta_arr(&gguf, "qwen4exp.ple.head_vocab_sizes")?;
-                let (_, nk) = gguf.tensor_bytes(&format!("blk.{il}.ple_norm_key.weight"))?;
-                let (_, nq) = gguf.tensor_bytes(&format!("blk.{il}.ple_norm_query.weight"))?;
-                let (_, nc) = gguf.tensor_bytes(&format!("blk.{il}.ple_norm_conv.weight"))?;
-                let (_, cv) = gguf.tensor_bytes(&format!("blk.{il}.ple_conv1d.weight"))?;
+                let multipliers = get_arr("ple.layer_multipliers")?;
+                let head_offsets = get_arr("ple.head_offsets")?;
+                let head_vocab_sizes = get_arr("ple.head_vocab_sizes")?;
+                let table_gguf = discover_ple_gguf(&gguf, explicit_ple)?.ok_or_else(|| {
+                    "missing per_layer_token_embd.weight in GGUF and no sibling shard-2 or CRUCIBLE_PLE found".to_string()
+                })?;
+                let table = view_of(&table_gguf, "per_layer_token_embd.weight")?;
+                let row_bytes = row_byte_stride(table.ggml_type, head_dim_ple)?;
                 Some(PleConfig {
                     layer_idx: il,
                     ngram_size,
@@ -532,19 +760,94 @@ impl Qwen4FullModel {
                     multipliers,
                     head_offsets,
                     head_vocab_sizes,
-                    table: view_of(&gguf, "per_layer_token_embd.weight")?,
+                    table_gguf,
+                    table,
+                    row_bytes,
                     ple_key: view_of(&gguf, &format!("blk.{il}.ple_key.weight"))?,
                     ple_value: view_of(&gguf, &format!("blk.{il}.ple_value.weight"))?,
-                    ple_norm_key: read_f32_vec(nk),
-                    ple_norm_query: read_f32_vec(nq),
-                    ple_norm_conv: read_f32_vec(nc),
-                    ple_conv1d: read_f32_vec(cv),
+                    ple_norm_key: read_f32_tensor(&gguf, &format!("blk.{il}.ple_norm_key.weight"))?,
+                    ple_norm_query: read_f32_tensor(&gguf, &format!("blk.{il}.ple_norm_query.weight"))?,
+                    ple_norm_conv: read_f32_tensor(&gguf, &format!("blk.{il}.ple_norm_conv.weight"))?,
+                    ple_conv1d: read_f32_tensor(&gguf, &format!("blk.{il}.ple_conv1d.weight"))?,
                 })
             } else {
                 None
             }
         } else {
             None
+        };
+
+        let load_ssm_views = |il: usize| -> Result<SsmViews, String> {
+            let fused_qg = format!("blk.{il}.attn_qkv_gate.weight");
+            let (attn_qkv, attn_gate) = if gguf.tensors.contains_key(&fused_qg) {
+                split_view_pair(&gguf, &fused_qg, n_embd, qkv_dim, ssm_inner_size)?
+            } else {
+                (
+                    view_of(&gguf, &format!("blk.{il}.attn_qkv.weight"))?,
+                    view_of(&gguf, &format!("blk.{il}.attn_gate.weight"))?,
+                )
+            };
+            let fused_ba = format!("blk.{il}.ssm_beta_alpha.weight");
+            let (ssm_alpha, ssm_beta) = if gguf.tensors.contains_key(&fused_ba) {
+                let (beta, alpha) =
+                    split_view_pair(&gguf, &fused_ba, n_embd, ssm_time_step_rank, ssm_time_step_rank)?;
+                (alpha, beta)
+            } else {
+                (
+                    view_of(&gguf, &format!("blk.{il}.ssm_alpha.weight"))?,
+                    view_of(&gguf, &format!("blk.{il}.ssm_beta.weight"))?,
+                )
+            };
+            Ok(SsmViews {
+                attn_qkv,
+                attn_gate,
+                ssm_conv1d: read_f32_tensor(&gguf, &format!("blk.{il}.ssm_conv1d.weight"))?,
+                ssm_a: read_f32_tensor(&gguf, &format!("blk.{il}.ssm_a"))?,
+                ssm_dt_bias: read_f32_tensor(&gguf, &format!("blk.{il}.ssm_dt.bias"))?,
+                ssm_alpha,
+                ssm_beta,
+                ssm_norm: read_f32_tensor(&gguf, &format!("blk.{il}.ssm_norm.weight"))?,
+                ssm_out: view_of(&gguf, &format!("blk.{il}.ssm_out.weight"))?,
+            })
+        };
+
+        let load_full_attn_views = |il: usize, default_cr: u64| -> Result<FullAttnViews, String> {
+            let iq_name = format!("blk.{il}.indexer.q_proj.weight");
+            let has_idx = gguf.tensors.contains_key(&iq_name);
+            let cr = if has_idx {
+                compress_ratios.get(il).copied().unwrap_or(default_cr) as usize
+            } else {
+                0
+            };
+            Ok(FullAttnViews {
+                attn_q: view_of(&gguf, &format!("blk.{il}.attn_q.weight"))?,
+                attn_k: view_of(&gguf, &format!("blk.{il}.attn_k.weight"))?,
+                attn_v: view_of(&gguf, &format!("blk.{il}.attn_v.weight"))?,
+                attn_q_norm: read_f32_tensor(&gguf, &format!("blk.{il}.attn_q_norm.weight"))?,
+                attn_k_norm: read_f32_tensor(&gguf, &format!("blk.{il}.attn_k_norm.weight"))?,
+                attn_output: view_of(&gguf, &format!("blk.{il}.attn_output.weight"))?,
+                indexer_q_proj: if has_idx {
+                    Some(view_of(&gguf, &iq_name)?)
+                } else {
+                    None
+                },
+                indexer_k_proj: if has_idx {
+                    Some(view_of(&gguf, &format!("blk.{il}.indexer.k_proj.weight"))?)
+                } else {
+                    None
+                },
+                indexer_q_norm: if has_idx {
+                    read_f32_tensor(&gguf, &format!("blk.{il}.indexer.q_norm.weight"))?
+                } else {
+                    Vec::new()
+                },
+                indexer_k_norm: if has_idx {
+                    read_f32_tensor(&gguf, &format!("blk.{il}.indexer.k_norm.weight"))?
+                } else {
+                    Vec::new()
+                },
+                compress_ratio: cr,
+            })
         };
 
         let mut layers = Vec::with_capacity(n_trunk);
@@ -555,115 +858,101 @@ impl Qwen4FullModel {
             let hc_attn = load_hc_mixer(
                 &gguf,
                 &format!("blk.{il}.hc_attn_norm.weight"),
+                Some(&format!("blk.{il}.attn_norm.weight")),
                 &format!("blk.{il}.hc_attn_down.weight"),
                 &format!("blk.{il}.hc_attn_up.weight"),
                 Some(&format!("blk.{il}.hc_attn_inject.weight")),
+                hc_dim,
+                hc_low_rank,
+                hc_mult,
             )?;
+            let ffn_alt = if gguf.tensors.contains_key(&format!("blk.{il}.post_attention_norm.weight")) {
+                format!("blk.{il}.post_attention_norm.weight")
+            } else {
+                format!("blk.{il}.ffn_norm.weight")
+            };
             let hc_ffn = load_hc_mixer(
                 &gguf,
                 &format!("blk.{il}.hc_ffn_norm.weight"),
+                Some(&ffn_alt),
                 &format!("blk.{il}.hc_ffn_down.weight"),
                 &format!("blk.{il}.hc_ffn_up.weight"),
                 Some(&format!("blk.{il}.hc_ffn_inject.weight")),
+                hc_dim,
+                hc_low_rank,
+                hc_mult,
             )?;
             let is_recr = (il + 1) % full_attn_interval != 0;
             let mixer = if is_recr {
-                let (_, conv_b) = gguf.tensor_bytes(&format!("blk.{il}.ssm_conv1d.weight"))?;
-                let (_, a_b) = gguf.tensor_bytes(&format!("blk.{il}.ssm_a"))?;
-                let (_, dt_b) = gguf.tensor_bytes(&format!("blk.{il}.ssm_dt.bias"))?;
-                let (_, sn_b) = gguf.tensor_bytes(&format!("blk.{il}.ssm_norm.weight"))?;
-                let v = SsmViews {
-                    attn_qkv: view_of(&gguf, &format!("blk.{il}.attn_qkv.weight"))?,
-                    attn_gate: view_of(&gguf, &format!("blk.{il}.attn_gate.weight"))?,
-                    ssm_conv1d: read_f32_vec(conv_b),
-                    ssm_a: read_f32_vec(a_b),
-                    ssm_dt_bias: read_f32_vec(dt_b),
-                    ssm_alpha: view_of(&gguf, &format!("blk.{il}.ssm_alpha.weight"))?,
-                    ssm_beta: view_of(&gguf, &format!("blk.{il}.ssm_beta.weight"))?,
-                    ssm_norm: read_f32_vec(sn_b),
-                    ssm_out: view_of(&gguf, &format!("blk.{il}.ssm_out.weight"))?,
-                };
                 let slot = ssm_slot;
                 ssm_slot += 1;
-                MixerKind::Ssm { ssm_slot: slot, views: v }
+                MixerKind::Ssm {
+                    ssm_slot: slot,
+                    views: load_ssm_views(il)?,
+                }
             } else {
-                let (_, qn) = gguf.tensor_bytes(&format!("blk.{il}.attn_q_norm.weight"))?;
-                let (_, kn) = gguf.tensor_bytes(&format!("blk.{il}.attn_k_norm.weight"))?;
-                let (_, iqn) = gguf.tensor_bytes(&format!("blk.{il}.indexer.q_norm.weight"))?;
-                let (_, ikn) = gguf.tensor_bytes(&format!("blk.{il}.indexer.k_norm.weight"))?;
-                let v = FullAttnViews {
-                    attn_q: view_of(&gguf, &format!("blk.{il}.attn_q.weight"))?,
-                    attn_k: view_of(&gguf, &format!("blk.{il}.attn_k.weight"))?,
-                    attn_v: view_of(&gguf, &format!("blk.{il}.attn_v.weight"))?,
-                    attn_q_norm: read_f32_vec(qn),
-                    attn_k_norm: read_f32_vec(kn),
-                    attn_output: view_of(&gguf, &format!("blk.{il}.attn_output.weight"))?,
-                    indexer_q_proj: view_of(&gguf, &format!("blk.{il}.indexer.q_proj.weight"))?,
-                    indexer_k_proj: view_of(&gguf, &format!("blk.{il}.indexer.k_proj.weight"))?,
-                    indexer_q_norm: read_f32_vec(iqn),
-                    indexer_k_norm: read_f32_vec(ikn),
-                    compress_ratio: compress_ratios.get(il).copied().unwrap_or(4) as usize,
-                };
                 let slot = kv_slot;
                 kv_slot += 1;
-                MixerKind::FullAttn { kv_slot: slot, views: v }
+                MixerKind::FullAttn {
+                    kv_slot: slot,
+                    views: load_full_attn_views(il, 4)?,
+                }
             };
             layers.push(LayerBlock {
                 index: il,
                 hc_attn,
                 mixer,
                 hc_ffn,
-                moe: load_moe(&gguf, il)?,
+                ffn: load_ffn(&gguf, il, expert_count, n_ff_dense)?,
             });
         }
 
-        // Load blk.48 MTP Draft Head
-        let mtp_idx = n_trunk;
-        let (_, enorm_b) = gguf.tensor_bytes(&format!("blk.{mtp_idx}.nextn.enorm.weight"))?;
-        let (_, hnorm_b) = gguf.tensor_bytes(&format!("blk.{mtp_idx}.nextn.hnorm.weight"))?;
-        let (_, mtp_qn) = gguf.tensor_bytes(&format!("blk.{mtp_idx}.attn_q_norm.weight"))?;
-        let (_, mtp_kn) = gguf.tensor_bytes(&format!("blk.{mtp_idx}.attn_k_norm.weight"))?;
-        let (_, mtp_iqn) = gguf.tensor_bytes(&format!("blk.{mtp_idx}.indexer.q_norm.weight"))?;
-        let (_, mtp_ikn) = gguf.tensor_bytes(&format!("blk.{mtp_idx}.indexer.k_norm.weight"))?;
-        let mtp_block = LayerBlock {
-            index: mtp_idx,
-            hc_attn: load_hc_mixer(
-                &gguf,
-                &format!("blk.{mtp_idx}.hc_attn_norm.weight"),
-                &format!("blk.{mtp_idx}.hc_attn_down.weight"),
-                &format!("blk.{mtp_idx}.hc_attn_up.weight"),
-                Some(&format!("blk.{mtp_idx}.hc_attn_inject.weight")),
-            )?,
-            mixer: MixerKind::FullAttn {
-                kv_slot, // slot 12 (dedicated MTP KV slot)
-                views: FullAttnViews {
-                    attn_q: view_of(&gguf, &format!("blk.{mtp_idx}.attn_q.weight"))?,
-                    attn_k: view_of(&gguf, &format!("blk.{mtp_idx}.attn_k.weight"))?,
-                    attn_v: view_of(&gguf, &format!("blk.{mtp_idx}.attn_v.weight"))?,
-                    attn_q_norm: read_f32_vec(mtp_qn),
-                    attn_k_norm: read_f32_vec(mtp_kn),
-                    attn_output: view_of(&gguf, &format!("blk.{mtp_idx}.attn_output.weight"))?,
-                    indexer_q_proj: view_of(&gguf, &format!("blk.{mtp_idx}.indexer.q_proj.weight"))?,
-                    indexer_k_proj: view_of(&gguf, &format!("blk.{mtp_idx}.indexer.k_proj.weight"))?,
-                    indexer_q_norm: read_f32_vec(mtp_iqn),
-                    indexer_k_norm: read_f32_vec(mtp_ikn),
-                    compress_ratio: compress_ratios.get(mtp_idx).copied().unwrap_or(0) as usize,
+        let mtp = if nextn_predict_layers > 0 {
+            let mtp_idx = n_trunk;
+            let mtp_ffn_alt =
+                if gguf.tensors.contains_key(&format!("blk.{mtp_idx}.post_attention_norm.weight")) {
+                    format!("blk.{mtp_idx}.post_attention_norm.weight")
+                } else {
+                    format!("blk.{mtp_idx}.ffn_norm.weight")
+                };
+            let mtp_block = LayerBlock {
+                index: mtp_idx,
+                hc_attn: load_hc_mixer(
+                    &gguf,
+                    &format!("blk.{mtp_idx}.hc_attn_norm.weight"),
+                    Some(&format!("blk.{mtp_idx}.attn_norm.weight")),
+                    &format!("blk.{mtp_idx}.hc_attn_down.weight"),
+                    &format!("blk.{mtp_idx}.hc_attn_up.weight"),
+                    Some(&format!("blk.{mtp_idx}.hc_attn_inject.weight")),
+                    hc_dim,
+                    hc_low_rank,
+                    hc_mult,
+                )?,
+                mixer: MixerKind::FullAttn {
+                    kv_slot,
+                    views: load_full_attn_views(mtp_idx, 0)?,
                 },
-            },
-            hc_ffn: load_hc_mixer(
-                &gguf,
-                &format!("blk.{mtp_idx}.hc_ffn_norm.weight"),
-                &format!("blk.{mtp_idx}.hc_ffn_down.weight"),
-                &format!("blk.{mtp_idx}.hc_ffn_up.weight"),
-                Some(&format!("blk.{mtp_idx}.hc_ffn_inject.weight")),
-            )?,
-            moe: load_moe(&gguf, mtp_idx)?,
-        };
-        let mtp = MtpHeadViews {
-            enorm: read_f32_vec(enorm_b),
-            hnorm: read_f32_vec(hnorm_b),
-            eh_proj: view_of(&gguf, &format!("blk.{mtp_idx}.nextn.eh_proj.weight"))?,
-            block: mtp_block,
+                hc_ffn: load_hc_mixer(
+                    &gguf,
+                    &format!("blk.{mtp_idx}.hc_ffn_norm.weight"),
+                    Some(&mtp_ffn_alt),
+                    &format!("blk.{mtp_idx}.hc_ffn_down.weight"),
+                    &format!("blk.{mtp_idx}.hc_ffn_up.weight"),
+                    Some(&format!("blk.{mtp_idx}.hc_ffn_inject.weight")),
+                    hc_dim,
+                    hc_low_rank,
+                    hc_mult,
+                )?,
+                ffn: load_ffn(&gguf, mtp_idx, expert_count, n_ff_dense)?,
+            };
+            Some(MtpHeadViews {
+                enorm: read_f32_tensor(&gguf, &format!("blk.{mtp_idx}.nextn.enorm.weight"))?,
+                hnorm: read_f32_tensor(&gguf, &format!("blk.{mtp_idx}.nextn.hnorm.weight"))?,
+                eh_proj: view_of(&gguf, &format!("blk.{mtp_idx}.nextn.eh_proj.weight"))?,
+                block: mtp_block,
+            })
+        } else {
+            None
         };
 
         let cfg = Qwen4Config {
@@ -688,6 +977,7 @@ impl Qwen4FullModel {
             ssm_inner_size,
             nextn_predict_layers,
         };
+        let evict_cold_pages = should_evict_cold_pages(gguf.raw_bytes().len());
 
         Ok(Self {
             gguf,
@@ -700,8 +990,9 @@ impl Qwen4FullModel {
             n_ssm_layers: ssm_slot,
             n_kv_layers: kv_slot,
             threads: threads.max(1),
-            evict_cold_pages: true,
+            evict_cold_pages,
             token_embd,
+            token_embd_row_bytes,
             output_hc,
             output_weight,
             ple,
@@ -715,14 +1006,14 @@ impl Qwen4FullModel {
             return Err(format!("token_id {token_id} >= vocab {}", self.cfg.vocab_size));
         }
         let raw = self.gguf.raw_bytes();
-        let row_bytes = (self.cfg.n_embd / Q8_0_BLOCK_ELEMS) * Q8_0_BLOCK_BYTES;
-        let off = self.token_embd.off + (token_id as usize) * row_bytes;
+        let rb = self.token_embd_row_bytes;
+        let off = self.token_embd.off + (token_id as usize) * rb;
         let mut out = vec![0.0f32; self.cfg.n_embd];
-        dequant_q8_0_row(&raw[off..off + row_bytes], &mut out);
+        dequant_row_ggml(self.token_embd.ggml_type, &raw[off..off + rb], &mut out)?;
         Ok(out)
     }
 
-    /// Exact 4-stream hyper-connection mixer (`build_hc_mix` in `qwen4exp.cpp`).
+    /// Exact 4-stream hyper-connection mixer (`build_hc_mix` in `qwen4exp.cpp`) or 1-stream RMSNorm.
     fn run_hc_mix(
         &self,
         res_hc: &[f32],
@@ -737,14 +1028,18 @@ impl Qwen4FullModel {
         let mut xn = vec![0.0f32; hc_dim];
         hc_grouped_rms_norm(res_hc, &hc.norm, n_embd, mult, self.cfg.rms_eps, &mut xn);
 
+        let (Some(down), Some(up)) = (hc.down, hc.up) else {
+            return Ok((xn, Some(vec![0.0f32; mult])));
+        };
+
         let mut lo = vec![0.0f32; self.hc_low_rank];
-        gemv_ggml(hc.down.ggml_type, hc.down.bytes(raw), self.hc_low_rank, hc_dim, &xn, &mut lo, self.threads)?;
+        gemv_ggml(down.ggml_type, down.bytes(raw), self.hc_low_rank, hc_dim, &xn, &mut lo, self.threads)?;
         for v in &mut lo {
             *v = silu(*v * inv_hc);
         }
 
         let mut gate = vec![0.0f32; hc_dim];
-        gemv_ggml(hc.up.ggml_type, hc.up.bytes(raw), hc_dim, self.hc_low_rank, &lo, &mut gate, self.threads)?;
+        gemv_ggml(up.ggml_type, up.bytes(raw), hc_dim, self.hc_low_rank, &lo, &mut gate, self.threads)?;
 
         let mut mixed = vec![0.0f32; n_embd];
         for c in 0..mult {
@@ -799,9 +1094,10 @@ impl Qwen4FullModel {
             }
         }
 
-        // Gather `ple.n_heads` rows of `head_dim=160` (`IQ4_NL`) from `per_layer_token_embd.weight`
-        let row_bytes = (ple.head_dim / IQ4_NL_BLOCK_ELEMS) * IQ4_NL_BLOCK_BYTES;
-        let table_bytes = ple.table.bytes(raw);
+        // Gather `ple.n_heads` rows of `head_dim` from `per_layer_token_embd.weight` (supports shard-2 & multi-type)
+        let row_bytes = ple.row_bytes;
+        let table_raw = ple.table_gguf.raw_bytes();
+        let table_bytes = ple.table.bytes(table_raw);
         let mut emb = vec![0.0f32; ple.n_heads * ple.head_dim];
         for n in 2..=ple.ngram_size {
             let mut mixed = ctx[0].wrapping_mul(ple.multipliers[0]);
@@ -813,10 +1109,11 @@ impl Qwen4FullModel {
                 let h_i = base + g;
                 let row_idx = ((mixed % ple.head_vocab_sizes[h_i]) + ple.head_offsets[h_i]) as usize;
                 let roff = row_idx * row_bytes;
-                dequant_iq4_nl_row(
+                dequant_row_ggml(
+                    ple.table.ggml_type,
                     &table_bytes[roff..roff + row_bytes],
                     &mut emb[h_i * ple.head_dim..(h_i + 1) * ple.head_dim],
-                );
+                )?;
             }
         }
 
@@ -879,6 +1176,25 @@ impl Qwen4FullModel {
             res_hc[i] += gated[i] + conv_out[i];
         }
         Ok(())
+    }
+
+    fn run_ffn(&self, ffn: &FfnViews, cur: &[f32], out: &mut [f32]) -> Result<(), String> {
+        match ffn {
+            FfnViews::Moe(moe) => self.run_sparse_moe(moe, cur, out),
+            FfnViews::Dense(d) => {
+                let raw = self.gguf.raw_bytes();
+                let n_embd = self.cfg.n_embd;
+                let mut g = vec![0.0f32; d.n_ff];
+                let mut u = vec![0.0f32; d.n_ff];
+                gemv_ggml(d.gate.ggml_type, d.gate.bytes(raw), d.n_ff, n_embd, cur, &mut g, self.threads)?;
+                gemv_ggml(d.up.ggml_type, d.up.bytes(raw), d.n_ff, n_embd, cur, &mut u, self.threads)?;
+                for i in 0..d.n_ff {
+                    g[i] = silu(g[i]) * u[i];
+                }
+                gemv_ggml(d.down.ggml_type, d.down.bytes(raw), n_embd, d.n_ff, &g, out, self.threads)?;
+                Ok(())
+            }
+        }
     }
 
     fn run_sparse_moe(&self, moe: &MoeViews, cur: &[f32], out: &mut [f32]) -> Result<(), String> {
@@ -1070,16 +1386,19 @@ impl Qwen4FullModel {
         // 1. Sparse Attention Indexer (`QSA`) selection mask when `compress_ratio > 0`
         let mut blocks_scored = 0usize;
         let allowed_mask: Option<Vec<bool>> = if v.compress_ratio > 0 {
+            let (Some(iq_v), Some(ik_v)) = (v.indexer_q_proj, v.indexer_k_proj) else {
+                return Err("QSA compress_ratio > 0 without indexer weights".into());
+            };
             let idx_dim = self.indexer_head_size; // 128
             let n_idx_h = self.indexer_n_head;    // 4
             let kpool = v.compress_ratio;         // 4
 
             let mut k_raw = vec![0.0f32; idx_dim];
-            gemv_ggml(v.indexer_k_proj.ggml_type, v.indexer_k_proj.bytes(raw), idx_dim, c.n_embd, cur, &mut k_raw, 1)?;
+            gemv_ggml(ik_v.ggml_type, ik_v.bytes(raw), idx_dim, c.n_embd, cur, &mut k_raw, 1)?;
             branch.append_indexer_k(kv_slot, k_raw, kpool, &v.indexer_k_norm, c.rms_eps, c.rope_dim, c.rope_freq_base);
 
             let mut iq = vec![0.0f32; n_idx_h * idx_dim];
-            gemv_ggml(v.indexer_q_proj.ggml_type, v.indexer_q_proj.bytes(raw), n_idx_h * idx_dim, c.n_embd, cur, &mut iq, 1)?;
+            gemv_ggml(iq_v.ggml_type, iq_v.bytes(raw), n_idx_h * idx_dim, c.n_embd, cur, &mut iq, 1)?;
             let mut tmp = vec![0.0f32; idx_dim];
             for h in 0..n_idx_h {
                 rms_norm(&iq[h * idx_dim..(h + 1) * idx_dim], &v.indexer_q_norm, c.rms_eps, &mut tmp);
@@ -1174,12 +1493,34 @@ impl Qwen4FullModel {
         Ok((out, blocks_scored))
     }
 
-    /// Execute one token through ALL `48` trunk layers (`36×SSM + 12×KV` + `blk.1` PLE + 4-stream HC),
-    /// the final HC output mixer + `248,320`-vocab LM head, AND optionally `blk.48` `MTP` draft head!
+    /// Execute one token for interactive `QwenModel` CPU `K=1` decode (skips MTP draft head).
+    pub fn forward_token_logits_only(
+        &self,
+        token_id: u32,
+        compute_logits: bool,
+        branch: &mut Qwen4FullBranch,
+    ) -> Result<Vec<f32>, String> {
+        Ok(self
+            .forward_token_inner(token_id, compute_logits, false, branch)?
+            .logits)
+    }
+
+    /// Execute one token through ALL trunk layers, the final HC output mixer + LM head,
+    /// AND optionally the MTP draft head when present!
     pub fn forward_token(
         &self,
         token_id: u32,
         run_lm_and_mtp: bool,
+        branch: &mut Qwen4FullBranch,
+    ) -> Result<Qwen4FullStepReport, String> {
+        self.forward_token_inner(token_id, run_lm_and_mtp, run_lm_and_mtp, branch)
+    }
+
+    fn forward_token_inner(
+        &self,
+        token_id: u32,
+        run_lm: bool,
+        run_mtp: bool,
         branch: &mut Qwen4FullBranch,
     ) -> Result<Qwen4FullStepReport, String> {
         let t_total = Instant::now();
@@ -1188,7 +1529,6 @@ impl Qwen4FullModel {
         let hc = self.hc_mult;
         let hc_dim = n_embd * hc;
 
-        // Initialize 4-stream hyper-connection residual as 4 identical copies of `tok_embd`
         let embd = self.lookup_token_embd(token_id)?;
         let mut res_hc = vec![0.0f32; hc_dim];
         for c in 0..hc {
@@ -1223,7 +1563,7 @@ impl Qwen4FullModel {
             hc_combine_in_place(&mut res_hc, &attn_out, inject_attn.as_ref().unwrap(), n_embd, hc);
 
             let (cur_ffn, inject_ffn) = self.run_hc_mix(&res_hc, &blk.hc_ffn)?;
-            self.run_sparse_moe(&blk.moe, &cur_ffn, &mut ffn_out)?;
+            self.run_ffn(&blk.ffn, &cur_ffn, &mut ffn_out)?;
             hc_combine_in_place(&mut res_hc, &ffn_out, inject_ffn.as_ref().unwrap(), n_embd, hc);
 
             let l_ms = t_l.elapsed().as_secs_f64() * 1000.0;
@@ -1239,7 +1579,7 @@ impl Qwen4FullModel {
         branch.token_history.push(token_id);
         branch.tokens_committed += 1;
 
-        if !run_lm_and_mtp {
+        if !run_lm {
             peak_rss = peak_rss.max(current_vm_rss_mib());
             return Ok(Qwen4FullStepReport {
                 logits: Vec::new(),
@@ -1256,7 +1596,6 @@ impl Qwen4FullModel {
             });
         }
 
-        // Final HC output mixer + 248,320-vocab LM head
         let t_lm = Instant::now();
         let (final_embd, _) = self.run_hc_mix(&res_hc, &self.output_hc)?;
         let mut logits = vec![0.0f32; self.cfg.vocab_size];
@@ -1272,7 +1611,6 @@ impl Qwen4FullModel {
         let lm_head_ms = t_lm.elapsed().as_secs_f64() * 1000.0;
         peak_rss = peak_rss.max(current_vm_rss_mib());
 
-        // Top-5 decoded token IDs
         let mut top5: Vec<(u32, f32)> = Vec::with_capacity(6);
         for (i, &val) in logits.iter().enumerate() {
             if top5.len() < 5 || val > top5.last().unwrap().1 {
@@ -1281,59 +1619,66 @@ impl Qwen4FullModel {
                 top5.truncate(5);
             }
         }
-        let top1_tok = top5[0].0;
 
-        // Exact `blk.48` MTP Draft Head predicting token `t+2` conditioned on `(top1_tok, res_hc)`
-        let t_mtp = Instant::now();
-        let draft_embd = self.lookup_token_embd(top1_tok)?;
-        let mut e_norm = vec![0.0f32; n_embd];
-        rms_norm(&draft_embd, &self.mtp.enorm, self.cfg.rms_eps, &mut e_norm);
-        let mut h_norm = vec![0.0f32; hc_dim];
-        hc_grouped_rms_norm(&res_hc, &self.mtp.hnorm, n_embd, hc, self.cfg.rms_eps, &mut h_norm);
+        let mut mtp_top1_token = 0u32;
+        let mut mtp_top1_logit = 0.0f32;
+        let mut mtp_ms = 0.0f64;
 
-        let mut mtp_res_hc = vec![0.0f32; hc_dim];
-        let mut eh_cat = vec![0.0f32; 2 * n_embd];
-        eh_cat[..n_embd].copy_from_slice(&e_norm);
-        for c in 0..hc {
-            eh_cat[n_embd..].copy_from_slice(&h_norm[c * n_embd..(c + 1) * n_embd]);
-            gemv_ggml(
-                self.mtp.eh_proj.ggml_type,
-                self.mtp.eh_proj.bytes(self.gguf.raw_bytes()),
-                n_embd,
-                2 * n_embd,
-                &eh_cat,
-                &mut mtp_res_hc[c * n_embd..(c + 1) * n_embd],
-                self.threads,
-            )?;
-        }
+        if run_mtp {
+            if let Some(ref mtp) = self.mtp {
+                let top1_tok = top5[0].0;
+                let t_mtp = Instant::now();
+                let draft_embd = self.lookup_token_embd(top1_tok)?;
+                let mut e_norm = vec![0.0f32; n_embd];
+                rms_norm(&draft_embd, &mtp.enorm, self.cfg.rms_eps, &mut e_norm);
+                let mut h_norm = vec![0.0f32; hc_dim];
+                hc_grouped_rms_norm(&res_hc, &mtp.hnorm, n_embd, hc, self.cfg.rms_eps, &mut h_norm);
 
-        let (mtp_cur, mtp_inj_a) = self.run_hc_mix(&mtp_res_hc, &self.mtp.block.hc_attn)?;
-        let mtp_attn_out = match &self.mtp.block.mixer {
-            MixerKind::FullAttn { kv_slot, views } => {
-                self.run_full_attn_mixer(*kv_slot, views, &mtp_cur, pos, branch)?.0
+                let mut mtp_res_hc = vec![0.0f32; hc_dim];
+                let mut eh_cat = vec![0.0f32; 2 * n_embd];
+                eh_cat[..n_embd].copy_from_slice(&e_norm);
+                for c in 0..hc {
+                    eh_cat[n_embd..].copy_from_slice(&h_norm[c * n_embd..(c + 1) * n_embd]);
+                    gemv_ggml(
+                        mtp.eh_proj.ggml_type,
+                        mtp.eh_proj.bytes(self.gguf.raw_bytes()),
+                        n_embd,
+                        2 * n_embd,
+                        &eh_cat,
+                        &mut mtp_res_hc[c * n_embd..(c + 1) * n_embd],
+                        self.threads,
+                    )?;
+                }
+
+                let (mtp_cur, mtp_inj_a) = self.run_hc_mix(&mtp_res_hc, &mtp.block.hc_attn)?;
+                let mtp_attn_out = match &mtp.block.mixer {
+                    MixerKind::FullAttn { kv_slot, views } => {
+                        self.run_full_attn_mixer(*kv_slot, views, &mtp_cur, pos, branch)?.0
+                    }
+                    _ => unreachable!(),
+                };
+                hc_combine_in_place(&mut mtp_res_hc, &mtp_attn_out, mtp_inj_a.as_ref().unwrap(), n_embd, hc);
+
+                let (mtp_cur_f, mtp_inj_f) = self.run_hc_mix(&mtp_res_hc, &mtp.block.hc_ffn)?;
+                self.run_ffn(&mtp.block.ffn, &mtp_cur_f, &mut ffn_out)?;
+                hc_combine_in_place(&mut mtp_res_hc, &ffn_out, mtp_inj_f.as_ref().unwrap(), n_embd, hc);
+
+                let (mtp_final, _) = self.run_hc_mix(&mtp_res_hc, &self.output_hc)?;
+                let mut mtp_logits = vec![0.0f32; self.cfg.vocab_size];
+                gemv_ggml(
+                    self.output_weight.ggml_type,
+                    self.output_weight.bytes(self.gguf.raw_bytes()),
+                    self.cfg.vocab_size,
+                    n_embd,
+                    &mtp_final,
+                    &mut mtp_logits,
+                    self.threads,
+                )?;
+                mtp_top1_token = argmax_f32(&mtp_logits);
+                mtp_top1_logit = mtp_logits[mtp_top1_token as usize];
+                mtp_ms = t_mtp.elapsed().as_secs_f64() * 1000.0;
             }
-            _ => unreachable!(),
-        };
-        hc_combine_in_place(&mut mtp_res_hc, &mtp_attn_out, mtp_inj_a.as_ref().unwrap(), n_embd, hc);
-
-        let (mtp_cur_f, mtp_inj_f) = self.run_hc_mix(&mtp_res_hc, &self.mtp.block.hc_ffn)?;
-        self.run_sparse_moe(&self.mtp.block.moe, &mtp_cur_f, &mut ffn_out)?;
-        hc_combine_in_place(&mut mtp_res_hc, &ffn_out, mtp_inj_f.as_ref().unwrap(), n_embd, hc);
-
-        let (mtp_final, _) = self.run_hc_mix(&mtp_res_hc, &self.output_hc)?;
-        let mut mtp_logits = vec![0.0f32; self.cfg.vocab_size];
-        gemv_ggml(
-            self.output_weight.ggml_type,
-            self.output_weight.bytes(self.gguf.raw_bytes()),
-            self.cfg.vocab_size,
-            n_embd,
-            &mtp_final,
-            &mut mtp_logits,
-            self.threads,
-        )?;
-        let mtp_top1_token = argmax_f32(&mtp_logits);
-        let mtp_top1_logit = mtp_logits[mtp_top1_token as usize];
-        let mtp_ms = t_mtp.elapsed().as_secs_f64() * 1000.0;
+        }
 
         if self.evict_cold_pages {
             self.gguf.evict_range(self.output_weight.off, self.output_weight.len);
@@ -1598,6 +1943,233 @@ impl Qwen4FullBranch {
             tail_tokens: vec![0; n_kv],
             idx_raw_k: self.idx_raw_k.clone(),
             idx_pooled_k: self.idx_pooled_k.clone(),
+        })
+    }
+
+    pub fn release_all(&mut self) -> Result<u64, String> {
+        let mut reclaimed = 0u64;
+        for sid_opt in &mut self.ssm_slabs {
+            if let Some(sid) = sid_opt.take() {
+                if self.slabs.release(sid)? {
+                    reclaimed += 1;
+                }
+            }
+        }
+        for b in &mut self.ssm_state_bufs {
+            *b = None;
+        }
+        for b in &mut self.ssm_conv_bufs {
+            *b = None;
+        }
+        if let Some(sid) = self.ple_slab.take() {
+            if self.slabs.release(sid)? {
+                reclaimed += 1;
+            }
+        }
+        self.ple_conv_buf = None;
+        for slot_pages in &mut self.kv_pages {
+            for &(sid, _) in slot_pages.iter() {
+                if self.slabs.release(sid)? {
+                    reclaimed += 1;
+                }
+            }
+            *slot_pages = Arc::new(Vec::new());
+        }
+        for s in 0..self.tail_tokens.len() {
+            self.tail_k[s].clear();
+            self.tail_v[s].clear();
+            self.tail_tokens[s] = 0;
+            self.idx_raw_k[s].clear();
+            self.idx_pooled_k[s].clear();
+        }
+        self.token_history.clear();
+        self.tokens_committed = 0;
+        Ok(reclaimed)
+    }
+
+    pub fn total_committed_slabs(&self) -> usize {
+        let ssm_n = self.ssm_slabs.iter().filter(|x| x.is_some()).count();
+        let ple_n = usize::from(self.ple_slab.is_some());
+        let kv_n: usize = self.kv_pages.iter().map(|p| p.len()).sum();
+        ssm_n + ple_n + kv_n
+    }
+
+    /// Serialize all hybrid `SSM + PLE + KV + QSA indexer` state into owned bytes and release
+    /// `SlabStore` slabs (`0` live slabs retained while parked).
+    pub fn park_to_bytes(&mut self) -> Result<Vec<u8>, String> {
+        self.commit_state()?;
+        let mut out = Vec::new();
+        let push_u32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+        let push_u64 = |v: &mut Vec<u8>, x: u64| v.extend_from_slice(&x.to_le_bytes());
+        let push_bytes = |v: &mut Vec<u8>, s: &[u8]| {
+            v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            v.extend_from_slice(s);
+        };
+        let push_f32_mat = |v: &mut Vec<u8>, rows: &[Vec<f32>]| {
+            v.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            for row in rows {
+                v.extend_from_slice(&(row.len() as u32).to_le_bytes());
+                for &f in row {
+                    v.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+        };
+
+        out.extend_from_slice(b"Q4BRNCH1");
+        push_u64(&mut out, self.tokens_committed as u64);
+        push_u64(&mut out, self.ssm_state_elems as u64);
+        push_u64(&mut out, self.ssm_conv_elems as u64);
+        push_u64(&mut out, self.kv_dim as u64);
+        push_u32(&mut out, self.token_history.len() as u32);
+        for &t in &self.token_history {
+            push_u32(&mut out, t);
+        }
+
+        push_u32(&mut out, self.ssm_slabs.len() as u32);
+        for sid_opt in &self.ssm_slabs {
+            match sid_opt {
+                Some(sid) => {
+                    out.push(1);
+                    let b = self.slabs.get(*sid)?;
+                    push_bytes(&mut out, &b);
+                }
+                None => out.push(0),
+            }
+        }
+        match self.ple_slab {
+            Some(sid) => {
+                out.push(1);
+                let b = self.slabs.get(sid)?;
+                push_bytes(&mut out, &b);
+            }
+            None => out.push(0),
+        }
+
+        push_u32(&mut out, self.kv_pages.len() as u32);
+        for slot in 0..self.kv_pages.len() {
+            let pages = &self.kv_pages[slot];
+            push_u32(&mut out, pages.len() as u32);
+            for &(sid, nt) in pages.iter() {
+                push_u32(&mut out, nt as u32);
+                let b = self.slabs.get(sid)?;
+                push_bytes(&mut out, &b);
+            }
+            push_f32_mat(&mut out, &self.idx_raw_k[slot]);
+            push_f32_mat(&mut out, &self.idx_pooled_k[slot]);
+        }
+
+        let _ = self.release_all()?;
+        Ok(out)
+    }
+
+    pub fn wake_from_bytes(slabs: Arc<SlabStore>, bytes: &[u8]) -> Result<Self, String> {
+        let mut p = 0usize;
+        let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
+            let end = pos.checked_add(n).ok_or("Q4BRNCH1 overflow")?;
+            if end > bytes.len() {
+                return Err("Q4BRNCH1 truncated".into());
+            }
+            let s = &bytes[*pos..end];
+            *pos = end;
+            Ok(s)
+        };
+        let rd_u32 = |pos: &mut usize| -> Result<u32, String> {
+            let b = take(pos, 4)?;
+            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let rd_u64 = |pos: &mut usize| -> Result<u64, String> {
+            let b = take(pos, 8)?;
+            Ok(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        };
+        let rd_f32_mat = |pos: &mut usize| -> Result<Vec<Vec<f32>>, String> {
+            let nr = rd_u32(pos)? as usize;
+            let mut rows = Vec::with_capacity(nr);
+            for _ in 0..nr {
+                let nc = rd_u32(pos)? as usize;
+                let raw = take(pos, nc * 4)?;
+                let mut r = Vec::with_capacity(nc);
+                for c in raw.chunks_exact(4) {
+                    r.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+                rows.push(r);
+            }
+            Ok(rows)
+        };
+
+        if take(&mut p, 8)? != b"Q4BRNCH1" {
+            return Err("invalid Q4BRNCH1 magic".into());
+        }
+        let tokens_committed = rd_u64(&mut p)? as usize;
+        let ssm_state_elems = rd_u64(&mut p)? as usize;
+        let ssm_conv_elems = rd_u64(&mut p)? as usize;
+        let kv_dim = rd_u64(&mut p)? as usize;
+        let hist_n = rd_u32(&mut p)? as usize;
+        let mut token_history = Vec::with_capacity(hist_n);
+        for _ in 0..hist_n {
+            token_history.push(rd_u32(&mut p)?);
+        }
+
+        let n_ssm = rd_u32(&mut p)? as usize;
+        let mut ssm_slabs = Vec::with_capacity(n_ssm);
+        for _ in 0..n_ssm {
+            let tag = take(&mut p, 1)?[0];
+            if tag == 1 {
+                let len = rd_u64(&mut p)? as usize;
+                let sb = take(&mut p, len)?;
+                ssm_slabs.push(Some(slabs.put(SlabKind::SsmState, sb)?));
+            } else {
+                ssm_slabs.push(None);
+            }
+        }
+        let ple_slab = if take(&mut p, 1)?[0] == 1 {
+            let len = rd_u64(&mut p)? as usize;
+            let sb = take(&mut p, len)?;
+            Some(slabs.put(SlabKind::SsmState, sb)?)
+        } else {
+            None
+        };
+
+        let n_kv = rd_u32(&mut p)? as usize;
+        let mut kv_pages = Vec::with_capacity(n_kv);
+        let mut idx_raw_k = Vec::with_capacity(n_kv);
+        let mut idx_pooled_k = Vec::with_capacity(n_kv);
+        for _ in 0..n_kv {
+            let np = rd_u32(&mut p)? as usize;
+            let mut pages = Vec::with_capacity(np);
+            for _ in 0..np {
+                let nt = rd_u32(&mut p)? as usize;
+                let len = rd_u64(&mut p)? as usize;
+                let sb = take(&mut p, len)?;
+                pages.push((slabs.put(SlabKind::KvPage, sb)?, nt));
+            }
+            kv_pages.push(Arc::new(pages));
+            idx_raw_k.push(rd_f32_mat(&mut p)?);
+            idx_pooled_k.push(rd_f32_mat(&mut p)?);
+        }
+        if p != bytes.len() {
+            return Err("trailing bytes in Q4BRNCH1".into());
+        }
+
+        Ok(Self {
+            slabs,
+            tokens_committed,
+            token_history,
+            ssm_state_elems,
+            ssm_conv_elems,
+            ssm_slabs,
+            ssm_state_bufs: (0..n_ssm).map(|_| None).collect(),
+            ssm_conv_bufs: (0..n_ssm).map(|_| None).collect(),
+            ple_slab,
+            ple_conv_buf: None,
+            kv_dim,
+            kv_pages,
+            tail_k: (0..n_kv).map(|_| Vec::with_capacity(KV_PAGE_TOKENS * kv_dim)).collect(),
+            tail_v: (0..n_kv).map(|_| Vec::with_capacity(KV_PAGE_TOKENS * kv_dim)).collect(),
+            tail_tokens: vec![0; n_kv],
+            idx_raw_k,
+            idx_pooled_k,
         })
     }
 

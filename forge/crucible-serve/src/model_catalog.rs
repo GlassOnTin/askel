@@ -88,7 +88,10 @@ impl HardwareProfile {
                         .unwrap_or(0)
                 };
                 let pcie_link_width = read_sysfs_pcie_link_width(&g.pci_bus_id);
-                let sm_120_capable = is_blackwell_sm120_gpu_name(&g.name);
+                let sm_120_capable = g
+                    .compute_cap
+                    .map(|(maj, _)| maj >= 8)
+                    .unwrap_or_else(|| is_cuda_sm80_plus_gpu_name(&g.name));
                 gpus.push(GpuCardInfo {
                     index: ordinal as u32,
                     pci_bus_id: g.pci_bus_id,
@@ -177,16 +180,16 @@ impl HardwareProfile {
             self.ram_total_mib as f64 / 1024.0,
         )];
         if self.gpus.is_empty() {
-            lines.push("  gpu engine:   none visible (CPU engine ready for Qwen2.5 & Qwen3 at 0 MiB VRAM)".into());
+            lines.push("  gpu engine:   none visible (CPU engine ready for Qwen2.5, Qwen3 & Qwen4 at 0 MiB VRAM)".into());
         } else {
             let total_vram_gib: f64 =
                 self.gpus.iter().map(|g| g.vram_total_mib).sum::<u64>() as f64 / 1024.0;
             let sm_tag = if self.can_run_gpu_engine() {
-                "sm_120 cubin ready"
+                "sm_80+ CUDA module ready"
             } else if self.sm120_gpus().is_empty() {
-                "pre-sm_120 GPU (use CPU Qwen2.5/Qwen3; GPU cubin targets RTX 50-series sm_120)"
+                "pre-sm_80 GPU (runs CPU Qwen2.5/Qwen3/Qwen4; GPU kernels require NVIDIA sm_80+)"
             } else {
-                "sm_120 GPU present (missing target/qwen4_sm120.cubin)"
+                "sm_80+ GPU present (missing target/qwen4_cuda.fatbin or qwen4_sm120.cubin)"
             };
             lines.push(format!(
                 "  gpu engine:   {}x GPU ({total_vram_gib:.1} GiB VRAM combined · {sm_tag})",
@@ -523,24 +526,37 @@ pub fn evaluate_model_fit(
         let est_vram_gib = (primary_bytes + 3_072 * MIB) as f64 / GIB as f64;
 
         let sm_gpus = hw.sm120_gpus();
-        if sm_gpus.is_empty() {
-            return ModelFit {
-                tier: FitTier::UnsupportedGpuArch,
-                backend: "gpu",
-                recommended_topology: None,
-                est_vram_gib,
-                est_ram_gib,
-                note: "requires NVIDIA sm_120 GPU (RTX 50-series / Blackwell); use CPU Qwen2.5/Qwen3".into(),
+        if sm_gpus.is_empty() || !hw.cubin_available {
+            // Hybrid Qwen4 also runs at 0 MiB VRAM on the pure-Rust CPU engine when host RAM fits!
+            let cpu_ram_bytes = primary_bytes + ple_bytes + 1_536 * MIB;
+            let cpu_ram_gib = cpu_ram_bytes as f64 / GIB as f64;
+            if cpu_ram_bytes <= ram_avail * 85 / 100 {
+                let tier = if cpu_ram_bytes > ram_avail * 55 / 100 {
+                    FitTier::TightOffload
+                } else {
+                    FitTier::Fits
+                };
+                return ModelFit {
+                    tier,
+                    backend: "cpu",
+                    recommended_topology: None,
+                    est_vram_gib: 0.0,
+                    est_ram_gib: cpu_ram_gib,
+                    note: format!("0 MiB VRAM · ~{cpu_ram_gib:.1} GiB RAM (CPU hybrid SSM+MoE)"),
+                };
+            }
+            let note = if sm_gpus.is_empty() {
+                "requires NVIDIA sm_80+ GPU or sufficient RAM for CPU hybrid mode".into()
+            } else {
+                "missing target/qwen4_cuda.fatbin (or target/qwen4_sm120.cubin)".into()
             };
-        }
-        if !hw.cubin_available {
             return ModelFit {
                 tier: FitTier::UnsupportedGpuArch,
                 backend: "gpu",
                 recommended_topology: None,
                 est_vram_gib,
                 est_ram_gib,
-                note: "missing target/qwen4_sm120.cubin (set CRUCIBLE_CUBIN)".into(),
+                note,
             };
         }
         if est_ram_bytes > ram_avail {
@@ -1680,7 +1696,7 @@ pub fn infer_nvidia_vram_mib_from_name(name: &str) -> Option<u64> {
     }
 }
 
-/// True for NVIDIA Blackwell `sm_120` workstation / consumer GPUs targeted by `qwen4_sm120.cubin`.
+/// True for NVIDIA Blackwell `sm_120` workstation / consumer GPUs.
 pub fn is_blackwell_sm120_gpu_name(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     low.contains("rtx 50")
@@ -1691,6 +1707,47 @@ pub fn is_blackwell_sm120_gpu_name(name: &str) -> bool {
         || low.contains("rtx pro 4000")
         || low.contains("gb20")
         || low.contains("gb10")
+}
+
+/// True for NVIDIA `sm_80+` GPUs (Ampere `sm_80`/`sm_86`, Ada `sm_89`, Hopper `sm_90`,
+/// and Blackwell `sm_120`) supported by `qwen4_cuda.fatbin` (`__dp4a` + `mma.m16n8k32`).
+pub fn is_cuda_sm80_plus_gpu_name(name: &str) -> bool {
+    if is_blackwell_sm120_gpu_name(name) {
+        return true;
+    }
+    let low = name.to_ascii_lowercase();
+    // Reject pre-Ampere architectures explicitly (Pascal/Volta/Turing: GTX 10xx/16xx, RTX 20xx, T4, V100, P100)
+    if low.contains("gtx 10")
+        || low.contains("gtx 16")
+        || low.contains("rtx 20")
+        || low.contains("tesla t4")
+        || low.contains("quadro rtx")
+        || low.contains("v100")
+        || low.contains("p100")
+        || low.contains("p40")
+    {
+        return false;
+    }
+    low.contains("rtx 30")
+        || low.contains("rtx 40")
+        || low.contains("rtx a")
+        || low.contains("ada")
+        || low.contains("a100")
+        || low.contains("a800")
+        || low.contains("a40")
+        || low.contains("a30")
+        || low.contains("a10")
+        || low.contains("a16")
+        || low.contains("l40")
+        || low.contains("nvidia l4")
+        || low.ends_with(" l4")
+        || low.contains("h100")
+        || low.contains("h200")
+        || low.contains("h800")
+        || low.contains("gh200")
+        || low.contains("b100")
+        || low.contains("b200")
+        || low.contains("gb200")
 }
 
 #[cfg(test)]

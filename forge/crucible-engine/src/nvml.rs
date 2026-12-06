@@ -79,6 +79,7 @@ type FnGetPowerUsage = unsafe extern "C" fn(NvmlDevice, *mut u32) -> c_int;
 type FnGetFanSpeed = unsafe extern "C" fn(NvmlDevice, *mut u32) -> c_int;
 type FnGetPstate = unsafe extern "C" fn(NvmlDevice, *mut u32) -> c_int;
 type FnGetThrottleReasons = unsafe extern "C" fn(NvmlDevice, *mut u64) -> c_int;
+type FnGetComputeCap = unsafe extern "C" fn(NvmlDevice, *mut c_int, *mut c_int) -> c_int;
 
 #[derive(Debug, Clone)]
 pub struct NvmlGpuTelemetry {
@@ -92,6 +93,7 @@ pub struct NvmlGpuTelemetry {
     pub fan_pct: Option<u32>,
     pub pstate: Option<u32>,
     pub throttle_reasons: u64,
+    pub compute_cap: Option<(u32, u32)>,
 }
 
 impl NvmlGpuTelemetry {
@@ -190,6 +192,7 @@ pub struct NvmlProbe {
     get_fan: Option<FnGetFanSpeed>,
     get_pstate: Option<FnGetPstate>,
     get_throttle: Option<FnGetThrottleReasons>,
+    get_compute_cap: Option<FnGetComputeCap>,
 }
 
 unsafe fn load_sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
@@ -214,9 +217,10 @@ impl NvmlProbe {
     }
 
     fn open_inner(no_attach: bool) -> Result<Self, String> {
-        let candidates: [&[u8]; 3] = [
+        let candidates: [&[u8]; 4] = [
             b"libnvidia-ml.so.1\0",
             b"/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1\0",
+            b"/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1\0",
             b"/usr/lib64/libnvidia-ml.so.1\0",
         ];
         let mut handle = ptr::null_mut();
@@ -291,6 +295,8 @@ impl NvmlProbe {
         let get_throttle =
             unsafe { load_sym(handle, b"nvmlDeviceGetCurrentClocksThrottleReasons\0") }
                 .or_else(|| unsafe { load_sym(handle, b"nvmlDeviceGetCurrentClocksEventReasons\0") });
+        let get_compute_cap =
+            unsafe { load_sym(handle, b"nvmlDeviceGetCudaComputeCapability\0") };
 
         Ok(Self {
             handle,
@@ -306,6 +312,7 @@ impl NvmlProbe {
             get_fan,
             get_pstate,
             get_throttle,
+            get_compute_cap,
         })
     }
 
@@ -400,6 +407,13 @@ impl NvmlProbe {
                 })
                 .unwrap_or(0);
 
+            let compute_cap = self.get_compute_cap.and_then(|f| {
+                let mut maj: c_int = 0;
+                let mut min: c_int = 0;
+                (unsafe { f(dev, &mut maj, &mut min) } == NVML_SUCCESS && maj > 0)
+                    .then_some((maj as u32, min as u32))
+            });
+
             out.push(NvmlGpuTelemetry {
                 index: idx,
                 pci_bus_id,
@@ -411,6 +425,7 @@ impl NvmlProbe {
                 fan_pct,
                 pstate,
                 throttle_reasons,
+                compute_cap,
             });
         }
         Ok(out)
@@ -483,6 +498,7 @@ fn query_proc_nvidia_gpus() -> Vec<NvmlGpuTelemetry> {
             fan_pct: None,
             pstate: None,
             throttle_reasons: NVML_THROTTLE_GPU_IDLE,
+            compute_cap: None,
         });
     }
     out
@@ -522,6 +538,7 @@ mod tests {
             fan_pct: Some(0),
             pstate: Some(8),
             throttle_reasons: NVML_THROTTLE_GPU_IDLE,
+            compute_cap: Some((12, 0)),
         };
         let line = sample.format_compact();
         assert!(line.contains("0/32607 MiB"));

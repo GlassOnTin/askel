@@ -28,9 +28,10 @@ use crucible_runtime::sha256::sha256_bytes;
 use crucible_serve::agent_loop::run_native_agent_task;
 use crucible_serve::cli_ux::{
     build_compact_repo_context, default_state_dir, detect_git_branch, discover_all_models,
-    discover_any_model, discover_artifact, discover_model, discover_repo_root, format_size,
-    missing_model_hint, parse_interactive_line, select_best_model, workspace_name_from_dir,
-    DiscoveredModel, GpuTopology, SlashCommand, ToolsSubcommand, UiSubcommand,
+    discover_any_model, discover_artifact, discover_cuda_module, discover_model,
+    discover_repo_root, format_size, missing_model_hint, parse_interactive_line, select_best_model,
+    workspace_name_from_dir, DiscoveredModel, GpuTopology, SlashCommand, ToolsSubcommand,
+    UiSubcommand,
 };
 use crucible_serve::context_mgmt::resolve_auto_compact_threshold;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
@@ -336,7 +337,7 @@ fn resolve_cubin(cfg: &CliConfig) -> Option<PathBuf> {
     if let Some(ref p) = cfg.explicit_cubin {
         return p.is_file().then(|| p.clone());
     }
-    discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+    discover_cuda_module()
 }
 
 fn resolve_wasm(cfg: &CliConfig) -> Option<PathBuf> {
@@ -618,15 +619,22 @@ fn resolve_startup_model_and_backend(cfg: &CliConfig) -> Result<(DiscoveredModel
         let m = discover_any_model(cfg.prefer_gpu, cfg.explicit_model.as_deref())?;
         if m.is_gpu_compatible() {
             if !hw.can_run_gpu_engine() {
-                let reason = if hw.sm120_gpus().is_empty() {
-                    "no NVIDIA sm_120 GPU (RTX 50-series / Blackwell) is visible"
-                } else {
-                    "target/qwen4_sm120.cubin is missing"
-                };
-                return Err(format!(
-                    "model '{}' ({}) requires the sm_120 GPU engine, which is unavailable ({reason}).\nRun `crucible models` to pick or pull a CPU Qwen2.5 / Qwen3 GGUF.",
+                if cfg.prefer_gpu {
+                    let reason = if hw.sm120_gpus().is_empty() {
+                        "no NVIDIA sm_80+ GPU is visible"
+                    } else {
+                        "target/qwen4_cuda.fatbin (or qwen4_sm120.cubin) is missing"
+                    };
+                    return Err(format!(
+                        "GPU backend requested (--gpu) for '{}' ({}), which is unavailable ({reason}).\nOmit `--gpu` to run '{}' on the 0 MiB VRAM CPU hybrid engine.",
+                        m.display_name, m.arch, m.display_name
+                    ));
+                }
+                println!(
+                    "note: running {} ({}) on 0 MiB VRAM CPU hybrid engine",
                     m.display_name, m.arch
-                ));
+                );
+                return Ok((m, false));
             }
             if !cfg.prefer_gpu {
                 println!(
@@ -751,9 +759,9 @@ impl CpuSession {
         auto_save: bool,
         transfer_dir: Option<&Path>,
     ) -> Result<Self, String> {
-        if !discovered.is_cpu_compatible() {
+        if !discovered.is_cpu_runnable() {
             return Err(format!(
-                "model {} has architecture '{}' (CPU mode supports qwen2/qwen3; pass --gpu for qwen4exp)",
+                "model {} has unsupported architecture '{}' (supported: qwen2, qwen3, qwen4, qwen4exp, qwen35)",
                 discovered.path.display(),
                 discovered.arch
             ));
@@ -990,7 +998,18 @@ impl CpuSession {
                     println!("already loaded: {} (cpu)", self.discovered.display_name);
                     return Ok(None);
                 }
-                if target.is_cpu_compatible() {
+                let hw = HardwareProfile::detect(self.cubin_hint.is_some());
+                if target.is_gpu_compatible() && hw.can_run_gpu_engine() {
+                    println!(
+                        "switching session backend: cpu ({}) -> gpu ({}) ...",
+                        self.discovered.display_name, target.display_name
+                    );
+                    return Ok(Some(SessionOutcome::SwitchToModel {
+                        target,
+                        transfer_dir: None,
+                    }));
+                }
+                if target.is_cpu_runnable() {
                     let (rebuilt, ms) = self.swap_cpu_model_in_place(target)?;
                     println!(
                         "swapped model -> {} ({}, {}) · rebuilt {rebuilt} workspace(s) in {ms:.0} ms · 0 MiB VRAM",
@@ -1000,21 +1019,10 @@ impl CpuSession {
                     );
                     return Ok(None);
                 }
-                let hw = HardwareProfile::detect(self.cubin_hint.is_some());
-                if !hw.can_run_gpu_engine() {
-                    return Err(format!(
-                        "cannot switch to GPU model '{}': sm_120 GPU + cubin required on this host",
-                        target.display_name
-                    ));
-                }
-                println!(
-                    "switching session backend: cpu ({}) -> gpu ({}) ...",
-                    self.discovered.display_name, target.display_name
-                );
-                return Ok(Some(SessionOutcome::SwitchToModel {
-                    target,
-                    transfer_dir: None,
-                }));
+                return Err(format!(
+                    "cannot switch to model '{}' ({}): unsupported architecture",
+                    target.display_name, target.arch
+                ));
             }
             SlashCommand::Open { dir, untrusted } => {
                 if !dir.is_dir() {

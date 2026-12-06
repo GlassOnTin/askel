@@ -57,20 +57,28 @@ pub struct ParkedCpuState {
     pub tokens_committed: usize,
     /// Per-layer sequence of `(page_tokens, raw_kv_page_slab_bytes)`.
     pub layer_pages: Vec<Vec<(usize, Vec<u8>)>>,
+    /// Optional hybrid `Qwen4FullBranch` serialized state (`SSM + PLE + KV + QSA`).
+    pub hybrid_bytes: Option<Vec<u8>>,
 }
 
 impl ParkedCpuState {
     pub fn approx_bytes(&self) -> usize {
-        self.layer_pages
+        let dense: usize = self
+            .layer_pages
             .iter()
             .flat_map(|l| l.iter())
             .map(|(_, b)| b.len() + 8)
-            .sum()
+            .sum();
+        dense + self.hybrid_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
     }
 }
 
 pub fn park_cpu_branch(mut br: NeuralKvBranch) -> Result<ParkedCpuState, String> {
     br.commit_all_tails()?;
+    let hybrid_bytes = match br.hybrid.take() {
+        Some(mut hb) => Some(hb.park_to_bytes()?),
+        None => None,
+    };
     let mut layer_pages = Vec::with_capacity(br.n_layer);
     for l in 0..br.n_layer {
         let mut pages = Vec::with_capacity(br.pages[l].len());
@@ -89,6 +97,7 @@ pub fn park_cpu_branch(mut br: NeuralKvBranch) -> Result<ParkedCpuState, String>
         n_kv_embd,
         tokens_committed,
         layer_pages,
+        hybrid_bytes,
     })
 }
 
@@ -96,13 +105,17 @@ pub fn wake_cpu_branch(
     parked: &ParkedCpuState,
     slabs: Arc<SlabStore>,
 ) -> Result<NeuralKvBranch, String> {
-    let mut br = NeuralKvBranch::new(slabs, parked.n_layer, parked.n_kv_embd);
+    let mut br = NeuralKvBranch::new(Arc::clone(&slabs), parked.n_layer, parked.n_kv_embd);
     for (l, pages) in parked.layer_pages.iter().enumerate() {
         let vec_mut = Arc::make_mut(&mut br.pages[l]);
         for (p_toks, bytes) in pages {
             let sid = br.slabs.put(SlabKind::KvPage, bytes)?;
             vec_mut.push((sid, *p_toks));
         }
+    }
+    if let Some(ref hb_bytes) = parked.hybrid_bytes {
+        let hb = crucible_runtime::qwen4_full::Qwen4FullBranch::wake_from_bytes(slabs, hb_bytes)?;
+        br.hybrid = Some(Box::new(hb));
     }
     br.tokens_committed = parked.tokens_committed;
     Ok(br)
@@ -128,6 +141,11 @@ pub fn save_cpu_parked_to_nvme(
             payload.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             payload.extend_from_slice(bytes);
         }
+    }
+    if let Some(ref hb) = parked.hybrid_bytes {
+        payload.extend_from_slice(b"CRUCHYB1");
+        payload.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        payload.extend_from_slice(hb);
     }
 
     let payload_sha256 = sha256_bytes(&payload);
@@ -247,16 +265,30 @@ pub fn load_cpu_parked_from_nvme(
         }
         layer_pages.push(pages);
     }
-    if pos != payload.len() {
-        return Err(SnapshotError::SnapshotStaleOrCorrupt(
-            "trailing bytes in CPU snapshot".into(),
-        ));
-    }
+    let hybrid_bytes = if pos < payload.len() {
+        let magic = read_exact(&mut pos, 8)?;
+        if magic != b"CRUCHYB1" {
+            return Err(SnapshotError::SnapshotStaleOrCorrupt(
+                "unexpected trailing trailer in CPU snapshot".into(),
+            ));
+        }
+        let hlen = read_u64(&mut pos)? as usize;
+        let hb = read_exact(&mut pos, hlen)?.to_vec();
+        if pos != payload.len() {
+            return Err(SnapshotError::SnapshotStaleOrCorrupt(
+                "trailing bytes after CRUCHYB1 trailer".into(),
+            ));
+        }
+        Some(hb)
+    } else {
+        None
+    };
     Ok(ParkedCpuState {
         n_layer,
         n_kv_embd,
         tokens_committed,
         layer_pages,
+        hybrid_bytes,
     })
 }
 
@@ -361,6 +393,7 @@ impl CpuWorkspaceManager {
             n_kv_embd: 0,
             tokens_committed: 0,
             layer_pages: Vec::new(),
+            hybrid_bytes: None,
         });
         let prev = std::mem::replace(&mut entry.slot, placeholder);
         match prev {
@@ -2169,6 +2202,7 @@ mod tests {
                 vec![(16, vec![0xAAu8; 64]), (3, vec![0xBBu8; 16])],
                 vec![(16, vec![0xCCu8; 64]), (3, vec![0xDDu8; 16])],
             ],
+            hybrid_bytes: None,
         };
         let m_sha = sha256_bytes(b"qwen2.5-0.5b");
         let l_sha = sha256_bytes(b"ledger-v1");
@@ -2227,6 +2261,7 @@ mod tests {
             n_kv_embd: 16,
             tokens_committed: 1,
             layer_pages: vec![vec![(1, vec![0u8; 16])]],
+            hybrid_bytes: None,
         };
         // Insert two entries directly (no GGUF needed for unit-testing fork/rollback/poison logic!):
         // ws/untrusted starts Parked, ws/clean starts Active (preserving single-active invariant).
