@@ -1,6 +1,6 @@
 # Vision
 
-Crucible is a resident tensor substrate for single-owner Linux workstations. Licensed AGPL-3.0-or-later.
+Crucible is a minimal runtime for hardware-resident language models: a thin native floor where a local model builds, verifies, and composes pure WebAssembly tools and drivers on demand. Licensed AGPL-3.0-or-later.
 
 ## Lineage
 
@@ -18,7 +18,7 @@ Crucible is a resident tensor substrate for single-owner Linux workstations. Lic
    - `O(1)` copy-on-write hybrid `SSM + KV` state trees tiered across VRAM, DDR5 hugepages, and NVMe.
    - Token-level grammar masking on logits.
    - A `W^X` `WASIp2` host enforcing fuel, memory, taint, and capability limits (including capability-gated raw hardware packet/DMA bus `crucible:hw/bus@0.1.0` so device drivers live in `WASIp2`, not native code).
-3. Everything above the floor lives in KV+SSM state and `W^X` `WASIp2` components: the model knows its hardware setting and existing tool inventory, builds new tools or drivers on demand, and reuses them naturally in context without accumulating host software bloat.
+3. Everything above the floor lives in KV+SSM state and `W^X` `WASIp2` components: complex systems assemble functionally from small, stateless, verified building blocks whose internals leave active context once proven.
 4. Thin Linux remains the permanent supervisor for hardware housekeeping: UEFI, IOMMU, USB4/Thunderbolt tunnels, NVMe HMB, networking, and PCIe FLR.
 5. External coding harnesses are temporary day-1 bootstrappers, retired once Crucible self-hosts.
 
@@ -26,12 +26,13 @@ Concrete reference hardware bring-up logs live in `forge/verification/` and `hos
 
 ## Axioms
 
-1. **Minimal floor.** Native code owns only silicon hot paths and state invariants; device protocols, parsers, and UIs live in `WASIp2`.
-2. **State is a tree.** Every workspace and candidate edit is a copy-on-write branch that forks, parks to DDR5, wakes from NVMe, or rolls back bit-for-bit.
-3. **Zero ambient authority.** Synthesized logic runs in `W^X` `WASIp2` with zero network or filesystem imports; hardware access requires an explicit `crucible:hw/bus` capability on an untainted branch. Host builds and tests run offline inside unprivileged `bwrap` with immutable verifier paths.
-4. **Closed sensory loop.** CPU/GPU/`WASIp2` traps, bus sense bytes, and rendered `P6` frames return directly to the model (projecting pixels through native `mmproj` + 2D M-RoPE into self-attention), so agents observe real hardware and visual output instead of coding blind.
-5. **Empirical closure.** No layer is retired without a parity test and a controlled benchmark against the reference stack.
-6. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm`, GGUF/safetensors, JSONL ledgers, terminal `P6`/Kitty streams, and `MCP`/HTTP interfaces.
+1. **Minimal floor.** Native code owns only silicon hot paths and state invariants; device protocols, solvers, parsers, and interfaces live in `WASIp2`.
+2. **State is a tree.** Every session and candidate design is a copy-on-write branch that forks, parks to RAM, wakes from NVMe, or rolls back bit-for-bit alongside the model's memory.
+3. **Functional composition.** Systems grow bottom-up from small, stateless, content-addressed `WASIp2` functions locked behind a monotonic regression ratchet; once verified, internals leave active context and higher layers compose against compact interfaces.
+4. **Zero ambient authority.** Synthesized components run in `W^X` `WASIp2` with deterministic fuel/memory caps and zero network or filesystem imports; hardware access requires an explicit `crucible:hw/bus` capability on an untainted branch. Host builds and tests run offline inside unprivileged `bwrap` with immutable verifier paths.
+5. **Closed sensory loop.** CPU/GPU/`WASIp2` traps, bus sense bytes, and rendered `P6` frames return directly to the model (projecting pixels through native `mmproj` + 2D M-RoPE into self-attention at `0 MiB` extra GPU VRAM), so it checks its own work against reality.
+6. **Empirical closure.** No layer is retired without a parity test and a controlled benchmark against the reference stack.
+7. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm` (portable across thin Linux and bare-metal `Plane D`), GGUF/safetensors, JSONL ledgers, terminal `P6`/Kitty streams, and `MCP`/HTTP interfaces.
 
 ## Non-Goals
 
@@ -47,7 +48,7 @@ Consumer workstations are asymmetric. Architecture follows real bus physics.
 - **Plane A (Human & Web Edge):** Desktop and mobile terminals (`Kitty`/`Sixel` touch over SSH), browser UIs, authenticated web/banking sessions, hardware 2FA.
 - **Plane B (Thin Linux Supervisor):** Permanent hardware housekeeping (`iommu=pt`, `vfio-pci`, USB4/TB tunnels, NVMe HMB, networking, FLR).
 - **Plane C (Resident Tensor Forge):** Compute GPUs plus host DDR5 hugepages. High-bandwidth internal PCIe holds hot expert caches; bandwidth-constrained USB4/TB eGPUs carry compact pipeline activations; wide-SIMD host cores run spilled MoE experts.
-- **Plane D (Bare-Metal Crucible):** Optional `vfio-pci` GPU inside a `KVM` microVM for `no_std` queue bring-up and fault injection.
+- **Plane D (Bare-Metal Crucible):** Optional `vfio-pci` GPU inside a `KVM` microVM for `no_std` queue bring-up, fault injection, and bare-metal execution of the same `WASIp2` components.
 
 ## Trust & Consent
 
@@ -78,6 +79,7 @@ Structural invariants:
 - **Horizon 2 (Direct Dispatch):** Version-pinned GSP-RM init, GPU page tables, `< 1 us` user-mode doorbell dispatch, `< 1 s` MMU fault recovery.
 - **Horizon 3 (State Trees & `WASIp2` Agency):** `O(1)` CoW hybrid `SSM + KV` trees, DDR5/NVMe parking with `0.000e0` cold wake, `W^X` `WASIp2` turn orchestration, zero Python or user-space CUDA in `crucible-runtime`.
 - **Horizon 4 (Self-Hosting):** Multi-project `crucible-mux` and `WASIp2` agents reliably editing, testing, and verifying real multi-file repositories (including Crucible itself) on both CPU laptops and multi-GPU workstations, retiring external harnesses.
+- **Horizon 5 (Functional Synthesis & Closed Sensory Loop):** Content-addressed `WASIp2` tool ratchets (`10-20 µs` instantiation, `O(1)` hash rollback), capability-gated `crucible:hw/bus` device drivers in WebAssembly, standalone `0 MiB`-VRAM `P6` interfaces, and closed-loop `mmproj` visual self-correction.
 
 ## Repository Layout
 
