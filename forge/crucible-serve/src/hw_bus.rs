@@ -195,6 +195,9 @@ pub struct LinuxRawPacketBus {
 /// Open a capability-scoped hardware bus handle for `spec` (caller must enforce `Clean` taint).
 pub fn open_linux_hw_bus(spec: &str) -> Arc<dyn HwBusCapability> {
     let parsed = parse_hw_bus_spec(spec).unwrap_or(ParsedBusSpec::SgIo { dev_hint: None });
+    if let ParsedBusSpec::Replay { path } = parsed {
+        return crate::hw_trace::ReplayHwBus::open_or_error_bus(&path);
+    }
     let mut pcm_rate = 44_100u32;
     let mut pcm_ch = 2u8;
     let (dev_path, kind) = match parsed {
@@ -230,6 +233,7 @@ pub fn open_linux_hw_bus(spec: &str) -> Arc<dyn HwBusCapability> {
         ),
         ParsedBusSpec::Gpio { chip_idx } => (resolve_gpio_device_node(chip_idx), BusKind::Gpio),
         ParsedBusSpec::HidRaw { dev_idx } => (resolve_hidraw_device_node(dev_idx), BusKind::HidRaw),
+        ParsedBusSpec::Replay { .. } => unreachable!(),
     };
 
     Arc::new(LinuxRawPacketBus {

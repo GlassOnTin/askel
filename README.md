@@ -14,7 +14,7 @@ Large codebases fail when a model must hold thousands of mutable lines in contex
 
 Each tool is a small, stateless, verified function: a packet codec, an FFT, an FEM solver, a parser, a renderer, an instrument controller.
 
-Tools are content-addressed. A monotonic regression ratchet rejects any upgrade that breaks a prior test, and any version rolls back by hash.
+Tools are content-addressed with compact `in -> out` port signatures (`crucible tool find` / `pipe`). A monotonic regression and QuickCheck property ratchet (with automatic counterexample shrinking) rejects any upgrade that breaks a prior test or algebraic law, and any version rolls back by hash.
 
 Once verified, a tool's internals leave active context. The model remembers the compact interface and tool inventory, then composes higher layers from trusted parts without growing prompt clutter.
 
@@ -32,7 +32,7 @@ This is how a plain-language request grows into a device driver, a physics simul
 
 **Deterministic bounds.** Write-xor-execute (`W^X`) machine code with hard fuel and memory limits. Bad code traps in milliseconds as structured feedback instead of hanging the machine.
 
-**Microsecond composition.** Roughly `10` to `20 µs` per instantiation, and verified tools call each other directly through `crucible:tools/compose` in under a millisecond without routing intermediate data back through token generation.
+**Microsecond composition.** Roughly `10` to `20 µs` per instantiation, and verified tools call each other directly through `crucible:tools/compose` in under a millisecond (with automatic `(epoch, sha256, input)` memoization on pure tools) without routing intermediate data back through token generation.
 
 **Bare-metal portability.** The same `.wasm` binary runs over a thin Linux supervisor today and a bare-metal kernel (`Plane D`) tomorrow.
 
@@ -72,4 +72,4 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 - Local model capability is bounded by your RAM and VRAM; prefill leads `llama.cpp` by `18-73%` and CPU decode sits within `0-3%`, while 3-GPU `125B` pipeline-parallel decode trails `llama.cpp` by ~`8%` (`88.2` vs `96.3 tok/s`).
 - Tools are self-contained `WASIp2` components and do not wrap mutable desktop apps or host shell scripts.
 
-Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V56](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V57](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).

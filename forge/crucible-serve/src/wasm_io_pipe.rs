@@ -13,10 +13,15 @@ use crucible_runtime::sandbox::WasmResourceLimits;
 use crate::workspace_mux::WorkspaceTaint;
 
 use crate::hw_bus::{is_hw_bus_spec, open_linux_hw_bus};
+use crate::hw_trace::RecordingHwBus;
 use crate::wasm_cartridge::{
     export_cartridge_file, format_cartridge_inspection, format_verify_receipts,
     import_cartridge_file, inspect_cartridge_file, verify_all_tool_proofs, verify_tool_proofs,
     CartridgeTrustPolicy,
+};
+use crate::wasm_laws::{
+    check_pipe_compatibility, hoogle_search_tools, run_quickcheck_registered, ArrowSig,
+    QuickCheckLaw,
 };
 use crate::wasm_tool_store::{validate_tool_name, WasmToolStore, WasmToolTestCase};
 
@@ -253,13 +258,14 @@ pub fn run_tool_cli_subcommand(
                 );
                 for t in tools {
                     let short = &t.sha256[..t.sha256.len().min(12)];
+                    let sig = ArrowSig::infer_for_entry(&t, None);
                     println!(
-                        "  {:<20} v{:<2} {short}  {:>7} B  {:>2} test(s)  fuel={:<8}  {}",
+                        "  {:<20} v{:<2} {:<14} {short}  {:>7} B  {:>2} test(s)  {}",
                         t.name,
                         t.version,
+                        sig.to_string(),
                         t.byte_len,
                         t.test_cases.len(),
-                        t.max_selftest_fuel,
                         t.description
                     );
                 }
@@ -340,10 +346,11 @@ pub fn run_tool_cli_subcommand(
         }
         "run" => {
             let name = args.get(1).ok_or_else(|| {
-                "usage: crucible tool run <name> [--hw <spec>] [--compute] [--input <text>] [-- <args...>]"
+                "usage: crucible tool run <name> [--hw <spec>] [--record <trace.hwjsonl>] [--compute] [--input <text>] [-- <args...>]"
                     .to_string()
             })?;
             let mut hw_spec: Option<String> = None;
+            let mut record_trace: Option<PathBuf> = None;
             let mut compute = false;
             let mut explicit_input: Option<Vec<u8>> = None;
             let mut tool_args: Vec<String> = Vec::new();
@@ -351,7 +358,17 @@ pub fn run_tool_cli_subcommand(
             while idx < args.len() {
                 match args[idx].as_str() {
                     "--hw" if idx + 1 < args.len() => {
-                        hw_spec = Some(args[idx + 1].clone());
+                        let raw = args[idx + 1].trim();
+                        let norm = if raw.starts_with("replay:") {
+                            format!("hw:{raw}")
+                        } else {
+                            raw.to_string()
+                        };
+                        hw_spec = Some(norm);
+                        idx += 2;
+                    }
+                    "--record" if idx + 1 < args.len() => {
+                        record_trace = Some(PathBuf::from(&args[idx + 1]));
                         idx += 2;
                     }
                     "--compute" => {
@@ -385,9 +402,20 @@ pub fn run_tool_cli_subcommand(
                     if !is_hw_bus_spec(spec) {
                         return Err(format!("invalid --hw spec '{spec}'"));
                     }
-                    Some(open_linux_hw_bus(spec))
+                    let base = open_linux_hw_bus(spec);
+                    if let Some(rec_path) = record_trace {
+                        Some(RecordingHwBus::wrap(base, rec_path)?
+                            as std::sync::Arc<dyn crucible_runtime::sandbox::HwBusCapability>)
+                    } else {
+                        Some(base)
+                    }
                 }
-                None => None,
+                None => {
+                    if record_trace.is_some() {
+                        return Err("--record <trace.hwjsonl> requires --hw <spec>".into());
+                    }
+                    None
+                }
             };
             let limits = if compute {
                 WasmResourceLimits::compute()
@@ -442,11 +470,89 @@ pub fn run_tool_cli_subcommand(
             Ok(())
         }
         "verify" => run_verify_cli(store, &args[1..]),
+        "find" | "hoogle" => {
+            let query = args[1..].join(" ");
+            let hits = hoogle_search_tools(store, &query)?;
+            if hits.is_empty() {
+                println!("0 WASIp2 tools matching '{query}'");
+            } else {
+                for (t, sig) in hits {
+                    println!(
+                        "  {:<20} :: {:<14} v{:<2}  {}",
+                        t.name,
+                        sig.to_string(),
+                        t.version,
+                        t.description
+                    );
+                }
+            }
+            Ok(())
+        }
+        "pipe" => {
+            let mut chain: Vec<String> = Vec::new();
+            let mut explicit_input: Option<Vec<u8>> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                if args[i] == "--input" && i + 1 < args.len() {
+                    explicit_input = Some(args[i + 1].as_bytes().to_vec());
+                    i += 2;
+                } else {
+                    chain.push(args[i].clone());
+                    i += 1;
+                }
+            }
+            if chain.len() < 2 {
+                return Err(
+                    "usage: crucible tool pipe <tool1> <tool2> [tool3...] [--input <text>]".into(),
+                );
+            }
+            // Type-check every adjacent arrow `t_k -> t_{k+1}` BEFORE executing!
+            let mut sigs = Vec::with_capacity(chain.len());
+            for tname in &chain {
+                let (entry, _, wasm_bytes, _) = store.read_verified_tool_bundle(tname)?;
+                sigs.push(ArrowSig::infer_for_entry(&entry, Some(&wasm_bytes)));
+            }
+            for w in 0..(chain.len() - 1) {
+                check_pipe_compatibility(&chain[w], &sigs[w], &chain[w + 1], &sigs[w + 1])?;
+            }
+            let mut cur_bytes = match explicit_input {
+                Some(b) => b,
+                None if !io::stdin().is_terminal() => {
+                    let mut buf = Vec::new();
+                    io::stdin()
+                        .read_to_end(&mut buf)
+                        .map_err(|e| format!("read stdin: {e}"))?;
+                    buf
+                }
+                None => Vec::new(),
+            };
+            for tname in &chain {
+                let res = store.invoke_tool_with_options(
+                    tname,
+                    &[],
+                    &cur_bytes,
+                    WasmResourceLimits::compute(),
+                    None,
+                )?;
+                if !res.ok {
+                    return Err(format!("pipe stage '{tname}' trapped: {:?}", res.trap));
+                }
+                cur_bytes = res.stdout_bytes;
+            }
+            let mut out = io::stdout();
+            out.write_all(&cur_bytes)
+                .map_err(|e| format!("write stdout: {e}"))?;
+            if !cur_bytes.is_empty() && !cur_bytes.ends_with(b"\n") && out.is_terminal() {
+                let _ = out.write_all(b"\n");
+            }
+            let _ = out.flush();
+            Ok(())
+        }
         "pack" | "export" => run_pack_cli(store, &args[1..]),
         "unpack" | "import-cartridge" => run_unpack_cli(store, &args[1..]),
         "inspect-cartridge" | "cartridge" => run_cartridge_cli(store, &args[1..]),
         other => Err(format!(
-            "unknown `crucible tool` subcommand '{other}' (expected: list, inspect, verify, pack, unpack, import, run, rollback, blob-put, blobs)"
+            "unknown `crucible tool` subcommand '{other}' (expected: list, find, pipe, inspect, verify, pack, unpack, import, run, rollback, blob-put, blobs)"
         )),
     }
 }
@@ -585,8 +691,38 @@ pub fn run_verify_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
             Ok(())
         }
         Some(tool_name) => {
+            let mut qc_law: Option<String> = None;
+            let mut qc_cases = 64usize;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--quickcheck" | "--law" if i + 1 < args.len() => {
+                        qc_law = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--cases" if i + 1 < args.len() => {
+                        qc_cases = args[i + 1]
+                            .parse::<usize>()
+                            .map_err(|e| format!("invalid --cases: {e}"))?;
+                        i += 2;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown verify flag '{other}'; usage: crucible verify <tool> [--quickcheck <law>] [--cases N]"
+                        ));
+                    }
+                }
+            }
             let r = verify_tool_proofs(store, tool_name)?;
             print!("{}", format_verify_receipts(&[r]));
+            if let Some(law_spec) = qc_law {
+                let law = QuickCheckLaw::parse(&law_spec)?;
+                let qc = run_quickcheck_registered(store, tool_name, &law, qc_cases)?;
+                println!(
+                    "  PASS  QUICKCHECK {:<11} law={:<20} cases={:<3} fuel={:<9} exec={:>7.1} us",
+                    tool_name, qc.law, qc.cases_checked, qc.max_fuel, qc.total_exec_us
+                );
+            }
             Ok(())
         }
     }

@@ -23,6 +23,7 @@ use crate::sandbox_exec::{
 };
 use crate::term_gfx::maybe_emit_inline_chat_ppm;
 use crate::wasm_cartridge::export_cartridge_bytes;
+use crate::wasm_laws::{hoogle_search_tools, ArrowSig};
 use crate::wasm_orchestrator::WasmTurnOrchestrator;
 use crate::wasm_tool_store::{WasmToolStore, WasmToolTestCase};
 use crate::wasm_ui_server::parse_ppm_p6;
@@ -771,7 +772,22 @@ fn invoke_shared_wasm_tool(
                     ),
                 );
             }
-            hw_bus = Some(open_linux_hw_bus(rel));
+            if rel.len() > 10 && rel[..10].eq_ignore_ascii_case("hw:replay:") {
+                let trace_rel = &rel[10..];
+                match resolve_workspace_path_no_symlinks(workspace_root, trace_rel) {
+                    Ok(abs_trace) => {
+                        hw_bus = Some(crate::hw_trace::ReplayHwBus::open_or_error_bus(&abs_trace));
+                    }
+                    Err(e) => {
+                        return SingleToolOutcome::msg(
+                            call_label.to_string(),
+                            format!("ERROR: {e}"),
+                        );
+                    }
+                }
+            } else {
+                hw_bus = Some(open_linux_hw_bus(rel));
+            }
             json!({
                 "state": {},
                 "event": { "type": "init" },
@@ -900,7 +916,15 @@ pub fn execute_resident_tool_call_cancellable(
                         ),
                     );
                 }
-                let info_str = open_linux_hw_bus(path)
+                let bus_h = if path.len() > 10 && path[..10].eq_ignore_ascii_case("hw:replay:") {
+                    match resolve_workspace_path_no_symlinks(workspace_root, &path[10..]) {
+                        Ok(abs_trace) => crate::hw_trace::ReplayHwBus::open_or_error_bus(&abs_trace),
+                        Err(e) => return SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
+                    }
+                } else {
+                    open_linux_hw_bus(path)
+                };
+                let info_str = bus_h
                     .info()
                     .unwrap_or_else(|e| format!("{{\"error\":{e:?}}}"));
                 return SingleToolOutcome::msg(call.name.clone(), format!("[{path}]\n{info_str}"));
@@ -1052,6 +1076,13 @@ pub fn execute_resident_tool_call_cancellable(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let sig_query = call
+                .input
+                .get("sig")
+                .or_else(|| call.input.get("type_query"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let start = parse_opt_usize(call.input.get("start_line"));
             let end = parse_opt_usize(call.input.get("end_line"));
             let output = match tool_store {
@@ -1060,6 +1091,21 @@ pub fn execute_resident_tool_call_cancellable(
                     if let Some(target_name) = inspect_name {
                         match store.format_tool_inspection(target_name, start, end) {
                             Ok(report) => report,
+                            Err(e) => format!("ERROR: {e}"),
+                        }
+                    } else if let Some(sq) = sig_query {
+                        match hoogle_search_tools(store, sq) {
+                            Ok(hits) if hits.is_empty() => {
+                                format!("0 WASIp2 tools matching signature '{sq}'.")
+                            }
+                            Ok(hits) => hits
+                                .into_iter()
+                                .map(|(t, sig)| {
+                                    let short = &t.sha256[..12.min(t.sha256.len())];
+                                    format!("- {} :: {} (v{}, {short}): {}", t.name, sig, t.version, t.description)
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
                             Err(e) => format!("ERROR: {e}"),
                         }
                     } else {
@@ -1072,14 +1118,16 @@ pub fn execute_resident_tool_call_cancellable(
                                 .into_iter()
                                 .map(|t| {
                                     let short = &t.sha256[..t.sha256.len().min(12)];
+                                    let sig = ArrowSig::infer_for_entry(&t, None);
                                     let src_tag = if t.source_sha256.is_some() {
                                         "src=yes"
                                     } else {
                                         "src=no"
                                     };
                                     format!(
-                                        "- {} (v{}, {short}, {} B, {} test(s), fuel={}, {src_tag}): {}",
+                                        "- {} :: {} (v{}, {short}, {} B, {} test(s), fuel={}, {src_tag}): {}",
                                         t.name,
+                                        sig,
                                         t.version,
                                         t.byte_len,
                                         t.test_cases.len(),
@@ -1181,13 +1229,21 @@ pub fn execute_resident_tool_call_cancellable(
                 _ => Vec::new(),
             };
 
-            match store.forge_tool_with_cases(
+            let quickcheck = call
+                .input
+                .get("quickcheck")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            match store.forge_tool_with_cases_and_law(
                 name,
                 description,
                 rust_source,
                 test_input,
                 expected,
                 &extra_cases,
+                quickcheck,
             ) {
                 Ok(f) => {
                     let prev_note = match f.upgraded_from.as_deref() {

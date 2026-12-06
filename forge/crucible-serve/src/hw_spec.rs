@@ -39,6 +39,7 @@ pub(crate) enum ParsedBusSpec {
     Serial { dev_hint: Option<String>, baud: u32 },
     Gpio { chip_idx: u32 },
     HidRaw { dev_idx: Option<u32> },
+    Replay { path: PathBuf },
 }
 
 fn is_hex4(s: &str) -> bool {
@@ -229,6 +230,14 @@ pub(crate) fn parse_hw_bus_spec(spec: &str) -> Option<ParsedBusSpec> {
         if is_digits(idx_s, 2) {
             return Some(ParsedBusSpec::HidRaw {
                 dev_idx: Some(idx_s.parse().ok()?),
+            });
+        }
+        return None;
+    }
+    if let Some(rest_orig) = body.get(7..).filter(|_| lower.starts_with("replay:")) {
+        if !rest_orig.is_empty() {
+            return Some(ParsedBusSpec::Replay {
+                path: PathBuf::from(rest_orig),
             });
         }
         return None;

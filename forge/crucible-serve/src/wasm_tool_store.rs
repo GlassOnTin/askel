@@ -20,7 +20,7 @@ use std::ops::Deref;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use crucible_runtime::sandbox::{
@@ -33,11 +33,14 @@ use crucible_runtime::sigil::{
 };
 use serde_json::{json, Value};
 
-use crate::cli_ux::discover_artifact;
 pub use crate::wasm_cas::{normalize_sha256_hex, CasBlobInfo, CasBlobStore};
 pub use crate::wasm_guest_shims::{
     compile_rust_to_wasip2_contained, discover_wasm_rustc, WasmToolchain,
     GUEST_CRUCIBLE_BLOBS_SHIM, GUEST_CRUCIBLE_HW_SHIM, GUEST_CRUCIBLE_TOOLS_SHIM,
+};
+use crate::wasm_laws::{
+    builtin_seed_specs, run_quickcheck_on_loaded, ArrowSig, PureComposeMemo, QuickCheckLaw,
+    MEMO_HIT_FUEL_COST,
 };
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -200,105 +203,6 @@ pub fn canonical_tool_sign_message_v2(
     .into_bytes()
 }
 
-#[derive(Clone)]
-struct SeededBuiltinCache {
-    name: &'static str,
-    description: &'static str,
-    wasm_bytes: Vec<u8>,
-    rust_source: Option<String>,
-    test_cases: Vec<WasmToolTestCase>,
-    max_selftest_fuel: u64,
-}
-
-fn builtin_seed_specs() -> &'static [SeededBuiltinCache] {
-    static CACHE: OnceLock<Vec<SeededBuiltinCache>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        let specs: [(&'static str, &'static str, &'static str, &'static str, &[(&str, &str)]); 3] = [
-            (
-                "code_outline",
-                "artifacts/code-outline.wasm",
-                "crucible/wasm-tools/code-outline/src/main.rs",
-                "Extract exact 1-indexed start..end symbol ranges (Rust/TS/JS/C/CUDA/Python/Markdown); optional input substring filter",
-                &[
-                    (
-                        "pub fn alpha(x: i32) -> i32 {\n    x + 1\n}\n",
-                        "pub fn alpha",
-                    ),
-                    (
-                        "{\"input\":\"beta\",\"path\":\"src/lib.rs\",\"content\":\"fn alpha() {}\\npub fn beta() {\\n    1;\\n}\\n\"}",
-                        "pub fn beta",
-                    ),
-                ],
-            ),
-            (
-                "svg_render",
-                "artifacts/svg-render.wasm",
-                "crucible/wasm-tools/svg-render/src/main.rs",
-                "Render SVG (or JSON {svg,width?,height?,bg?,state?,fps?}) to binary Netpbm P6 for inline terminal display, /gfx, mmproj self-attention, or crucible_tools::call(\"svg_render\", svg.as_bytes())",
-                &[(
-                    "<svg viewBox=\"0 0 32 16\"><rect width=\"32\" height=\"16\" fill=\"#0f172a\"/><circle cx=\"16\" cy=\"8\" r=\"5\" fill=\"#22c55e\"/></svg>",
-                    "P6\n32 16\n255\n",
-                )],
-            ),
-            (
-                "statement-parse",
-                "artifacts/statement-parse.wasm",
-                "crucible/wasm-statement/src/main.rs",
-                "Parse CSV or OFX financial statements on stdin into JSON totals",
-                &[(
-                    "date,description,amount\n2026-01-01,Deposit,100.50\n2026-01-02,Fee,-20.25\n",
-                    "\"net_cents\":8025",
-                )],
-            ),
-        ];
-
-        let sb = Wasip2Sandbox::new().ok();
-        let mut out = Vec::new();
-        for (name, wasm_rel, src_rel, desc, raw_cases) in specs {
-            let Some(wasm_path) = discover_artifact("", wasm_rel) else {
-                continue;
-            };
-            let Ok(wasm_bytes) = fs::read(&wasm_path) else {
-                continue;
-            };
-            let rust_source = discover_artifact("", src_rel).and_then(|p| fs::read_to_string(p).ok());
-            let test_cases: Vec<WasmToolTestCase> = raw_cases
-                .iter()
-                .map(|(inp, exp)| WasmToolTestCase {
-                    input: (*inp).to_string(),
-                    expected_output_substr: (*exp).to_string(),
-                })
-                .collect();
-            let mut max_fuel = 0u64;
-            if let Some(ref sandbox) = sb {
-                if sandbox.load_component_bytes(name, &wasm_bytes).is_ok() {
-                    for tc in &test_cases {
-                        if let Ok(r) = sandbox.run_tool_with_limits(
-                            name,
-                            &[],
-                            tc.input.as_bytes(),
-                            WasmResourceLimits::default(),
-                        ) {
-                            if r.ok {
-                                max_fuel = max_fuel.max(r.fuel_used);
-                            }
-                        }
-                    }
-                }
-            }
-            out.push(SeededBuiltinCache {
-                name,
-                description: desc,
-                wasm_bytes,
-                rust_source,
-                test_cases,
-                max_selftest_fuel: max_fuel,
-            });
-        }
-        out
-    })
-}
-
 /// Shared content-addressed, Ed25519-signed `W^X` `WASIp2` tool store.
 #[derive(Clone)]
 pub struct WasmToolStore {
@@ -319,6 +223,8 @@ pub struct WasmToolStoreInner {
     /// Maps loaded tool name -> precompiled SHA-256 hex inside `self.sandbox`.
     loaded_sha: Mutex<HashMap<String, String>>,
     forge_count: AtomicU64,
+    store_epoch: AtomicU64,
+    compose_memo: PureComposeMemo,
 }
 
 impl Deref for WasmToolStore {
@@ -346,62 +252,77 @@ impl ToolComposer for WasmToolStoreInner {
         if t.is_empty() {
             return Err("InvalidComposeTarget: empty target".into());
         }
-        let (sandbox_key, has_cas) = if let Some((opt_name, sha)) = t.split_once('@') {
-            if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!(
-                    "InvalidComposeDigest: expected 64-char hex sha256 after '@', got '{sha}'"
-                ));
-            }
-            let sha_lc = sha.to_ascii_lowercase();
-            let label = if opt_name.is_empty() {
-                "@blob"
+        let (sandbox_key, resolved_sha, is_pure_no_hw, has_cas) =
+            if let Some((opt_name, sha)) = t.split_once('@') {
+                if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "InvalidComposeDigest: expected 64-char hex sha256 after '@', got '{sha}'"
+                    ));
+                }
+                let sha_lc = sha.to_ascii_lowercase();
+                let label = if opt_name.is_empty() {
+                    "@blob"
+                } else {
+                    validate_tool_name(opt_name)?;
+                    opt_name
+                };
+                let wasm_bytes = store.verify_and_read_blob(label, &sha_lc)?;
+                let cas_flag = wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
+                let pure_flag = !wasm_bytes.windows(16).any(|w| w == b"crucible:hw/bus@");
+                let key = format!("@blob_{sha_lc}");
+                let already = self
+                    .loaded_sha
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&key).cloned())
+                    .map(|s| s == sha_lc)
+                    .unwrap_or(false);
+                if !already {
+                    let _ = store.audit_wasm_bytes(&wasm_bytes)?;
+                    let _ = self.sandbox.load_component_bytes(&key, &wasm_bytes)?;
+                    if let Ok(mut g) = self.loaded_sha.lock() {
+                        g.insert(key.clone(), sha_lc.clone());
+                    }
+                }
+                (key, sha_lc, pure_flag, cas_flag)
             } else {
-                validate_tool_name(opt_name)?;
-                opt_name
+                validate_tool_name(t)?;
+                let map = store.read_index_map()?;
+                let entry = map.get(t).ok_or_else(|| {
+                    format!("ToolNotFound: shared WASIp2 tool '{t}' is not registered")
+                })?;
+                store.verify_entry_signature(entry)?;
+                let wasm_bytes = store.verify_and_read_blob(t, &entry.sha256)?;
+                let cas_flag = wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
+                let pure_flag = !wasm_bytes.windows(16).any(|w| w == b"crucible:hw/bus@");
+                let already = self
+                    .loaded_sha
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(t).cloned())
+                    .map(|s| s == entry.sha256)
+                    .unwrap_or(false);
+                if !already {
+                    let _ = store.audit_wasm_bytes(&wasm_bytes)?;
+                    let _ = self.sandbox.load_component_bytes(t, &wasm_bytes)?;
+                    if let Ok(mut g) = self.loaded_sha.lock() {
+                        g.insert(t.to_string(), entry.sha256.clone());
+                    }
+                }
+                (t.to_string(), entry.sha256.clone(), pure_flag, cas_flag)
             };
-            let wasm_bytes = store.verify_and_read_blob(label, &sha_lc)?;
-            let cas_flag = wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
-            let key = format!("@blob_{sha_lc}");
-            let already = self
-                .loaded_sha
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&key).cloned())
-                .map(|s| s == sha_lc)
-                .unwrap_or(false);
-            if !already {
-                let _ = store.audit_wasm_bytes(&wasm_bytes)?;
-                let _ = self.sandbox.load_component_bytes(&key, &wasm_bytes)?;
-                if let Ok(mut g) = self.loaded_sha.lock() {
-                    g.insert(key.clone(), sha_lc);
+
+        let epoch = self.store_epoch.load(Ordering::Acquire);
+        if is_pure_no_hw {
+            if let Some(cached) = self.compose_memo.lookup(epoch, &resolved_sha, input) {
+                if fuel_budget < MEMO_HIT_FUEL_COST {
+                    return Err(format!(
+                        "ComposedToolTrapped({t}): trap=Some(\"OutOfFuel\") stderr="
+                    ));
                 }
+                return Ok((cached, MEMO_HIT_FUEL_COST));
             }
-            (key, cas_flag)
-        } else {
-            validate_tool_name(t)?;
-            let map = store.read_index_map()?;
-            let entry = map.get(t).ok_or_else(|| {
-                format!("ToolNotFound: shared WASIp2 tool '{t}' is not registered")
-            })?;
-            store.verify_entry_signature(entry)?;
-            let wasm_bytes = store.verify_and_read_blob(t, &entry.sha256)?;
-            let cas_flag = wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
-            let already = self
-                .loaded_sha
-                .lock()
-                .ok()
-                .and_then(|g| g.get(t).cloned())
-                .map(|s| s == entry.sha256)
-                .unwrap_or(false);
-            if !already {
-                let _ = store.audit_wasm_bytes(&wasm_bytes)?;
-                let _ = self.sandbox.load_component_bytes(t, &wasm_bytes)?;
-                if let Ok(mut g) = self.loaded_sha.lock() {
-                    g.insert(t.to_string(), entry.sha256.clone());
-                }
-            }
-            (t.to_string(), cas_flag)
-        };
+        }
 
         let base_limits = if has_cas {
             WasmResourceLimits::compute()
@@ -429,6 +350,10 @@ impl ToolComposer for WasmToolStoreInner {
                 res.trap,
                 res.stderr.trim()
             ));
+        }
+        if is_pure_no_hw {
+            self.compose_memo
+                .insert(epoch, &resolved_sha, input, &res.stdout_bytes);
         }
         Ok((res.stdout_bytes, res.fuel_used))
     }
@@ -500,6 +425,8 @@ impl WasmToolStore {
                 sandbox,
                 loaded_sha: Mutex::new(HashMap::new()),
                 forge_count: AtomicU64::new(0),
+                store_epoch: AtomicU64::new(1),
+                compose_memo: PureComposeMemo::new(),
             }),
         };
         store.seed_builtin_artifacts();
@@ -563,6 +490,10 @@ impl WasmToolStore {
         self.forge_count.load(Ordering::Relaxed)
     }
 
+    pub fn compose_memo_stats(&self) -> (u64, u64, usize, usize) {
+        self.compose_memo.stats()
+    }
+
     pub fn proc_maps_audit() -> Result<ProcessMapsAudit, String> {
         inspect_proc_self_maps()
     }
@@ -579,6 +510,7 @@ impl WasmToolStore {
             self.verify_entry_signature(entry)?;
         }
         self.write_index_map_atomic(pins)?;
+        self.store_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut g) = self.loaded_sha.lock() {
             g.clear();
         }
@@ -931,6 +863,7 @@ impl WasmToolStore {
         let mut map = self.read_index_map()?;
         map.insert(name.to_string(), entry.clone());
         self.write_index_map_atomic(&map)?;
+        self.store_epoch.fetch_add(1, Ordering::AcqRel);
         Ok((entry, insp, aot_ms))
     }
 
@@ -1087,10 +1020,12 @@ impl WasmToolStore {
         let e = &info.entry;
         let si = &info.static_inspection;
         let mut out = String::with_capacity(2048);
+        let sig = ArrowSig::infer_for_entry(e, None);
         out.push_str(&format!(
             "WASIp2 tool: {} (v{}, sig_v{})\n",
             e.name, e.version, e.sig_version
         ));
+        out.push_str(&format!("signature: {sig}\n"));
         out.push_str(&format!("description: {}\n", e.description));
         out.push_str(&format!("wasm_sha256: {} ({} B)\n", e.sha256, e.byte_len));
         out.push_str(&format!(
@@ -1206,7 +1141,35 @@ impl WasmToolStore {
         expected_output_substr: &str,
         extra_cases: &[WasmToolTestCase],
     ) -> Result<ForgeOutcome, String> {
+        self.forge_tool_with_cases_and_law(
+            name,
+            description,
+            rust_source,
+            test_input,
+            expected_output_substr,
+            extra_cases,
+            None,
+        )
+    }
+
+    /// Extended `forge_tool` with optional QuickCheck algebraic law (`no_trap`, `utf8`, `json`,
+    /// `p6`, `idempotent`, `roundtrip:<inverse_tool>`, `bytes_roundtrip:<inverse_tool>`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forge_tool_with_cases_and_law(
+        &self,
+        name: &str,
+        description: &str,
+        rust_source: &str,
+        test_input: &str,
+        expected_output_substr: &str,
+        extra_cases: &[WasmToolTestCase],
+        quickcheck_law: Option<&str>,
+    ) -> Result<ForgeOutcome, String> {
         validate_tool_name(name)?;
+        let parsed_law = match quickcheck_law.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => Some(QuickCheckLaw::parse(spec)?),
+            None => None,
+        };
         let desc = description.trim();
         if desc.is_empty() {
             return Err("forge_wasm_tool requires non-empty description".into());
@@ -1332,6 +1295,12 @@ impl WasmToolStore {
                 } else {
                     st_res.stdout
                 };
+        }
+
+        if let Some(ref law) = parsed_law {
+            let qc = run_quickcheck_on_loaded(&self.sandbox, &selftest_key, self, law, 64)?;
+            total_selftest_us += qc.total_exec_us;
+            max_selftest_fuel = max_selftest_fuel.max(qc.max_fuel);
         }
 
         let new_sha = digest_to_hex(&sha256_bytes(&wasm_bytes));
