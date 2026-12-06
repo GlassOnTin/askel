@@ -530,6 +530,35 @@ impl WasmToolStore {
         self.keypair.public_key_hex()
     }
 
+    pub(crate) fn sign_owner_message(&self, msg: &[u8]) -> ([u8; 32], String, String) {
+        (
+            self.keypair.public_key_bytes(),
+            self.keypair.public_key_hex(),
+            self.keypair.sign_bytes(msg),
+        )
+    }
+
+    pub fn is_trusted_author(&self, pubkey_hex: &str) -> bool {
+        self.trusted_keys.is_trusted(pubkey_hex)
+    }
+
+    pub(crate) fn read_verified_tool_bundle(
+        &self,
+        name: &str,
+    ) -> Result<(WasmToolEntry, WasmStaticInspection, Vec<u8>, Option<String>), String> {
+        validate_tool_name(name)?;
+        let map = self.read_index_map()?;
+        let entry = map
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("ToolNotFound: shared WASIp2 tool '{name}' is not registered"))?;
+        self.verify_entry_signature(&entry)?;
+        let wasm_bytes = self.verify_and_read_blob(name, &entry.sha256)?;
+        let insp = self.audit_wasm_bytes(&wasm_bytes)?;
+        let src = self.verify_and_read_source(name, &entry.sha256, entry.source_sha256.as_deref())?;
+        Ok((entry, insp, wasm_bytes, src))
+    }
+
     pub fn forge_count(&self) -> u64 {
         self.forge_count.load(Ordering::Relaxed)
     }
@@ -1239,7 +1268,7 @@ impl WasmToolStore {
                 &selftest_key,
                 &[],
                 tc.input.as_bytes(),
-                WasmResourceLimits::default(),
+                WasmResourceLimits { max_fuel: 50_000_000, ..WasmResourceLimits::default() },
                 None,
                 Some(self.composer_handle()),
                 Some(self.blob_reader_handle()),
@@ -1377,6 +1406,18 @@ impl WasmToolStore {
         wasm_bytes: &[u8],
         extra_cases: &[WasmToolTestCase],
     ) -> Result<ForgeOutcome, String> {
+        self.import_wasm_bytes_with_source(name, description, wasm_bytes, None, extra_cases)
+    }
+
+    /// Import in-memory `wasm32-wasip2` `.wasm` bytes with optional `.rs` provenance source.
+    pub fn import_wasm_bytes_with_source(
+        &self,
+        name: &str,
+        description: &str,
+        wasm_bytes: &[u8],
+        rust_source: Option<&str>,
+        extra_cases: &[WasmToolTestCase],
+    ) -> Result<ForgeOutcome, String> {
         validate_tool_name(name)?;
         let desc = description.trim();
         if desc.is_empty() {
@@ -1474,7 +1515,7 @@ impl WasmToolStore {
             name,
             desc,
             wasm_bytes,
-            None,
+            rust_source,
             prev_sha_link,
             next_version,
             max_selftest_fuel,

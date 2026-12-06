@@ -22,6 +22,7 @@ use crate::sandbox_exec::{
     write_workspace_file_nofollow, TURN_CANCELLED_ERR,
 };
 use crate::term_gfx::maybe_emit_inline_chat_ppm;
+use crate::wasm_cartridge::export_cartridge_bytes;
 use crate::wasm_orchestrator::WasmTurnOrchestrator;
 use crate::wasm_tool_store::{WasmToolStore, WasmToolTestCase};
 use crate::wasm_ui_server::parse_ppm_p6;
@@ -621,6 +622,16 @@ pub fn format_tool_trace(calls: &[ParsedToolCall]) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            "export_cartridge" => {
+                let tn = c.input.get("name").and_then(Value::as_str).unwrap_or("");
+                let op = c
+                    .input
+                    .get("output_path")
+                    .or_else(|| c.input.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                format!("{tn} -> {op}")
+            }
             "cow_branch" => {
                 let op = c
                     .input
@@ -1213,6 +1224,97 @@ pub fn execute_resident_tool_call_cancellable(
                     }
                 }
                 Err(e) => SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
+            }
+        }
+        "export_cartridge" => {
+            if taint != WorkspaceTaint::Clean {
+                return SingleToolOutcome::msg(
+                    call.name.clone(),
+                    "ERROR: TaintEscalationDenied: UntrustedExternal workspace cannot export .crb cartridges"
+                        .to_string(),
+                );
+            }
+            let Some(store) = tool_store else {
+                return SingleToolOutcome::msg(
+                    call.name.clone(),
+                    "ERROR: shared WASIp2 tool store is not initialized",
+                );
+            };
+            let raw_names = call
+                .input
+                .get("name")
+                .or_else(|| call.input.get("tools"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let root_tools: Vec<String> = raw_names
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            let out_rel_raw = call
+                .input
+                .get("output_path")
+                .or_else(|| call.input.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let default_rel = root_tools
+                .first()
+                .map(|t| format!("{t}.crb"))
+                .unwrap_or_default();
+            let out_rel = if out_rel_raw.is_empty() {
+                default_rel.as_str()
+            } else {
+                out_rel_raw
+            };
+            if !out_rel.to_ascii_lowercase().ends_with(".crb") {
+                return SingleToolOutcome::msg(
+                    call.name.clone(),
+                    format!("ERROR: InvalidCartridgePath: output_path '{out_rel}' must end with .crb"),
+                );
+            }
+            if is_hw_bus_spec(out_rel) || is_immutable_rel_path(out_rel, immutable_rel_paths) {
+                return SingleToolOutcome::msg(
+                    call.name.clone(),
+                    format!("ERROR: ImmutablePathDenied: '{out_rel}' cannot be modified"),
+                );
+            }
+            let pre_edit = resolve_workspace_path_no_symlinks(workspace_root, out_rel)
+                .ok()
+                .and_then(|p| fs::read(p).ok())
+                .map(|b| (out_rel.to_string(), b));
+            match export_cartridge_bytes(store, &root_tools, &[]) {
+                Err(e) => SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
+                Ok((crb_bytes, receipt)) => {
+                    match write_workspace_file_nofollow(
+                        workspace_root,
+                        out_rel,
+                        &crb_bytes,
+                        immutable_rel_paths,
+                    ) {
+                        Err(e) => SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}")),
+                        Ok(()) => {
+                            let pk12 = &receipt.author_pubkey_hex
+                                [..12.min(receipt.author_pubkey_hex.len())];
+                            let pay12 =
+                                &receipt.payload_sha256[..12.min(receipt.payload_sha256.len())];
+                            SingleToolOutcome {
+                                tool_name: call.name.clone(),
+                                output: format!(
+                                    "OK: exported signed CRUCCRB1 cartridge '{out_rel}' ({} B, entry={}, tools={:?}, cas_blobs={}, author={pk12}, sha256={pay12}, 0 ambient hw grants)",
+                                    receipt.total_bytes,
+                                    receipt.entry_tool,
+                                    receipt.tools_packed,
+                                    receipt.cas_blobs_packed.len(),
+                                ),
+                                edited_file: Some(out_rel.to_string()),
+                                pre_edit_bytes: pre_edit,
+                                ..SingleToolOutcome::default()
+                            }
+                        }
+                    }
+                }
             }
         }
         "run_wasm_check" => {

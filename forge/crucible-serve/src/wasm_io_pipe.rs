@@ -7,12 +7,17 @@
 //! at `0 MiB` GPU VRAM (`V54`).
 
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crucible_runtime::sandbox::WasmResourceLimits;
 use crate::workspace_mux::WorkspaceTaint;
 
 use crate::hw_bus::{is_hw_bus_spec, open_linux_hw_bus};
+use crate::wasm_cartridge::{
+    export_cartridge_file, format_cartridge_inspection, format_verify_receipts,
+    import_cartridge_file, inspect_cartridge_file, verify_all_tool_proofs, verify_tool_proofs,
+    CartridgeTrustPolicy,
+};
 use crate::wasm_tool_store::{validate_tool_name, WasmToolStore, WasmToolTestCase};
 
 /// One bound `.wasm` I/O endpoint (`tool` name + optional `hw:*` capability grant).
@@ -436,8 +441,178 @@ pub fn run_tool_cli_subcommand(
             }
             Ok(())
         }
+        "verify" => run_verify_cli(store, &args[1..]),
+        "pack" | "export" => run_pack_cli(store, &args[1..]),
+        "unpack" | "import-cartridge" => run_unpack_cli(store, &args[1..]),
+        "inspect-cartridge" | "cartridge" => run_cartridge_cli(store, &args[1..]),
         other => Err(format!(
-            "unknown `crucible tool` subcommand '{other}' (expected: list, inspect, import, run, rollback, blob-put, blobs)"
+            "unknown `crucible tool` subcommand '{other}' (expected: list, inspect, verify, pack, unpack, import, run, rollback, blob-put, blobs)"
         )),
+    }
+}
+
+/// Export a signed `.crb` (`CRUCCRB1`) cartridge from one or more registered `WASIp2` tools.
+pub fn run_pack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String> {
+    let mut tools: Vec<String> = Vec::new();
+    let mut blobs: Vec<String> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" if i + 1 < args.len() => {
+                out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--blob" if i + 1 < args.len() => {
+                blobs.push(args[i + 1].clone());
+                i += 2;
+            }
+            tok if tok.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{tok}'; usage: crucible pack <tool...> [-o <out.crb>] [--blob <sha256>]"
+                ));
+            }
+            tok => {
+                if out_path.is_none() && !tools.is_empty() && tok.ends_with(".crb") {
+                    out_path = Some(PathBuf::from(tok));
+                } else {
+                    tools.push(tok.to_string());
+                }
+                i += 1;
+            }
+        }
+    }
+    if tools.is_empty() {
+        return Err(
+            "usage: crucible pack <tool1> [tool2...] [-o <out.crb>] [--blob <sha256>]".into(),
+        );
+    }
+    let dst = out_path.unwrap_or_else(|| PathBuf::from(format!("{}.crb", tools[0])));
+    let receipt = export_cartridge_file(store, &tools, &blobs, &dst)?;
+    let pk12 = &receipt.author_pubkey_hex[..12.min(receipt.author_pubkey_hex.len())];
+    let pay12 = &receipt.payload_sha256[..12.min(receipt.payload_sha256.len())];
+    println!(
+        "packed {} ({} B, entry={}, tools={:?}, cas_blobs={}, author={pk12}, sha256={pay12}, 0 ambient hw grants)",
+        dst.display(),
+        receipt.total_bytes,
+        receipt.entry_tool,
+        receipt.tools_packed,
+        receipt.cas_blobs_packed.len(),
+    );
+    Ok(())
+}
+
+/// Verify and unpack a signed `.crb` (`CRUCCRB1`) cartridge into `store` (`0` `rustc`, `0 MiB` VRAM).
+pub fn run_unpack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String> {
+    let mut crb_path: Option<PathBuf> = None;
+    let mut trust_author = false;
+    let mut trust_pubkey: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trust-author" => {
+                trust_author = true;
+                i += 1;
+            }
+            "--trust-pubkey" if i + 1 < args.len() => {
+                trust_pubkey = Some(args[i + 1].clone());
+                i += 2;
+            }
+            tok if tok.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag '{tok}'; usage: crucible unpack <file.crb> [--trust-pubkey <64hex> | --trust-author]"
+                ));
+            }
+            tok => {
+                if crb_path.is_none() {
+                    crb_path = Some(PathBuf::from(tok));
+                } else {
+                    return Err(
+                        "usage: crucible unpack <file.crb> [--trust-pubkey <64hex> | --trust-author]"
+                            .into(),
+                    );
+                }
+                i += 1;
+            }
+        }
+    }
+    let path = crb_path.ok_or_else(|| {
+        "usage: crucible unpack <file.crb> [--trust-pubkey <64hex> | --trust-author]".to_string()
+    })?;
+    let policy = if trust_author {
+        CartridgeTrustPolicy::TrustAnyValidAuthor
+    } else if let Some(pk) = trust_pubkey {
+        CartridgeTrustPolicy::TrustExpectedPubkey(pk)
+    } else {
+        CartridgeTrustPolicy::LocalOrTrustedOnly
+    };
+    let receipt = import_cartridge_file(store, &path, &policy)?;
+    let pk12 = &receipt.author_pubkey_hex[..12.min(receipt.author_pubkey_hex.len())];
+    println!(
+        "unpacked {} -> entry={}, tools={:?}, cas_blobs={}, tests_passed={}, author={pk12} (0 ambient hw grants)",
+        path.display(),
+        receipt.entry_tool,
+        receipt.tools_imported,
+        receipt.cas_blobs_imported.len(),
+        receipt.total_tests_passed,
+    );
+    let hw_caps: Vec<&str> = receipt
+        .required_capabilities
+        .iter()
+        .map(String::as_str)
+        .filter(|c| c.starts_with("crucible:hw/"))
+        .collect();
+    if !hw_caps.is_empty() {
+        println!(
+            "  note: advisory hardware bus import(s) {:?}; pass `--hw <spec>` explicitly at runtime to grant access",
+            hw_caps
+        );
+    }
+    Ok(())
+}
+
+/// Live cryptographic + sandbox regression proof verifier (`crucible verify [tool|--all|file.crb]`).
+pub fn run_verify_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None | Some("--all") | Some("all") => {
+            let receipts = verify_all_tool_proofs(store)?;
+            print!("{}", format_verify_receipts(&receipts));
+            Ok(())
+        }
+        Some(target) if target.ends_with(".crb") || Path::new(target).is_file() => {
+            let insp = inspect_cartridge_file(Path::new(target))?;
+            print!("{}", format_cartridge_inspection(&insp));
+            Ok(())
+        }
+        Some(tool_name) => {
+            let r = verify_tool_proofs(store, tool_name)?;
+            print!("{}", format_verify_receipts(&[r]));
+            Ok(())
+        }
+    }
+}
+
+/// `crucible cartridge <inspect|pack|unpack> ...` dispatcher.
+pub fn run_cartridge_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("inspect") | Some("verify") => {
+            let file = args
+                .get(1)
+                .ok_or_else(|| "usage: crucible cartridge inspect <file.crb>".to_string())?;
+            let insp = inspect_cartridge_file(Path::new(file))?;
+            print!("{}", format_cartridge_inspection(&insp));
+            Ok(())
+        }
+        Some("pack") | Some("export") => run_pack_cli(store, &args[1..]),
+        Some("unpack") | Some("import") => run_unpack_cli(store, &args[1..]),
+        Some(file) if file.ends_with(".crb") => {
+            let insp = inspect_cartridge_file(Path::new(file))?;
+            print!("{}", format_cartridge_inspection(&insp));
+            Ok(())
+        }
+        _ => Err(
+            "usage: crucible cartridge <inspect <file.crb> | pack <tool...> [-o out.crb] | unpack <file.crb> [--trust-pubkey <hex>|--trust-author]>"
+                .into(),
+        ),
     }
 }

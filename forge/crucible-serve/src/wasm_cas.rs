@@ -232,6 +232,26 @@ impl CasBlobStore {
         Ok(out)
     }
 
+    pub fn has_blob(&self, sha256: &str) -> bool {
+        normalize_sha256_hex(sha256)
+            .map(|clean| self.blob_path(&clean).is_file())
+            .unwrap_or(false)
+    }
+
+    /// Read and SHA-256-verify the full contents of a CAS blob (`<cas_dir>/<sha256>.bin`).
+    pub fn read_all_bytes(&self, sha256: &str) -> Result<Vec<u8>, String> {
+        let clean = normalize_sha256_hex(sha256)?;
+        let path = self.blob_path(&clean);
+        let bytes = fs::read(&path).map_err(|_| format!("BlobNotFound: {clean}"))?;
+        let actual = digest_to_hex(&sha256_bytes(&bytes));
+        if actual != clean {
+            return Err(format!(
+                "CasDigestMismatch: blob {clean} recomputed sha256 {actual}"
+            ));
+        }
+        Ok(bytes)
+    }
+
     #[cfg(unix)]
     fn get_or_map(&self, sha256: &str) -> Result<Arc<ReadOnlyMmap>, String> {
         let clean = normalize_sha256_hex(sha256)?;

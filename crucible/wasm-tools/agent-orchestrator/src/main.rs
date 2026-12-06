@@ -386,9 +386,11 @@ fn is_known_crucible_tool(name: &str) -> bool {
             | "write_file"
             | "delete_file"
             | "run_cargo_test"
+            | "cow_branch"
             | "list_wasm_tools"
             | "invoke_wasm_tool"
             | "forge_wasm_tool"
+            | "export_cartridge"
             | "run_wasm_check"
             | "code_outline"
     )
@@ -643,6 +645,7 @@ Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces, 
 - list_wasm_tools(name?, start_line?, end_line?): list registered shared WASIp2 tools, or pass `name` to inspect a tool's Rust source, WASI imports/exports, fuel, and regression test cases\n\
 - invoke_wasm_tool(name, input?, path?, filter?): run shared WASIp2 tool `name`. If `path` is given, host reads that workspace file and passes JSON {\"input\":\"...\",\"path\":\"...\",\"content\":\"...\"} on stdin; if `path` is omitted, host passes raw `input` on stdin.\n\
 - forge_wasm_tool(name, description, rust_source, test_input, expected_output_substr): create or upgrade a zero-dependency Rust `fn main()` (stdin -> stdout) wasm32-wasip2 tool in offline bwrap; upgrading an existing `name` re-runs all prior regression tests plus the new test before replacing it (keeping prev_sha256 for rollback). Once verified, the host automatically folds `rust_source` and any failed compile retries out of active KV+SSM context into a compact verified interface receipt so multi-layer tool stacks keep active context flat.\n\
+- export_cartridge(name, output_path): bundle a verified WASIp2 tool (plus its transitive `crucible_tools::` callees, referenced `crucible_blobs::` CAS weights, `.rs` provenance sources, and regression tests) into an Ed25519-signed single-file `.crb` (`CRUCCRB1`) cartridge inside the workspace (`Clean` workspaces only; 0 ambient hardware grants).\n\
 - Direct functional WASIp2 composition (`crucible:tools/compose@0.1.0`): when `rust_source` references `crucible_tools::`, `forge_wasm_tool` auto-links `crucible_tools::call(target: &str, input: &[u8]) -> Result<Vec<u8>, String>` and `crucible_tools::call_str(target: &str, input: &str) -> Result<String, String>` (`target` may be `\"tool_name\"`, `\"tool_name@<sha256>\"`, or `\"@<sha256>\"`) so higher-level WASIp2 tools compose verified pure functions directly in ~15 us under shared fuel and depth<=8 limits without LLM round-trips.\n\
 - WASIp2 UI, inline terminal graphics & pixel-stream convention: a WASIp2 tool reading JSON `{\"state\":{...},\"event\":{\"type\":\"init\"|\"change\"|\"click\"|\"pointerdown\"|\"key\"|\"tick\",\"id\"?:...,\"value\"?:...,\"x\"?:0,\"y\"?:0}}` on stdin may print JSON `{\"state\":{...},\"title\"?:...,\"fps\"?:0,\"ui\":[...],\"svg\"?:...}` (widgets: `{\"kind\":\"metric\",\"label\":...,\"value\":...}`, `{\"kind\":\"slider\",\"id\":...,\"label\":...,\"min\":0,\"max\":100,\"step\":1,\"value\":50}`, `{\"kind\":\"button\",\"id\":...,\"label\":...}`, `{\"kind\":\"input\",\"id\":...,\"label\":...,\"value\":...}`, `{\"kind\":\"table\",\"headers\":[...],\"rows\":[[...]]}`, `{\"kind\":\"plot\",\"label\":...,\"values\":[...]}`, `{\"kind\":\"code\",\"text\":...}`), OR binary Netpbm `P6\\n# state: {...}\\n# fps: 30\\n<W> <H>\\n255\\n<RGB>` (which renders inline in Haven/Mutiny terminals via Kitty/iTerm2/Sixel when invoked directly, runs interactively with touch/mouse in `/gfx <name>`, and streams `<canvas>` + `/stream/<name>` video in `/ui <name>`), OR standalone `<!doctype html>` (Canvas2D/WebGPU calling `window.crucible.step(event)`).\n\
 - Content-addressed read-only blobs (`crucible:blobs/cas@0.1.0`): when `rust_source` references `crucible_blobs::`, `forge_wasm_tool` auto-links `crucible_blobs::len(sha256: &str) -> Result<u64, String>`, `crucible_blobs::read(sha256: &str, offset: u64, max_len: u32) -> Result<Vec<u8>, String>`, and `crucible_blobs::read_f32_le(sha256: &str, float_offset: u64, count: u32) -> Result<Vec<f32>, String>` so pure WASIp2 tools stream `.safetensors`/`.gguf`/table slices by immutable SHA-256 with 0 filesystem authority.\n\
@@ -952,6 +955,31 @@ fn handle_decide_turn(root: &JsonVal) {
                         );
                         return;
                     }
+                }
+            }
+        } else if c.name == "export_cartridge" {
+            let target = c
+                .params
+                .get("output_path")
+                .or_else(|| c.params.get("path"))
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if !target.is_empty() {
+                if !is_safe_rel_path(target) {
+                    println!(
+                        "{{\"decision\":\"DenyPolicy\",\"reason\":\"PathTraversalDenied\",\"detail\":{}}}",
+                        json_escape(&format!("invalid export_cartridge output_path '{target}'"))
+                    );
+                    return;
+                }
+                if is_immutable_path(target, &immutable_paths) {
+                    println!(
+                        "{{\"decision\":\"DenyPolicy\",\"reason\":\"ImmutablePathDenied\",\"detail\":{}}}",
+                        json_escape(&format!(
+                            "immutable verifier path '{target}' cannot be modified by export_cartridge"
+                        ))
+                    );
+                    return;
                 }
             }
         }

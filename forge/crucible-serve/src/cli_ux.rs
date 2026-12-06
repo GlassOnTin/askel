@@ -875,6 +875,17 @@ use crate::wasm_io_pipe::{PipeEndpoint, PipeSubcommand};
 pub enum ToolsSubcommand {
     List,
     Inspect(String),
+    Verify(Option<String>),
+    Pack {
+        tools: Vec<String>,
+        out_path: PathBuf,
+    },
+    Unpack {
+        path: PathBuf,
+        trust_author: bool,
+        trust_pubkey: Option<String>,
+    },
+    InspectCartridge(PathBuf),
     Rollback(String),
     Import {
         name: String,
@@ -904,6 +915,7 @@ pub enum SlashCommand {
     Promote(Option<String>),
     List,
     Status,
+    Hw,
     Models,
     Model(String),
     Tools(ToolsSubcommand),
@@ -943,6 +955,56 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
         "/rollback" => Some(SlashCommand::Rollback),
         "/list" => Some(SlashCommand::List),
         "/status" => Some(SlashCommand::Status),
+        "/hw" => Some(SlashCommand::Hw),
+        "/verify" => match rest.as_slice() {
+            [] | ["--all"] | ["all"] => {
+                Some(SlashCommand::Tools(ToolsSubcommand::Verify(None)))
+            }
+            [p] if p.ends_with(".crb") => Some(SlashCommand::Tools(
+                ToolsSubcommand::InspectCartridge(PathBuf::from(p)),
+            )),
+            [name] => Some(SlashCommand::Tools(ToolsSubcommand::Verify(Some(
+                (*name).to_string(),
+            )))),
+            _ => Some(SlashCommand::Unknown(
+                "usage: /verify [tool_name | --all | file.crb]".into(),
+            )),
+        },
+        "/pack" => match rest.as_slice() {
+            [tool] => Some(SlashCommand::Tools(ToolsSubcommand::Pack {
+                tools: vec![(*tool).to_string()],
+                out_path: PathBuf::from(format!("{tool}.crb")),
+            })),
+            [tool, "-o", out] | [tool, "--out", out] | [tool, out] => {
+                Some(SlashCommand::Tools(ToolsSubcommand::Pack {
+                    tools: vec![(*tool).to_string()],
+                    out_path: PathBuf::from(out),
+                }))
+            }
+            _ => Some(SlashCommand::Unknown(
+                "usage: /pack <tool> [out.crb]".into(),
+            )),
+        },
+        "/unpack" => match rest.as_slice() {
+            [path] => Some(SlashCommand::Tools(ToolsSubcommand::Unpack {
+                path: PathBuf::from(path),
+                trust_author: false,
+                trust_pubkey: None,
+            })),
+            [path, "--trust-author"] => Some(SlashCommand::Tools(ToolsSubcommand::Unpack {
+                path: PathBuf::from(path),
+                trust_author: true,
+                trust_pubkey: None,
+            })),
+            [path, "--trust-pubkey", pk] => Some(SlashCommand::Tools(ToolsSubcommand::Unpack {
+                path: PathBuf::from(path),
+                trust_author: false,
+                trust_pubkey: Some((*pk).to_string()),
+            })),
+            _ => Some(SlashCommand::Unknown(
+                "usage: /unpack <file.crb> [--trust-pubkey <64hex> | --trust-author]".into(),
+            )),
+        },
         "/models" => match rest.as_slice() {
             [] => Some(SlashCommand::Models),
             _ => Some(SlashCommand::Model(rest.join(" "))),
@@ -953,11 +1015,47 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
         },
         "/tools" => match rest.as_slice() {
             [] => Some(SlashCommand::Tools(ToolsSubcommand::List)),
+            ["verify"] | ["verify", "--all"] | ["verify", "all"] => {
+                Some(SlashCommand::Tools(ToolsSubcommand::Verify(None)))
+            }
+            ["verify", name] => Some(SlashCommand::Tools(ToolsSubcommand::Verify(Some(
+                (*name).to_string(),
+            )))),
+            ["pack", tool] => Some(SlashCommand::Tools(ToolsSubcommand::Pack {
+                tools: vec![(*tool).to_string()],
+                out_path: PathBuf::from(format!("{tool}.crb")),
+            })),
+            ["pack", tool, out] => Some(SlashCommand::Tools(ToolsSubcommand::Pack {
+                tools: vec![(*tool).to_string()],
+                out_path: PathBuf::from(out),
+            })),
+            ["unpack", path] => Some(SlashCommand::Tools(ToolsSubcommand::Unpack {
+                path: PathBuf::from(path),
+                trust_author: false,
+                trust_pubkey: None,
+            })),
+            ["unpack", path, "--trust-author"] => {
+                Some(SlashCommand::Tools(ToolsSubcommand::Unpack {
+                    path: PathBuf::from(path),
+                    trust_author: true,
+                    trust_pubkey: None,
+                }))
+            }
+            ["unpack", path, "--trust-pubkey", pk] => {
+                Some(SlashCommand::Tools(ToolsSubcommand::Unpack {
+                    path: PathBuf::from(path),
+                    trust_author: false,
+                    trust_pubkey: Some((*pk).to_string()),
+                }))
+            }
+            ["inspect-crb", path] | ["inspect", path] if path.ends_with(".crb") => Some(
+                SlashCommand::Tools(ToolsSubcommand::InspectCartridge(PathBuf::from(path))),
+            ),
             ["rollback", name] => Some(SlashCommand::Tools(ToolsSubcommand::Rollback(
                 (*name).to_string(),
             ))),
             ["rollback"] => Some(SlashCommand::Unknown(
-                "usage: /tools [name | rollback <name> | import <name> <file.wasm> [desc]]".into(),
+                "usage: /tools [name | verify [name] | pack <tool> [out.crb] | unpack <file.crb> | rollback <name> | import <name> <file.wasm> [desc]]".into(),
             )),
             ["import", name, path, tail @ ..] => {
                 let desc = if tail.is_empty() {
@@ -974,9 +1072,12 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
             ["import", ..] => Some(SlashCommand::Unknown(
                 "usage: /tools import <name> <file.wasm> [description]".into(),
             )),
+            [p] if p.ends_with(".crb") => Some(SlashCommand::Tools(
+                ToolsSubcommand::InspectCartridge(PathBuf::from(p)),
+            )),
             [name] => Some(SlashCommand::Tools(ToolsSubcommand::Inspect((*name).to_string()))),
             _ => Some(SlashCommand::Unknown(
-                "usage: /tools [name | rollback <name> | import <name> <file.wasm> [desc]]".into(),
+                "usage: /tools [name | verify [name] | pack <tool> [out.crb] | unpack <file.crb> | rollback <name> | import <name> <file.wasm> [desc]]".into(),
             )),
         },
         "/pipe" => match rest.as_slice() {
@@ -1444,6 +1545,26 @@ mod tests {
             Some(SlashCommand::Tools(ToolsSubcommand::Rollback(
                 "code_outline".into()
             )))
+        );
+        assert_eq!(parse_interactive_line("/hw"), Some(SlashCommand::Hw));
+        assert_eq!(
+            parse_interactive_line("/verify"),
+            Some(SlashCommand::Tools(ToolsSubcommand::Verify(None)))
+        );
+        assert_eq!(
+            parse_interactive_line("/pack rc_scope scope.crb"),
+            Some(SlashCommand::Tools(ToolsSubcommand::Pack {
+                tools: vec!["rc_scope".into()],
+                out_path: PathBuf::from("scope.crb"),
+            }))
+        );
+        assert_eq!(
+            parse_interactive_line("/unpack scope.crb --trust-author"),
+            Some(SlashCommand::Tools(ToolsSubcommand::Unpack {
+                path: PathBuf::from("scope.crb"),
+                trust_author: true,
+                trust_pubkey: None,
+            }))
         );
         assert_eq!(
             parse_interactive_line("/ui"),

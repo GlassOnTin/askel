@@ -37,6 +37,7 @@ use crucible_serve::cli_ux::{
 use crucible_serve::context_mgmt::resolve_auto_compact_threshold;
 use crucible_serve::cpu_mux::CpuWorkspaceManager;
 use crucible_serve::hw_bus::is_hw_bus_spec;
+use crucible_serve::hw_setting::build_detailed_hw_scan_report;
 use crucible_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
 use crucible_serve::model_catalog::{
     auto_select_model_and_backend, build_pull_plan, execute_pull_plan,
@@ -48,7 +49,15 @@ use crucible_serve::sandbox_exec::{
     default_immutable_rel_paths, interactive_immutable_rel_paths, run_contained_cargo_test,
 };
 use crucible_serve::term_gfx::{run_interactive_tty_gfx, TermGfxProtocol};
-use crucible_serve::wasm_io_pipe::{run_tool_cli_subcommand, PipeSubcommand, ReplIoPipes};
+use crucible_serve::wasm_cartridge::{
+    export_cartridge_file, format_cartridge_inspection, format_verify_receipts,
+    import_cartridge_file, inspect_cartridge_file, verify_all_tool_proofs, verify_tool_proofs,
+    CartridgeTrustPolicy,
+};
+use crucible_serve::wasm_io_pipe::{
+    run_cartridge_cli, run_pack_cli, run_tool_cli_subcommand, run_unpack_cli, run_verify_cli,
+    PipeSubcommand, ReplIoPipes,
+};
 use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
 use crucible_serve::wasm_tool_store::WasmToolStore;
 use crucible_serve::wasm_ui_server::{WasmUiServer, DEFAULT_UI_BIND};
@@ -109,7 +118,11 @@ fn print_main_help() {
          \x20 crucible [dir]              open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)\n\
          \x20 crucible models [--all]     inspect hardware fit, local models (#1..#N), and Qwen presets\n\
          \x20 crucible pull <preset|url>  download a curated Qwen GGUF (supports multi-shard & --dry-run)\n\
-         \x20 crucible tool <subcmd...>   list, inspect, import, run, or store CAS blobs for WASIp2 tools\n\
+         \x20 crucible tool <subcmd...>   list, inspect, verify, pack, unpack, import, or run WASIp2 tools\n\
+         \x20 crucible pack <tool...>     export a signed single-file .crb stack cartridge (with CAS + proofs)\n\
+         \x20 crucible unpack <file.crb>  verify and import a signed .crb cartridge (0 rustc, 0 MiB VRAM)\n\
+         \x20 crucible verify [tool|crb]  re-verify Ed25519 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
+         \x20 crucible hw                 passive /sys hardware capability scan (0 /dev opens)\n\
          \x20 crucible gfx <tool> [args]  run a shared WASIp2 graphical app in terminal (0 MiB VRAM)\n\
          \x20 crucible demo [--auto]      guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)\n\
          \x20 crucible test [dir]         run contained bwrap `cargo test --offline` (no model needed)\n\
@@ -145,8 +158,11 @@ fn print_slash_help() {
          \x20 /diff                       show git diff on active workspace\n\
          \x20 /rollback                   revert files/worktree and CoW model state\n\
          \x20 /promote [commit message]   commit edits to crucible/<label> (blocks untrusted)\n\
-         \x20 /list | /status             list workspaces or show active status\n\
-         \x20 /tools [name|import|rollback] list, inspect, import `.wasm`, or roll back WASIp2 tools\n\
+         \x20 /list | /status | /hw       list workspaces, active status, or passive /sys capability map\n\
+         \x20 /tools [name|verify|pack|unpack|import|rollback] inspect, verify, pack/unpack .crb, or manage WASIp2 tools\n\
+         \x20 /pack <tool> [out.crb]      export signed single-file .crb cartridge (with transitive compose + CAS)\n\
+         \x20 /unpack <file.crb>          verify and import signed .crb cartridge (--trust-author for external keys)\n\
+         \x20 /verify [tool | file.crb]   re-verify WASIp2 tool proofs or inspect a signed .crb cartridge\n\
          \x20 /pipe [in|out <tool> [hw:*]] bind WASIp2 input (`/listen`) or output I/O pipes (e.g. hw:mic / hw:pcm)\n\
          \x20 /gfx <tool> [proto] [path]  interactive terminal graphics (kitty|iterm2|sixel|blocks + touch)\n\
          \x20 /ui [tool [path] | stop]    serve interactive WASIp2 UI & /stream/<tool> video on 127.0.0.1\n\
@@ -215,6 +231,61 @@ fn handle_tools_subcommand(store: Option<&WasmToolStore>, sub: &ToolsSubcommand)
         ToolsSubcommand::Inspect(name) => match store.format_tool_inspection(name, None, None) {
             Ok(report) => print!("{report}"),
             Err(e) => eprintln!("error inspecting '{name}': {e}"),
+        },
+        ToolsSubcommand::Verify(None) => match verify_all_tool_proofs(store) {
+            Ok(receipts) => print!("{}", format_verify_receipts(&receipts)),
+            Err(e) => eprintln!("proof verification failed: {e}"),
+        },
+        ToolsSubcommand::Verify(Some(name)) => match verify_tool_proofs(store, name) {
+            Ok(receipt) => print!("{}", format_verify_receipts(&[receipt])),
+            Err(e) => eprintln!("proof verification failed for '{name}': {e}"),
+        },
+        ToolsSubcommand::Pack { tools, out_path } => {
+            match export_cartridge_file(store, tools, &[], out_path) {
+                Ok(r) => {
+                    let pk12 = &r.author_pubkey_hex[..12.min(r.author_pubkey_hex.len())];
+                    println!(
+                        "packed {} ({} B, entry={}, tools={:?}, cas_blobs={}, author={pk12}, 0 ambient hw grants)",
+                        out_path.display(),
+                        r.total_bytes,
+                        r.entry_tool,
+                        r.tools_packed,
+                        r.cas_blobs_packed.len(),
+                    );
+                }
+                Err(e) => eprintln!("error packing cartridge: {e}"),
+            }
+        }
+        ToolsSubcommand::Unpack {
+            path,
+            trust_author,
+            trust_pubkey,
+        } => {
+            let policy = if *trust_author {
+                CartridgeTrustPolicy::TrustAnyValidAuthor
+            } else if let Some(pk) = trust_pubkey {
+                CartridgeTrustPolicy::TrustExpectedPubkey(pk.clone())
+            } else {
+                CartridgeTrustPolicy::LocalOrTrustedOnly
+            };
+            match import_cartridge_file(store, path, &policy) {
+                Ok(r) => {
+                    let pk12 = &r.author_pubkey_hex[..12.min(r.author_pubkey_hex.len())];
+                    println!(
+                        "unpacked {} -> entry={}, tools={:?}, cas_blobs={}, tests_passed={}, author={pk12} (0 ambient hw grants)",
+                        path.display(),
+                        r.entry_tool,
+                        r.tools_imported,
+                        r.cas_blobs_imported.len(),
+                        r.total_tests_passed,
+                    );
+                }
+                Err(e) => eprintln!("error unpacking '{}': {e}", path.display()),
+            }
+        }
+        ToolsSubcommand::InspectCartridge(path) => match inspect_cartridge_file(path) {
+            Ok(insp) => print!("{}", format_cartridge_inspection(&insp)),
+            Err(e) => eprintln!("error inspecting '{}': {e}", path.display()),
         },
         ToolsSubcommand::Rollback(name) => match store.rollback_tool(name) {
             Ok(restored) => {
@@ -1137,6 +1208,9 @@ impl CpuSession {
                 }
             }
             SlashCommand::List => print!("{}", format_workspace_table(&self.mgr.list_workspaces())),
+            SlashCommand::Hw => {
+                print!("{}", build_detailed_hw_scan_report(self.tool_store.as_deref()));
+            }
             SlashCommand::Status => {
                 let active = self.mgr.active_name().unwrap_or("none");
                 let (toks, entries) = self
@@ -1161,7 +1235,9 @@ impl CpuSession {
                 handle_tools_subcommand(self.tool_store.as_deref(), &sub);
                 if matches!(
                     sub,
-                    ToolsSubcommand::Rollback(_) | ToolsSubcommand::Import { .. }
+                    ToolsSubcommand::Rollback(_)
+                        | ToolsSubcommand::Import { .. }
+                        | ToolsSubcommand::Unpack { .. }
                 ) {
                     let sys = self.interactive_system_prompt();
                     self.mgr.refresh_active_system_prompt(&sys, &self.tok);
@@ -1770,6 +1846,10 @@ fn run_gpu_session(
                 print!("{}", format_workspace_table(&mgr.list_workspaces()));
                 Ok(None)
             }
+            SlashCommand::Hw => {
+                print!("{}", build_detailed_hw_scan_report(Some(&tool_store)));
+                Ok(None)
+            }
             SlashCommand::Status => {
                 let active = mgr.active_name().unwrap_or("none");
                 let (toks, entries) = mgr
@@ -1799,7 +1879,9 @@ fn run_gpu_session(
                 handle_tools_subcommand(Some(&tool_store), &sub);
                 if matches!(
                     sub,
-                    ToolsSubcommand::Rollback(_) | ToolsSubcommand::Import { .. }
+                    ToolsSubcommand::Rollback(_)
+                        | ToolsSubcommand::Import { .. }
+                        | ToolsSubcommand::Unpack { .. }
                 ) {
                     let sys = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
                     mgr.refresh_active_system_prompt(&sys, &tok);
@@ -2544,6 +2626,26 @@ fn run() -> Result<(), String> {
         Some("tool") | Some("tools") => {
             let store = WasmToolStore::open_default()?;
             run_tool_cli_subcommand(&store, &pos[1..], &passthrough)
+        }
+        Some("pack") => {
+            let store = WasmToolStore::open_default()?;
+            run_pack_cli(&store, &pos[1..])
+        }
+        Some("unpack") => {
+            let store = WasmToolStore::open_default()?;
+            run_unpack_cli(&store, &pos[1..])
+        }
+        Some("cartridge") | Some("crb") => {
+            let store = WasmToolStore::open_default()?;
+            run_cartridge_cli(&store, &pos[1..])
+        }
+        Some("verify") => {
+            let store = WasmToolStore::open_default()?;
+            run_verify_cli(&store, &pos[1..])
+        }
+        Some("hw") => {
+            print!("{}", build_detailed_hw_scan_report(None));
+            Ok(())
         }
         Some("gfx") => {
             let cmd_line = format!("/gfx {}", pos[1..].join(" "));

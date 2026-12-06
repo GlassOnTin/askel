@@ -56,7 +56,7 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/crucible-bwrap-test --selfcheck
 
-      - name: Run V45-V55 CPU-safe verification checks
+      - name: Run V45-V56 CPU-safe verification checks
         run: |
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v45-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v46-verify
@@ -69,6 +69,7 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v53-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v54-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v55-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v56-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible models --all
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible pull qwen3-8b --dry-run
 

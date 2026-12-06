@@ -20,7 +20,7 @@ Once verified, a tool's internals leave active context. The model remembers the 
 
 Competing designs run on copy-on-write state branches. Dead branches discard both their state and the model's memory of them cleanly; surviving branches carry their proofs forward.
 
-Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output. Finished tools also import, run standalone at `0 MiB` VRAM without the model loaded, or attach as live input and output pipes such as voice and ears.
+Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output. Finished tools also import, run standalone at `0 MiB` VRAM without the model loaded, pack into signed single-file `.crb` cartridges (carrying transitive `compose` callees, `CAS` blobs, and regression proofs with `0` `rustc` required on target hosts), or attach as live input and output pipes such as voice and ears.
 
 This is how a plain-language request grows into a device driver, a physics simulation, a signal chain, or a full instrument stack. Small proofs, composed.
 
@@ -72,4 +72,4 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 - Local model capability is bounded by your RAM and VRAM; prefill leads `llama.cpp` by `18-73%` and CPU decode sits within `0-3%`, while 3-GPU `125B` pipeline-parallel decode trails `llama.cpp` by ~`8%` (`88.2` vs `96.3 tok/s`).
 - Tools are self-contained `WASIp2` components and do not wrap mutable desktop apps or host shell scripts.
 
-Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V55](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V56](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
