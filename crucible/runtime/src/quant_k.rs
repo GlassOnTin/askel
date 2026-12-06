@@ -634,6 +634,12 @@ pub unsafe fn dot_bf16_f32_avx512(row_bf16: &[u8], x: &[f32]) -> f32 {
     use core::arch::x86_64::*;
 
     let n = x.len();
+    assert!(
+        row_bf16.len() >= n * 2,
+        "dot_bf16_f32_avx512: row_bf16 len {} < {}",
+        row_bf16.len(),
+        n * 2
+    );
     let chunks = n / 16;
     let w_ptr = row_bf16.as_ptr();
     let x_ptr = x.as_ptr();
@@ -685,6 +691,12 @@ pub unsafe fn dot_f32_bytes_avx512(row_f32: &[u8], x: &[f32]) -> f32 {
     use core::arch::x86_64::*;
 
     let n = x.len();
+    assert!(
+        row_f32.len() >= n * 4,
+        "dot_f32_bytes_avx512: row_f32 len {} < {}",
+        row_f32.len(),
+        n * 4
+    );
     let w_ptr = row_f32.as_ptr() as *const f32;
     let x_ptr = x.as_ptr();
     let mut acc0 = _mm512_setzero_ps();

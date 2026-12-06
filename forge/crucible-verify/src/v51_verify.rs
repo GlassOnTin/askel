@@ -156,7 +156,7 @@ fn build_synthetic_2shard_qwen4(dir: &Path) -> Result<PathBuf, String> {
     let idx_h = 2usize;
     let idx_dim = 32usize;
     let ple_h_per_ng = 2usize;
-    let ple_hdim = 32usize;
+    let ple_hdim = 8usize;
 
     let shard1 = dir.join("tiny-qwen4-00001-of-00002.gguf");
     let shard2 = dir.join("tiny-qwen4-00002-of-00002.gguf");

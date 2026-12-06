@@ -851,12 +851,19 @@ pub fn build_compact_repo_context(ws_dir: &Path) -> String {
     out
 }
 
+use crate::wasm_io_pipe::{PipeEndpoint, PipeSubcommand};
+
 /// Subcommand action for interactive `/tools`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolsSubcommand {
     List,
     Inspect(String),
     Rollback(String),
+    Import {
+        name: String,
+        path: PathBuf,
+        description: String,
+    },
 }
 
 /// Subcommand action for interactive `/ui`.
@@ -883,6 +890,7 @@ pub enum SlashCommand {
     Models,
     Model(String),
     Tools(ToolsSubcommand),
+    Pipe(PipeSubcommand),
     Ui(UiSubcommand),
     Gfx {
         tool: String,
@@ -932,13 +940,58 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
                 (*name).to_string(),
             ))),
             ["rollback"] => Some(SlashCommand::Unknown(
-                "usage: /tools [name | rollback <name>]".into(),
+                "usage: /tools [name | rollback <name> | import <name> <file.wasm> [desc]]".into(),
+            )),
+            ["import", name, path, tail @ ..] => {
+                let desc = if tail.is_empty() {
+                    format!("Imported WASIp2 component {name}")
+                } else {
+                    tail.join(" ")
+                };
+                Some(SlashCommand::Tools(ToolsSubcommand::Import {
+                    name: (*name).to_string(),
+                    path: PathBuf::from(path),
+                    description: desc,
+                }))
+            }
+            ["import", ..] => Some(SlashCommand::Unknown(
+                "usage: /tools import <name> <file.wasm> [description]".into(),
             )),
             [name] => Some(SlashCommand::Tools(ToolsSubcommand::Inspect((*name).to_string()))),
             _ => Some(SlashCommand::Unknown(
-                "usage: /tools [name | rollback <name>]".into(),
+                "usage: /tools [name | rollback <name> | import <name> <file.wasm> [desc]]".into(),
             )),
         },
+        "/pipe" => match rest.as_slice() {
+            [] | ["status"] => Some(SlashCommand::Pipe(PipeSubcommand::Status)),
+            ["off"] | ["clear"] => Some(SlashCommand::Pipe(PipeSubcommand::ClearAll)),
+            ["in", "off"] | ["in", "none"] => {
+                Some(SlashCommand::Pipe(PipeSubcommand::SetIn(None)))
+            }
+            ["out", "off"] | ["out", "none"] => {
+                Some(SlashCommand::Pipe(PipeSubcommand::SetOut(None)))
+            }
+            ["in", tool] => match PipeEndpoint::parse(tool, None) {
+                Ok(ep) => Some(SlashCommand::Pipe(PipeSubcommand::SetIn(Some(ep)))),
+                Err(e) => Some(SlashCommand::Unknown(e)),
+            },
+            ["in", tool, hw] => match PipeEndpoint::parse(tool, Some(hw)) {
+                Ok(ep) => Some(SlashCommand::Pipe(PipeSubcommand::SetIn(Some(ep)))),
+                Err(e) => Some(SlashCommand::Unknown(e)),
+            },
+            ["out", tool] => match PipeEndpoint::parse(tool, None) {
+                Ok(ep) => Some(SlashCommand::Pipe(PipeSubcommand::SetOut(Some(ep)))),
+                Err(e) => Some(SlashCommand::Unknown(e)),
+            },
+            ["out", tool, hw] => match PipeEndpoint::parse(tool, Some(hw)) {
+                Ok(ep) => Some(SlashCommand::Pipe(PipeSubcommand::SetOut(Some(ep)))),
+                Err(e) => Some(SlashCommand::Unknown(e)),
+            },
+            _ => Some(SlashCommand::Unknown(
+                "usage: /pipe [in <tool> [hw:mic] | out <tool> [hw:pcm] | off]".into(),
+            )),
+        },
+        "/listen" => Some(SlashCommand::Pipe(PipeSubcommand::Listen(rest.join(" ")))),
         "/ui" => match rest.as_slice() {
             [] => Some(SlashCommand::Ui(UiSubcommand::Index)),
             ["stop"] => Some(SlashCommand::Ui(UiSubcommand::Stop)),

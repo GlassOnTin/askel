@@ -1117,10 +1117,11 @@ impl Qwen4FullModel {
             }
         }
 
+        let ple_dim = emb.len();
         let mut key_raw = vec![0.0f32; hc_dim];
         let mut val_raw = vec![0.0f32; n_embd];
-        gemv_ggml(ple.ple_key.ggml_type, ple.ple_key.bytes(raw), hc_dim, n_embd, &emb, &mut key_raw, self.threads)?;
-        gemv_ggml(ple.ple_value.ggml_type, ple.ple_value.bytes(raw), n_embd, n_embd, &emb, &mut val_raw, self.threads)?;
+        gemv_ggml(ple.ple_key.ggml_type, ple.ple_key.bytes(raw), hc_dim, ple_dim, &emb, &mut key_raw, self.threads)?;
+        gemv_ggml(ple.ple_value.ggml_type, ple.ple_value.bytes(raw), n_embd, ple_dim, &emb, &mut val_raw, self.threads)?;
 
         let mut key = vec![0.0f32; hc_dim];
         let mut query = vec![0.0f32; hc_dim];

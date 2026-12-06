@@ -20,7 +20,7 @@ Once verified, a tool's internals leave active context. The model remembers the 
 
 Competing designs run on copy-on-write state branches. Dead branches discard both their state and the model's memory of them cleanly; surviving branches carry their proofs forward.
 
-Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output. Finished tools also run standalone at `0 MiB` VRAM without the model loaded.
+Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output. Finished tools also import, run standalone at `0 MiB` VRAM without the model loaded, or attach as live input and output pipes such as voice and ears.
 
 This is how a plain-language request grows into a device driver, a physics simulation, a signal chain, or a full instrument stack. Small proofs, composed.
 
@@ -28,7 +28,7 @@ This is how a plain-language request grows into a device driver, a physics simul
 
 `WASIp2` is the contract that makes functional tooling hold on real hardware.
 
-**Enforced purity.** Zero ambient memory, filesystem, network, or hardware access. A call receives only the capabilities explicitly passed to it, such as `crucible:hw/bus`. Tools behave as pure functions and cannot pollute host state across rollbacks.
+**Enforced purity.** Zero ambient memory, filesystem, network, or hardware access. A call receives only the capabilities explicitly passed to it, such as `crucible:hw/bus` for raw I/O or `crucible:blobs/cas` for read-only weight tables. Tools behave as pure functions and cannot pollute host state across rollbacks.
 
 **Deterministic bounds.** Write-xor-execute (`W^X`) machine code with hard fuel and memory limits. Bad code traps in milliseconds as structured feedback instead of hanging the machine.
 
@@ -68,8 +68,8 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 
 - Linux only (`x86_64` and `aarch64`, plus `bubblewrap`); the bare-metal microVM path covers GPU compute queues while everyday host housekeeping stays on Linux. Forging new `.wasm` tools still invokes `rustc` (`wasm32-wasip2`), and `aarch64` has been verified under `qemu-aarch64` rather than benchmarked on physical ARM silicon.
 - `Qwen2.5`, `Qwen3`, and `Qwen4` run on CPU at `0 MiB` VRAM, and `qwen4_cuda.fatbin` builds native SASS for NVIDIA `sm_80` through `sm_120` (`Ampere` to `Blackwell`), though physical GPU benchmarks so far are on `sm_120` (`RTX 5090`). AMD and Apple GPUs are unsupported.
-- Raw hardware passthrough (`crucible:hw/bus`) covers `SG_IO`, `usbfs` control/bulk/interrupt, `hidraw`, `termios` serial, `gpiochip` v2, framebuffers, cameras, and PCM audio; `I2C`, `SPI`, and isochronous USB transfers are not wired yet.
+- Raw hardware passthrough (`crucible:hw/bus`) covers `SG_IO`, `usbfs` control/bulk/interrupt, `hidraw`, `termios` serial, `gpiochip` v2, framebuffers, cameras, and PCM audio capture and playback; `I2C`, `SPI`, and isochronous USB transfers are not wired yet.
 - Local model capability is bounded by your RAM and VRAM; prefill leads `llama.cpp` by `18-73%` and CPU decode sits within `0-3%`, while 3-GPU `125B` pipeline-parallel decode trails `llama.cpp` by ~`8%` (`88.2` vs `96.3 tok/s`).
 - Tools are self-contained `WASIp2` components and do not wrap mutable desktop apps or host shell scripts.
 
-Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V53](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V54](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).

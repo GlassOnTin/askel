@@ -47,6 +47,7 @@ use crucible_serve::sandbox_exec::{
     default_immutable_rel_paths, interactive_immutable_rel_paths, run_contained_cargo_test,
 };
 use crucible_serve::term_gfx::{run_interactive_tty_gfx, TermGfxProtocol};
+use crucible_serve::wasm_io_pipe::{run_tool_cli_subcommand, PipeSubcommand, ReplIoPipes};
 use crucible_serve::wasm_orchestrator::WasmTurnOrchestrator;
 use crucible_serve::wasm_tool_store::WasmToolStore;
 use crucible_serve::wasm_ui_server::{WasmUiServer, DEFAULT_UI_BIND};
@@ -70,6 +71,8 @@ struct CliConfig {
     threads: usize,
     state_dir: Option<PathBuf>,
     no_save: bool,
+    pipe_in: Option<String>,
+    pipe_out: Option<String>,
     initial_cuda_visible: Option<String>,
 }
 
@@ -90,6 +93,8 @@ impl Default for CliConfig {
             threads: default_moe_threads().min(16),
             state_dir: None,
             no_save: false,
+            pipe_in: None,
+            pipe_out: None,
             initial_cuda_visible: env::var("CUDA_VISIBLE_DEVICES").ok(),
         }
     }
@@ -103,6 +108,7 @@ fn print_main_help() {
          \x20 crucible [dir]              open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)\n\
          \x20 crucible models [--all]     inspect hardware fit, local models (#1..#N), and Qwen presets\n\
          \x20 crucible pull <preset|url>  download a curated Qwen GGUF (supports multi-shard & --dry-run)\n\
+         \x20 crucible tool <subcmd...>   list, inspect, import, run, or store CAS blobs for WASIp2 tools\n\
          \x20 crucible gfx <tool> [args]  run a shared WASIp2 graphical app in terminal (0 MiB VRAM)\n\
          \x20 crucible demo [--auto]      guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)\n\
          \x20 crucible test [dir]         run contained bwrap `cargo test --offline` (no model needed)\n\
@@ -119,6 +125,8 @@ fn print_main_help() {
          \x20 --dry-run                   print resolved download URLs and shard paths without network traffic\n\
          \x20 --threads <n>               CPU worker threads (default: physical cores / 2, max 16)\n\
          \x20 --state-dir <dir>           session directory (default: ~/.local/state/crucible/sessions)\n\
+         \x20 --pipe-in <tool[@hw:*]>     bind a WASIp2 input pipe for `/listen` (e.g. ears@hw:mic)\n\
+         \x20 --pipe-out <tool[@hw:*]>    bind a WASIp2 output pipe on replies (e.g. voice@hw:pcm)\n\
          \x20 --no-save                   disable automatic NVMe session save/wake\n\
          \x20 -h, --help                  show help\n\
          \x20 -V, --version               show version"
@@ -137,7 +145,8 @@ fn print_slash_help() {
          \x20 /rollback                   revert files/worktree and CoW model state\n\
          \x20 /promote [commit message]   commit edits to crucible/<label> (blocks untrusted)\n\
          \x20 /list | /status             list workspaces or show active status\n\
-         \x20 /tools [name|rollback <n>]  list, inspect source/tests/fuel, or roll back WASIp2 tools\n\
+         \x20 /tools [name|import|rollback] list, inspect, import `.wasm`, or roll back WASIp2 tools\n\
+         \x20 /pipe [in|out <tool> [hw:*]] bind WASIp2 input (`/listen`) or output I/O pipes (e.g. hw:mic / hw:pcm)\n\
          \x20 /gfx <tool> [proto] [path]  interactive terminal graphics (kitty|iterm2|sixel|blocks + touch)\n\
          \x20 /ui [tool [path] | stop]    serve interactive WASIp2 UI & /stream/<tool> video on 127.0.0.1\n\
          \x20 /compact [keep_steps]       fold older tool dumps while keeping turns & WASIp2 tools\n\
@@ -218,6 +227,23 @@ fn handle_tools_subcommand(store: Option<&WasmToolStore>, sub: &ToolsSubcommand)
                 );
             }
             Err(e) => eprintln!("error rolling back '{name}': {e}"),
+        },
+        ToolsSubcommand::Import {
+            name,
+            path,
+            description,
+        } => match store.import_wasm_file(name, description, path, &[]) {
+            Ok(imported) => {
+                let short = &imported.entry.sha256[..imported.entry.sha256.len().min(12)];
+                println!(
+                    "imported {} -> v{} ({short}, {} B, aot={:.1} ms, net=0, fs=0)",
+                    imported.entry.name,
+                    imported.entry.version,
+                    imported.entry.byte_len,
+                    imported.aot_ms
+                );
+            }
+            Err(e) => eprintln!("error importing '{name}': {e}"),
         },
     }
 }
@@ -743,6 +769,7 @@ struct CpuSession {
     mgr: CpuWorkspaceManager,
     orch: Option<WasmTurnOrchestrator>,
     tool_store: Option<Arc<WasmToolStore>>,
+    io_pipes: ReplIoPipes,
     ui_server: Option<WasmUiServer>,
     save_dir: Option<PathBuf>,
     startup_wake_ms: f64,
@@ -812,6 +839,8 @@ impl CpuSession {
         } else {
             None
         };
+        let io_pipes =
+            ReplIoPipes::from_cli_specs(cfg.pipe_in.as_deref(), cfg.pipe_out.as_deref())?;
         Ok(Self {
             discovered,
             model_sha,
@@ -822,6 +851,7 @@ impl CpuSession {
             mgr,
             orch,
             tool_store,
+            io_pipes,
             ui_server: None,
             save_dir,
             startup_wake_ms,
@@ -1127,10 +1157,32 @@ impl CpuSession {
             }
             SlashCommand::Tools(sub) => {
                 handle_tools_subcommand(self.tool_store.as_deref(), &sub);
-                if matches!(sub, ToolsSubcommand::Rollback(_)) {
+                if matches!(
+                    sub,
+                    ToolsSubcommand::Rollback(_) | ToolsSubcommand::Import { .. }
+                ) {
                     let sys = self.interactive_system_prompt();
                     self.mgr.refresh_active_system_prompt(&sys, &self.tok);
                 }
+            }
+            SlashCommand::Pipe(sub) => {
+                if let PipeSubcommand::Listen(seed) = sub {
+                    let taint = self
+                        .mgr
+                        .active_name()
+                        .and_then(|n| self.mgr.get(n))
+                        .map(|w| w.taint)
+                        .unwrap_or(WorkspaceTaint::Clean);
+                    let (tool_n, captured) =
+                        self.io_pipes
+                            .capture_prompt(self.tool_store.as_deref(), &seed, taint)?;
+                    print_tool_event(&format!("[{tool_n}] {captured}"));
+                    return self.handle_slash_command(SlashCommand::Ask(captured));
+                }
+                let msg = self
+                    .io_pipes
+                    .apply_subcommand(self.tool_store.as_deref(), &sub)?;
+                println!("{msg}");
             }
             SlashCommand::Ui(sub) => {
                 let ws_root = self
@@ -1270,6 +1322,13 @@ impl CpuSession {
                         }
                     }
                 }
+                let active_taint = self
+                    .mgr
+                    .active_name()
+                    .and_then(|n| self.mgr.get(n))
+                    .map(|w| w.taint)
+                    .unwrap_or(WorkspaceTaint::Clean);
+                let mut reply_buf = String::new();
                 let mut stdout = io::stdout();
                 let sigint = SigintTurnGuard::install();
                 if let Some(ref orch) = self.orch {
@@ -1283,6 +1342,7 @@ impl CpuSession {
                         24,
                         Some(sigint.flag()),
                         |piece| {
+                            reply_buf.push_str(piece);
                             let _ = stdout.write_all(piece.as_bytes());
                             let _ = stdout.flush();
                         },
@@ -1290,27 +1350,37 @@ impl CpuSession {
                     )?;
                     if m.cancelled {
                         println!("\n^C (turn cancelled; workspace state preserved)");
-                    } else if m.visual_frames_fed > 0 {
-                    println!(
-                        "\n({} tok · {:.1} tok/s · {} tool step(s) · {} visual frame(s), {} ViT tok)",
-                        m.out_tokens,
-                        m.decode_tok_s,
-                        m.tool_steps,
-                        m.visual_frames_fed,
-                        m.visual_tokens_fed
-                    );
-                } else if m.tool_steps > 0 {
-                        println!(
-                            "\n({} tok · {:.1} tok/s · {} tool step(s))",
-                            m.out_tokens, m.decode_tok_s, m.tool_steps
-                        );
                     } else {
-                        println!("\n({} tok · {:.1} tok/s)", m.out_tokens, m.decode_tok_s);
+                        if m.visual_frames_fed > 0 {
+                            println!(
+                                "\n({} tok · {:.1} tok/s · {} tool step(s) · {} visual frame(s), {} ViT tok)",
+                                m.out_tokens,
+                                m.decode_tok_s,
+                                m.tool_steps,
+                                m.visual_frames_fed,
+                                m.visual_tokens_fed
+                            );
+                        } else if m.tool_steps > 0 {
+                            println!(
+                                "\n({} tok · {:.1} tok/s · {} tool step(s))",
+                                m.out_tokens, m.decode_tok_s, m.tool_steps
+                            );
+                        } else {
+                            println!("\n({} tok · {:.1} tok/s)", m.out_tokens, m.decode_tok_s);
+                        }
+                        if let Err(e) = self.io_pipes.emit_reply(
+                            self.tool_store.as_deref(),
+                            &reply_buf,
+                            active_taint,
+                        ) {
+                            eprintln!("pipe error: {e}");
+                        }
                     }
                 } else {
                     let m = self
                         .mgr
                         .ask_streaming(&prompt, &self.model, &self.tok, 2048, |piece| {
+                            reply_buf.push_str(piece);
                             let _ = stdout.write_all(piece.as_bytes());
                             let _ = stdout.flush();
                         })?;
@@ -1318,6 +1388,13 @@ impl CpuSession {
                         "\n({} tok · {:.1} tok/s)",
                         m.out_tokens, m.decode_tok_s
                     );
+                    if let Err(e) = self.io_pipes.emit_reply(
+                        self.tool_store.as_deref(),
+                        &reply_buf,
+                        active_taint,
+                    ) {
+                        eprintln!("pipe error: {e}");
+                    }
                 }
             }
         }
@@ -1537,6 +1614,8 @@ fn run_gpu_session(
         ms / 1000.0
     );
 
+    let mut io_pipes =
+        ReplIoPipes::from_cli_specs(cfg.pipe_in.as_deref(), cfg.pipe_out.as_deref())?;
     editor.set_model_completions(current_model_completion_names());
     let mut outcome = SessionOutcome::Quit;
     loop {
@@ -1555,9 +1634,26 @@ fn run_gpu_session(
         if !line.trim().is_empty() {
             editor.push_history(&line);
         }
-        let Some(cmd) = parse_interactive_line(&line) else {
+        let Some(mut cmd) = parse_interactive_line(&line) else {
             continue;
         };
+        if let SlashCommand::Pipe(PipeSubcommand::Listen(ref seed)) = cmd {
+            let taint = mgr
+                .active_name()
+                .and_then(|n| mgr.get(n))
+                .map(|w| w.taint)
+                .unwrap_or(WorkspaceTaint::Clean);
+            match io_pipes.capture_prompt(Some(&tool_store), seed, taint) {
+                Ok((tool_n, captured)) => {
+                    print_tool_event(&format!("[{tool_n}] {captured}"));
+                    cmd = SlashCommand::Ask(captured);
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    continue;
+                }
+            }
+        }
         let step_res: Result<Option<SessionOutcome>, String> = (|| match cmd {
             SlashCommand::Quit => Ok(Some(SessionOutcome::Quit)),
             SlashCommand::Help => {
@@ -1699,9 +1795,19 @@ fn run_gpu_session(
             }
             SlashCommand::Tools(sub) => {
                 handle_tools_subcommand(Some(&tool_store), &sub);
-                if matches!(sub, ToolsSubcommand::Rollback(_)) {
+                if matches!(
+                    sub,
+                    ToolsSubcommand::Rollback(_) | ToolsSubcommand::Import { .. }
+                ) {
                     let sys = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
                     mgr.refresh_active_system_prompt(&sys, &tok);
+                }
+                Ok(None)
+            }
+            SlashCommand::Pipe(sub) => {
+                let msg = io_pipes.apply_subcommand(Some(&tool_store), &sub)?;
+                if !msg.is_empty() {
+                    println!("{msg}");
                 }
                 Ok(None)
             }
@@ -1869,6 +1975,12 @@ fn run_gpu_session(
                         }
                     }
                 }
+                let active_taint = mgr
+                    .active_name()
+                    .and_then(|n| mgr.get(n))
+                    .map(|w| w.taint)
+                    .unwrap_or(WorkspaceTaint::Clean);
+                let mut reply_buf = String::new();
                 let mut stdout = io::stdout();
                 let sigint = SigintTurnGuard::install();
                 let m = mgr.ask_streaming_with_tools_cancellable(
@@ -1882,6 +1994,7 @@ fn run_gpu_session(
                     24,
                     Some(sigint.flag()),
                     |piece| {
+                        reply_buf.push_str(piece);
                         let _ = stdout.write_all(piece.as_bytes());
                         let _ = stdout.flush();
                     },
@@ -1889,22 +2002,29 @@ fn run_gpu_session(
                 )?;
                 if m.cancelled {
                     println!("\n^C (turn cancelled; workspace state preserved)");
-                } else if m.visual_frames_fed > 0 {
-                    println!(
-                        "\n({} tok · {:.1} tok/s · {} tool step(s) · {} visual frame(s), {} ViT tok)",
-                        m.out_tokens,
-                        m.decode_tok_s,
-                        m.tool_steps,
-                        m.visual_frames_fed,
-                        m.visual_tokens_fed
-                    );
-                } else if m.tool_steps > 0 {
-                    println!(
-                        "\n({} tok · {:.1} tok/s · {} tool step(s))",
-                        m.out_tokens, m.decode_tok_s, m.tool_steps
-                    );
                 } else {
-                    println!("\n({} tok · {:.1} tok/s)", m.out_tokens, m.decode_tok_s);
+                    if m.visual_frames_fed > 0 {
+                        println!(
+                            "\n({} tok · {:.1} tok/s · {} tool step(s) · {} visual frame(s), {} ViT tok)",
+                            m.out_tokens,
+                            m.decode_tok_s,
+                            m.tool_steps,
+                            m.visual_frames_fed,
+                            m.visual_tokens_fed
+                        );
+                    } else if m.tool_steps > 0 {
+                        println!(
+                            "\n({} tok · {:.1} tok/s · {} tool step(s))",
+                            m.out_tokens, m.decode_tok_s, m.tool_steps
+                        );
+                    } else {
+                        println!("\n({} tok · {:.1} tok/s)", m.out_tokens, m.decode_tok_s);
+                    }
+                    if let Err(e) =
+                        io_pipes.emit_reply(Some(&tool_store), &reply_buf, active_taint)
+                    {
+                        eprintln!("pipe error: {e}");
+                    }
                 }
                 Ok(None)
             }
@@ -2393,6 +2513,14 @@ fn run() -> Result<(), String> {
                 cfg.state_dir = Some(PathBuf::from(&raw_args[i + 1]));
                 i += 2;
             }
+            "--pipe-in" if i + 1 < raw_args.len() => {
+                cfg.pipe_in = Some(raw_args[i + 1].clone());
+                i += 2;
+            }
+            "--pipe-out" if i + 1 < raw_args.len() => {
+                cfg.pipe_out = Some(raw_args[i + 1].clone());
+                i += 2;
+            }
             _ => {
                 pos.push(raw_args[i].clone());
                 i += 1;
@@ -2410,6 +2538,10 @@ fn run() -> Result<(), String> {
         Some("pull") => {
             let target = pos.get(1).map(String::as_str).unwrap_or("");
             run_pull_command(&cfg, target)
+        }
+        Some("tool") | Some("tools") => {
+            let store = WasmToolStore::open_default()?;
+            run_tool_cli_subcommand(&store, &pos[1..], &passthrough)
         }
         Some("gfx") => {
             let cmd_line = format!("/gfx {}", pos[1..].join(" "));

@@ -28,9 +28,9 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Rebuild agent-orchestrator.wasm and code-outline.wasm from source and audit WASI imports
+      - name: Rebuild agent-orchestrator.wasm, code-outline.wasm, and svg-render.wasm from source and audit WASI imports
         run: |
-          for tool in agent-orchestrator code-outline; do
+          for tool in agent-orchestrator code-outline svg-render; do
             cargo build --manifest-path "crucible/wasm-tools/${tool}/Cargo.toml" \
               --target wasm32-wasip2 --release --locked
             BUILT="crucible/wasm-tools/${tool}/target/wasm32-wasip2/release/${tool}.wasm"
@@ -56,7 +56,7 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/crucible-bwrap-test --selfcheck
 
-      - name: Run V45-V48 hardware advisor, Wasm-driver bus, and visual loop checks
+      - name: Run V45-V54 CPU-safe verification checks
         run: |
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v45-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v46-verify
@@ -67,6 +67,7 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v51-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v52-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v53-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v54-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible models --all
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible pull qwen3-8b --dry-run
 

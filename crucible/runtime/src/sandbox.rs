@@ -40,6 +40,18 @@ impl Default for WasmResourceLimits {
     }
 }
 
+impl WasmResourceLimits {
+    /// Higher-headroom deterministic profile (`500M` fuel, `128 MiB` linear memory, `5 s` wall)
+    /// for compute-heavy pure `.wasm` tools (DSP, STT/TTS codecs, solvers) while preserving `W^X`.
+    pub const fn compute() -> Self {
+        Self {
+            max_fuel: 500_000_000,
+            max_memory_mib: 128,
+            max_wall_ms: 5_000,
+        }
+    }
+}
+
 /// Capability-scoped raw hardware packet & PCM ring handle attached to a single `WASIp2`
 /// invocation only when an untainted (`Clean`) caller explicitly grants a hardware target.
 ///
@@ -77,12 +89,30 @@ pub trait ToolComposer: Send + Sync {
     ) -> Result<(Vec<u8>, u64), String>;
 }
 
+/// Maximum single slice read (`4 MiB`) returned by `crucible:blobs/cas@0.1.0::get`.
+pub const MAX_CAS_READ_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Pure content-addressed read-only blob store (`crucible:blobs/cas@0.1.0`, `V54`).
+///
+/// Preserves strict functional purity (`0` `wasi:filesystem`, `0` path discovery, `0` mutation):
+/// a `WASIp2` component can only query byte length (`req = []` -> 8-byte LE `u64`) or read
+/// immutable byte slices (`req = [offset_u64_le(8), max_len_u32_le(4)]`) by exact 64-hex `sha256`
+/// (e.g. `.safetensors`, `.gguf`, voice embeddings, or lookup tables) without copying multi-MiB
+/// assets into linear memory all at once.
+pub trait BlobReader: Send + Sync {
+    /// Total byte length of immutable content-addressed blob `sha256`.
+    fn blob_len(&self, sha256: &str) -> Result<u64, String>;
+    /// Read up to `max_len` bytes starting at `offset` from immutable blob `sha256`.
+    fn blob_read(&self, sha256: &str, offset: u64, max_len: u32) -> Result<Vec<u8>, String>;
+}
+
 struct SandboxState {
     table: ResourceTable,
     wasi: WasiCtx,
     limits: StoreLimits,
     hw_bus: Option<Arc<dyn HwBusCapability>>,
     composer: Option<Arc<dyn ToolComposer>>,
+    blobs: Option<Arc<dyn BlobReader>>,
     compose_depth: u32,
 }
 
@@ -106,6 +136,7 @@ pub struct WasmStaticInspection {
     pub filesystem_imports: Vec<String>,
     pub hw_imports: Vec<String>,
     pub compose_imports: Vec<String>,
+    pub blob_imports: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +242,8 @@ impl Wasip2Sandbox {
     pub fn new() -> Result<Self, String> {
         let mut cfg = Config::new();
         cfg.wasm_component_model(true);
+        cfg.wasm_simd(true);
+        cfg.wasm_relaxed_simd(true);
         cfg.consume_fuel(true);
         cfg.epoch_interruption(true);
         cfg.cranelift_opt_level(wasmtime::OptLevel::Speed);
@@ -219,7 +252,7 @@ impl Wasip2Sandbox {
         pool.total_core_instances(64);
         pool.total_memories(24);
         pool.total_tables(64);
-        pool.max_memory_size(16 * 1024 * 1024);
+        pool.max_memory_size(256 * 1024 * 1024);
         cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
 
         let engine = Engine::new(&cfg).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
@@ -323,6 +356,57 @@ impl Wasip2Sandbox {
                     },
                 )
                 .map_err(|e| format!("func_wrap(crucible:tools/compose.call) failed: {e}"))?;
+        }
+        {
+            let mut blob_inst = linker
+                .instance("crucible:blobs/cas@0.1.0")
+                .map_err(|e| format!("linker.instance(crucible:blobs/cas@0.1.0) failed: {e}"))?;
+            blob_inst
+                .func_wrap(
+                    "get",
+                    |mut store: wasmtime::StoreContextMut<'_, SandboxState>,
+                     (sha256, req): (String, Vec<u8>)|
+                     -> wasmtime::Result<(Result<Vec<u8>, String>,)> {
+                        let rem_fuel = store.get_fuel().unwrap_or(0);
+                        if rem_fuel <= 500 {
+                            let _ = store.set_fuel(0);
+                            return Ok((Err("ResourceLimitExceeded::OutOfFuel".into()),));
+                        }
+                        let Some(reader) = store.data().blobs.clone() else {
+                            let _ = store.set_fuel(rem_fuel.saturating_sub(500));
+                            return Ok((Err(
+                                "CapabilityDenied: no content-addressed blob store attached"
+                                    .into(),
+                            ),));
+                        };
+                        let res = if req.is_empty() {
+                            reader
+                                .blob_len(&sha256)
+                                .map(|n| n.to_le_bytes().to_vec())
+                        } else if req.len() == 12 {
+                            let offset = u64::from_le_bytes([
+                                req[0], req[1], req[2], req[3], req[4], req[5], req[6], req[7],
+                            ]);
+                            let max_len =
+                                u32::from_le_bytes([req[8], req[9], req[10], req[11]])
+                                    .min(MAX_CAS_READ_BYTES);
+                            reader.blob_read(&sha256, offset, max_len)
+                        } else {
+                            Err(format!(
+                                "InvalidBlobRequest: expected 0 bytes (len) or 12 bytes [offset_u64_le, max_len_u32_le], got {}",
+                                req.len()
+                            ))
+                        };
+                        let extra = match &res {
+                            Ok(bytes) => (bytes.len() as u64) / 32,
+                            Err(_) => 500,
+                        };
+                        let charge = (500 + extra).min(rem_fuel);
+                        let _ = store.set_fuel(rem_fuel - charge);
+                        Ok((res,))
+                    },
+                )
+                .map_err(|e| format!("func_wrap(crucible:blobs/cas.get) failed: {e}"))?;
         }
 
         let epoch_stop = Arc::new(AtomicBool::new(false));
@@ -452,6 +536,7 @@ impl Wasip2Sandbox {
         let mut filesystem_imports = Vec::new();
         let mut hw_imports = Vec::new();
         let mut compose_imports = Vec::new();
+        let mut blob_imports = Vec::new();
         for imp in &imports {
             let lc = imp.to_ascii_lowercase();
             if lc.starts_with("crucible:hw/") {
@@ -460,6 +545,10 @@ impl Wasip2Sandbox {
             }
             if lc.starts_with("crucible:tools/") {
                 compose_imports.push(imp.clone());
+                continue;
+            }
+            if lc.starts_with("crucible:blobs/") {
+                blob_imports.push(imp.clone());
                 continue;
             }
             if lc.contains("sockets")
@@ -486,6 +575,7 @@ impl Wasip2Sandbox {
             filesystem_imports,
             hw_imports,
             compose_imports,
+            blob_imports,
         })
     }
 
@@ -537,6 +627,32 @@ impl Wasip2Sandbox {
         composer: Option<Arc<dyn ToolComposer>>,
         compose_depth: u32,
     ) -> Result<WasmExecResult, String> {
+        self.run_tool_with_all_caps(
+            name,
+            args,
+            stdin_bytes,
+            limits_cfg,
+            hw_bus,
+            composer,
+            None,
+            compose_depth,
+        )
+    }
+
+    /// Instantiate and execute a precompiled WASIp2 component with optional hardware bus,
+    /// [`ToolComposer`], and content-addressed read-only [`BlobReader`] capabilities (`V54`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_tool_with_all_caps(
+        &self,
+        name: &str,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        limits_cfg: WasmResourceLimits,
+        hw_bus: Option<Arc<dyn HwBusCapability>>,
+        composer: Option<Arc<dyn ToolComposer>>,
+        blobs: Option<Arc<dyn BlobReader>>,
+        compose_depth: u32,
+    ) -> Result<WasmExecResult, String> {
         let cmd_pre = {
             let guard = self
                 .tools
@@ -549,7 +665,7 @@ impl Wasip2Sandbox {
                 .clone()
         };
 
-        let stdout = MemoryOutputPipe::new(2 * 1024 * 1024);
+        let stdout = MemoryOutputPipe::new(4 * 1024 * 1024);
         let stderr = MemoryOutputPipe::new(64 * 1024);
         let mut builder = WasiCtxBuilder::new();
         // Zero ambient authority: NO preopened_dir, NO inherit_network, NO inherit_env.
@@ -561,7 +677,8 @@ impl Wasip2Sandbox {
         builder.stdout(stdout.clone());
         builder.stderr(stderr.clone());
 
-        let mem_cap = (limits_cfg.max_memory_mib as usize) * 1024 * 1024;
+        let mem_mib = limits_cfg.max_memory_mib.clamp(1, 256) as usize;
+        let mem_cap = mem_mib * 1024 * 1024;
         let wall_ms = if hw_bus.is_some() {
             limits_cfg.max_wall_ms.max(6_000)
         } else {
@@ -577,6 +694,7 @@ impl Wasip2Sandbox {
                 .build(),
             hw_bus,
             composer,
+            blobs,
             compose_depth,
         };
         let mut store = Store::new(&self.engine, state);
@@ -672,6 +790,7 @@ impl Wasip2Sandbox {
                 .build(),
             hw_bus: None,
             composer: None,
+            blobs: None,
             compose_depth: 0,
         };
         let mut store = Store::new(&self.engine, state);

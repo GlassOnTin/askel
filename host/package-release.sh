@@ -51,6 +51,11 @@ done
 
 install -m 0644 "${REPO_ROOT}/artifacts/agent-orchestrator.wasm" "${STAGE}/share/crucible/artifacts/agent-orchestrator.wasm"
 install -m 0644 "${REPO_ROOT}/artifacts/code-outline.wasm" "${STAGE}/share/crucible/artifacts/code-outline.wasm"
+for opt_wasm in svg-render.wasm statement-parse.wasm; do
+    if [ -f "${REPO_ROOT}/artifacts/${opt_wasm}" ]; then
+        install -m 0644 "${REPO_ROOT}/artifacts/${opt_wasm}" "${STAGE}/share/crucible/artifacts/${opt_wasm}"
+    fi
+done
 
 if [ -f "${REPO_ROOT}/target/qwen4_cuda.fatbin" ]; then
     install -m 0644 "${REPO_ROOT}/target/qwen4_cuda.fatbin" "${STAGE}/share/crucible/artifacts/qwen4_cuda.fatbin"

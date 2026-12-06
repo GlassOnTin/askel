@@ -42,7 +42,7 @@ jobs:
 
       - name: Build verified WASIp2 tools
         run: |
-          for tool in agent-orchestrator code-outline; do
+          for tool in agent-orchestrator code-outline svg-render; do
             cargo build --manifest-path "crucible/wasm-tools/${tool}/Cargo.toml" \
               --target wasm32-wasip2 --release --locked
             cp "crucible/wasm-tools/${tool}/target/wasm32-wasip2/release/${tool}.wasm" "artifacts/${tool}.wasm"
