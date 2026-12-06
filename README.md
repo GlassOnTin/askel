@@ -1,86 +1,97 @@
 # Crucible
 
-Run a local AI agent on Linux that reads, edits, and tests your code, builds its own reusable tools and graphical apps, and talks to attached hardware. Everything runs privately on your own CPU or GPU with no API keys, cloud accounts, or Python runtime. Licensed AGPL-3.0-or-later.
+A local AI workspace for Linux, built from a single Rust binary. It holds your open repositories and the model's working memory together, runs the code and tools it writes inside sandboxes, and works with no cloud account or API key.
 
-```bash
+## What you can actually do with Crucible
+
+You type into a prompt in your terminal. A local open-weight model reads your repository, edits files, runs tests, and shows its work. The things you can do with it:
+
+- **Change code with a real undo.** Ask it to refactor a module or fix a failing test. Every session is a branch: file changes and the model's memory of your conversation are versioned together, so one `/rollback` command returns both to where they were. No half-applied edits with a model that still thinks they landed.
+- **Ask for small tools that stay built.** Request a log analyzer, a unit converter, or an interactive UI with buttons and a canvas, in the terminal or the browser. The result is saved as a reusable WebAssembly tool you can run again anytime, even with no model loaded.
+- **Talk to hardware.** Plug in a USB Audio CD drive and it can write the packet-command driver and a touch-controlled player on the spot, then look at its own rendered screen, feed the pixels back into the model, and fix a broken layout or mirrored font without you describing the visual bug.
+- **Keep several projects open at once.** Parked repositories sit on disk or RAM using 0 MiB of GPU memory and wake in about half a second with their context intact, instead of making the model re-read everything from scratch. All of it runs on your machine, offline.
+
+A session looks like this:
+
+```text
+$ crucible --auto
+crucible 0.1.0, qwen2.5-1.5b on CPU, workspace: ~/src/my-project
+
+my-project> the csv export drops empty columns, find out why and fix it
+  read src/export.rs, tests/export.rs
+  patched header alignment, 2 files changed
+  cargo test --offline (sandboxed): 41 passed
+
+my-project> /rollback
+  rolled back files and conversation state
+
+my-project> build me a tiny terminal UI that plots csv column sizes
+  forged tool csv_plot (run anytime with: crucible gfx csv_plot)
+
+my-project> /open ../other-repo
+  parked my-project (0 MiB VRAM), opened other-repo
+```
+
+## Install and run
+
+Requirements: an x86_64 Linux machine (Ubuntu, Debian, Arch, or Fedora), `git`, `bubblewrap`, and `rustup`. The repository pins its compiler in `rust-toolchain.toml`, so rustup automatically uses `rustc` 1.97.1.
+
+```sh
+# 1. Prerequisites (Debian/Ubuntu example; use pacman/dnf elsewhere)
+sudo apt install git bubblewrap
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 2. Clone and build
+git clone https://github.com/GlassOnTin/crucible.git
+cd crucible
 cargo build --release --bin crucible
-./target/release/crucible models            # see which Qwen models fit your RAM / GPUs
-./target/release/crucible pull qwen2.5-1.5b # download a model locally
-cd my-project && /path/to/crucible --auto   # open an interactive session
+export PATH="$PWD/target/release:$PATH"
+
+# 3. Check your machine and pick a model
+crucible doctor              # verifies sandbox, rustc, wasm, models, GPUs
+crucible models              # shows what fits your RAM/VRAM, numbered presets
+crucible pull qwen2.5-1.5b   # small CPU model; use qwen4 on supported GPUs
+
+# 4. Open a workspace (auto-selects model and backend)
+cd ~/src/my-project
+crucible --auto
 ```
 
-Inside a session, talk to it in plain English or use slash commands (`/help` lists them):
+`crucible demo --auto` gives a guided, disposable tour of switching, forking, testing, and rollback.
 
-```text
-my-project> find why the parser test is failing and fix it
-my-project> /diff                           # inspect edits (/rollback to undo, /promote to commit)
-my-project> build a terminal CD player for the connected USB optical drive
-my-project> /gfx cd_deck kitty hw:cdrom     # run the compiled app directly in the terminal
-```
+If you are contributing, run the workspace self-check before sending changes:
 
-## What It Does
-
-- **Safe code editing and rollback:** Explores repositories, runs `cargo test --offline` inside an unprivileged `bubblewrap` (`bwrap`) sandbox with read-only tests, and stages edits on an isolated branch. `/rollback` rewinds both the files and the model's memory to before the attempt.
-- **Builds its own tools and UIs:** When a task needs a custom analyzer, calculator, or interactive UI, the model writes Rust, compiles it offline to a sandboxed WebAssembly (`WASIp2`) component with zero network or filesystem permissions, and saves it so you can re-run it anytime (including standalone via `crucible gfx` with `0 MiB` VRAM and no model loaded).
-- **Sees its own graphical output:** Graphical tools render pixel frames (`PPM P6`) to your terminal (`Kitty`, `iTerm2`, `Sixel`, including over SSH to mobile terminals) or a local browser tab. When a vision projector (`mmproj`) is present, rendered frames automatically feed back into the model's visual layers so it can spot and fix layout or font bugs itself.
-- **Fast project switching:** Model state stays in memory as a copy-on-write tree. Background projects park to RAM or NVMe at `0 MiB` GPU VRAM and resume in milliseconds when you `/switch` back; `/model` swaps between CPU and GPU models mid-session without losing history.
-
-## CLI Commands
-
-Requires x86_64 Linux, `rustup` (`rustc >= 1.97.0`, pinned in `rust-toolchain.toml`), and `bwrap`. `crucible doctor` and `crucible test` work before downloading any model.
-
-```text
-crucible [dir]            open a project interactively (--auto picks best model/backend)
-crucible ask <prompt...>  one-shot question in the current directory (saves/resumes session)
-crucible models [--all]   check host RAM/VRAM fit, installed models, and download presets
-crucible pull <preset>    download a Qwen GGUF model (0.5B to 125B, --dry-run supported)
-crucible gfx <tool> [arg] run a saved WebAssembly graphical tool in the terminal (0 MiB VRAM)
-crucible test [dir]       run sandboxed offline cargo test on a Rust workspace
-crucible demo [--auto]    run a disposable guided tour of open, ask, fork, test, and rollback
-crucible doctor           check bwrap, rustc pin, sandbox mode, installed models, and GPUs
-```
-
-## Architecture
-
-Crucible keeps the native host small (inspired by [llm.asm](https://github.com/alesha-pro/llm.asm), [llama.cpp](https://github.com/ggml-org/llama.cpp), [tinygrad](https://github.com/tinygrad/tinygrad), [Wasmtime](https://github.com/bytecodealliance/wasmtime), and [bubblewrap](https://github.com/containers/bubblewrap)) and pushes orchestration, tools, device protocols, and UIs into WebAssembly:
-
-```text
-+------------------------------------------------------------------+
-|  WASIp2 Tools, Drivers & UIs   (0 network/filesystem authority)  |
-+------------------------------------------------------------------+
-|  Minimal Native Floor          (inference, CoW state, W^X host)  |
-+------------------------------------------------------------------+
-|  Linux Supervisor              (namespaces, IOMMU, raw buses)    |
-+------------------------------------------------------------------+
-```
-
-Hardware access is exposed only as a capability-gated raw packet and PCM audio bus (`crucible:hw/bus`), so device drivers compile into WebAssembly components rather than bloating the host binary.
-
-## Speed & Hardware Fit
-
-Runs at `0 MiB` VRAM on x86_64 CPUs by default, or across `1` to `3` NVIDIA Blackwell GPUs (`--gpu` / `--auto`). Single-run measurements on a Ryzen 9 9950X (`MemoryMax=16G`) and RTX 5090 GPUs (full logs in [forge/verification/](forge/verification/), `V1` to `V48`):
-
-| Workload | Measured | Notes |
-| :--- | :--- | :--- |
-| `Qwen4-35B-A3B` (`Q4_K_XL`, `1×` RTX 5090) | `3,749 tok/s` prompt, `131 tok/s` gen | `169 tok/s` with `K=2` speculative decode; idle GPUs stay at `0 MiB` |
-| `Qwen3.8-125B` (`Q4_K_XL`, `3×` RTX 5090) | `2,663 tok/s` prompt, `76-101 tok/s` gen | `1.55×` `llama.cpp` prompt speed; `llama.cpp` is faster past `2k` context (`96.5 tok/s`) |
-| `Qwen2.5-1.5B` (`Q4_K_M`, `16`-thread CPU) | `1,311 tok/s` prompt, `48.2 tok/s` gen | `0 MiB` VRAM; `93.5%` of `llama.cpp` CPU generation (`51.6 tok/s`) |
-| Switching across `4` open repos (`125B`) | `514 ms` wake vs `88.7 s` re-read | Exact state restore; parked projects hold `0 MiB` GPU VRAM |
-
-## Current Limits
-
-- GPU mode currently supports NVIDIA Blackwell (`sm_120`); other x86_64 machines run CPU mode (`Qwen2.5` and `Qwen3` GGUFs).
-- Long-context (`> 2k`) `125B` GPU generation (`76.0` vs `96.5 tok/s`) and CPU generation (`-6.5%`) are slightly slower than `llama.cpp`.
-- Linux hardware passthrough currently covers `SG_IO` packet devices (`/dev/sr*`, `/dev/sg*`); raw USB, serial, and bare-metal DMA backends are not wired yet.
-- Visual self-inspection currently supports `Qwen4` static-frame `mmproj` projectors; video streams and CPU-mode vision models are not wired yet.
-- `crucible-serve` binds `127.0.0.1:18790` by default; TLS termination is out of scope.
-
-## Build & Docs
-
-```bash
+```sh
 cargo build --release --workspace --locked
 cargo test --workspace --locked
 ./target/release/crucible-bwrap-test --selfcheck
 ```
 
-- [VISION.md](VISION.md) · [SECURITY.md](SECURITY.md) · [AGENTS.md](AGENTS.md) · [Verification Logs (`V1`-`V48`)](forge/verification/) · [LICENSE](LICENSE)
+## Pros and cons vs. the status quo
+
+The usual setup today is an agent CLI (Claude Code, OpenCode, Cursor) running on a normal OS, talking over HTTP to a cloud API or a local `ollama`/`llama-server`, and executing bash directly on your machine. Crucible replaces that stack with one runtime.
+
+**Pros**
+
+- **Undo that covers both sides.** File edits and model memory live in one copy-on-write state tree, so rollback is exact. A shell agent can `git checkout` your files, yet it cannot un-say a conversation.
+- **Cheap project switching.** Parked workspaces hold 0 MiB VRAM and resume in ~0.5 s from saved state, rather than re-prefilling the whole context.
+- **Generated code has no ambient power.** Synthesized tools, UIs, and device drivers run as WebAssembly with write-xor-execute memory and zero network or filesystem access by default; hardware access needs an explicit grant. The status quo runs model-written shell commands with your full user permissions.
+- **It can see its own output.** Rendered frames feed back into the model's attention at 0 MiB extra GPU VRAM, so it can debug visual layouts itself.
+- **Small operational footprint.** One Rust binary, offline, private, no Python or Node runtime, no API keys, and GPU memory returns to 0 MiB on exit.
+
+**Cons**
+
+- **Platform:** Linux x86_64 only, and you build from source (Rust 1.97.1 plus `bubblewrap`).
+- **GPU support is narrow:** acceleration currently targets NVIDIA Blackwell (`sm_120`) cards. Other machines run CPU mode with Qwen2.5/Qwen3 models.
+- **Model quality is bounded by your hardware.** Open-weight models that fit in laptop RAM trail frontier cloud models on hard tasks.
+- **Slightly slower decode than `llama.cpp`:** a 125B model sustained past 2k tokens measured 76 vs 96.5 tok/s on GPU, and CPU decode measured -6.5%.
+- **Hardware passthrough is limited:** Linux `SG_IO` packet devices (`/dev/sr*`, `/dev/sg*`) today, not raw USB, serial, or GPIO.
+- **The sandbox is deliberately closed.** WebAssembly tools cannot open sockets or arbitrary files, so a workflow built on `curl` and `pip install` inside the tool has to run outside it.
+
+## Further reading
+
+- [VISION.md](VISION.md): architecture, trust tiers, and roadmap.
+- [SECURITY.md](SECURITY.md): active containment boundaries and their limits.
+- [AGENTS.md](AGENTS.md): working on this repository with an agent.
+- [forge/verification/](forge/verification/): empirical benchmarks and lineage, V1 through V48.
+- [LICENSE](LICENSE): AGPL-3.0-or-later.
