@@ -331,6 +331,14 @@ pub(crate) struct Kernels {
     pub(crate) moe_ind_dn_bf16: CUfunction,
     pub(crate) moe_ind_gu_b_bf16: CUfunction,
     pub(crate) moe_ind_dn_b_bf16: CUfunction,
+    // V53: Fused Q8_1 epilogue + 256-thread warp-parallel MoE router + slot lookup
+    pub(crate) hc_norm_q8_1: CUfunction,
+    pub(crate) hc_silu_q8_1: CUfunction,
+    pub(crate) swiglu_q8_1: CUfunction,
+    pub(crate) gdn_rec_ind_cow_q8_1: CUfunction,
+    pub(crate) qsa_split_kv_merge_gate_q8_1: CUfunction,
+    pub(crate) attn_gate_q8_1: CUfunction,
+    pub(crate) moe_router_lookup: CUfunction,
 }
 
 impl Kernels {
@@ -497,6 +505,13 @@ impl Kernels {
             moe_ind_dn_bf16: module.get_fn("moe_indirect_down_reduce_bf16_sm120")?,
             moe_ind_gu_b_bf16: module.get_fn("moe_indirect_gate_up_swiglu_batch_bf16_sm120")?,
             moe_ind_dn_b_bf16: module.get_fn("moe_indirect_down_reduce_batch_bf16_sm120")?,
+            hc_norm_q8_1: module.get_fn("hc_4stream_norm_q8_1_sm120")?,
+            hc_silu_q8_1: module.get_fn("hc_4stream_silu_scale_q8_1_sm120")?,
+            swiglu_q8_1: module.get_fn("swiglu_mul_q8_1_sm120")?,
+            gdn_rec_ind_cow_q8_1: module.get_fn("gdn_recurrence_ind_cow_q8_1_sm120")?,
+            qsa_split_kv_merge_gate_q8_1: module.get_fn("qsa_split_kv_merge_gate_q8_1_sm120")?,
+            attn_gate_q8_1: module.get_fn("attn_sigmoid_gate_q8_1_sm120")?,
+            moe_router_lookup: module.get_fn("moe_router_lookup_sm120")?,
         })
     }
 }

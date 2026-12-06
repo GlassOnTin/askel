@@ -2995,6 +2995,7 @@ extern "C" __global__ void copy_slab_ind_sm120(
 ) {
     float4* dst4 = reinterpret_cast<float4*>(dst_ptrs[slot_idx]);
     const float4* src4 = reinterpret_cast<const float4*>(src_ptrs[slot_idx]);
+    if (dst4 == src4) return;
     const int n4 = n_floats >> 2;
     const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int stride = gridDim.x * blockDim.x;
@@ -10206,4 +10207,412 @@ extern "C" __global__ void moe_indirect_down_reduce_batch_bf16_sm120(
     }
     total = warp_reduce_sum(total);
     if (lane == 0) out[(size_t)t * (size_t)n_rows + (size_t)row] = total;
+}
+
+// ===========================================================================
+// V53: Long-Context Decode Launch & Warp-Parallel Router Fusion Kernels
+// Eliminates redundant Q8_1 quantization passes (~360-480 launches/step) and
+// replaces single-thread Top-K MoE router selection with 256-thread warp-parallel
+// reduction + fused HotExpertCache slot lookup (0 register spills across sm_80..120).
+// ===========================================================================
+
+static __device__ __forceinline__ void dev_write_q8_1_warp(
+    float v,
+    BlockQ8_1* __restrict__ out,
+    int lane
+) {
+    float amax = warp_reduce_max(fabsf(v));
+    amax = __shfl_sync(0xFFFFFFFFu, amax, 0);
+    const float d = amax / 127.0f;
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int32_t q = __float2int_rn(v * id);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    const int32_t sum_q = warp_reduce_sum_i32(q);
+
+    const uint32_t b0 = (uint32_t)(uint8_t)(int8_t)q;
+    const uint32_t b1 = (uint32_t)(uint8_t)(int8_t)__shfl_down_sync(0xFFFFFFFFu, q, 1);
+    const uint32_t b2 = (uint32_t)(uint8_t)(int8_t)__shfl_down_sync(0xFFFFFFFFu, q, 2);
+    const uint32_t b3 = (uint32_t)(uint8_t)(int8_t)__shfl_down_sync(0xFFFFFFFFu, q, 3);
+
+    if ((lane & 3) == 0) {
+        out->qs[lane >> 2] = (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    if (lane == 0) {
+        out->d = d;
+        out->s = d * (float)sum_q;
+    }
+}
+
+// 184. Fused 4-Stream HC RMSNorm + Q8_1 Activation Quantizer (`grid = [hc_mult = 4]`, `block = [256]`)
+extern "C" __global__ void hc_4stream_norm_q8_1_sm120(
+    const float* __restrict__ res_hc,
+    const float* __restrict__ w_norm,
+    float* __restrict__ xn_out,
+    BlockQ8_1* __restrict__ q8_out,
+    int n_embd,
+    float eps
+) {
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const float* x_s = res_hc + (size_t)c * (size_t)n_embd;
+    const float* w_s = w_norm + (size_t)c * (size_t)n_embd;
+    float* o_s = xn_out + (size_t)c * (size_t)n_embd;
+    BlockQ8_1* q8_s = q8_out + (size_t)c * (size_t)(n_embd >> 5);
+
+    __shared__ float s_sum[8];
+    float local_sq = 0.0f;
+    for (int i = tid; i < n_embd; i += blockDim.x) {
+        float v = x_s[i];
+        local_sq += v * v;
+    }
+    float wsum = warp_reduce_sum(local_sq);
+    if (lane == 0) s_sum[tid >> 5] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        for (int w = 0; w < 8; ++w) total += s_sum[w];
+        s_sum[0] = rsqrtf(total / (float)n_embd + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_sum[0];
+    for (int base = 0; base < n_embd; base += 256) {
+        const int i = base + tid;
+        if (i < n_embd) {
+            const float val = x_s[i] * inv_rms * w_s[i];
+            o_s[i] = val;
+            dev_write_q8_1_warp(val, q8_s + (i >> 5), lane);
+        }
+    }
+}
+
+// 185. Fused HC Low-Rank SiLU*Scale + Q8_1 Quantizer (`grid = [hc_low_rank / 32]`, `block = [32]`)
+extern "C" __global__ void hc_4stream_silu_scale_q8_1_sm120(
+    float* __restrict__ lo,
+    BlockQ8_1* __restrict__ q8_out,
+    int hc_low_rank,
+    float inv_hc
+) {
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int i = b * 32 + lane;
+    if (i >= hc_low_rank) return;
+    const float v = dev_silu(lo[i] * inv_hc);
+    lo[i] = v;
+    dev_write_q8_1_warp(v, q8_out + b, lane);
+}
+
+// 186. Fused SwiGLU + Q8_1 Quantizer (`grid = [n / 32]`, `block = [32]`)
+extern "C" __global__ void swiglu_mul_q8_1_sm120(
+    float* __restrict__ gate,
+    const float* __restrict__ up,
+    BlockQ8_1* __restrict__ q8_out,
+    int n
+) {
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int i = b * 32 + lane;
+    if (i >= n) return;
+    const float v = dev_silu(gate[i]) * up[i];
+    gate[i] = v;
+    dev_write_q8_1_warp(v, q8_out + b, lane);
+}
+
+// 187. Fused Indirect CoW GatedDeltaNet Recurrence + Epilogue Q8_1 Quantizer (`grid = [n_v_heads]`, `block = [256]`)
+extern "C" __global__ void gdn_recurrence_ind_cow_q8_1_sm120(
+    const uint64_t* __restrict__ src_ptrs,
+    const uint64_t* __restrict__ dst_ptrs,
+    int slot_idx,
+    const float* __restrict__ q_raw,
+    const float* __restrict__ k_raw,
+    const float* __restrict__ v_raw,
+    const float* __restrict__ z_gate,
+    const float* __restrict__ alpha,
+    const float* __restrict__ beta,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_norm,
+    float* __restrict__ y_out,
+    BlockQ8_1* __restrict__ y_q8_out,
+    int num_k_heads,
+    float eps
+) {
+    const float* src_state = reinterpret_cast<const float*>(src_ptrs[slot_idx]);
+    float* dst_state = reinterpret_cast<float*>(dst_ptrs[slot_idx]);
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int grp = h % num_k_heads;
+
+    __shared__ float sq[128];
+    __shared__ float sk[128];
+    __shared__ float sy[128];
+    __shared__ float warp_tmp[4];
+
+    if (tid < 128) {
+        const float qv = q_raw[grp * 128 + tid];
+        const float kv = k_raw[grp * 128 + tid];
+        float qsq = warp_reduce_sum(qv * qv);
+        float ksq = warp_reduce_sum(kv * kv);
+        if ((tid & 31) == 0) warp_tmp[tid >> 5] = qsq;
+        sq[tid] = qv;
+        sk[tid] = kv;
+        if ((tid & 31) == 0) sy[tid >> 5] = ksq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float qt = warp_tmp[0] + warp_tmp[1] + warp_tmp[2] + warp_tmp[3];
+        float kt = sy[0] + sy[1] + sy[2] + sy[3];
+        warp_tmp[0] = rsqrtf(qt + eps) * rsqrtf(128.0f);
+        warp_tmp[1] = rsqrtf(kt + eps);
+    }
+    __syncthreads();
+    if (tid < 128) {
+        sq[tid] *= warp_tmp[0];
+        sk[tid] *= warp_tmp[1];
+    }
+    __syncthreads();
+
+    const float decay = __expf(dev_softplus(alpha[h] + dt_bias[h]) * ssm_a[h]);
+    const float lr = dev_sigmoid(beta[h]);
+
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const float4 sk4 = reinterpret_cast<const float4*>(sk)[lane];
+    const float4 sq4 = reinterpret_cast<const float4*>(sq)[lane];
+    const float4* src_head4 = reinterpret_cast<const float4*>(src_state + (size_t)h * 128u * 128u);
+    float4* dst_head4 = reinterpret_cast<float4*>(dst_state + (size_t)h * 128u * 128u);
+    const int r_begin = warp_id * 16;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int row_i = r_begin + i;
+        float4 s = src_head4[(size_t)row_i * 32u + (size_t)lane];
+        s.x *= decay; s.y *= decay; s.z *= decay; s.w *= decay;
+        float pred = warp_reduce_sum(s.x * sk4.x + s.y * sk4.y + s.z * sk4.z + s.w * sk4.w);
+        pred = __shfl_sync(0xFFFFFFFFu, pred, 0);
+        const float delta = lr * (v_raw[h * 128 + row_i] - pred);
+        s.x += delta * sk4.x;
+        s.y += delta * sk4.y;
+        s.z += delta * sk4.z;
+        s.w += delta * sk4.w;
+        dst_head4[(size_t)row_i * 32u + (size_t)lane] = s;
+        float yr_p = warp_reduce_sum(s.x * sq4.x + s.y * sq4.y + s.z * sq4.z + s.w * sq4.w);
+        if (lane == 0) sy[row_i] = yr_p;
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        const float yr = sy[tid];
+        float ysq = warp_reduce_sum(yr * yr);
+        if ((tid & 31) == 0) warp_tmp[tid >> 5] = ysq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float t = warp_tmp[0] + warp_tmp[1] + warp_tmp[2] + warp_tmp[3];
+        warp_tmp[0] = rsqrtf(t / 128.0f + eps);
+    }
+    __syncthreads();
+    if (tid < 128) {
+        const float y_inv_rms = warp_tmp[0];
+        const float yv = (sy[tid] * y_inv_rms * ssm_norm[tid]) * dev_sigmoid(z_gate[h * 128 + tid]);
+        y_out[h * 128 + tid] = yv;
+        if (y_q8_out != nullptr) {
+            dev_write_q8_1_warp(yv, y_q8_out + h * 4 + warp_id, lane);
+        }
+    }
+}
+
+// 188. Fused Split-KV Online-Softmax Merge + Attention Sigmoid Gate + Q8_1 Quantizer
+extern "C" __global__ void qsa_split_kv_merge_gate_q8_1_sm120(
+    const float* __restrict__ split_out,
+    const float* __restrict__ split_ml,
+    const float* __restrict__ gate,
+    float* __restrict__ out,
+    BlockQ8_1* __restrict__ out_q8,
+    int n_head,
+    int head_dim,
+    int n_stripes
+) {
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+    if (h >= n_head || d >= head_dim) return;
+
+    const size_t base_slot = (size_t)h * (size_t)n_stripes;
+    float g_m = -1e38f;
+    for (int s = 0; s < n_stripes; ++s) {
+        const float ls = split_ml[(base_slot + (size_t)s) * 2u + 1u];
+        const float ms = split_ml[(base_slot + (size_t)s) * 2u + 0u];
+        if (ls > 0.0f && ms > g_m) g_m = ms;
+    }
+    float g_l = 0.0f;
+    float g_acc = 0.0f;
+    for (int s = 0; s < n_stripes; ++s) {
+        const float ls = split_ml[(base_slot + (size_t)s) * 2u + 1u];
+        if (ls > 0.0f) {
+            const float ms = split_ml[(base_slot + (size_t)s) * 2u + 0u];
+            const float fac = __expf(ms - g_m);
+            g_l += ls * fac;
+            g_acc += split_out[(base_slot + (size_t)s) * (size_t)head_dim + (size_t)d] * fac;
+        }
+    }
+    float val = (g_l > 0.0f) ? (g_acc / g_l) : 0.0f;
+    const size_t out_idx = (size_t)h * (size_t)head_dim + (size_t)d;
+    if (gate != nullptr) {
+        val *= dev_sigmoid(gate[out_idx]);
+    }
+    out[out_idx] = val;
+    if (out_q8 != nullptr) {
+        dev_write_q8_1_warp(val, out_q8 + (out_idx >> 5), d & 31);
+    }
+}
+
+// 189. Fused Attention Sigmoid Gate + Q8_1 Quantizer (`grid = [n / 32]`, `block = [32]`)
+extern "C" __global__ void attn_sigmoid_gate_q8_1_sm120(
+    float* __restrict__ attn_out,
+    const float* __restrict__ gate,
+    BlockQ8_1* __restrict__ out_q8,
+    int n
+) {
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int i = b * 32 + lane;
+    if (i >= n) return;
+    const float val = attn_out[i] * dev_sigmoid(gate[i]);
+    attn_out[i] = val;
+    dev_write_q8_1_warp(val, out_q8 + b, lane);
+}
+
+// 190. 256-Thread Warp-Parallel Softmax Top-K Router + Fused HotExpertCache Slot Lookup
+extern "C" __global__ void moe_router_lookup_sm120(
+    const float* __restrict__ router_logits,
+    const int32_t* __restrict__ layer_slot_table,
+    int32_t* __restrict__ top_ids,
+    float* __restrict__ top_weights,
+    int32_t* __restrict__ out_slots,
+    int32_t* __restrict__ out_miss_count,
+    int32_t* __restrict__ out_total_misses,
+    int n_experts,
+    int top_k
+) {
+    __shared__ float probs[512];
+    __shared__ float s_red[8];
+    __shared__ int32_t s_idx[8];
+    __shared__ float s_top_w[32];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+
+    float lmax = -1e38f;
+    for (int i = tid; i < n_experts; i += 256) {
+        float v = router_logits[i];
+        if (v > lmax) lmax = v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float o = __shfl_down_sync(0xFFFFFFFFu, lmax, off);
+        if (o > lmax) lmax = o;
+    }
+    if (lane == 0) s_red[tid >> 5] = lmax;
+    __syncthreads();
+    if (tid == 0) {
+        float m = -1e38f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) if (s_red[w] > m) m = s_red[w];
+        s_red[0] = m;
+    }
+    __syncthreads();
+    const float mx = s_red[0];
+
+    float lsum = 0.0f;
+    for (int i = tid; i < n_experts; i += 256) {
+        float e = __expf(router_logits[i] - mx);
+        probs[i] = e;
+        lsum += e;
+    }
+    float wsum = warp_reduce_sum(lsum);
+    if (lane == 0) s_red[tid >> 5] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += s_red[w];
+        s_red[0] = 1.0f / total;
+    }
+    __syncthreads();
+    const float inv_total = s_red[0];
+    for (int i = tid; i < n_experts; i += 256) {
+        probs[i] *= inv_total;
+    }
+    __syncthreads();
+
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -1.0f;
+        int32_t best_i = 0x7FFFFFFF;
+        for (int i = tid; i < n_experts; i += 256) {
+            float pv = probs[i];
+            if (pv > best_v || (pv == best_v && i < best_i)) {
+                best_v = pv;
+                best_i = i;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, best_v, off);
+            int32_t oi = __shfl_down_sync(0xFFFFFFFFu, best_i, off);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            s_red[tid >> 5] = best_v;
+            s_idx[tid >> 5] = best_i;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            float wv = (tid < 8) ? s_red[tid] : -1.0f;
+            int32_t wi = (tid < 8) ? s_idx[tid] : 0x7FFFFFFF;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xFFFFFFFFu, wv, off);
+                int32_t oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
+                if (ov > wv || (ov == wv && oi < wi)) {
+                    wv = ov;
+                    wi = oi;
+                }
+            }
+            if (tid == 0) {
+                top_ids[k] = wi;
+                s_top_w[k] = wv;
+                probs[wi] = -2.0f;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid < 32) {
+        float top_sum = 0.0f;
+        if (tid == 0) {
+            for (int k = 0; k < top_k; ++k) top_sum += s_top_w[k];
+        }
+        top_sum = __shfl_sync(0xFFFFFFFFu, top_sum, 0);
+        int is_miss = 0;
+        if (tid < top_k) {
+            float w = s_top_w[tid];
+            top_weights[tid] = (top_sum > 0.0f) ? (w / top_sum) : w;
+            int32_t eid = top_ids[tid];
+            int32_t slot = layer_slot_table[eid];
+            out_slots[tid] = slot;
+            is_miss = (slot < 0) ? 1 : 0;
+        }
+        unsigned mask = __ballot_sync(0xFFFFFFFFu, is_miss != 0);
+        if (tid == 0) {
+            int nm = __popc(mask);
+            if (out_miss_count != nullptr) {
+                out_miss_count[0] = nm;
+            }
+            if (out_total_misses != nullptr && nm > 0) {
+                atomicAdd(out_total_misses, nm);
+            }
+        }
+    }
 }

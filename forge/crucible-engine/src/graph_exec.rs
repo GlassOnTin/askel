@@ -250,6 +250,35 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             let mut py = self.sc.y_inner.ptr(slot);
             let mut ng = c.ssm_group_count as i32;
             let mut eps = c.rms_eps;
+            if self.use_mmvq && c.ssm_inner_size % 32 == 0 {
+                let mut pyq8 = self.sc.x_q8.ptr(slot);
+                let mut a: [*mut c_void; 16] = [
+                    &mut p_src as *mut _ as *mut c_void,
+                    &mut p_dst as *mut _ as *mut c_void,
+                    &mut si as *mut _ as *mut c_void,
+                    &mut pq as *mut _ as *mut c_void,
+                    &mut pk as *mut _ as *mut c_void,
+                    &mut pv as *mut _ as *mut c_void,
+                    &mut pz as *mut _ as *mut c_void,
+                    &mut pa as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                    &mut psa as *mut _ as *mut c_void,
+                    &mut pdt as *mut _ as *mut c_void,
+                    &mut psn as *mut _ as *mut c_void,
+                    &mut py as *mut _ as *mut c_void,
+                    &mut pyq8 as *mut _ as *mut c_void,
+                    &mut ng as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                return self.ctx.launch_on(
+                    st,
+                    self.k.gdn_rec_ind_cow_q8_1,
+                    [c.ssm_time_step_rank as u32, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    &mut a,
+                );
+            }
             let mut a: [*mut c_void; 15] = [
                 &mut p_src as *mut _ as *mut c_void,
                 &mut p_dst as *mut _ as *mut c_void,
@@ -278,6 +307,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_full_attn_state_ind_slot(
         &self,
         kv_slot: usize,
@@ -286,6 +316,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         meta_idx: usize,
         dst_ptrs: CUdeviceptr,
         src_ptrs: CUdeviceptr,
+        need_tail_copy: bool,
     ) -> Result<(), String> {
         let c = &self.cfg;
         let q_dim = c.n_head * c.head_dim;
@@ -317,7 +348,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             let kpool = w.compress_ratio;
             let top_blocks = (self.indexer_top_k / kpool).min(QSA_TOP_K_BLOCKS);
             self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_RAW_PTR_BASE + kv_slot, idx_raw_floats)?;
-            self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_POOL_PTR_BASE + kv_slot, idx_pool_page_floats)?;
+            if need_tail_copy {
+                self.launch_copy_slab_ind(dst_ptrs, src_ptrs, IDX_POOL_PTR_BASE + kv_slot, idx_pool_page_floats)?;
+            }
             {
                 let mut pk = self.sc.idx_k.ptr(slot);
                 let mut p_raw_tbl = dst_ptrs + (IDX_RAW_PTR_BASE * 8) as u64;
@@ -465,8 +498,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.ctx.launch_on(st, self.k.head_rope_dyn, [c.n_head_kv as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
         }
 
-        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_K_PTR_BASE + kv_slot, kv_page_floats)?;
-        self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_V_PTR_BASE + kv_slot, kv_page_floats)?;
+        if need_tail_copy {
+            self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_K_PTR_BASE + kv_slot, kv_page_floats)?;
+            self.launch_copy_slab_ind(dst_ptrs, src_ptrs, KV_V_PTR_BASE + kv_slot, kv_page_floats)?;
+        }
         {
             let mut pk = self.sc.k.ptr(slot);
             let mut pv = self.sc.v.ptr(slot);
@@ -524,6 +559,27 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 )?;
                 let mut pgate = self.sc.attn_gate.ptr;
                 let mut po = self.sc.attn_out.ptr(slot);
+                if self.use_mmvq && q_dim % 32 == 0 {
+                    let mut pq8 = self.sc.x_q8.ptr(slot);
+                    let mut am: [*mut c_void; 8] = [
+                        &mut pso as *mut _ as *mut c_void,
+                        &mut pml as *mut _ as *mut c_void,
+                        &mut pgate as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut pq8 as *mut _ as *mut c_void,
+                        &mut nh as *mut _ as *mut c_void,
+                        &mut hd as *mut _ as *mut c_void,
+                        &mut ns as *mut _ as *mut c_void,
+                    ];
+                    return self.ctx.launch_on(
+                        st,
+                        self.k.qsa_split_kv_merge_gate_q8_1,
+                        [c.n_head as u32, 1, 1],
+                        [c.head_dim as u32, 1, 1],
+                        0,
+                        &mut am,
+                    );
+                }
                 let mut am: [*mut c_void; 7] = [
                     &mut pso as *mut _ as *mut c_void,
                     &mut pml as *mut _ as *mut c_void,
@@ -588,6 +644,26 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ];
             self.ctx.launch_on(st, self.k.qsa_gqa_pf16_ind, [c.n_head as u32, 1, 1], [c.head_dim as u32, 1, 1], 0, &mut a)?;
         }
+        if self.use_mmvq && q_dim % 32 == 0 {
+            let mut po = self.sc.attn_out.ptr(slot);
+            let mut pg = self.sc.attn_gate.ptr;
+            let mut pq8 = self.sc.x_q8.ptr(slot);
+            let mut n = q_dim as i32;
+            let mut a: [*mut c_void; 4] = [
+                &mut po as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut pq8 as *mut _ as *mut c_void,
+                &mut n as *mut _ as *mut c_void,
+            ];
+            return self.ctx.launch_on(
+                st,
+                self.k.attn_gate_q8_1,
+                [(q_dim / 32) as u32, 1, 1],
+                [32, 1, 1],
+                0,
+                &mut a,
+            );
+        }
         {
             let mut po = self.sc.attn_out.ptr(slot);
             let mut pg = self.sc.attn_gate.ptr;
@@ -644,7 +720,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     self.launch_gemv(&w.ssm_alpha, self.sc.cur.ptr(0), self.sc.alpha.ptr(0), c.ssm_time_step_rank, n_embd)?;
                     self.launch_gemv(&w.ssm_beta, self.sc.cur.ptr(0), self.sc.beta.ptr(0), c.ssm_time_step_rank, n_embd)?;
                     self.capture_ssm_recurrence_ind_slot(*ssm_slot, w, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
-                    self.launch_gemv(&w.ssm_out, self.sc.y_inner.ptr(0), self.sc.layer_out.ptr(0), n_embd, c.ssm_inner_size)?;
+                    self.launch_gemv_q8_ready(&w.ssm_out, self.sc.y_inner.ptr(0), self.sc.layer_out.ptr(0), 0, n_embd, c.ssm_inner_size)?;
                 }
                 GpuMixer::FullAttn { kv_slot, w } => {
                     if w.compress_ratio > 0 {
@@ -653,8 +729,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     self.launch_gemv(&w.attn_q, self.sc.cur.ptr(0), self.sc.q_and_gate.ptr(0), q_dim * 2, n_embd)?;
                     self.launch_gemv(&w.attn_k, self.sc.cur.ptr(0), self.sc.k.ptr(0), kv_dim, n_embd)?;
                     self.launch_gemv(&w.attn_v, self.sc.cur.ptr(0), self.sc.v.ptr(0), kv_dim, n_embd)?;
-                    self.capture_full_attn_state_ind_slot(*kv_slot, w, 0, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
-                    self.launch_gemv(&w.attn_output, self.sc.attn_out.ptr(0), self.sc.layer_out.ptr(0), n_embd, q_dim)?;
+                    self.capture_full_attn_state_ind_slot(*kv_slot, w, 0, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr, false)?;
+                    self.launch_gemv_q8_ready(&w.attn_output, self.sc.attn_out.ptr(0), self.sc.layer_out.ptr(0), 0, n_embd, q_dim)?;
                 }
             }
             self.launch_hc_combine(self.sc.res_hc.ptr(0), self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
@@ -721,7 +797,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     self.launch_gemv2(&w.ssm_beta, &self.sc.cur, &self.sc.beta, c.ssm_time_step_rank, n_embd)?;
                     self.capture_ssm_recurrence_ind_slot(*ssm_slot, w, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
                     self.capture_ssm_recurrence_ind_slot(*ssm_slot, w, 1, self.sc.ptrs1.ptr, self.sc.ptrs0.ptr)?;
-                    self.launch_gemv2(&w.ssm_out, &self.sc.y_inner, &self.sc.layer_out, n_embd, c.ssm_inner_size)?;
+                    self.launch_gemv2_q8_ready(&w.ssm_out, &self.sc.y_inner, &self.sc.layer_out, n_embd, c.ssm_inner_size)?;
                 }
                 GpuMixer::FullAttn { kv_slot, w } => {
                     if w.compress_ratio > 0 {
@@ -730,9 +806,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     self.launch_gemv2(&w.attn_q, &self.sc.cur, &self.sc.q_and_gate, q_dim * 2, n_embd)?;
                     self.launch_gemv2(&w.attn_k, &self.sc.cur, &self.sc.k, kv_dim, n_embd)?;
                     self.launch_gemv2(&w.attn_v, &self.sc.cur, &self.sc.v, kv_dim, n_embd)?;
-                    self.capture_full_attn_state_ind_slot(*kv_slot, w, 0, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr)?;
-                    self.capture_full_attn_state_ind_slot(*kv_slot, w, 1, 1, self.sc.ptrs1.ptr, self.sc.ptrs0.ptr)?;
-                    self.launch_gemv2(&w.attn_output, &self.sc.attn_out, &self.sc.layer_out, n_embd, q_dim)?;
+                    self.capture_full_attn_state_ind_slot(*kv_slot, w, 0, 0, self.sc.ptrs0.ptr, self.sc.ptrs_snap.ptr, false)?;
+                    self.capture_full_attn_state_ind_slot(*kv_slot, w, 1, 1, self.sc.ptrs1.ptr, self.sc.ptrs0.ptr, true)?;
+                    self.launch_gemv2_q8_ready(&w.attn_output, &self.sc.attn_out, &self.sc.layer_out, n_embd, q_dim)?;
                 }
             }
             for slot in 0..2 {
@@ -755,6 +831,173 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         }
 
         self.ctx.end_capture_and_instantiate(st)
+    }
+
+    /// Zero-fork in-place K=1 pointer setup when `is_stage_fully_resident()` guarantees `0` misses:
+    /// unshares slabs via `ensure_mutable` ONLY when `refcount >= 2` (after a real user `fork()`),
+    /// eliminating per-token `snap` forks, `60-108 MiB` SSM copies, and `36` `cuMemcpyDtoDAsync` calls.
+    fn populate_k1_ptrs_inplace(
+        &mut self,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+        pos: usize,
+    ) -> Result<(), String> {
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let idx_dim = self.indexer_head_size;
+        let page0 = pos / KV_PAGE_TOKENS;
+        let st = self.stream.stream;
+
+        let mut kv_tail_ptrs: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(self.n_kv_layers);
+        for k in 0..self.n_kv_layers {
+            let (pk, pv, pi) = branch.ensure_page_mutable_kv(
+                self.ctx,
+                st,
+                pool,
+                k,
+                page0,
+                kv_dim,
+                idx_dim,
+            )?;
+            let raw_p = pool.ensure_mutable(self.ctx, st, &mut branch.idx_raw_tail_slabs[k])?;
+            kv_tail_ptrs.push((pk, pv, pi, raw_p));
+            self.upload_kv_page_tables(k, 0, pool, branch)?;
+        }
+
+        let ps = self.pin.ptrs_snap.as_mut_slice();
+        let p0 = self.pin.ptrs0.as_mut_slice();
+        if self.ple.is_some() {
+            let pp = pool.ensure_mutable(self.ctx, st, &mut branch.ple_conv_slab)?;
+            ps[PLE_PTR_IDX] = pp;
+            p0[PLE_PTR_IDX] = pp;
+        }
+        for s in 0..self.n_ssm_layers {
+            let pc = pool.ensure_mutable(self.ctx, st, &mut branch.ssm_conv_slabs[s])?;
+            ps[SSM_CONV_PTR_BASE + s] = pc;
+            p0[SSM_CONV_PTR_BASE + s] = pc;
+            let pst = pool.ensure_mutable(self.ctx, st, &mut branch.ssm_state_slabs[s])?;
+            ps[SSM_STATE_PTR_BASE + s] = pst;
+            p0[SSM_STATE_PTR_BASE + s] = pst;
+        }
+        for (k, &(pk, pv, pi, raw_p)) in kv_tail_ptrs.iter().enumerate() {
+            ps[KV_K_PTR_BASE + k] = pk;
+            p0[KV_K_PTR_BASE + k] = pk;
+            ps[KV_V_PTR_BASE + k] = pv;
+            p0[KV_V_PTR_BASE + k] = pv;
+            ps[IDX_RAW_PTR_BASE + k] = raw_p;
+            p0[IDX_RAW_PTR_BASE + k] = raw_p;
+            ps[IDX_POOL_PTR_BASE + k] = pi;
+            p0[IDX_POOL_PTR_BASE + k] = pi;
+        }
+        Ok(())
+    }
+
+    /// Zero-`snap` K=2 pointer setup when `is_stage_fully_resident()` guarantees `0` misses:
+    /// `branch_mid` (`tok0`) updates `p0` in place (`ps == p0`, `0` SSM copy for `tok0`!), and
+    /// `branch` (`tok1`) allocates recycled `p1` slabs without redundant host `cuMemcpyDtoDAsync`.
+    fn populate_k2_ptrs_resident(
+        &mut self,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+        pos0: usize,
+    ) -> Result<HybridCowBranch, String> {
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let idx_dim = self.indexer_head_size;
+        let page0 = pos0 / KV_PAGE_TOKENS;
+        let page1 = (pos0 + 1) / KV_PAGE_TOKENS;
+        let same_page = page0 == page1;
+        let st = self.stream.stream;
+
+        if self.ple.is_some() {
+            pool.ensure_mutable(self.ctx, st, &mut branch.ple_conv_slab)?;
+        }
+        for s in 0..self.n_ssm_layers {
+            pool.ensure_mutable(self.ctx, st, &mut branch.ssm_conv_slabs[s])?;
+            pool.ensure_mutable(self.ctx, st, &mut branch.ssm_state_slabs[s])?;
+        }
+        let mut p0_kv: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(self.n_kv_layers);
+        for k in 0..self.n_kv_layers {
+            let (p0k, p0v, p0i) =
+                branch.ensure_page_mutable_kv(self.ctx, st, pool, k, page0, kv_dim, idx_dim)?;
+            let raw0 = pool.ensure_mutable(self.ctx, st, &mut branch.idx_raw_tail_slabs[k])?;
+            p0_kv.push((p0k, p0v, p0i, raw0));
+        }
+
+        let branch_mid = branch.fork(pool);
+
+        let mut p1_kv: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(self.n_kv_layers);
+        for k in 0..self.n_kv_layers {
+            let (p1k, p1v, p1i) = if same_page {
+                let mut kid = branch.kv_k_pages[k][page0].resident_id().unwrap();
+                let pk = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut kid)?;
+                branch.kv_k_pages[k][page0] = crate::paged_kv::PagedKvSlot::Resident(kid);
+                let mut vid = branch.kv_v_pages[k][page0].resident_id().unwrap();
+                let pv = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut vid)?;
+                branch.kv_v_pages[k][page0] = crate::paged_kv::PagedKvSlot::Resident(vid);
+                let mut iid = branch.idx_pooled_k_pages[k][page0].resident_id().unwrap();
+                let pi = pool.alloc_recycled_mutable_no_copy(self.ctx, &mut iid)?;
+                branch.idx_pooled_k_pages[k][page0] = crate::paged_kv::PagedKvSlot::Resident(iid);
+                (pk, pv, pi)
+            } else {
+                branch.ensure_page_mutable_kv(self.ctx, st, pool, k, page1, kv_dim, idx_dim)?
+            };
+            let raw1 =
+                pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.idx_raw_tail_slabs[k])?;
+            p1_kv.push((p1k, p1v, p1i, raw1));
+            self.upload_kv_page_tables(k, 0, pool, &branch_mid)?;
+            self.upload_kv_page_tables(k, 1, pool, branch)?;
+        }
+
+        let ps = self.pin.ptrs_snap.as_mut_slice();
+        let p0 = self.pin.ptrs0.as_mut_slice();
+        let p1 = self.pin.ptrs1.as_mut_slice();
+        if self.ple.is_some() {
+            let pp0 = pool.slab_ptr(branch_mid.ple_conv_slab);
+            ps[PLE_PTR_IDX] = pp0;
+            p0[PLE_PTR_IDX] = pp0;
+            p1[PLE_PTR_IDX] =
+                pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ple_conv_slab)?;
+        }
+        for s in 0..self.n_ssm_layers {
+            let pc0 = pool.slab_ptr(branch_mid.ssm_conv_slabs[s]);
+            ps[SSM_CONV_PTR_BASE + s] = pc0;
+            p0[SSM_CONV_PTR_BASE + s] = pc0;
+            p1[SSM_CONV_PTR_BASE + s] =
+                pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ssm_conv_slabs[s])?;
+            let pst0 = pool.slab_ptr(branch_mid.ssm_state_slabs[s]);
+            ps[SSM_STATE_PTR_BASE + s] = pst0;
+            p0[SSM_STATE_PTR_BASE + s] = pst0;
+            p1[SSM_STATE_PTR_BASE + s] =
+                pool.alloc_recycled_mutable_no_copy(self.ctx, &mut branch.ssm_state_slabs[s])?;
+        }
+        for k in 0..self.n_kv_layers {
+            let (p0k, p0v, p0i, raw0) = p0_kv[k];
+            let (p1k, p1v, p1i, raw1) = p1_kv[k];
+            if same_page {
+                ps[KV_K_PTR_BASE + k] = p0k;
+                p0[KV_K_PTR_BASE + k] = p0k;
+                p1[KV_K_PTR_BASE + k] = p1k;
+                ps[KV_V_PTR_BASE + k] = p0v;
+                p0[KV_V_PTR_BASE + k] = p0v;
+                p1[KV_V_PTR_BASE + k] = p1v;
+                ps[IDX_POOL_PTR_BASE + k] = p0i;
+                p0[IDX_POOL_PTR_BASE + k] = p0i;
+                p1[IDX_POOL_PTR_BASE + k] = p1i;
+            } else {
+                ps[KV_K_PTR_BASE + k] = p1k;
+                p0[KV_K_PTR_BASE + k] = p1k;
+                p1[KV_K_PTR_BASE + k] = p1k;
+                ps[KV_V_PTR_BASE + k] = p1v;
+                p0[KV_V_PTR_BASE + k] = p1v;
+                p1[KV_V_PTR_BASE + k] = p1v;
+                ps[IDX_POOL_PTR_BASE + k] = p1i;
+                p0[IDX_POOL_PTR_BASE + k] = p1i;
+                p1[IDX_POOL_PTR_BASE + k] = p1i;
+            }
+            ps[IDX_RAW_PTR_BASE + k] = raw0;
+            p0[IDX_RAW_PTR_BASE + k] = raw0;
+            p1[IDX_RAW_PTR_BASE + k] = raw1;
+        }
+        Ok(branch_mid)
     }
 
     fn populate_k1_ptrs(
@@ -953,16 +1196,22 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let t_tot = Instant::now();
         let st = self.stream.stream;
 
-        let mut snap = branch.fork(pool);
-        self.populate_k1_ptrs(pool, &snap, branch, pos)?;
+        let fully_res = self.is_stage_fully_resident();
+        if self.ple.is_some() {
+            self.prepare_ple_cpu_slot(token_id, None, 0, branch);
+        }
+        let snap_opt = if fully_res {
+            self.populate_k1_ptrs_inplace(pool, branch, pos)?;
+            None
+        } else {
+            let s = branch.fork(pool);
+            self.populate_k1_ptrs(pool, &s, branch, pos)?;
+            Some(s)
+        };
         self.pin.step_meta.as_mut_slice()[0] = pos as i32;
         self.pin.step_meta.as_mut_slice()[1] = pos as i32;
         self.pin.step_meta.as_mut_slice()[2] = branch.rope_pos as i32;
         self.pin.step_meta.as_mut_slice()[3] = branch.rope_pos as i32;
-
-        if self.ple.is_some() {
-            self.prepare_ple_cpu_slot(token_id, None, 0, &snap);
-        }
         if let Some(in_hc) = incoming_res_hc {
             self.ctx.copy_htod_async(self.sc.res_hc.ptr(0), in_hc, st)?;
         } else {
@@ -1003,8 +1252,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let sync_wait_ms = t_sw.elapsed().as_secs_f64() * 1000.0;
 
         let peak_rss = current_vm_rss_mib();
-        if self.pin.total_misses.as_slice()[0] == 0 {
-            snap.release(pool);
+        if fully_res || self.pin.total_misses.as_slice()[0] == 0 {
+            if let Some(mut snap) = snap_opt {
+                snap.release(pool);
+            }
             branch.token_history.push(token_id);
             branch.tokens_committed += 1;
             branch.rope_pos += 1;
@@ -1044,7 +1295,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         } else {
             // Miss inside `cuGraphExec`! O(1) CoW rollback (`0` leaks) -> exact slow-path fallback!
             branch.release(pool);
-            *branch = snap;
+            *branch = snap_opt.unwrap();
             self.fast_path_rollbacks += 1;
             self.graph_rollbacks += 1;
             let mut slow = self.forward_stage_k1_slow(
@@ -1115,18 +1366,24 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let hc_dim = self.hc_mult * self.cfg.n_embd;
         let st = self.stream.stream;
 
-        let mut snap = branch.fork(pool);
-        let mut branch_mid = branch.fork(pool);
-        self.populate_k2_ptrs(pool, &snap, &mut branch_mid, branch, pos0)?;
+        let fully_res = self.is_stage_fully_resident();
+        if self.ple.is_some() {
+            self.prepare_ple_cpu_slot(tok0, None, 0, branch);
+            self.prepare_ple_cpu_slot(tok1, Some(tok0), 1, branch);
+        }
+        let (snap_opt, mut branch_mid) = if fully_res {
+            let mid = self.populate_k2_ptrs_resident(pool, branch, pos0)?;
+            (None, mid)
+        } else {
+            let snap = branch.fork(pool);
+            let mut mid = branch.fork(pool);
+            self.populate_k2_ptrs(pool, &snap, &mut mid, branch, pos0)?;
+            (Some(snap), mid)
+        };
         self.pin.step_meta.as_mut_slice()[0] = pos0 as i32;
         self.pin.step_meta.as_mut_slice()[1] = (pos0 + 1) as i32;
         self.pin.step_meta.as_mut_slice()[2] = branch.rope_pos as i32;
         self.pin.step_meta.as_mut_slice()[3] = (branch.rope_pos + 1) as i32;
-
-        if self.ple.is_some() {
-            self.prepare_ple_cpu_slot(tok0, None, 0, &snap);
-            self.prepare_ple_cpu_slot(tok1, Some(tok0), 1, &snap);
-        }
         if let Some(in_k2) = incoming_res_hc_k2 {
             self.ctx.copy_htod_async(self.sc.res_hc.ptr(0), &in_k2[..hc_dim], st)?;
             self.ctx.copy_htod_async(self.sc.res_hc.ptr(1), &in_k2[hc_dim..2 * hc_dim], st)?;
@@ -1169,8 +1426,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.ctx.stream_sync(st)?;
 
         let peak_rss = current_vm_rss_mib();
-        if self.pin.total_misses.as_slice()[0] == 0 {
-            snap.release(pool);
+        if fully_res || self.pin.total_misses.as_slice()[0] == 0 {
+            if let Some(mut snap) = snap_opt {
+                snap.release(pool);
+            }
             branch_mid.token_history.push(tok0);
             branch_mid.tokens_committed += 1;
             branch_mid.rope_pos += 1;
@@ -1214,7 +1473,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         } else {
             branch_mid.release(pool);
             branch.release(pool);
-            *branch = snap;
+            *branch = snap_opt.unwrap();
             self.fast_path_rollbacks += 1;
             self.graph_rollbacks += 1;
             self.forward_stage_k2_slow_with_mid(

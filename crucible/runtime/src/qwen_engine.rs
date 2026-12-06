@@ -17,11 +17,11 @@ use crucible_trajectories::json::{parse_json, Json};
 
 use crate::gguf::{GgmlType, GgufFile, GgufValue, QwenBpeTokenizer};
 use crate::quant_k::{
-    dequant_row_ggml, dot_2rows_q4_k_q8_k, dot_bf16_f32, dot_f16_f32_scalar, dot_f32_bytes,
-    dot_f32_slice, dot_ggml_row_multi, dot_q4_k_q8_k, dot_q4_k_q8_k_multi, dot_q5_0_f32_scalar,
-    dot_q5_1_q8_0, dot_q5_1_q8_0_multi, dot_q5_k_q8_k, dot_q5_k_q8_k_multi, dot_q6_k_q8_k,
-    dot_q6_k_q8_k_multi, dot_q8_0_q8_0, dot_q8_0_q8_0_multi, gemv_ggml, gemv_ggml_scalar,
-    has_avx512_vnni, quantize_row_q8_0, quantize_row_q8_k,
+    dequant_row_ggml, dot_2rows_q4_k_q8_k, dot_4rows_q4_k_q8_k, dot_bf16_f32, dot_f16_f32_scalar,
+    dot_f32_bytes, dot_f32_slice, dot_ggml_row_multi, dot_q4_k_q8_k, dot_q4_k_q8_k_multi,
+    dot_q5_0_f32_scalar, dot_q5_1_q8_0, dot_q5_1_q8_0_multi, dot_q5_k_q8_k, dot_q5_k_q8_k_multi,
+    dot_q6_k_q8_k, dot_q6_k_q8_k_multi, dot_q8_0_q8_0, dot_q8_0_q8_0_multi, gemv_ggml,
+    gemv_ggml_scalar, has_avx512_vnni, quantize_row_q8_0, quantize_row_q8_k,
     repack_panel16_q4_k, repack_panel16_q5_k, repack_panel16_q6_k, repack_panel16_q8_0,
     row_byte_stride, BlockQ8K, BlockQ8_0, RepackedMatrix, QK_K,
 };
@@ -524,8 +524,8 @@ impl CpuMatmulPool {
             *self.inner.job_ctx.get() = (&f as *const F) as *const ();
         }
         self.inner.done.0.store(0, Ordering::Relaxed);
-        self.inner.epoch.0.fetch_add(1, Ordering::SeqCst);
-        if self.inner.parked.0.load(Ordering::SeqCst) > 0 {
+        self.inner.epoch.0.fetch_add(1, Ordering::Release);
+        if self.inner.parked.0.load(Ordering::Acquire) > 0 {
             let _p = self.inner.park_mu.lock().unwrap();
             self.inner.park_cv.notify_all();
         }
@@ -794,6 +794,7 @@ impl QuantMatrix {
         bias: Option<&[f32]>,
         dst: *mut f32,
     ) {
+        let _ = dot_4rows_q4_k_q8_k;
         let mut r = r0;
         if self.ggml_type == GgmlType::Q4K {
             while r + 2 <= r1 {
@@ -1019,6 +1020,8 @@ struct LayerWeights {
 struct KvPageView {
     k_ptr: *const f32,
     v_ptr: *const f32,
+    k_f16: *const u16,
+    v_f16: *const u16,
     n_toks: usize,
     start_pos: usize,
 }
@@ -1828,8 +1831,8 @@ impl QwenModel {
         let mut q8k_ff = vec![BlockQ8K::default(); max_m * nb_q8k_ff];
         let mut q8_0_ff = vec![BlockQ8_0::default(); max_m * nb_q8_0_ff];
 
-        let mut layer_k_flat: Vec<f32> = Vec::new();
-        let mut layer_v_flat: Vec<f32> = Vec::new();
+        let mut raw_slab_ptrs: Vec<(*const u8, usize, usize)> = Vec::with_capacity(64);
+        let mut kv_pages: Vec<KvPageView> = Vec::with_capacity(64);
 
         let kv_group = c.n_head / c.n_head_kv;
         let scale = 1.0f32 / (c.head_dim as f32).sqrt();
@@ -1843,12 +1846,6 @@ impl QwenModel {
             for (t, &tid) in chunk.iter().enumerate() {
                 self.embd
                     .dequant_row(raw, tid as usize, &mut x_batch[t * c.n_embd..(t + 1) * c.n_embd])?;
-            }
-
-            let total_seq_len = pos0 + m;
-            if layer_k_flat.len() < total_seq_len * c.n_kv_embd {
-                layer_k_flat.resize(total_seq_len * c.n_kv_embd, 0.0);
-                layer_v_flat.resize(total_seq_len * c.n_kv_embd, 0.0);
             }
 
             for l in 0..c.n_layer {
@@ -2005,58 +2002,59 @@ impl QwenModel {
                     )?;
                 }
 
-                // 5. Materialize contiguous lock-free K/V view for layer l and run parallel causal GQA
-                kv.copy_layer_kv_flat(
-                    l,
-                    &mut layer_k_flat[..total_seq_len * c.n_kv_embd],
-                    &mut layer_v_flat[..total_seq_len * c.n_kv_embd],
-                )?;
+                // 5. Zero-copy paged group-fused single-pass online-softmax causal GQA across all m tokens
+                kv.resolve_layer_kv_pages(l, &mut raw_slab_ptrs, &mut kv_pages)?;
                 {
                     let attn_ptr = SendMutPtr(attn_batch.as_mut_ptr());
                     let q_ref = &q_batch[..m * c.n_q_embd];
-                    let k_flat = &layer_k_flat[..total_seq_len * c.n_kv_embd];
-                    let v_flat = &layer_v_flat[..total_seq_len * c.n_kv_embd];
-                    let total_jobs = m * c.n_head;
+                    let pages_ref = &kv_pages;
+                    let total_groups = m * c.n_head_kv;
                     self.pool.run(|tid, nt| {
-                        let job_chunk = total_jobs.div_ceil(nt);
-                        let j0 = (tid * job_chunk).min(total_jobs);
-                        let j1 = (j0 + job_chunk).min(total_jobs);
-                        let mut scores = vec![0.0f32; total_seq_len];
-                        for job in j0..j1 {
-                            let t = job / c.n_head;
-                            let h = job % c.n_head;
-                            let kv_h = h / kv_group;
+                        let mut m_buf = [f32::NEG_INFINITY; 32];
+                        let mut l_buf = [0.0f32; 32];
+                        let mut m_heap = Vec::new();
+                        let mut l_heap = Vec::new();
+                        let mut job = tid;
+                        while job < total_groups {
+                            let t = job / c.n_head_kv;
+                            let kv_h = job % c.n_head_kv;
                             let causal_len = pos0 + t + 1;
-                            let qh = &q_ref[t * c.n_q_embd + h * c.head_dim
-                                ..t * c.n_q_embd + (h + 1) * c.head_dim];
-                            let mut mx = f32::NEG_INFINITY;
-                            for p in 0..causal_len {
-                                let kb = p * c.n_kv_embd + kv_h * c.head_dim;
-                                let sc = dot_f32_slice(qh, &k_flat[kb..kb + c.head_dim]) * scale;
-                                scores[p] = sc;
-                                if sc > mx {
-                                    mx = sc;
-                                }
-                            }
-                            let mut sum_e = 0.0f32;
-                            for sc in &mut scores[..causal_len] {
-                                let e = (*sc - mx).exp();
-                                *sc = e;
-                                sum_e += e;
-                            }
-                            let inv_sum = 1.0f32 / sum_e;
-                            let out_h = unsafe {
+                            let q_off = t * c.n_q_embd + kv_h * kv_group * c.head_dim;
+                            let out_sl = unsafe {
                                 std::slice::from_raw_parts_mut(
-                                    attn_ptr.ptr().add(t * c.n_q_embd + h * c.head_dim),
-                                    c.head_dim,
+                                    attn_ptr.ptr().add(q_off),
+                                    kv_group * c.head_dim,
                                 )
                             };
-                            out_h.fill(0.0);
-                            for p in 0..causal_len {
-                                let w = scores[p] * inv_sum;
-                                let vb = p * c.n_kv_embd + kv_h * c.head_dim;
-                                axpy_f32_slice(w, &v_flat[vb..vb + c.head_dim], out_h);
+                            let (m_sl, l_sl) = if kv_group <= 32 {
+                                (&mut m_buf[..kv_group], &mut l_buf[..kv_group])
+                            } else {
+                                m_heap.resize(kv_group, f32::NEG_INFINITY);
+                                l_heap.resize(kv_group, 0.0);
+                                (&mut m_heap[..], &mut l_heap[..])
+                            };
+                            gqa_group_paged_range(
+                                &q_ref[q_off..q_off + kv_group * c.head_dim],
+                                pages_ref,
+                                kv_h,
+                                kv_group,
+                                c.head_dim,
+                                c.n_kv_embd,
+                                0,
+                                causal_len,
+                                scale,
+                                out_sl,
+                                m_sl,
+                                l_sl,
+                            );
+                            for g in 0..kv_group {
+                                let inv_l = if l_sl[g] > 0.0 { 1.0 / l_sl[g] } else { 0.0 };
+                                let row = &mut out_sl[g * c.head_dim..(g + 1) * c.head_dim];
+                                for v in row.iter_mut() {
+                                    *v *= inv_l;
+                                }
                             }
+                            job += nt;
                         }
                     });
                 }
@@ -2413,7 +2411,12 @@ pub struct NeuralKvBranch {
     /// `commit_tail()` / `fork()` / cold wake).
     tail_k: Vec<Vec<f32>>,
     tail_v: Vec<Vec<f32>>,
+    tail_k_f16: Vec<Vec<u16>>,
+    tail_v_f16: Vec<Vec<u16>>,
     tail_tokens: Vec<usize>,
+    cached_views: Vec<Vec<KvPageView>>,
+    cached_f16_pages: Vec<Vec<Arc<Vec<u16>>>>,
+    encode_buf: Vec<u8>,
     pub hybrid: Option<Box<crate::qwen4_full::Qwen4FullBranch>>,
 }
 
@@ -2431,7 +2434,16 @@ impl NeuralKvBranch {
             tail_v: (0..n_layer)
                 .map(|_| Vec::with_capacity(KV_PAGE_TOKENS * n_kv_embd))
                 .collect(),
+            tail_k_f16: (0..n_layer)
+                .map(|_| Vec::with_capacity(KV_PAGE_TOKENS * n_kv_embd))
+                .collect(),
+            tail_v_f16: (0..n_layer)
+                .map(|_| Vec::with_capacity(KV_PAGE_TOKENS * n_kv_embd))
+                .collect(),
             tail_tokens: vec![0; n_layer],
+            cached_views: (0..n_layer).map(|_| Vec::with_capacity(64)).collect(),
+            cached_f16_pages: (0..n_layer).map(|_| Vec::with_capacity(64)).collect(),
+            encode_buf: Vec::with_capacity(KV_SLAB_HEADER_BYTES + KV_PAGE_TOKENS * n_kv_embd * 8),
             hybrid: None,
         }
     }
@@ -2439,6 +2451,8 @@ impl NeuralKvBranch {
     fn append_layer_kv(&mut self, layer: usize, k: &[f32], v: &[f32]) -> Result<(), String> {
         self.tail_k[layer].extend_from_slice(k);
         self.tail_v[layer].extend_from_slice(v);
+        extend_f32_as_f16(k, &mut self.tail_k_f16[layer]);
+        extend_f32_as_f16(v, &mut self.tail_v_f16[layer]);
         self.tail_tokens[layer] += 1;
         if self.tail_tokens[layer] == KV_PAGE_TOKENS {
             self.flush_layer_tail(layer)?;
@@ -2451,12 +2465,20 @@ impl NeuralKvBranch {
         if n_tok == 0 {
             return Ok(());
         }
-        let bytes = encode_kv_page_slab(n_tok, self.n_kv_embd, &self.tail_k[layer], &self.tail_v[layer]);
-        let sid = self.slabs.put(SlabKind::KvPage, &bytes)?;
+        encode_kv_page_slab_into(
+            n_tok,
+            self.n_kv_embd,
+            &self.tail_k[layer],
+            &self.tail_v[layer],
+            &mut self.encode_buf,
+        );
+        let sid = self.slabs.put(SlabKind::KvPage, &self.encode_buf)?;
         let vec_mut = Arc::make_mut(&mut self.pages[layer]);
         vec_mut.push((sid, n_tok));
         self.tail_k[layer].clear();
         self.tail_v[layer].clear();
+        self.tail_k_f16[layer].clear();
+        self.tail_v_f16[layer].clear();
         self.tail_tokens[layer] = 0;
         Ok(())
     }
@@ -2499,7 +2521,18 @@ impl NeuralKvBranch {
             tail_v: (0..self.n_layer)
                 .map(|_| Vec::with_capacity(KV_PAGE_TOKENS * self.n_kv_embd))
                 .collect(),
+            tail_k_f16: (0..self.n_layer)
+                .map(|_| Vec::with_capacity(KV_PAGE_TOKENS * self.n_kv_embd))
+                .collect(),
+            tail_v_f16: (0..self.n_layer)
+                .map(|_| Vec::with_capacity(KV_PAGE_TOKENS * self.n_kv_embd))
+                .collect(),
             tail_tokens: vec![0; self.n_layer],
+            cached_views: self.cached_views.clone(),
+            cached_f16_pages: self.cached_f16_pages.clone(),
+            encode_buf: Vec::with_capacity(
+                KV_SLAB_HEADER_BYTES + KV_PAGE_TOKENS * self.n_kv_embd * 8,
+            ),
             hybrid: forked_hybrid,
         })
     }
@@ -2521,7 +2554,11 @@ impl NeuralKvBranch {
         for l in 0..self.n_layer {
             self.tail_k[l].clear();
             self.tail_v[l].clear();
+            self.tail_k_f16[l].clear();
+            self.tail_v_f16[l].clear();
             self.tail_tokens[l] = 0;
+            self.cached_views[l].clear();
+            self.cached_f16_pages[l].clear();
         }
         self.tokens_committed = 0;
         Ok(reclaimed)
@@ -2538,35 +2575,73 @@ impl NeuralKvBranch {
     }
 
     /// Resolve all committed KV slabs + active tail for `layer` into zero-copy read-only
-    /// `KvPageView` pointers under a single `SlabStore` lock (0 bytes copied).
+    /// `KvPageView` pointers, incrementally caching append-only `SlabStore` pointers so 15/16 of
+    /// decode steps perform zero mutex acquisitions and zero `SlabId` HashMap lookups.
     fn resolve_layer_kv_pages(
-        &self,
+        &mut self,
         layer: usize,
         raw_ptrs: &mut Vec<(*const u8, usize, usize)>,
         out_pages: &mut Vec<KvPageView>,
     ) -> Result<usize, String> {
         let n_kv_embd = self.n_kv_embd;
-        out_pages.clear();
-        self.slabs.resolve_live_slab_ptrs(&self.pages[layer], raw_ptrs)?;
-        let mut cursor = 0usize;
-        for &(base, byte_len, p_toks) in raw_ptrs.iter() {
-            let n_floats = p_toks * n_kv_embd;
-            debug_assert!(byte_len >= 8 + n_floats * 8);
-            let k_ptr = unsafe { base.add(8) as *const f32 };
-            let v_ptr = unsafe { base.add(8 + n_floats * 4) as *const f32 };
-            out_pages.push(KvPageView {
-                k_ptr,
-                v_ptr,
-                n_toks: p_toks,
-                start_pos: cursor,
-            });
-            cursor += p_toks;
+        let committed_len = self.pages[layer].len();
+        if self.cached_views[layer].len() > committed_len {
+            self.cached_views[layer].clear();
+            self.cached_f16_pages[layer].clear();
         }
+        let cached_len = self.cached_views[layer].len();
+        if cached_len < committed_len {
+            let mut cursor = self.cached_views[layer]
+                .last()
+                .map(|v| v.start_pos + v.n_toks)
+                .unwrap_or(0);
+            self.slabs
+                .resolve_live_slab_ptrs(&self.pages[layer][cached_len..], raw_ptrs)?;
+            self.cached_views[layer].reserve(raw_ptrs.len());
+            self.cached_f16_pages[layer].reserve(raw_ptrs.len());
+            for &(base, byte_len, p_toks) in raw_ptrs.iter() {
+                let n_floats = p_toks * n_kv_embd;
+                let hdr = if byte_len >= KV_SLAB_HEADER_BYTES + n_floats * 8 {
+                    KV_SLAB_HEADER_BYTES
+                } else {
+                    8
+                };
+                debug_assert!(byte_len >= hdr + n_floats * 8);
+                let k_ptr = unsafe { base.add(hdr) as *const f32 };
+                let v_ptr = unsafe { base.add(hdr + n_floats * 4) as *const f32 };
+                let mut f16_kv = Vec::with_capacity(n_floats * 2);
+                let k_sl = unsafe { std::slice::from_raw_parts(k_ptr, n_floats) };
+                let v_sl = unsafe { std::slice::from_raw_parts(v_ptr, n_floats) };
+                extend_f32_as_f16(k_sl, &mut f16_kv);
+                extend_f32_as_f16(v_sl, &mut f16_kv);
+                let arc_f16 = Arc::new(f16_kv);
+                let k_f16 = arc_f16.as_ptr();
+                let v_f16 = unsafe { k_f16.add(n_floats) };
+                self.cached_f16_pages[layer].push(arc_f16);
+                self.cached_views[layer].push(KvPageView {
+                    k_ptr,
+                    v_ptr,
+                    k_f16,
+                    v_f16,
+                    n_toks: p_toks,
+                    start_pos: cursor,
+                });
+                cursor += p_toks;
+            }
+        }
+        out_pages.clear();
+        out_pages.extend_from_slice(&self.cached_views[layer]);
+        let mut cursor = out_pages
+            .last()
+            .map(|v| v.start_pos + v.n_toks)
+            .unwrap_or(0);
         let tail_n = self.tail_tokens[layer];
         if tail_n > 0 {
             out_pages.push(KvPageView {
                 k_ptr: self.tail_k[layer].as_ptr(),
                 v_ptr: self.tail_v[layer].as_ptr(),
+                k_f16: self.tail_k_f16[layer].as_ptr(),
+                v_f16: self.tail_v_f16[layer].as_ptr(),
                 n_toks: tail_n,
                 start_pos: cursor,
             });
@@ -2574,92 +2649,112 @@ impl NeuralKvBranch {
         }
         Ok(cursor)
     }
+}
 
-    /// Copy all K and V vectors for `layer` (committed slabs + active tail) into flat contiguous
-    /// buffers so batched causal GQA can run lock-free across all CPU threads.
-    fn copy_layer_kv_flat(
-        &self,
-        layer: usize,
-        k_out: &mut [f32],
-        v_out: &mut [f32],
-    ) -> Result<usize, String> {
-        let n_kv_embd = self.n_kv_embd;
-        let mut cursor = 0usize;
-        for &(sid, p_toks) in self.pages[layer].iter() {
-            let n_floats = p_toks * n_kv_embd;
-            let dst_off = cursor * n_kv_embd;
-            self.slabs.with_slab_bytes(sid, |bytes| {
-                let k_bytes = &bytes[8..8 + n_floats * 4];
-                let v_bytes = &bytes[8 + n_floats * 4..8 + n_floats * 8];
-                #[cfg(target_endian = "little")]
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        k_bytes.as_ptr(),
-                        k_out.as_mut_ptr().add(dst_off) as *mut u8,
-                        n_floats * 4,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        v_bytes.as_ptr(),
-                        v_out.as_mut_ptr().add(dst_off) as *mut u8,
-                        n_floats * 4,
-                    );
-                }
-                #[cfg(not(target_endian = "little"))]
-                for i in 0..n_floats {
-                    let o = i * 4;
-                    k_out[dst_off + i] = f32::from_le_bytes([
-                        k_bytes[o],
-                        k_bytes[o + 1],
-                        k_bytes[o + 2],
-                        k_bytes[o + 3],
-                    ]);
-                    v_out[dst_off + i] = f32::from_le_bytes([
-                        v_bytes[o],
-                        v_bytes[o + 1],
-                        v_bytes[o + 2],
-                        v_bytes[o + 3],
-                    ]);
-                }
-            })?;
-            cursor += p_toks;
+#[inline]
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
         }
-        let tail_n = self.tail_tokens[layer];
-        if tail_n > 0 {
-            let n_floats = tail_n * n_kv_embd;
-            let dst_off = cursor * n_kv_embd;
-            k_out[dst_off..dst_off + n_floats].copy_from_slice(&self.tail_k[layer][..n_floats]);
-            v_out[dst_off..dst_off + n_floats].copy_from_slice(&self.tail_v[layer][..n_floats]);
-            cursor += tail_n;
-        }
-        Ok(cursor)
+        let m = mant | 0x0080_0000;
+        let shift = (14 - half_exp) as u32;
+        let half_m = (m >> shift) as u16;
+        let round = ((m >> (shift - 1)) & 1) as u16;
+        return sign | (half_m + round);
+    }
+    let round = ((mant >> 12) & 1) as u16;
+    let res = sign | ((half_exp as u16) << 10) | ((mant >> 13) as u16);
+    res.wrapping_add(round)
+}
+
+#[inline]
+fn extend_f32_as_f16(src: &[f32], dst: &mut Vec<u16>) {
+    let base = dst.len();
+    dst.resize(base + src.len(), 0);
+    let out = &mut dst[base..];
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_quant() {
+        unsafe { convert_f32_to_f16_avx512(src, out) };
+        return;
+    }
+    for (o, &v) in out.iter_mut().zip(src.iter()) {
+        *o = f32_to_f16_bits(v);
     }
 }
 
-fn encode_kv_page_slab(n_tok: usize, n_kv_embd: usize, k: &[f32], v: &[f32]) -> Vec<u8> {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "f16c")]
+unsafe fn convert_f32_to_f16_avx512(src: &[f32], dst: &mut [u16]) {
+    use core::arch::x86_64::*;
+    let n = src.len().min(dst.len());
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v = unsafe { _mm512_loadu_ps(sp.add(i)) };
+        let h = _mm512_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
+        unsafe { _mm256_storeu_si256(dp.add(i) as *mut __m256i, h) };
+        i += 16;
+    }
+    while i < n {
+        dst[i] = f32_to_f16_bits(src[i]);
+        i += 1;
+    }
+}
+
+/// 64-byte KV slab header so both `K` and `V` payload pointers inside `HugepageArena` are
+/// 64-byte cache-line and `AVX-512` ZMM aligned (`0` split-cache-line loads).
+const KV_SLAB_HEADER_BYTES: usize = 64;
+
+fn encode_kv_page_slab_into(
+    n_tok: usize,
+    n_kv_embd: usize,
+    k: &[f32],
+    v: &[f32],
+    buf: &mut Vec<u8>,
+) {
     let n_floats = n_tok * n_kv_embd;
-    let mut buf = vec![0u8; 8 + n_floats * 8];
+    let total = KV_SLAB_HEADER_BYTES + n_floats * 8;
+    buf.resize(total, 0);
     buf[0..4].copy_from_slice(&(n_tok as u32).to_le_bytes());
     buf[4..8].copy_from_slice(&(n_kv_embd as u32).to_le_bytes());
+    buf[8..KV_SLAB_HEADER_BYTES].fill(0);
     #[cfg(target_endian = "little")]
     unsafe {
-        std::ptr::copy_nonoverlapping(k.as_ptr() as *const u8, buf.as_mut_ptr().add(8), n_floats * 4);
+        std::ptr::copy_nonoverlapping(
+            k.as_ptr() as *const u8,
+            buf.as_mut_ptr().add(KV_SLAB_HEADER_BYTES),
+            n_floats * 4,
+        );
         std::ptr::copy_nonoverlapping(
             v.as_ptr() as *const u8,
-            buf.as_mut_ptr().add(8 + n_floats * 4),
+            buf.as_mut_ptr().add(KV_SLAB_HEADER_BYTES + n_floats * 4),
             n_floats * 4,
         );
     }
     #[cfg(not(target_endian = "little"))]
     {
         for (i, &f) in k[..n_floats].iter().enumerate() {
-            buf[8 + i * 4..8 + (i + 1) * 4].copy_from_slice(&f.to_le_bytes());
+            let off = KV_SLAB_HEADER_BYTES + i * 4;
+            buf[off..off + 4].copy_from_slice(&f.to_le_bytes());
         }
         for (i, &f) in v[..n_floats].iter().enumerate() {
-            let off = 8 + n_floats * 4 + i * 4;
+            let off = KV_SLAB_HEADER_BYTES + n_floats * 4 + i * 4;
             buf[off..off + 4].copy_from_slice(&f.to_le_bytes());
         }
     }
-    buf
 }
 
 fn decode_kv_page_header(bytes: &[u8]) -> Result<(usize, usize), String> {
@@ -2973,10 +3068,41 @@ fn gqa_group_paged_range(
     #[cfg(target_arch = "x86_64")]
     if has_avx512_quant() && head_dim % 16 == 0 && kv_group <= 8 {
         unsafe {
-            gqa_group_paged_range_avx512(
-                q_group, pages, kv_h, kv_group, head_dim, n_kv_embd, p_start, p_end, scale,
-                acc_out, m_out, l_out,
-            );
+            match kv_group {
+                1 => gqa_group_paged_range_avx512_const::<1>(
+                    q_group, pages, kv_h, head_dim, n_kv_embd, p_start, p_end, scale, acc_out,
+                    m_out, l_out,
+                ),
+                2 => gqa_group_paged_range_avx512_const::<2>(
+                    q_group, pages, kv_h, head_dim, n_kv_embd, p_start, p_end, scale, acc_out,
+                    m_out, l_out,
+                ),
+                3 => gqa_group_paged_range_avx512_const::<3>(
+                    q_group, pages, kv_h, head_dim, n_kv_embd, p_start, p_end, scale, acc_out,
+                    m_out, l_out,
+                ),
+                4 => gqa_group_paged_range_avx512_const::<4>(
+                    q_group, pages, kv_h, head_dim, n_kv_embd, p_start, p_end, scale, acc_out,
+                    m_out, l_out,
+                ),
+                5 => gqa_group_paged_range_avx512_const::<5>(
+                    q_group, pages, kv_h, head_dim, n_kv_embd, p_start, p_end, scale, acc_out,
+                    m_out, l_out,
+                ),
+                6 => gqa_group_paged_range_avx512_const::<6>(
+                    q_group, pages, kv_h, head_dim, n_kv_embd, p_start, p_end, scale, acc_out,
+                    m_out, l_out,
+                ),
+                7 => gqa_group_paged_range_avx512_const::<7>(
+                    q_group, pages, kv_h, head_dim, n_kv_embd, p_start, p_end, scale, acc_out,
+                    m_out, l_out,
+                ),
+                8 => gqa_group_paged_range_avx512_const::<8>(
+                    q_group, pages, kv_h, head_dim, n_kv_embd, p_start, p_end, scale, acc_out,
+                    m_out, l_out,
+                ),
+                _ => unreachable!(),
+            }
         }
         return;
     }
@@ -3019,13 +3145,12 @@ fn gqa_group_paged_range(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma")]
+#[target_feature(enable = "avx512f", enable = "avx512dq", enable = "fma", enable = "f16c")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gqa_group_paged_range_avx512(
+unsafe fn gqa_group_paged_range_avx512_const<const G: usize>(
     q_group: &[f32],
     pages: &[KvPageView],
     kv_h: usize,
-    kv_group: usize,
     head_dim: usize,
     n_kv_embd: usize,
     p_start: usize,
@@ -3039,90 +3164,122 @@ unsafe fn gqa_group_paged_range_avx512(
     let kv_off = kv_h * head_dim;
     let q_ptr = q_group.as_ptr();
     let acc_ptr = acc_out.as_mut_ptr();
-    let mut scores = [0.0f32; 8];
-    let mut alphas = [1.0f32; 8];
-    let mut ws = [0.0f32; 8];
+    let total_ctx = pages.last().map(|pg| pg.start_pos + pg.n_toks).unwrap_or(p_end);
+    let use_f16 = total_ctx >= 256 && pages.first().is_some_and(|pg| !pg.k_f16.is_null());
+    let head_bytes = if use_f16 { head_dim * 2 } else { head_dim * 4 };
+    let first_pg = pages.partition_point(|pg| pg.start_pos + pg.n_toks <= p_start);
 
-    for (pg_idx, page) in pages.iter().enumerate() {
-        let pg_end = page.start_pos + page.n_toks;
-        if pg_end <= p_start {
-            continue;
-        }
+    for (rel_idx, page) in pages[first_pg..].iter().enumerate() {
         if page.start_pos >= p_end {
             break;
         }
+        let pg_idx = first_pg + rel_idx;
         let lo = p_start.saturating_sub(page.start_pos);
         let hi = (p_end - page.start_pos).min(page.n_toks);
         for local_p in lo..hi {
-            // Software prefetch 2 tokens ahead into L1d (hides DDR5/L3 latency)
             if local_p + 2 < hi {
                 let pf_off = (local_p + 2) * n_kv_embd + kv_off;
                 unsafe {
-                    let kp = page.k_ptr.add(pf_off) as *const i8;
-                    let vp = page.v_ptr.add(pf_off) as *const i8;
-                    _mm_prefetch::<_MM_HINT_T0>(kp);
-                    _mm_prefetch::<_MM_HINT_T0>(kp.add(256));
-                    _mm_prefetch::<_MM_HINT_T0>(vp);
-                    _mm_prefetch::<_MM_HINT_T0>(vp.add(256));
+                    let (kp, vp) = if use_f16 {
+                        (page.k_f16.add(pf_off) as *const i8, page.v_f16.add(pf_off) as *const i8)
+                    } else {
+                        (page.k_ptr.add(pf_off) as *const i8, page.v_ptr.add(pf_off) as *const i8)
+                    };
+                    let mut cl = 0usize;
+                    while cl < head_bytes {
+                        _mm_prefetch::<_MM_HINT_T0>(kp.add(cl));
+                        _mm_prefetch::<_MM_HINT_T0>(vp.add(cl));
+                        cl += 64;
+                    }
                 }
             } else if pg_idx + 1 < pages.len() && pages[pg_idx + 1].start_pos < p_end {
                 let next_pg = &pages[pg_idx + 1];
                 unsafe {
-                    _mm_prefetch::<_MM_HINT_T0>(next_pg.k_ptr.add(kv_off) as *const i8);
-                    _mm_prefetch::<_MM_HINT_T0>(next_pg.v_ptr.add(kv_off) as *const i8);
+                    let (kp, vp) = if use_f16 {
+                        (next_pg.k_f16.add(kv_off) as *const i8, next_pg.v_f16.add(kv_off) as *const i8)
+                    } else {
+                        (next_pg.k_ptr.add(kv_off) as *const i8, next_pg.v_ptr.add(kv_off) as *const i8)
+                    };
+                    let mut cl = 0usize;
+                    while cl < head_bytes {
+                        _mm_prefetch::<_MM_HINT_T0>(kp.add(cl));
+                        _mm_prefetch::<_MM_HINT_T0>(vp.add(cl));
+                        cl += 64;
+                    }
                 }
             }
 
             let off = local_p * n_kv_embd + kv_off;
-            let k_p = unsafe { page.k_ptr.add(off) };
-            let v_p = unsafe { page.v_ptr.add(off) };
-
-            // Single pass over K[p]: compute all `kv_group` dot products against ONE K load!
-            let mut dot_acc = [_mm512_setzero_ps(); 8];
-            let mut d = 0usize;
-            while d < head_dim {
-                let kv = unsafe { _mm512_loadu_ps(k_p.add(d)) };
-                for g in 0..kv_group {
-                    let qv = unsafe { _mm512_loadu_ps(q_ptr.add(g * head_dim + d)) };
-                    dot_acc[g] = _mm512_fmadd_ps(qv, kv, dot_acc[g]);
+            let mut dot_acc = [_mm512_setzero_ps(); G];
+            if use_f16 {
+                let k_h = unsafe { page.k_f16.add(off) };
+                let mut d = 0usize;
+                while d < head_dim {
+                    let kv = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(k_h.add(d) as *const __m256i) });
+                    for g in 0..G {
+                        let qv = unsafe { _mm512_loadu_ps(q_ptr.add(g * head_dim + d)) };
+                        dot_acc[g] = _mm512_fmadd_ps(qv, kv, dot_acc[g]);
+                    }
+                    d += 16;
                 }
-                d += 16;
+            } else {
+                let k_p = unsafe { page.k_ptr.add(off) };
+                let mut d = 0usize;
+                while d < head_dim {
+                    let kv = unsafe { _mm512_loadu_ps(k_p.add(d)) };
+                    for g in 0..G {
+                        let qv = unsafe { _mm512_loadu_ps(q_ptr.add(g * head_dim + d)) };
+                        dot_acc[g] = _mm512_fmadd_ps(qv, kv, dot_acc[g]);
+                    }
+                    d += 16;
+                }
             }
-            for g in 0..kv_group {
-                scores[g] = _mm512_reduce_add_ps(dot_acc[g]) * scale;
-                let s = scores[g];
+
+            let mut va = [_mm512_setzero_ps(); G];
+            let mut vw = [_mm512_setzero_ps(); G];
+            for g in 0..G {
+                let s = _mm512_reduce_add_ps(dot_acc[g]) * scale;
                 let m_old = m_out[g];
                 if s > m_old {
                     let a = if m_old.is_finite() { (m_old - s).exp() } else { 0.0 };
                     m_out[g] = s;
                     l_out[g] = l_out[g] * a + 1.0;
-                    alphas[g] = a;
-                    ws[g] = 1.0;
+                    va[g] = _mm512_set1_ps(a);
+                    vw[g] = _mm512_set1_ps(1.0);
                 } else {
                     let w = (s - m_old).exp();
                     l_out[g] += w;
-                    alphas[g] = 1.0;
-                    ws[g] = w;
+                    va[g] = _mm512_set1_ps(1.0);
+                    vw[g] = _mm512_set1_ps(w);
                 }
             }
 
-            // Single pass over V[p]: update all `kv_group` accumulators against ONE V load!
-            let mut va = [_mm512_setzero_ps(); 8];
-            let mut vw = [_mm512_setzero_ps(); 8];
-            for g in 0..kv_group {
-                va[g] = _mm512_set1_ps(alphas[g]);
-                vw[g] = _mm512_set1_ps(ws[g]);
-            }
-            let mut d = 0usize;
-            while d < head_dim {
-                let vv = unsafe { _mm512_loadu_ps(v_p.add(d)) };
-                for g in 0..kv_group {
-                    let ap = unsafe { acc_ptr.add(g * head_dim + d) };
-                    let cur = unsafe { _mm512_loadu_ps(ap) };
-                    let scaled = _mm512_mul_ps(cur, va[g]);
-                    unsafe { _mm512_storeu_ps(ap, _mm512_fmadd_ps(vw[g], vv, scaled)) };
+            if use_f16 {
+                let v_h = unsafe { page.v_f16.add(off) };
+                let mut d = 0usize;
+                while d < head_dim {
+                    let vv = _mm512_cvtph_ps(unsafe { _mm256_loadu_si256(v_h.add(d) as *const __m256i) });
+                    for g in 0..G {
+                        let ap = unsafe { acc_ptr.add(g * head_dim + d) };
+                        let cur = unsafe { _mm512_loadu_ps(ap) };
+                        let scaled = _mm512_mul_ps(cur, va[g]);
+                        unsafe { _mm512_storeu_ps(ap, _mm512_fmadd_ps(vw[g], vv, scaled)) };
+                    }
+                    d += 16;
                 }
-                d += 16;
+            } else {
+                let v_p = unsafe { page.v_ptr.add(off) };
+                let mut d = 0usize;
+                while d < head_dim {
+                    let vv = unsafe { _mm512_loadu_ps(v_p.add(d)) };
+                    for g in 0..G {
+                        let ap = unsafe { acc_ptr.add(g * head_dim + d) };
+                        let cur = unsafe { _mm512_loadu_ps(ap) };
+                        let scaled = _mm512_mul_ps(cur, va[g]);
+                        unsafe { _mm512_storeu_ps(ap, _mm512_fmadd_ps(vw[g], vv, scaled)) };
+                    }
+                    d += 16;
+                }
             }
         }
     }

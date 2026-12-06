@@ -1835,6 +1835,138 @@ unsafe fn dot_2rows_q4_k_q8_k_vnni(row0: &[u8], row1: &[u8], x_q8k: &[BlockQ8K])
     (tot0, tot1)
 }
 
+/// Compute 4 raw `Q4_K` rows simultaneously against the same `BlockQ8K` vector (`NR = 1` decode),
+/// sharing `x_q8k` L1d loads across 4 rows (or 2 gate + 2 up rows in SwiGLU) with zero extra RAM.
+#[inline]
+pub fn dot_4rows_q4_k_q8_k(
+    row0: &[u8],
+    row1: &[u8],
+    row2: &[u8],
+    row3: &[u8],
+    x_q8k: &[BlockQ8K],
+) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512_vnni() {
+        return unsafe { dot_4rows_q4_k_q8_k_vnni(row0, row1, row2, row3, x_q8k) };
+    }
+    let (v0, v1) = dot_2rows_q4_k_q8_k(row0, row1, x_q8k);
+    let (v2, v3) = dot_2rows_q4_k_q8_k(row2, row3, x_q8k);
+    [v0, v1, v2, v3]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(
+    enable = "avx512f",
+    enable = "avx512bw",
+    enable = "avx512dq",
+    enable = "avx512vl",
+    enable = "avx512vnni"
+)]
+unsafe fn dot_4rows_q4_k_q8_k_vnni(
+    row0: &[u8],
+    row1: &[u8],
+    row2: &[u8],
+    row3: &[u8],
+    x_q8k: &[BlockQ8K],
+) -> [f32; 4] {
+    use core::arch::x86_64::*;
+    let nb = x_q8k.len();
+    let bases = [row0.as_ptr(), row1.as_ptr(), row2.as_ptr(), row3.as_ptr()];
+    let mask_0f = _mm256_set1_epi8(0x0F);
+    let vzero = _mm512_setzero_si512();
+    let mut tots = [0.0f32; 4];
+
+    for i in 0..nb {
+        if i + 2 < nb {
+            let pf_off = (i + 2) * Q4_K_BLOCK_BYTES;
+            unsafe {
+                _mm_prefetch::<_MM_HINT_T0>(bases[0].add(pf_off) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(bases[1].add(pf_off) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(bases[2].add(pf_off) as *const i8);
+                _mm_prefetch::<_MM_HINT_T0>(bases[3].add(pf_off) as *const i8);
+            }
+        }
+        let off = i * Q4_K_BLOCK_BYTES;
+        let b0 = unsafe { bases[0].add(off) };
+        let b1 = unsafe { bases[1].add(off) };
+        let b2 = unsafe { bases[2].add(off) };
+        let b3 = unsafe { bases[3].add(off) };
+
+        let d0 = f16_to_f32(unsafe { (b0 as *const u16).read_unaligned() });
+        let dmin0 = f16_to_f32(unsafe { (b0.add(2) as *const u16).read_unaligned() });
+        let sc0 = unsafe { *(b0.add(4) as *const [u8; 12]) };
+        let qs0 = unsafe { b0.add(16) };
+
+        let d1 = f16_to_f32(unsafe { (b1 as *const u16).read_unaligned() });
+        let dmin1 = f16_to_f32(unsafe { (b1.add(2) as *const u16).read_unaligned() });
+        let sc1 = unsafe { *(b1.add(4) as *const [u8; 12]) };
+        let qs1 = unsafe { b1.add(16) };
+
+        let d2 = f16_to_f32(unsafe { (b2 as *const u16).read_unaligned() });
+        let dmin2 = f16_to_f32(unsafe { (b2.add(2) as *const u16).read_unaligned() });
+        let sc2 = unsafe { *(b2.add(4) as *const [u8; 12]) };
+        let qs2 = unsafe { b2.add(16) };
+
+        let d3 = f16_to_f32(unsafe { (b3 as *const u16).read_unaligned() });
+        let dmin3 = f16_to_f32(unsafe { (b3.add(2) as *const u16).read_unaligned() });
+        let sc3 = unsafe { *(b3.add(4) as *const [u8; 12]) };
+        let qs3 = unsafe { b3.add(16) };
+
+        let x_blk = unsafe { &*x_q8k.as_ptr().add(i) };
+        let mut blk0 = vzero;
+        let mut blk1 = vzero;
+        let mut blk2 = vzero;
+        let mut blk3 = vzero;
+        let mut m_arr0 = [0.0f32; 8];
+        let mut m_arr1 = [0.0f32; 8];
+        let mut m_arr2 = [0.0f32; 8];
+        let mut m_arr3 = [0.0f32; 8];
+
+        macro_rules! step_row {
+            ($qs:ident, $sc:ident, $m_arr:ident, $blk:ident, $chunk:ident, $x_64:ident) => {{
+                let (sa, ma) = get_scale_min_k4($chunk * 2, &$sc);
+                let (sb, mb) = get_scale_min_k4($chunk * 2 + 1, &$sc);
+                $m_arr[$chunk * 2] = ma as f32;
+                $m_arr[$chunk * 2 + 1] = mb as f32;
+                let q32 = unsafe { _mm256_loadu_si256($qs.add($chunk * 32) as *const __m256i) };
+                let q64 = _mm512_inserti64x4::<1>(
+                    _mm512_castsi256_si512(_mm256_and_si256(q32, mask_0f)),
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(q32), mask_0f),
+                );
+                let vsc = _mm512_mask_blend_epi32(
+                    0xFF00,
+                    _mm512_set1_epi32(sa as i32),
+                    _mm512_set1_epi32(sb as i32),
+                );
+                $blk = _mm512_add_epi32(
+                    $blk,
+                    _mm512_mullo_epi32(_mm512_dpbusd_epi32(vzero, q64, $x_64), vsc),
+                );
+            }};
+        }
+
+        for chunk in 0..4 {
+            let x_64 =
+                unsafe { _mm512_loadu_si512(x_blk.qs.as_ptr().add(chunk * 64) as *const __m512i) };
+            step_row!(qs0, sc0, m_arr0, blk0, chunk, x_64);
+            step_row!(qs1, sc1, m_arr1, blk1, chunk, x_64);
+            step_row!(qs2, sc2, m_arr2, blk2, chunk, x_64);
+            step_row!(qs3, sc3, m_arr3, blk3, chunk, x_64);
+        }
+
+        let xd = x_blk.d;
+        let s0 = _mm512_reduce_add_epi32(blk0) as f32;
+        let s1 = _mm512_reduce_add_epi32(blk1) as f32;
+        let s2 = _mm512_reduce_add_epi32(blk2) as f32;
+        let s3 = _mm512_reduce_add_epi32(blk3) as f32;
+        tots[0] = s0.mul_add(d0 * xd, tots[0]) - dmin0 * unsafe { dot8_f32_avx2(m_arr0, &x_blk.bsums32_f32) };
+        tots[1] = s1.mul_add(d1 * xd, tots[1]) - dmin1 * unsafe { dot8_f32_avx2(m_arr1, &x_blk.bsums32_f32) };
+        tots[2] = s2.mul_add(d2 * xd, tots[2]) - dmin2 * unsafe { dot8_f32_avx2(m_arr2, &x_blk.bsums32_f32) };
+        tots[3] = s3.mul_add(d3 * xd, tots[3]) - dmin3 * unsafe { dot8_f32_avx2(m_arr3, &x_blk.bsums32_f32) };
+    }
+    tots
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(
     enable = "avx512f",

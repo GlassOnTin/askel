@@ -706,7 +706,12 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             moe_dn_tmp: ctx.alloc_zeroed(bmax * topk_alloc * n_embd * 4)?,
         };
 
-        let max_in_dim = hc_dim.max(q_dim).max(ssm_inner_size).max(n_embd).max(ff_sh_alloc);
+        let max_in_dim = hc_dim
+            .max(q_dim)
+            .max(ssm_inner_size)
+            .max(n_embd)
+            .max(ff_sh_alloc)
+            .max(ff_exp_alloc);
         let sc = Scratch {
             embd: DualBuf::alloc(ctx, n_embd * 4)?,
             res_hc: DualBuf::alloc(ctx, hc_dim * 4)?,
@@ -1033,6 +1038,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.fast_path_rollbacks = 0;
         self.graph_replays = 0;
         self.graph_rollbacks = 0;
+    }
+
+    #[inline]
+    pub fn is_stage_fully_resident(&self) -> bool {
+        self.cfg.expert_count == 0 || self.hot_cache.full_layer_count() >= self.layers.len()
     }
 
     /// Startup bulk pre-warming (`V34`): populates `HotExpertCache` up to capacity using
@@ -1574,6 +1584,56 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.launch_gemv_raw(w.buf.ptr, w.ggml_type, x_ptr, y_ptr, n_rows, n_cols)
     }
 
+    /// Launch K=1 GEMV when `self.sc.x_q8.ptr(slot)` has already been populated by a fused Q8_1 producer.
+    pub(crate) fn launch_gemv_q8_ready(
+        &self,
+        w: &GpuTensor<'ctx>,
+        x_f32_ptr: CUdeviceptr,
+        y_ptr: CUdeviceptr,
+        slot: usize,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Result<(), String> {
+        if self.use_mmvq && Self::mmq_type_supported(w.ggml_type, n_cols) {
+            let s = self.stream.stream;
+            let grid = [n_rows.div_ceil(4) as u32, 1, 1];
+            let block = [128, 1, 1];
+            let mut pw = w.buf.ptr;
+            let mut px = self.sc.x_q8.ptr(slot);
+            let mut py = y_ptr;
+            let mut nr = n_rows as i32;
+            let mut nc = n_cols as i32;
+            if w.ggml_type == GgmlType::Q8_0 {
+                let mut pb = 0u64;
+                let mut a: [*mut c_void; 6] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                    &mut py as *mut _ as *mut c_void,
+                    &mut nr as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                ];
+                return self.ctx.launch_on(s, self.k.mmvq_q8_0, grid, block, 0, &mut a);
+            }
+            let func = match w.ggml_type {
+                GgmlType::Q4K => self.k.mmvq_q4_k,
+                GgmlType::Q5K => self.k.mmvq_q5_k,
+                GgmlType::Q6K => self.k.mmvq_q6_k,
+                GgmlType::Q5_1 => self.k.mmvq_q5_1,
+                _ => unreachable!(),
+            };
+            let mut a: [*mut c_void; 5] = [
+                &mut pw as *mut _ as *mut c_void,
+                &mut px as *mut _ as *mut c_void,
+                &mut py as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+            ];
+            return self.ctx.launch_on(s, func, grid, block, 0, &mut a);
+        }
+        self.launch_gemv(w, x_f32_ptr, y_ptr, n_rows, n_cols)
+    }
+
     pub(crate) fn launch_gemv2_raw(
         &self,
         w_ptr: CUdeviceptr,
@@ -1671,6 +1731,60 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         n_cols: usize,
     ) -> Result<(), String> {
         self.launch_gemv2_raw(w.buf.ptr, w.ggml_type, x, y, n_rows, n_cols)
+    }
+
+    /// Launch K=2 GEMV when `self.sc.x_q8.ptr(0/1)` have already been populated by a fused Q8_1 producer.
+    pub(crate) fn launch_gemv2_q8_ready(
+        &self,
+        w: &GpuTensor<'ctx>,
+        x_f32: &DualBuf<'ctx>,
+        y: &DualBuf<'ctx>,
+        n_rows: usize,
+        n_cols: usize,
+    ) -> Result<(), String> {
+        if self.use_mmvq && Self::mmq_type_supported(w.ggml_type, n_cols) {
+            let grid = [n_rows.div_ceil(4) as u32, 1, 1];
+            let block = [128, 1, 1];
+            let mut pw = w.buf.ptr;
+            let mut px0 = self.sc.x_q8.ptr(0);
+            let mut px1 = self.sc.x_q8.ptr(1);
+            let mut py0 = y.ptr(0);
+            let mut py1 = y.ptr(1);
+            let mut nr = n_rows as i32;
+            let mut nc = n_cols as i32;
+            if w.ggml_type == GgmlType::Q8_0 {
+                let mut pb = 0u64;
+                let mut a: [*mut c_void; 8] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px0 as *mut _ as *mut c_void,
+                    &mut px1 as *mut _ as *mut c_void,
+                    &mut pb as *mut _ as *mut c_void,
+                    &mut py0 as *mut _ as *mut c_void,
+                    &mut py1 as *mut _ as *mut c_void,
+                    &mut nr as *mut _ as *mut c_void,
+                    &mut nc as *mut _ as *mut c_void,
+                ];
+                return self.ctx.launch_on(self.stream.stream, self.k.mmvq2_q8_0, grid, block, 0, &mut a);
+            }
+            let func = match w.ggml_type {
+                GgmlType::Q4K => self.k.mmvq2_q4_k,
+                GgmlType::Q5K => self.k.mmvq2_q5_k,
+                GgmlType::Q6K => self.k.mmvq2_q6_k,
+                GgmlType::Q5_1 => self.k.mmvq2_q5_1,
+                _ => unreachable!(),
+            };
+            let mut a: [*mut c_void; 7] = [
+                &mut pw as *mut _ as *mut c_void,
+                &mut px0 as *mut _ as *mut c_void,
+                &mut px1 as *mut _ as *mut c_void,
+                &mut py0 as *mut _ as *mut c_void,
+                &mut py1 as *mut _ as *mut c_void,
+                &mut nr as *mut _ as *mut c_void,
+                &mut nc as *mut _ as *mut c_void,
+            ];
+            return self.ctx.launch_on(self.stream.stream, func, grid, block, 0, &mut a);
+        }
+        self.launch_gemv2(w, x_f32, y, n_rows, n_cols)
     }
 
     pub(crate) fn launch_gemm_batch_raw(
@@ -1789,6 +1903,59 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let hc_dim = n_embd * mult;
         let st = self.stream.stream;
 
+        if self.use_mmvq && n_embd % 32 == 0 && self.hc_low_rank % 32 == 0 {
+            {
+                let mut px = res_hc_ptr;
+                let mut pw = hc.norm.ptr;
+                let mut po = self.sc.hc_xn.ptr(slot);
+                let mut pq8 = self.sc.x_q8.ptr(slot);
+                let mut ne = n_embd as i32;
+                let mut eps = self.cfg.rms_eps;
+                let mut a: [*mut c_void; 6] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut pq8 as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_norm_q8_1, [mult as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            self.launch_gemv_q8_ready(&hc.down, self.sc.hc_xn.ptr(slot), self.sc.hc_lo.ptr(slot), slot, self.hc_low_rank, hc_dim)?;
+            if let Some(ref inj) = hc.inject {
+                self.launch_gemv_q8_ready(inj, self.sc.hc_xn.ptr(slot), self.sc.inject.ptr(slot), slot, mult, hc_dim)?;
+            }
+            {
+                let mut plo = self.sc.hc_lo.ptr(slot);
+                let mut pq8 = self.sc.x_q8.ptr(slot);
+                let mut n = self.hc_low_rank as i32;
+                let mut inv_hc = 1.0f32 / (mult as f32);
+                let mut a: [*mut c_void; 4] = [
+                    &mut plo as *mut _ as *mut c_void,
+                    &mut pq8 as *mut _ as *mut c_void,
+                    &mut n as *mut _ as *mut c_void,
+                    &mut inv_hc as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_silu_q8_1, [(self.hc_low_rank / 32) as u32, 1, 1], [32, 1, 1], 0, &mut a)?;
+            }
+            self.launch_gemv_q8_ready(&hc.up, self.sc.hc_lo.ptr(slot), self.sc.hc_gate.ptr(slot), slot, hc_dim, self.hc_low_rank)?;
+            let mut pxn = self.sc.hc_xn.ptr(slot);
+            let mut pg = self.sc.hc_gate.ptr(slot);
+            let mut pm = self.sc.cur.ptr(slot);
+            let mut pq8 = self.sc.cur_q8.ptr(slot);
+            let mut ne = n_embd as i32;
+            let mut hm = mult as i32;
+            let mut a: [*mut c_void; 6] = [
+                &mut pxn as *mut _ as *mut c_void,
+                &mut pg as *mut _ as *mut c_void,
+                &mut pm as *mut _ as *mut c_void,
+                &mut pq8 as *mut _ as *mut c_void,
+                &mut ne as *mut _ as *mut c_void,
+                &mut hm as *mut _ as *mut c_void,
+            ];
+            return self.ctx.launch_on(st, self.k.hc_mix_q8_1, [(n_embd / 32) as u32, 1, 1], [32, 1, 1], 0, &mut a);
+        }
+
         {
             let mut px = res_hc_ptr;
             let mut pw = hc.norm.ptr;
@@ -1817,23 +1984,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.ctx.launch_on(st, self.k.hc_silu, [self.hc_low_rank.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
         }
         self.launch_gemv(&hc.up, self.sc.hc_lo.ptr(slot), self.sc.hc_gate.ptr(slot), hc_dim, self.hc_low_rank)?;
-        if self.use_mmvq && n_embd % 32 == 0 {
-            let mut pxn = self.sc.hc_xn.ptr(slot);
-            let mut pg = self.sc.hc_gate.ptr(slot);
-            let mut pm = self.sc.cur.ptr(slot);
-            let mut pq8 = self.sc.cur_q8.ptr(slot);
-            let mut ne = n_embd as i32;
-            let mut hm = mult as i32;
-            let mut a: [*mut c_void; 6] = [
-                &mut pxn as *mut _ as *mut c_void,
-                &mut pg as *mut _ as *mut c_void,
-                &mut pm as *mut _ as *mut c_void,
-                &mut pq8 as *mut _ as *mut c_void,
-                &mut ne as *mut _ as *mut c_void,
-                &mut hm as *mut _ as *mut c_void,
-            ];
-            self.ctx.launch_on(st, self.k.hc_mix_q8_1, [(n_embd / 32) as u32, 1, 1], [32, 1, 1], 0, &mut a)?;
-        } else {
+        {
             let mut pxn = self.sc.hc_xn.ptr(slot);
             let mut pg = self.sc.hc_gate.ptr(slot);
             let mut pm = self.sc.cur.ptr(slot);
@@ -1862,6 +2013,62 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let mult = self.hc_mult;
         let hc_dim = n_embd * mult;
         let st = self.stream.stream;
+
+        if self.use_mmvq && n_embd % 32 == 0 && self.hc_low_rank % 32 == 0 {
+            for slot in 0..2 {
+                let mut px = self.sc.res_hc.ptr(slot);
+                let mut pw = hc.norm.ptr;
+                let mut po = self.sc.hc_xn.ptr(slot);
+                let mut pq8 = self.sc.x_q8.ptr(slot);
+                let mut ne = n_embd as i32;
+                let mut eps = self.cfg.rms_eps;
+                let mut a: [*mut c_void; 6] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut pq8 as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_norm_q8_1, [mult as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            self.launch_gemv2_q8_ready(&hc.down, &self.sc.hc_xn, &self.sc.hc_lo, self.hc_low_rank, hc_dim)?;
+            if let Some(ref inj) = hc.inject {
+                self.launch_gemv2_q8_ready(inj, &self.sc.hc_xn, &self.sc.inject, mult, hc_dim)?;
+            }
+            for slot in 0..2 {
+                let mut plo = self.sc.hc_lo.ptr(slot);
+                let mut pq8 = self.sc.x_q8.ptr(slot);
+                let mut n = self.hc_low_rank as i32;
+                let mut inv_hc = 1.0f32 / (mult as f32);
+                let mut a: [*mut c_void; 4] = [
+                    &mut plo as *mut _ as *mut c_void,
+                    &mut pq8 as *mut _ as *mut c_void,
+                    &mut n as *mut _ as *mut c_void,
+                    &mut inv_hc as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_silu_q8_1, [(self.hc_low_rank / 32) as u32, 1, 1], [32, 1, 1], 0, &mut a)?;
+            }
+            self.launch_gemv2_q8_ready(&hc.up, &self.sc.hc_lo, &self.sc.hc_gate, hc_dim, self.hc_low_rank)?;
+            for slot in 0..2 {
+                let mut pxn = self.sc.hc_xn.ptr(slot);
+                let mut pg = self.sc.hc_gate.ptr(slot);
+                let mut pm = self.sc.cur.ptr(slot);
+                let mut pq8 = self.sc.cur_q8.ptr(slot);
+                let mut ne = n_embd as i32;
+                let mut hm = mult as i32;
+                let mut a: [*mut c_void; 6] = [
+                    &mut pxn as *mut _ as *mut c_void,
+                    &mut pg as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                    &mut pq8 as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut hm as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_mix_q8_1, [(n_embd / 32) as u32, 1, 1], [32, 1, 1], 0, &mut a)?;
+            }
+            return Ok(());
+        }
 
         for slot in 0..2 {
             let mut px = self.sc.res_hc.ptr(slot);
