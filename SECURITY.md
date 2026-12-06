@@ -18,8 +18,9 @@ This document defines the active containment boundaries in Crucible (`v0.1.0`), 
    - `WorkspaceTaint::UntrustedExternal` workspaces never invoke host `git worktree`; they are forced onto `WorkspaceSnapshot` fallback and hard-denied on `promote` (`TaintEscalationDenied`).
    - Any rollback verification or filesystem restore failure fails closed (`RollbackFailed`), marks the workspace/worktree `poisoned = true`, aborts generation, and permanently refuses subsequent `diff` or `promote` (`WorkspacePoisoned`).
 
-3. **`W^X` `WASIp2` Orchestrator & Tool Sandboxing (`crucible/runtime/src/sandbox.rs`, `artifacts/agent-orchestrator.wasm`)**
+3. **`W^X` `WASIp2` Orchestrator, Hardware Bus & Tool Sandboxing (`crucible/runtime/src/sandbox.rs`, `forge/crucible-serve/src/hw_bus.rs`, `artifacts/agent-orchestrator.wasm`)**
    - Turn-state transitions, XML tool parsing, taint checks, and output truncation run inside `wasmtime` with `0` `rwxp` mappings and `0` WASI network or filesystem imports (`wasi:sockets`, `wasi:http`, `wasi:filesystem` absent; verified on rebuild in CI).
+   - Hardware access (`crucible:hw/bus@0.1.0`: `info`, `xfer`, `pcm-write`) is denied by default on unattached tool invocations and `forge_wasm_tool` selftests (`CapabilityDenied`), and is attached only when `WorkspaceTaint::Clean` holds (`UntrustedExternal` fails closed with `TaintEscalationDenied` in both `agent-orchestrator.wasm` and the host floor).
    - `crucible-runtime` links strictly `libgcc_s.so.1`, `libm.so.6`, and `libc.so.6` (`0` `libcuda`, `0` `libpython`, `0` `libssl`).
 
 4. **Local HTTP & Egress Surface (`forge/crucible-serve/src/main.rs`)**

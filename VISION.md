@@ -14,7 +14,7 @@ Crucible is a resident tensor substrate for single-owner Linux workstations. Lic
 
 1. Weights and recurrent/KV state stay resident in memory.
 2. Only four hardware primitives belong in the native floor:
-   - Direct GPU and wide-SIMD tensor execution.
+   - Direct GPU and wide-SIMD tensor execution (including zero-VRAM host vision projection and 2D M-RoPE).
    - `O(1)` copy-on-write hybrid `SSM + KV` state trees tiered across VRAM, DDR5 hugepages, and NVMe.
    - Token-level grammar masking on logits.
    - A `W^X` `WASIp2` host enforcing fuel, memory, taint, and capability limits (including capability-gated raw hardware packet/DMA bus `crucible:hw/bus@0.1.0` so device drivers live in `WASIp2`, not native code).
@@ -26,12 +26,12 @@ Concrete reference hardware bring-up logs live in `forge/verification/` and `hos
 
 ## Axioms
 
-1. **Minimal floor.** Native code owns only silicon hot paths and state invariants.
+1. **Minimal floor.** Native code owns only silicon hot paths and state invariants; device protocols, parsers, and UIs live in `WASIp2`.
 2. **State is a tree.** Every workspace and candidate edit is a copy-on-write branch that forks, parks to DDR5, wakes from NVMe, or rolls back bit-for-bit.
-3. **Zero ambient authority.** Synthesized logic runs in `W^X` `WASIp2` with zero network or filesystem imports. Host builds and tests run offline inside unprivileged `bwrap` with immutable verifier paths.
-4. **Hardware faults are telemetry.** CPU traps, `WASIp2` traps, and GPU MMU faults return structured diagnostics and recover via channel reset or sub-second PCIe FLR.
+3. **Zero ambient authority.** Synthesized logic runs in `W^X` `WASIp2` with zero network or filesystem imports; hardware access requires an explicit `crucible:hw/bus` capability on an untainted branch. Host builds and tests run offline inside unprivileged `bwrap` with immutable verifier paths.
+4. **Closed sensory loop.** CPU/GPU/`WASIp2` traps, bus sense bytes, and rendered `P6` frames return directly to the model (projecting pixels through native `mmproj` + 2D M-RoPE into self-attention), so agents observe real hardware and visual output instead of coding blind.
 5. **Empirical closure.** No layer is retired without a parity test and a controlled benchmark against the reference stack.
-6. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm`, GGUF/safetensors, JSONL ledgers, and `MCP`/HTTP interfaces.
+6. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm`, GGUF/safetensors, JSONL ledgers, terminal `P6`/Kitty streams, and `MCP`/HTTP interfaces.
 
 ## Non-Goals
 
@@ -44,7 +44,7 @@ Concrete reference hardware bring-up logs live in `forge/verification/` and `hos
 
 Consumer workstations are asymmetric. Architecture follows real bus physics.
 
-- **Plane A (Human & Web Edge):** Desktop display, mobile presence, authenticated web/banking sessions, hardware 2FA.
+- **Plane A (Human & Web Edge):** Desktop and mobile terminals (`Kitty`/`Sixel` touch over SSH), browser UIs, authenticated web/banking sessions, hardware 2FA.
 - **Plane B (Thin Linux Supervisor):** Permanent hardware housekeeping (`iommu=pt`, `vfio-pci`, USB4/TB tunnels, NVMe HMB, networking, FLR).
 - **Plane C (Resident Tensor Forge):** Compute GPUs plus host DDR5 hugepages. High-bandwidth internal PCIe holds hot expert caches; bandwidth-constrained USB4/TB eGPUs carry compact pipeline activations; wide-SIMD host cores run spilled MoE experts.
 - **Plane D (Bare-Metal Crucible):** Optional `vfio-pci` GPU inside a `KVM` microVM for `no_std` queue bring-up and fault injection.
@@ -67,7 +67,7 @@ Structural invariants:
 ## Immutable Contracts
 
 1. **Wire contract:** Versioned `MCP` and loopback-default HTTP (`Host`/`Origin` checks, header/body caps, I/O timeouts, explicit opt-in plus bearer auth for non-loopback).
-2. **Ledger contract:** Every workspace owns a human-readable Canonical Replay Ledger on disk. Binary KV+SSM snapshots are caches keyed by `(model_sha256, ledger_sha256)`; hash mismatch or tamper falls back to ledger replay.
+2. **Ledger contract:** Every workspace owns a human-readable Canonical Replay Ledger on disk (with inline `P6` frames summarized in text so binary pixels never bloat the ledger). Binary KV+SSM snapshots (plus `ROPEPOS1` multimodal M-RoPE trailers) are caches keyed by `(model_sha256, ledger_sha256)`; hash mismatch or tamper falls back to ledger replay.
 3. **Isolation contract:** Headless compute GPUs, `MemoryMax`-bounded builds, `0` `rwxp` pages in `WASIp2`, offline `bwrap` with `--ro-bind` verifier paths, and `0 MiB` GPU VRAM on exit.
 4. **Trajectory contract:** Only oracle-verified recoveries and `(rejected, accepted)` CoW preference pairs enter `forge/trajectories/`.
 

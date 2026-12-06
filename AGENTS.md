@@ -48,6 +48,18 @@ that only passes with a desktop session attached is broken, not done.
   `forge/verification/V<N>.md` before landing. No milestone ships without its
   gate run.
 
+## Architectural rails
+
+- Device drivers, binary protocol parsers, and interactive UIs belong in `W^X`
+  `WASIp2` components over `crucible:hw/bus@0.1.0` and `PPM P6`/JSON stdio,
+  never as per-device shims in native Rust (`cdrom_hw.rs` was retired in `V47`).
+- Rendered `P6` tool frames automatically feed native `mmproj` visual
+  self-attention (`V48`) while keeping `ledger.jsonl` text-clean; do not add
+  separate visual-inspection tool names or external font/asset dependencies to
+  the native floor.
+- Keep `forge/crucible-engine/src/engine.rs` `< 2,500` LOC and
+  `forge/crucible-serve/src/agent_loop.rs` `< 1,050` LOC.
+
 ## Services
 
 Do not restart, stop, or configure anything outside this repository without an
