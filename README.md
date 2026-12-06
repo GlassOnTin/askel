@@ -26,6 +26,34 @@ Hardware replies and rendered screen pixels feed directly back into the model's 
 
 This is how a plain-language request grows into a device driver, a physics simulation, a signal chain, or a full instrument stack. Small proofs, composed.
 
+## In practice
+
+Interactive session on a single GPU (`ASKEL_WASM_RUSTC=/nonexistent/rustc`, `0` host compiler, `mmproj` visual self-inspection at `0 MiB` extra VRAM):
+
+```text
+askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
+workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
+> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
+  -> forge_wasm_tool(plasma_demo)
+  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
+  -> invoke_wasm_tool(plasma_demo)
+The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
+(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+```
+
+Standalone CLI tool forging, static arrow type-checking, and `.ask` cartridge signing (`0` GGUF model loaded, `0` `rustc`, `0 MiB` VRAM):
+
+```text
+$ askel tool find "pcm -> csv"
+  pcm_samples          :: pcm -> csv     v1   [pcm -> csv] Decode raw s16le PCM audio bytes into normalized [-1, 1] float samples
+$ askel tool forge ema_lp "stream: in=csv out=csv => 0.4*x + 0.6*y_prev" --test-in "0, 10, 10" --test-expect "0.0000,4.0000,6.4000" --quickcheck no_trap
+forged ema_lp -> v1 (1e779d08b807, 5531 B, compile=0.55 ms [in-process-wasip2-encoder (0 rustc)], aot=4.5 ms, tests=1, fuel=5677)
+$ askel tool forge scope "pipe: tone_pcm |> pcm_samples |> ema_lp |> plot_svg |> svg_render" --test-in "660,12,0.85" --test-expect "P6"
+forged scope -> v1 (58b2e8c5183f, 5981 B, compile=0.77 ms [in-process-wasip2-encoder (0 rustc)], aot=4.8 ms, tests=1, fuel=9212404)
+$ askel pack scope -o scope.ask
+packed scope.ask (358841 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=750514427ed4, sha256=a63fc8042533, 0 ambient hw grants)
+```
+
 ## Why WebAssembly
 
 `WASIp2` is the contract that makes functional tooling hold on real hardware.
@@ -76,4 +104,10 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 - Local model capability is bounded by your RAM and VRAM; prefill leads `llama.cpp` by `18-73%` and CPU decode sits within `0-3%`, while 3-GPU `125B` pipeline-parallel decode trails `llama.cpp` by ~`8%` (`88.2` vs `96.3 tok/s`).
 - Tools are self-contained `WASIp2` components and do not wrap mutable desktop apps or host shell scripts.
 
-Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V59](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+## Proofs, trust, and license
+
+- **What tool proofs check:** Every registered tool carries deterministic input/output regression cases, optional `QuickCheck` property laws (`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`) with counterexample shrinking, static `0`-net/`0`-FS WASI import verification, bounded fuel, and Ed25519 signatures. These gates catch regressions, panics, and capability leaks rather than proving full formal specification equivalence.
+- **Cartridge trust:** `askel unpack <file.ask>` verifies Ed25519 + SHA-256 integrity (`PayloadTampered` on any byte flip), rejects unknown external keys by default (`UntrustedAuthor` unless `--trust-pubkey <64hex>` or `--trust-author` is passed), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access (`--hw <spec>` remains explicit at runtime).
+- **License boundary:** The Askel host runtime is `AGPL-3.0-or-later`. Independent `.wasm` tools and `.ask` cartridges that you build and exchange over standard `WASIp2` / stdio interfaces carry your own chosen license.
+
+Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V60](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).

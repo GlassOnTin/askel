@@ -42,10 +42,17 @@ jobs:
 
       - name: Build verified WASIp2 tools
         run: |
-          for tool in agent-orchestrator code-outline svg-render; do
-            cargo build --manifest-path "crucible/wasm-tools/${tool}/Cargo.toml" \
+          for entry in \
+            "agent-orchestrator:crucible/wasm-tools/agent-orchestrator/Cargo.toml" \
+            "code-outline:crucible/wasm-tools/code-outline/Cargo.toml" \
+            "svg-render:crucible/wasm-tools/svg-render/Cargo.toml" \
+            "statement-parse:crucible/wasm-statement/Cargo.toml"; do
+            tool="${entry%%:*}"
+            manifest="${entry#*:}"
+            dir="$(dirname "${manifest}")"
+            cargo build --manifest-path "${manifest}" \
               --target wasm32-wasip2 --release --locked
-            cp "crucible/wasm-tools/${tool}/target/wasm32-wasip2/release/${tool}.wasm" "artifacts/${tool}.wasm"
+            cp "${dir}/target/wasm32-wasip2/release/${tool}.wasm" "artifacts/${tool}.wasm"
           done
 
       - name: Build release binaries (${{ matrix.target }})
@@ -71,12 +78,17 @@ jobs:
               --sha256-file dist/SHA256SUMS.txt --prefix "${TMP_HOME}/.local"
             env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" CUDA_VISIBLE_DEVICES="" \
               "${TMP_HOME}/.local/bin/askel" doctor
+            env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" CUDA_VISIBLE_DEVICES="" \
+              "${TMP_HOME}/.local/bin/askel" tour --no-gfx
+            env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" CUDA_VISIBLE_DEVICES="" \
+              "${TMP_HOME}/.local/bin/askel" verify
           else
             env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" \
               ./install.sh --arch aarch64 \
               --from-tarball "dist/askel-${VER}-${{ matrix.target }}.tar.gz" \
               --sha256-file dist/SHA256SUMS.txt --prefix "${TMP_HOME}/.local"
             qemu-aarch64 -L /usr/aarch64-linux-gnu "${TMP_HOME}/.local/bin/askel" models --all
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "${TMP_HOME}/.local/bin/askel" tool find "pcm -> csv"
           fi
           rm -rf "${TMP_HOME}"
 
