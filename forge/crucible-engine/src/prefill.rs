@@ -825,11 +825,58 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         pool: &mut GpuSlabPool<'ctx>,
         branch: &mut HybridCowBranch,
     ) -> Result<StepTelemetry, String> {
+        self.forward_stage_prefill_batch_inner(
+            tokens,
+            None,
+            incoming_res_hc,
+            export_res_hc,
+            compute_last_lm_head,
+            download_last_logits,
+            pool,
+            branch,
+        )
+    }
+
+    pub fn forward_stage_vision_batch(
+        &mut self,
+        vis: &crate::mmproj::EncodedVisionChunk,
+        incoming_res_hc: Option<&[f32]>,
+        export_res_hc: Option<&mut [f32]>,
+        compute_last_lm_head: bool,
+        download_last_logits: bool,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+    ) -> Result<StepTelemetry, String> {
+        let img_toks = vec![crate::mmproj::IMAGE_PAD_TOKEN_ID; vis.n_tokens()];
+        self.forward_stage_prefill_batch_inner(
+            &img_toks,
+            Some(vis),
+            incoming_res_hc,
+            export_res_hc,
+            compute_last_lm_head,
+            download_last_logits,
+            pool,
+            branch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_stage_prefill_batch_inner(
+        &mut self,
+        tokens: &[u32],
+        vision_chunk: Option<&crate::mmproj::EncodedVisionChunk>,
+        incoming_res_hc: Option<&[f32]>,
+        export_res_hc: Option<&mut [f32]>,
+        compute_last_lm_head: bool,
+        download_last_logits: bool,
+        pool: &mut GpuSlabPool<'ctx>,
+        branch: &mut HybridCowBranch,
+    ) -> Result<StepTelemetry, String> {
         let batch = tokens.len();
         if batch == 0 || batch > MAX_PREFILL_BATCH {
             return Err(format!("prefill batch size {batch} out of range 1..={MAX_PREFILL_BATCH}"));
         }
-        if batch == 1 {
+        if batch == 1 && vision_chunk.is_none() {
             return self.forward_stage_k1_slow(
                 tokens[0],
                 incoming_res_hc,
@@ -844,6 +891,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.ctx.set_current()?;
         let t_tot = Instant::now();
         let pos_start = branch.tokens_committed;
+        let rope_pos_start = branch.rope_pos;
         let n_embd = self.cfg.n_embd;
         let hc_dim = self.hc_mult * n_embd;
         let qkv_dim = 2 * self.cfg.ssm_group_count * self.cfg.ssm_state_size + self.cfg.ssm_inner_size;
@@ -860,14 +908,25 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             }
             self.ctx.copy_htod_async(self.sc.batch.res_hc.ptr, &in_hc[..batch * hc_dim], st)?;
         } else {
-            let row_bytes = self.token_embd_row_bytes;
-            let raw = self.gguf.raw_bytes();
             let emb_slice = self.pin.b_embd.as_mut_slice();
-            for (t, &tid) in tokens.iter().enumerate() {
-                let row = &raw[self.token_embd_off + (tid as usize) * row_bytes
-                    ..self.token_embd_off + (tid as usize + 1) * row_bytes];
-                let dst = &mut emb_slice[t * n_embd..(t + 1) * n_embd];
-                crate::qwen4_loader::dequant_table_row(self.token_embd_type, row, dst)?;
+            if let Some(vis) = vision_chunk {
+                if vis.embd.len() != batch * n_embd {
+                    return Err(format!(
+                        "vision embd len {} != batch*n_embd ({})",
+                        vis.embd.len(),
+                        batch * n_embd
+                    ));
+                }
+                emb_slice[..batch * n_embd].copy_from_slice(&vis.embd);
+            } else {
+                let row_bytes = self.token_embd_row_bytes;
+                let raw = self.gguf.raw_bytes();
+                for (t, &tid) in tokens.iter().enumerate() {
+                    let row = &raw[self.token_embd_off + (tid as usize) * row_bytes
+                        ..self.token_embd_off + (tid as usize + 1) * row_bytes];
+                    let dst = &mut emb_slice[t * n_embd..(t + 1) * n_embd];
+                    crate::qwen4_loader::dequant_table_row(self.token_embd_type, row, dst)?;
+                }
             }
             self.ctx.copy_htod_async(self.sc.batch.embd.ptr, &self.pin.b_embd.as_slice()[..batch * n_embd], st)?;
             let mut pe = self.sc.batch.embd.ptr;
@@ -1015,13 +1074,18 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
 
                 // 1. Batched in-place Split-Q RMSNorm + RoPE and K RMSNorm + RoPE (2 launches total!)
+                let rope_base_ps = if vision_chunk.is_some() {
+                    0i32
+                } else {
+                    rope_pos_start as i32
+                };
                 {
                     let mut pqg = self.sc.batch.q_and_gate.ptr;
                     let mut pqn = wr.attn_q_norm;
                     let mut nh = n_head as i32;
                     let mut hd = head_dim as i32;
                     let mut rd = rope_dim as i32;
-                    let mut ps = pos_start as i32;
+                    let mut ps = rope_base_ps;
                     let mut eps = rms_eps;
                     let mut fb = rope_freq_base;
                     let mut a: [*mut c_void; 8] = [
@@ -1042,7 +1106,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     let mut nh = n_head_kv as i32;
                     let mut hd = head_dim as i32;
                     let mut rd = rope_dim as i32;
-                    let mut ps = pos_start as i32;
+                    let mut ps = rope_base_ps;
                     let mut eps = rms_eps;
                     let mut fb = rope_freq_base;
                     let mut a: [*mut c_void; 8] = [
@@ -1056,6 +1120,36 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                         &mut fb as *mut _ as *mut c_void,
                     ];
                     self.ctx.launch_on(st, self.k.head_rope_b, [n_head_kv as u32, batch as u32, 1], [head_dim as u32, 1, 1], 0, &mut a)?;
+                }
+                if let Some(vis) = vision_chunk {
+                    let mut qg_host = vec![0.0f32; batch * q_dim * 2];
+                    let mut k_host = vec![0.0f32; batch * kv_dim];
+                    self.ctx.copy_dtoh_async(&mut qg_host, self.sc.batch.q_and_gate.ptr, st)?;
+                    self.ctx.copy_dtoh_async(&mut k_host, self.sc.batch.k.ptr, st)?;
+                    self.ctx.stream_sync(st)?;
+                    crate::mmproj::apply_imrope_2d_delta_in_place(
+                        &mut qg_host,
+                        batch,
+                        n_head,
+                        head_dim * 2,
+                        rope_dim,
+                        rope_pos_start,
+                        vis.nx_merged,
+                        rope_freq_base,
+                    );
+                    crate::mmproj::apply_imrope_2d_delta_in_place(
+                        &mut k_host,
+                        batch,
+                        n_head_kv,
+                        head_dim,
+                        rope_dim,
+                        rope_pos_start,
+                        vis.nx_merged,
+                        rope_freq_base,
+                    );
+                    self.ctx.copy_htod_async(self.sc.batch.q_and_gate.ptr, &qg_host, st)?;
+                    self.ctx.copy_htod_async(self.sc.batch.k.ptr, &k_host, st)?;
+                    self.ctx.stream_sync(st)?;
                 }
 
                 // 2. Batched Paged FP16 KV append + Batched QSA Pool-4 (2 launches total!)
@@ -1373,6 +1467,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         branch.token_history.extend_from_slice(tokens);
         branch.tokens_committed += batch;
+        branch.rope_pos += match vision_chunk {
+            Some(vis) => vis.n_pos(),
+            None => batch,
+        };
 
         // Preserve final token's `res_hc` in `sc.res_hc[0]` so `run_mtp_draft` works seamlessly!
         let last_res_ptr = self.sc.batch.res_hc.ptr + ((batch - 1) * hc_dim * 4) as u64;

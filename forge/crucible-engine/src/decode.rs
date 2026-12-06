@@ -765,6 +765,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.launch_gemv2_raw(w.attn_k.0, w.attn_k.1, &self.sc.cur, &self.sc.k, kv_dim, n_embd)?;
         self.launch_gemv2_raw(w.attn_v.0, w.attn_v.1, &self.sc.cur, &self.sc.v, kv_dim, n_embd)?;
 
+        let rope0 = branch.rope_pos;
         // Token 0 uses `slot_tbl = 0` (`kv_k_ptrs0[kv_slot]`) -> `branch_mid` captures exact post-tok0 pages in O(1)!
         self.run_full_attn_state_ptr(
             kv_slot,
@@ -775,7 +776,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.sc.v.ptr(0),
             self.sc.idx_k.ptr(0),
             self.sc.attn_out.ptr(0),
-            pos0,
+            rope0,
             pos0,
             0,
             false,
@@ -794,7 +795,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.sc.v.ptr(1),
             self.sc.idx_k.ptr(1),
             self.sc.attn_out.ptr(1),
-            pos0 + 1,
+            rope0 + 1,
             pos0 + 1,
             1,
             false,
@@ -1880,7 +1881,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
             };
             if let Some((kv_slot, wr)) = full_attn {
-                self.run_full_attn_k1(kv_slot, wr, pos, pos, pool, branch)?;
+                self.run_full_attn_k1(kv_slot, wr, branch.rope_pos, pos, pool, branch)?;
             }
             self.launch_hc_combine(self.sc.res_hc.ptr(0), self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
             self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[il].hc_ffn, 0)?;
@@ -1895,6 +1896,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         branch.token_history.push(token_id);
         branch.tokens_committed += 1;
+        branch.rope_pos += 1;
 
         let mut next_token = 0u32;
         let mut logits = None;
@@ -2000,7 +2002,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
             };
             if let Some((kv_slot, wr)) = full_attn {
-                self.run_full_attn_k1(kv_slot, wr, pos, pos, pool, branch)?;
+                self.run_full_attn_k1(kv_slot, wr, branch.rope_pos, pos, pool, branch)?;
             }
             self.launch_hc_combine(self.sc.res_hc.ptr(0), self.sc.layer_out.ptr(0), self.sc.inject.ptr(0))?;
             self.launch_hc_mix_k1(self.sc.res_hc.ptr(0), &self.layers[il].hc_ffn, 0)?;
@@ -2037,6 +2039,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             snap.release(pool);
             branch.token_history.push(token_id);
             branch.tokens_committed += 1;
+            branch.rope_pos += 1;
             self.hot_cache.hits += (n_layers * self.cfg.expert_used_count) as u64;
             self.fast_path_commits += 1;
             let next_token = if compute_lm_head {
@@ -2197,9 +2200,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             snap.release(pool);
             branch_mid.token_history.push(tok0);
             branch_mid.tokens_committed += 1;
+            branch_mid.rope_pos += 1;
             branch.token_history.push(tok0);
             branch.token_history.push(tok1);
             branch.tokens_committed += 2;
+            branch.rope_pos += 2;
             self.hot_cache.hits += (2 * n_layers * self.cfg.expert_used_count) as u64;
             self.fast_path_commits += 1;
             Ok((
@@ -2302,9 +2307,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         branch_mid.token_history.push(tok0);
         branch_mid.tokens_committed += 1;
+        branch_mid.rope_pos += 1;
         branch.token_history.push(tok0);
         branch.token_history.push(tok1);
         branch.tokens_committed += 2;
+        branch.rope_pos += 2;
 
         let ohc = self.output_hc.as_ref().ok_or("stage has no output_hc")?;
         let ow = self.output_weight.as_ref().ok_or("stage has no output_weight")?;
@@ -2532,9 +2539,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         branch_mid.token_history.push(tok0);
         branch_mid.tokens_committed += 1;
+        branch_mid.rope_pos += 1;
         branch.token_history.push(tok0);
         branch.token_history.push(tok1);
         branch.tokens_committed += 2;
+        branch.rope_pos += 2;
 
         if let Some(dst_k2) = export_res_hc_k2 {
             self.ctx.copy_dtoh_async(&mut dst_k2[..hc_dim], self.sc.res_hc.ptr(0), st)?;
@@ -2689,7 +2698,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
             };
             if let Some((kv_slot, wr)) = full_attn {
-                self.run_full_attn_k1(kv_slot, wr, pos, pos, pool, branch)?;
+                self.run_full_attn_k1(kv_slot, wr, branch.rope_pos, pos, pool, branch)?;
             }
             if is_last_blk {
                 self.ctx.stream_sync(st)?;
@@ -2710,6 +2719,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         branch.token_history.push(token_id);
         branch.tokens_committed += 1;
+        branch.rope_pos += 1;
 
         let ohc = self.output_hc.as_ref().ok_or("stage has no output_hc")?;
         let ow = self.output_weight.as_ref().ok_or("stage has no output_weight")?;
@@ -2798,7 +2808,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 GpuMixer::FullAttn { kv_slot, w } => Some((*kv_slot, w.refs())),
             };
             if let Some((kv_slot, wr)) = full_attn {
-                self.run_full_attn_k1(kv_slot, wr, pos, pos, pool, branch)?;
+                self.run_full_attn_k1(kv_slot, wr, branch.rope_pos, pos, pool, branch)?;
             }
             if is_last_blk {
                 self.launch_lora_add(
@@ -2863,6 +2873,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
         branch.token_history.push(token_id);
         branch.tokens_committed += 1;
+        branch.rope_pos += 1;
 
         let mut next_token = 0u32;
         let mut logits = None;

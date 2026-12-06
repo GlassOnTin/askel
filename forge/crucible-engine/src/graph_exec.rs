@@ -426,7 +426,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             let mut hd = c.head_dim as i32;
             let mut rd = c.rope_dim as i32;
             let mut pmeta = self.sc.step_meta.ptr;
-            let mut midx = meta_idx as i32;
+            let mut midx = (meta_idx + 2) as i32;
             let mut eps = c.rms_eps;
             let mut fb = c.rope_freq_base as f32;
             let mut a: [*mut c_void; 10] = [
@@ -449,7 +449,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             let mut hd = c.head_dim as i32;
             let mut rd = c.rope_dim as i32;
             let mut pmeta = self.sc.step_meta.ptr;
-            let mut midx = meta_idx as i32;
+            let mut midx = (meta_idx + 2) as i32;
             let mut eps = c.rms_eps;
             let mut fb = c.rope_freq_base as f32;
             let mut a: [*mut c_void; 8] = [
@@ -957,6 +957,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.populate_k1_ptrs(pool, &snap, branch, pos)?;
         self.pin.step_meta.as_mut_slice()[0] = pos as i32;
         self.pin.step_meta.as_mut_slice()[1] = pos as i32;
+        self.pin.step_meta.as_mut_slice()[2] = branch.rope_pos as i32;
+        self.pin.step_meta.as_mut_slice()[3] = branch.rope_pos as i32;
 
         if self.ple.is_some() {
             self.prepare_ple_cpu_slot(token_id, None, 0, &snap);
@@ -1005,6 +1007,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             snap.release(pool);
             branch.token_history.push(token_id);
             branch.tokens_committed += 1;
+            branch.rope_pos += 1;
             self.hot_cache.hits += (self.layers.len() * self.cfg.expert_used_count) as u64;
             self.fast_path_commits += 1;
             self.graph_replays += 1;
@@ -1117,6 +1120,8 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.populate_k2_ptrs(pool, &snap, &mut branch_mid, branch, pos0)?;
         self.pin.step_meta.as_mut_slice()[0] = pos0 as i32;
         self.pin.step_meta.as_mut_slice()[1] = (pos0 + 1) as i32;
+        self.pin.step_meta.as_mut_slice()[2] = branch.rope_pos as i32;
+        self.pin.step_meta.as_mut_slice()[3] = (branch.rope_pos + 1) as i32;
 
         if self.ple.is_some() {
             self.prepare_ple_cpu_slot(tok0, None, 0, &snap);
@@ -1168,9 +1173,11 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             snap.release(pool);
             branch_mid.token_history.push(tok0);
             branch_mid.tokens_committed += 1;
+            branch_mid.rope_pos += 1;
             branch.token_history.push(tok0);
             branch.token_history.push(tok1);
             branch.tokens_committed += 2;
+            branch.rope_pos += 2;
             self.hot_cache.hits += (2 * self.layers.len() * self.cfg.expert_used_count) as u64;
             self.fast_path_commits += 1;
             self.graph_replays += 1;

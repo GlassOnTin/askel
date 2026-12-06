@@ -477,6 +477,7 @@ pub const AUTO_SAVE_SCHEMA_VERSION: &str = "crucible-sessions-v2";
 fn empty_parked_placeholder() -> ParkedHybridState {
     ParkedHybridState::Single(ParkedStageState {
         tokens_committed: 0,
+        rope_pos: 0,
         mtp_kv_len: 0,
         token_history: Vec::new(),
         ssm_state_slabs: Vec::new(),
@@ -683,6 +684,7 @@ impl WorkspaceManager {
         let placeholder = BranchSlot::ParkedDdr5(ParkedHybridState::Single(
             crucible_engine::state_tree::ParkedStageState {
                 tokens_committed: 0,
+                rope_pos: 0,
                 mtp_kv_len: 0,
                 token_history: Vec::new(),
                 ssm_state_slabs: Vec::new(),
@@ -1957,6 +1959,9 @@ impl WorkspaceManager {
         let mut pre_turn_file_backups: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         let mut wasm_tool_exec_us = Vec::new();
         let mut orchestrator_latencies_us = Vec::new();
+        let mut visual_frames_fed = 0usize;
+        let mut visual_tokens_fed = 0usize;
+        let mut pending_vision_chunks: Vec<crucible_engine::mmproj::EncodedVisionChunk> = Vec::new();
         let mut policy_denied = None;
         let mut turn_cancelled = false;
         let mut any_tool_forged = false;
@@ -1967,6 +1972,7 @@ impl WorkspaceManager {
                 break;
             }
             let t_pf = Instant::now();
+            let step_vis = std::mem::take(&mut pending_vision_chunks);
             let first_next_tok = {
                 let entry = self
                     .workspaces
@@ -1976,8 +1982,14 @@ impl WorkspaceManager {
                     BranchSlot::ActiveGpu(b) => b,
                     BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
                 };
-                let (st, _) =
-                    engine.prefill_tokens_batched(&next_prefill_ids, true, false, pools, br)?;
+                let (st, _) = engine.prefill_tokens_with_vision(
+                    &next_prefill_ids,
+                    &step_vis,
+                    true,
+                    false,
+                    pools,
+                    br,
+                )?;
                 total_committed_delta += next_prefill_ids.len();
                 st.next_token
             };
@@ -2033,7 +2045,7 @@ impl WorkspaceManager {
                     }
 
                     if mtp_enabled && step_out.len() + 1 < max_tokens_per_step {
-                        let trunk_pos = br.tokens_committed().saturating_sub(1);
+                        let trunk_pos = br.rope_pos().saturating_sub(1);
                         let draft = engine.run_mtp_draft(cur, res_slot, trunk_pos, pools, br)?;
                         let (k2, mut br_mid) =
                             engine.forward_k2_with_mid(cur, draft.draft_token, pools, br)?;
@@ -2234,6 +2246,8 @@ impl WorkspaceManager {
                     on_tool_event(&trace);
 
                     let mut raw_outputs: Vec<(String, String)> = Vec::with_capacity(tool_calls.len());
+                    let mut step_encoded_frames: Vec<crucible_engine::mmproj::EncodedVisionChunk> =
+                        Vec::new();
                     for tc in &tool_calls {
                         if is_cancelled() {
                             turn_cancelled = true;
@@ -2266,7 +2280,24 @@ impl WorkspaceManager {
                         if res.forged_tool.is_some() {
                             any_tool_forged = true;
                         }
-                        raw_outputs.push((res.tool_name, res.output));
+                        let mut out_text = res.output;
+                        if engine.has_vision() {
+                            if let Some((pw, ph, ref rgb)) = res.visual_p6 {
+                                if let Ok(vis) = engine.encode_vision_ui_frame(pw, ph, rgb) {
+                                    out_text.push_str(&format!(
+                                        "\n[visual_self_attention: {pw}x{ph} rendered frame -> {}x{} ({} ViT tokens, {:.0}ms) attached below]",
+                                        vis.width,
+                                        vis.height,
+                                        vis.n_tokens(),
+                                        vis.encode_ms
+                                    ));
+                                    visual_frames_fed += 1;
+                                    visual_tokens_fed += vis.n_tokens();
+                                    step_encoded_frames.push(vis);
+                                }
+                            }
+                        }
+                        raw_outputs.push((res.tool_name, out_text));
                     }
                     if turn_cancelled {
                         break;
@@ -2285,7 +2316,26 @@ impl WorkspaceManager {
                         fmt.chatml_turn
                     };
                     let delta_chunk = format!("<|im_end|>\n{turn_body}");
-                    next_prefill_ids = tok.encode(&delta_chunk, true);
+                    if step_encoded_frames.is_empty() {
+                        next_prefill_ids = tok.encode(&delta_chunk, true);
+                    } else if let Some(split_pos) = delta_chunk.rfind("\n</tool_response>\n") {
+                        let (before, after) = delta_chunk.split_at(split_pos);
+                        let mut ids = tok.encode(before, true);
+                        for vis in &step_encoded_frames {
+                            ids.extend_from_slice(&tok.encode("\n", true));
+                            ids.push(crucible_engine::mmproj::VISION_START_TOKEN_ID);
+                            ids.extend(std::iter::repeat_n(
+                                crucible_engine::mmproj::IMAGE_PAD_TOKEN_ID,
+                                vis.n_tokens(),
+                            ));
+                            ids.push(crucible_engine::mmproj::VISION_END_TOKEN_ID);
+                        }
+                        ids.extend_from_slice(&tok.encode(after, true));
+                        next_prefill_ids = ids;
+                        pending_vision_chunks = step_encoded_frames;
+                    } else {
+                        next_prefill_ids = tok.encode(&delta_chunk, true);
+                    }
                     let norm_resp = normalize_tool_response_chatml(&turn_body);
                     let norm_toks = tok.encode(&norm_resp, true).len();
                     new_ledger.push(LedgerEntry {
@@ -2336,6 +2386,8 @@ impl WorkspaceManager {
                 edited_files: Vec::new(),
                 wasm_tool_exec_us,
                 orchestrator_latencies_us,
+                visual_frames_fed,
+                visual_tokens_fed,
                 policy_denied,
                 cancelled: true,
             });
@@ -2387,6 +2439,8 @@ impl WorkspaceManager {
             edited_files,
             wasm_tool_exec_us,
             orchestrator_latencies_us,
+            visual_frames_fed,
+            visual_tokens_fed,
             policy_denied,
             cancelled: false,
         })

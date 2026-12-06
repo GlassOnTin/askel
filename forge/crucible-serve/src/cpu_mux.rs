@@ -1377,6 +1377,8 @@ impl CpuWorkspaceManager {
                 edited_files: Vec::new(),
                 wasm_tool_exec_us,
                 orchestrator_latencies_us,
+                visual_frames_fed: 0,
+                visual_tokens_fed: 0,
                 policy_denied,
                 cancelled: true,
             });
@@ -1428,6 +1430,8 @@ impl CpuWorkspaceManager {
             edited_files,
             wasm_tool_exec_us,
             orchestrator_latencies_us,
+            visual_frames_fed: 0,
+            visual_tokens_fed: 0,
             policy_denied,
             cancelled: false,
         })

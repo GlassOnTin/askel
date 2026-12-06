@@ -173,6 +173,7 @@ pub struct HybridQwen4V17Engine<'ctx> {
     pub(crate) usb4_miss_counts: Vec<u16>,
     pub(crate) pending_usb4_promotions: Vec<(u16, u16)>,
     pub last_k2_misses: u64,
+    pub vision: Option<Arc<crate::mmproj::Qwen3VlVisionEncoder>>,
     /// Per-GPU live GDDR7 KV page-pair budget (`1` pair = `32 KiB` FP16 K+V). `usize::MAX` = unlimited.
     pub kv_vram_page_budget: usize,
     /// Total K+V page slabs spilled from GDDR7 to host DDR5 (`PagedKvSlot::SpilledHost`).
@@ -762,7 +763,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ple_query: ctx.alloc_zeroed(hc_dim * 4)?,
             ple_gated: ctx.alloc_zeroed(hc_dim * 4)?,
             ple_normed: ctx.alloc_zeroed(hc_dim * 4)?,
-            step_meta: ctx.alloc_zeroed(8)?,
+            step_meta: ctx.alloc_zeroed(16)?,
             ptrs_snap: ctx.alloc_zeroed(MAX_GRAPH_SLABS * 8)?,
             ptrs0: ctx.alloc_zeroed(MAX_GRAPH_SLABS * 8)?,
             ptrs1: ctx.alloc_zeroed(MAX_GRAPH_SLABS * 8)?,
@@ -805,7 +806,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             total_misses: ctx.alloc_pinned(1)?,
             arg_i: [ctx.alloc_pinned(1)?, ctx.alloc_pinned(1)?],
             logits: ctx.alloc_pinned(vocab_size)?,
-            step_meta: ctx.alloc_pinned(2)?,
+            step_meta: ctx.alloc_pinned(4)?,
             ptrs_snap: ctx.alloc_pinned(MAX_GRAPH_SLABS)?,
             ptrs0: ctx.alloc_pinned(MAX_GRAPH_SLABS)?,
             ptrs1: ctx.alloc_pinned(MAX_GRAPH_SLABS)?,
@@ -910,6 +911,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             nextn_predict_layers,
         };
 
+        let vision = if layer_start == 0 {
+            gguf.path
+                .as_deref()
+                .and_then(|mp| crate::mmproj::Qwen3VlVisionEncoder::resolve_for_model(mp, n_embd))
+                .and_then(|vp| crate::mmproj::Qwen3VlVisionEncoder::open(&vp).ok().map(Arc::new))
+        } else {
+            None
+        };
+
         Ok(Self {
             ctx,
             stream,
@@ -957,6 +967,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             usb4_miss_counts: vec![0u16; (layer_end - layer_start + 1) * exp_alloc],
             pending_usb4_promotions: Vec::with_capacity(1024),
             last_k2_misses: 1,
+            vision,
             kv_vram_page_budget: usize::MAX,
             kv_pages_spilled_to_ddr5: 0,
             kv_pages_hydrated_from_ddr5: 0,

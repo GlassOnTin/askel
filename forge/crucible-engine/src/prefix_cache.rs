@@ -70,6 +70,14 @@ impl ServerBranch {
         }
     }
 
+    pub fn rope_pos(&self) -> usize {
+        match self {
+            ServerBranch::Single(b) => b.rope_pos,
+            ServerBranch::Dual(b) => b.b1.rope_pos,
+            ServerBranch::Tri(b) => b.b2.rope_pos,
+        }
+    }
+
     pub fn sync_mtp_kv_len_from(&mut self, other: &Self) {
         match (self, other) {
             (ServerBranch::Single(a), ServerBranch::Single(b)) => a.mtp_kv_len = b.mtp_kv_len,
@@ -117,6 +125,29 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
             ServerEngine::Dual(e) => e.stage1.mtp.is_some(),
             ServerEngine::Tri(e) => e.stage2.mtp.is_some(),
         }
+    }
+
+    pub fn has_vision(&self) -> bool {
+        match self {
+            ServerEngine::Single(e) => e.vision.is_some(),
+            ServerEngine::Dual(e) => e.stage0.vision.is_some(),
+            ServerEngine::Tri(e) => e.stage0.vision.is_some(),
+        }
+    }
+
+    pub fn encode_vision_ui_frame(
+        &self,
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+    ) -> Result<crate::mmproj::EncodedVisionChunk, String> {
+        let enc = match self {
+            ServerEngine::Single(e) => e.vision.as_ref(),
+            ServerEngine::Dual(e) => e.stage0.vision.as_ref(),
+            ServerEngine::Tri(e) => e.stage0.vision.as_ref(),
+        }
+        .ok_or_else(|| "no mmproj vision encoder loaded on ServerEngine".to_string())?;
+        enc.encode_ui_frame(width, height, rgb)
     }
 
     pub fn forward_token(
@@ -249,6 +280,129 @@ impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
             }
             _ => Err("mismatched ServerEngine / ServerPools / ServerBranch mode".into()),
         }
+    }
+
+    pub fn prefill_vision_chunk(
+        &mut self,
+        vis: &crate::mmproj::EncodedVisionChunk,
+        compute_last_lm_head: bool,
+        download_last_logits: bool,
+        pools: &mut ServerPools<'c0, 'c1>,
+        branch: &mut ServerBranch,
+    ) -> Result<(StepOut, Option<Vec<f32>>), String> {
+        match (self, pools, branch) {
+            (ServerEngine::Single(e), ServerPools::Single(p), ServerBranch::Single(b)) => {
+                let st = e.forward_stage_vision_batch(
+                    vis,
+                    None,
+                    None,
+                    compute_last_lm_head,
+                    download_last_logits,
+                    p,
+                    b,
+                )?;
+                Ok((StepOut { next_token: st.next_token }, st.logits))
+            }
+            (ServerEngine::Dual(e), ServerPools::Dual(p), ServerBranch::Dual(b)) => {
+                let (nt, lg) = e.prefill_vision_chunk(
+                    vis,
+                    compute_last_lm_head,
+                    download_last_logits,
+                    p,
+                    b,
+                )?;
+                Ok((StepOut { next_token: nt }, lg))
+            }
+            (ServerEngine::Tri(e), ServerPools::Tri(p), ServerBranch::Tri(b)) => {
+                let (nt, lg) = e.prefill_vision_chunk(
+                    vis,
+                    compute_last_lm_head,
+                    download_last_logits,
+                    p,
+                    b,
+                )?;
+                Ok((StepOut { next_token: nt }, lg))
+            }
+            _ => Err("mismatched ServerEngine / ServerPools / ServerBranch mode".into()),
+        }
+    }
+
+    /// Multimodal prefill: splits `tokens` around each `<|image_pad|>` (`248056`) run matching
+    /// `vision_chunks[k]`, executing text spans via `prefill_tokens_batched` and visual spans via
+    /// `prefill_vision_chunk` (with 2D `IMRoPE`).
+    pub fn prefill_tokens_with_vision(
+        &mut self,
+        tokens: &[u32],
+        vision_chunks: &[crate::mmproj::EncodedVisionChunk],
+        compute_last_lm_head: bool,
+        download_last_logits: bool,
+        pools: &mut ServerPools<'c0, 'c1>,
+        branch: &mut ServerBranch,
+    ) -> Result<(StepOut, Option<Vec<f32>>), String> {
+        if vision_chunks.is_empty() {
+            return self.prefill_tokens_batched(
+                tokens,
+                compute_last_lm_head,
+                download_last_logits,
+                pools,
+                branch,
+            );
+        }
+
+        let mut cursor = 0usize;
+        let mut vis_idx = 0usize;
+        let mut last_out = (StepOut { next_token: 0 }, None);
+
+        while cursor < tokens.len() {
+            if vis_idx < vision_chunks.len() && tokens[cursor] == crate::mmproj::IMAGE_PAD_TOKEN_ID {
+                let vis = &vision_chunks[vis_idx];
+                let n_vis = vis.n_tokens();
+                let end = cursor + n_vis;
+                if end > tokens.len()
+                    || tokens[cursor..end]
+                        .iter()
+                        .any(|&t| t != crate::mmproj::IMAGE_PAD_TOKEN_ID)
+                {
+                    return Err(format!(
+                        "prefill_tokens_with_vision: expected {n_vis} IMAGE_PAD tokens at offset {cursor}"
+                    ));
+                }
+                let is_last = end == tokens.len();
+                last_out = self.prefill_vision_chunk(
+                    vis,
+                    is_last && compute_last_lm_head,
+                    is_last && download_last_logits,
+                    pools,
+                    branch,
+                )?;
+                cursor = end;
+                vis_idx += 1;
+            } else {
+                let mut end = cursor + 1;
+                while end < tokens.len()
+                    && !(vis_idx < vision_chunks.len()
+                        && tokens[end] == crate::mmproj::IMAGE_PAD_TOKEN_ID)
+                {
+                    end += 1;
+                }
+                let is_last = end == tokens.len();
+                last_out = self.prefill_tokens_batched(
+                    &tokens[cursor..end],
+                    is_last && compute_last_lm_head,
+                    is_last && download_last_logits,
+                    pools,
+                    branch,
+                )?;
+                cursor = end;
+            }
+        }
+        if vis_idx != vision_chunks.len() {
+            return Err(format!(
+                "prefill_tokens_with_vision: consumed {vis_idx} of {} vision_chunks",
+                vision_chunks.len()
+            ));
+        }
+        Ok(last_out)
     }
 
     /// Zero-penalty `K=2` `MTP` verification step returning exact post-`tok0` CoW branch!

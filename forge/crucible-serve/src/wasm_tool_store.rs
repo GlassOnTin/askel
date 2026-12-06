@@ -167,6 +167,7 @@ pub struct ForgeOutcome {
     pub aot_ms: f64,
     pub selftest_us: f64,
     pub selftest_stdout: String,
+    pub selftest_ppm: Option<(u32, u32, Vec<u8>)>,
     pub max_selftest_fuel: u64,
     pub prior_test_cases: usize,
     pub total_test_cases: usize,
@@ -1437,6 +1438,7 @@ impl WasmToolStore {
         let mut total_selftest_us = 0.0f64;
         let mut max_selftest_fuel = 0u64;
         let mut last_stdout = String::new();
+        let mut last_ppm: Option<(u32, u32, Vec<u8>)> = None;
 
         for (idx, tc) in cumulative.iter().enumerate() {
             let st_res = self.sandbox.run_tool_with_limits(
@@ -1493,6 +1495,7 @@ impl WasmToolStore {
             }
             last_stdout =
                 if let Some(ppm) = crate::wasm_ui_server::parse_ppm_p6(&st_res.stdout_bytes) {
+                    last_ppm = Some((ppm.width, ppm.height, ppm.rgb.to_vec()));
                     format!(
                         "[P6 {}x{} RGB frame, state={}]",
                         ppm.width,
@@ -1542,6 +1545,7 @@ impl WasmToolStore {
             aot_ms,
             selftest_us: total_selftest_us,
             selftest_stdout: last_stdout,
+            selftest_ppm: last_ppm,
             max_selftest_fuel,
             prior_test_cases: prior_count,
             total_test_cases,

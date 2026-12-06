@@ -772,6 +772,49 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         })
     }
 
+    pub fn prefill_vision_chunk(
+        &mut self,
+        vis: &crate::mmproj::EncodedVisionChunk,
+        compute_last_lm_head: bool,
+        download_last_logits: bool,
+        pools: &mut TriSlabPools<'c0, 'c1, 'c2>,
+        branch: &mut TriCowBranch,
+    ) -> Result<(u32, Option<Vec<f32>>), String> {
+        let hc_dim = self.stage0.hc_mult * self.stage0.cfg.n_embd;
+        let slice_len = vis.n_tokens() * hc_dim;
+        self.stage0.promote_on_miss = !self.freeze_promotions;
+        self.stage0.forward_stage_vision_batch(
+            vis,
+            None,
+            Some(&mut self.pin_handoff_batch.as_mut_slice()[..slice_len]),
+            false,
+            false,
+            &mut pools.p0,
+            &mut branch.b0,
+        )?;
+        self.stage1.promote_on_miss = !self.freeze_promotions;
+        self.stage1.forward_stage_vision_batch(
+            vis,
+            Some(&self.pin_handoff_batch.as_slice()[..slice_len]),
+            Some(&mut self.pin_pipe_12[0].as_mut_slice()[..slice_len]),
+            false,
+            false,
+            &mut pools.p1,
+            &mut branch.b1,
+        )?;
+        self.stage2.promote_on_miss = !self.freeze_promotions;
+        let st2 = self.stage2.forward_stage_vision_batch(
+            vis,
+            Some(&self.pin_pipe_12[0].as_slice()[..slice_len]),
+            None,
+            compute_last_lm_head,
+            download_last_logits,
+            &mut pools.p2,
+            &mut branch.b2,
+        )?;
+        Ok((st2.next_token, st2.logits))
+    }
+
     pub fn forward_token_serve(
         &mut self,
         token_id: u32,

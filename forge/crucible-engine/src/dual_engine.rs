@@ -367,6 +367,45 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
         })
     }
 
+    pub fn prefill_vision_chunk(
+        &mut self,
+        vis: &crate::mmproj::EncodedVisionChunk,
+        compute_last_lm_head: bool,
+        download_last_logits: bool,
+        pools: &mut DualSlabPools<'c0, 'c1>,
+        branch: &mut DualCowBranch,
+    ) -> Result<(u32, Option<Vec<f32>>), String> {
+        let hc_dim = self.stage0.hc_mult * self.stage0.cfg.n_embd;
+        let slice_len = vis.n_tokens() * hc_dim;
+        self.stage0.promote_on_miss = !self.freeze_promotions;
+        self.stage0.forward_stage_vision_batch(
+            vis,
+            None,
+            None,
+            false,
+            false,
+            &mut pools.p0,
+            &mut branch.b0,
+        )?;
+        self.stage0.copy_batch_res_hc_dtoh_sync(
+            &mut self.pin_handoff_batch.as_mut_slice()[..slice_len],
+        )?;
+        self.stage1.copy_batch_res_hc_htod_sync(
+            &self.pin_handoff_batch.as_slice()[..slice_len],
+        )?;
+        self.stage1.promote_on_miss = !self.freeze_promotions;
+        let st1 = self.stage1.forward_stage_vision_batch(
+            vis,
+            Some(&self.pin_handoff_batch.as_slice()[..slice_len]),
+            None,
+            compute_last_lm_head,
+            download_last_logits,
+            &mut pools.p1,
+            &mut branch.b1,
+        )?;
+        Ok((st1.next_token, st1.logits))
+    }
+
     pub fn flush_usb4_promotions(&mut self, max_per_turn: usize) -> Result<usize, String> {
         let f0 = self.stage0.flush_pending_usb4_promotions(max_per_turn)?;
         let f1 = self.stage1.flush_pending_usb4_promotions(max_per_turn)?;
@@ -823,7 +862,7 @@ pub fn run_dual_k2_mtp_graph<'c0, 'c1>(
     let t_dec = Instant::now();
     while gen_tokens.len() < n_predict {
         let cur_tok = *gen_tokens.last().unwrap();
-        let trunk_pos = branch.b1.tokens_committed.saturating_sub(1);
+        let trunk_pos = branch.b1.rope_pos.saturating_sub(1);
         // `MTP` draft runs 100% locally on GPU 1 (`0000:19:00.0`) — ZERO cross-GPU traffic!
         let mtp_res = eng.stage1.run_mtp_draft(cur_tok, res_slot, trunk_pos, &mut pools.p1, &mut branch.b1)?;
         drafts += 1;

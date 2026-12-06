@@ -66,6 +66,7 @@ pub struct ParkedKvPage {
 #[derive(Clone)]
 pub struct ParkedStageState {
     pub tokens_committed: usize,
+    pub rope_pos: usize,
     pub mtp_kv_len: usize,
     pub token_history: Vec<u32>,
     pub ssm_state_slabs: Vec<Vec<u8>>,
@@ -392,6 +393,7 @@ impl<'ctx> GpuSlabPool<'ctx> {
 
 pub struct HybridCowBranch {
     pub tokens_committed: usize,
+    pub rope_pos: usize,
     pub mtp_kv_len: usize,
     pub token_history: Vec<u32>,
     pub ssm_state_slabs: Vec<GpuSlabId>,
@@ -439,6 +441,7 @@ impl HybridCowBranch {
 
         Ok(Self {
             tokens_committed: 0,
+            rope_pos: 0,
             mtp_kv_len: 0,
             token_history: Vec::new(),
             ssm_state_slabs,
@@ -789,6 +792,7 @@ impl HybridCowBranch {
         }
         Self {
             tokens_committed: self.tokens_committed,
+            rope_pos: self.rope_pos,
             mtp_kv_len: self.mtp_kv_len,
             token_history: self.token_history.clone(),
             ssm_state_slabs: self.ssm_state_slabs.clone(),
@@ -948,6 +952,7 @@ impl HybridCowBranch {
             .collect();
 
         let tokens_committed = self.tokens_committed;
+        let rope_pos = self.rope_pos;
         let mtp_kv_len = self.mtp_kv_len;
         let token_history = std::mem::take(&mut self.token_history);
 
@@ -957,6 +962,7 @@ impl HybridCowBranch {
 
         Ok(ParkedStageState {
             tokens_committed,
+            rope_pos,
             mtp_kv_len,
             token_history,
             ssm_state_slabs,
@@ -1075,6 +1081,7 @@ impl HybridCowBranch {
 
         Ok(Self {
             tokens_committed: parked.tokens_committed,
+            rope_pos: parked.rope_pos,
             mtp_kv_len: parked.mtp_kv_len,
             token_history: parked.token_history.clone(),
             ssm_state_slabs,
@@ -1244,6 +1251,7 @@ fn decode_stage(r: &mut BinReader<'_>) -> Result<ParkedStageState, SnapshotError
     }
     Ok(ParkedStageState {
         tokens_committed,
+        rope_pos: tokens_committed,
         mtp_kv_len,
         token_history,
         ssm_state_slabs,
@@ -1268,11 +1276,20 @@ pub fn save_parked_to_nvme(
         ParkedHybridState::Single(s) => {
             payload.push(1u8);
             encode_stage(&mut payload, s);
+            if s.rope_pos != s.tokens_committed {
+                payload.extend_from_slice(b"ROPEPOS1");
+                push_u64(&mut payload, s.rope_pos as u64);
+            }
         }
         ParkedHybridState::Dual { stage0, stage1 } => {
             payload.push(2u8);
             encode_stage(&mut payload, stage0);
             encode_stage(&mut payload, stage1);
+            if stage0.rope_pos != stage0.tokens_committed || stage1.rope_pos != stage1.tokens_committed {
+                payload.extend_from_slice(b"ROPEPOS1");
+                push_u64(&mut payload, stage0.rope_pos as u64);
+                push_u64(&mut payload, stage1.rope_pos as u64);
+            }
         }
         ParkedHybridState::Tri {
             stage0,
@@ -1283,6 +1300,15 @@ pub fn save_parked_to_nvme(
             encode_stage(&mut payload, stage0);
             encode_stage(&mut payload, stage1);
             encode_stage(&mut payload, stage2);
+            if stage0.rope_pos != stage0.tokens_committed
+                || stage1.rope_pos != stage1.tokens_committed
+                || stage2.rope_pos != stage2.tokens_committed
+            {
+                payload.extend_from_slice(b"ROPEPOS1");
+                push_u64(&mut payload, stage0.rope_pos as u64);
+                push_u64(&mut payload, stage1.rope_pos as u64);
+                push_u64(&mut payload, stage2.rope_pos as u64);
+            }
         }
     }
     let payload_sha256 = sha256_bytes(&payload);
@@ -1375,7 +1401,7 @@ pub fn load_parked_from_nvme(
         pos: 0,
     };
     let stage_count = r.read_u8()?;
-    let state = match stage_count {
+    let mut state = match stage_count {
         1 => ParkedHybridState::Single(decode_stage(&mut r)?),
         2 => {
             let stage0 = decode_stage(&mut r)?;
@@ -1398,6 +1424,27 @@ pub fn load_parked_from_nvme(
             )));
         }
     };
+    if r.pos + 8 <= payload.len() && &payload[r.pos..r.pos + 8] == b"ROPEPOS1" {
+        r.pos += 8;
+        match &mut state {
+            ParkedHybridState::Single(s) => {
+                s.rope_pos = r.read_u64()? as usize;
+            }
+            ParkedHybridState::Dual { stage0, stage1 } => {
+                stage0.rope_pos = r.read_u64()? as usize;
+                stage1.rope_pos = r.read_u64()? as usize;
+            }
+            ParkedHybridState::Tri {
+                stage0,
+                stage1,
+                stage2,
+            } => {
+                stage0.rope_pos = r.read_u64()? as usize;
+                stage1.rope_pos = r.read_u64()? as usize;
+                stage2.rope_pos = r.read_u64()? as usize;
+            }
+        }
+    }
     if r.pos != payload.len() {
         return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
             "trailing unparsed bytes ({} remaining)",
@@ -1442,6 +1489,7 @@ mod tests {
     fn sample_parked_dual() -> ParkedHybridState {
         let mk_stage = |toks: usize, seed: u8| ParkedStageState {
             tokens_committed: toks,
+            rope_pos: toks,
             mtp_kv_len: toks / 2,
             token_history: vec![10, 20, 30, 40],
             ssm_state_slabs: vec![vec![seed; 64], vec![seed.wrapping_add(1); 64]],

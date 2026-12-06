@@ -339,6 +339,8 @@ pub struct ToolAskMetrics {
     pub edited_files: Vec<String>,
     pub wasm_tool_exec_us: Vec<(String, f64)>,
     pub orchestrator_latencies_us: Vec<f64>,
+    pub visual_frames_fed: usize,
+    pub visual_tokens_fed: usize,
     pub policy_denied: Option<String>,
     pub cancelled: bool,
 }
@@ -352,6 +354,7 @@ pub struct SingleToolOutcome {
     pub pre_edit_bytes: Option<(String, Vec<u8>)>,
     pub wasm_exec_us: Option<(String, f64)>,
     pub forged_tool: Option<String>,
+    pub visual_p6: Option<(u32, u32, Vec<u8>)>,
     pub cancelled: bool,
 }
 
@@ -767,7 +770,9 @@ fn invoke_shared_wasm_tool(
 
     match store.invoke_tool_with_hw_bus(tool_name, &stdin_bytes, hw_bus) {
         Ok(res) if res.ok => {
+            let mut visual_p6 = None;
             let formatted_out = if let Some(ppm) = parse_ppm_p6(&res.stdout_bytes) {
+                visual_p6 = Some((ppm.width, ppm.height, ppm.rgb.to_vec()));
                 let emitted = maybe_emit_inline_chat_ppm(ppm.width, ppm.height, ppm.rgb);
                 let note = if emitted {
                     "rendered inline to terminal"
@@ -796,6 +801,7 @@ fn invoke_shared_wasm_tool(
                 tool_name: call_label.to_string(),
                 output: formatted_out,
                 wasm_exec_us: Some((tool_name.to_string(), res.exec_us)),
+                visual_p6,
                 ..SingleToolOutcome::default()
             }
         }
@@ -1180,6 +1186,7 @@ pub fn execute_resident_tool_call_cancellable(
                         ),
                         wasm_exec_us: Some((f.entry.name.clone(), f.selftest_us)),
                         forged_tool: Some(f.entry.name),
+                        visual_p6: f.selftest_ppm,
                         ..SingleToolOutcome::default()
                     }
                 }

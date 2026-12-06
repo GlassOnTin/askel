@@ -1280,7 +1280,16 @@ impl CpuSession {
                     )?;
                     if m.cancelled {
                         println!("\n^C (turn cancelled; workspace state preserved)");
-                    } else if m.tool_steps > 0 {
+                    } else if m.visual_frames_fed > 0 {
+                    println!(
+                        "\n({} tok · {:.1} tok/s · {} tool step(s) · {} visual frame(s), {} ViT tok)",
+                        m.out_tokens,
+                        m.decode_tok_s,
+                        m.tool_steps,
+                        m.visual_frames_fed,
+                        m.visual_tokens_fed
+                    );
+                } else if m.tool_steps > 0 {
                         println!(
                             "\n({} tok · {:.1} tok/s · {} tool step(s))",
                             m.out_tokens, m.decode_tok_s, m.tool_steps
@@ -1870,6 +1879,15 @@ fn run_gpu_session(
                 )?;
                 if m.cancelled {
                     println!("\n^C (turn cancelled; workspace state preserved)");
+                } else if m.visual_frames_fed > 0 {
+                    println!(
+                        "\n({} tok · {:.1} tok/s · {} tool step(s) · {} visual frame(s), {} ViT tok)",
+                        m.out_tokens,
+                        m.decode_tok_s,
+                        m.tool_steps,
+                        m.visual_frames_fed,
+                        m.visual_tokens_fed
+                    );
                 } else if m.tool_steps > 0 {
                     println!(
                         "\n({} tok · {:.1} tok/s · {} tool step(s))",
