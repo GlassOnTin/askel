@@ -548,13 +548,99 @@ pub fn run_tool_cli_subcommand(
             let _ = out.flush();
             Ok(())
         }
+        "forge" => run_forge_cli(store, &args[1..]),
         "pack" | "export" => run_pack_cli(store, &args[1..]),
         "unpack" | "import-cartridge" => run_unpack_cli(store, &args[1..]),
         "inspect-cartridge" | "cartridge" => run_cartridge_cli(store, &args[1..]),
         other => Err(format!(
-            "unknown `askel tool` subcommand '{other}' (expected: list, find, pipe, inspect, verify, pack, unpack, import, run, rollback, blob-put, blobs)"
+            "unknown `askel tool` subcommand '{other}' (expected: list, find, forge, pipe, inspect, verify, pack, unpack, import, run, rollback, blob-put, blobs)"
         )),
     }
+}
+
+/// Forge a zero-`rustc` kernel (`pipe:`, `stream:`, `shader:`) or Rust `.wasm` tool from the CLI (`0 MiB` VRAM).
+pub fn run_forge_cli(store: &WasmToolStore, args: &[String]) -> Result<(), String> {
+    let usage = "usage: askel tool forge <name> <source_or_@file> [--desc <text>] [--test-in <s1> --test-expect <s2>]... [--quickcheck <law>]";
+    let name = args.first().ok_or_else(|| usage.to_string())?;
+    let raw_src = args.get(1).ok_or_else(|| usage.to_string())?;
+    let source = if let Some(file_p) = raw_src.strip_prefix('@') {
+        std::fs::read_to_string(file_p).map_err(|e| format!("read '{file_p}': {e}"))?
+    } else {
+        raw_src.clone()
+    };
+    let mut desc = String::new();
+    let mut cases: Vec<WasmToolTestCase> = Vec::new();
+    let mut pending_in: Option<String> = None;
+    let mut quickcheck: Option<String> = None;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--desc" | "--description" | "-d" if i + 1 < args.len() => {
+                desc = args[i + 1].clone();
+                i += 2;
+            }
+            "--test-in" if i + 1 < args.len() => {
+                if let Some(prev) = pending_in.replace(args[i + 1].clone()) {
+                    cases.push(WasmToolTestCase {
+                        input: prev,
+                        expected_output_substr: String::new(),
+                    });
+                }
+                i += 2;
+            }
+            "--test-expect" if i + 1 < args.len() => {
+                let inp = pending_in.take().unwrap_or_default();
+                cases.push(WasmToolTestCase {
+                    input: inp,
+                    expected_output_substr: args[i + 1].clone(),
+                });
+                i += 2;
+            }
+            "--quickcheck" | "--law" if i + 1 < args.len() => {
+                quickcheck = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                return Err(format!("unknown flag '{other}'; {usage}"));
+            }
+        }
+    }
+    if let Some(inp) = pending_in.take() {
+        cases.push(WasmToolTestCase {
+            input: inp,
+            expected_output_substr: String::new(),
+        });
+    }
+    let (first_in, first_exp, extra) = match cases.split_first() {
+        Some((first, rest)) => (
+            first.input.as_str(),
+            first.expected_output_substr.as_str(),
+            rest,
+        ),
+        None => ("", "", &[][..]),
+    };
+    let out = store.forge_tool_with_cases_and_law(
+        name,
+        &desc,
+        &source,
+        first_in,
+        first_exp,
+        extra,
+        quickcheck.as_deref(),
+    )?;
+    let short = &out.entry.sha256[..12.min(out.entry.sha256.len())];
+    println!(
+        "forged {} -> v{} ({short}, {} B, compile={:.2} ms [{}], aot={:.1} ms, tests={}, fuel={})",
+        out.entry.name,
+        out.entry.version,
+        out.entry.byte_len,
+        out.compile_ms,
+        out.containment,
+        out.aot_ms,
+        out.total_test_cases,
+        out.max_selftest_fuel,
+    );
+    Ok(())
 }
 
 /// Export a signed `.ask` (`ASKELCB1`) cartridge from one or more registered `WASIp2` tools.

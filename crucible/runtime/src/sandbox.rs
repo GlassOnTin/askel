@@ -751,7 +751,7 @@ impl Wasip2Sandbox {
                     Some(Trap::OutOfFuel) => "ResourceLimitExceeded::OutOfFuel".to_string(),
                     Some(Trap::Interrupt) => "ResourceLimitExceeded::WallTimeout".to_string(),
                     Some(t) => format!("{t:?}"),
-                    None => format!("host_error:{e}"),
+                    None => format!("host_error:{e:#}"),
                 };
                 Ok(WasmExecResult {
                     tool_name: name.to_string(),
@@ -867,7 +867,7 @@ impl Wasip2Sandbox {
                     Some(Trap::OutOfFuel) => "ResourceLimitExceeded::OutOfFuel".to_string(),
                     Some(Trap::Interrupt) => "ResourceLimitExceeded::WallTimeout".to_string(),
                     Some(t) => format!("{t:?}"),
-                    None => format!("host_error:{e}"),
+                    None => format!("host_error:{e:#}"),
                 };
                 Ok(WasmExecResult {
                     tool_name: export_fn.to_string(),

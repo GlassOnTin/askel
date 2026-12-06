@@ -473,7 +473,7 @@ impl WasmToolStore {
         self.trusted_keys.is_trusted(pubkey_hex)
     }
 
-    pub(crate) fn read_verified_tool_bundle(
+    pub fn read_verified_tool_bundle(
         &self,
         name: &str,
     ) -> Result<(WasmToolEntry, WasmStaticInspection, Vec<u8>, Option<String>), String> {
@@ -1174,10 +1174,21 @@ impl WasmToolStore {
             Some(spec) => Some(QuickCheckLaw::parse(spec)?),
             None => None,
         };
-        let desc = description.trim();
-        if desc.is_empty() {
-            return Err("forge_wasm_tool requires non-empty description".into());
-        }
+        let effective_desc = if crate::wasm_prelude_forge::is_zero_rustc_kernel_source(rust_source)
+        {
+            crate::wasm_prelude_forge::validate_and_describe_zero_rustc_kernel(
+                self,
+                rust_source,
+                description,
+            )?
+        } else {
+            let d = description.trim();
+            if d.is_empty() {
+                return Err("forge_wasm_tool requires non-empty description".into());
+            }
+            d.to_string()
+        };
+        let desc = effective_desc.as_str();
 
         let map = self.read_index_map()?;
         let prev_entry = if let Some(prev) = map.get(name) {

@@ -56,7 +56,7 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/crucible-bwrap-test --selfcheck
 
-      - name: Run V45-V57 CPU-safe verification checks
+      - name: Run V45-V58 CPU-safe verification checks
         run: |
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v45-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v46-verify
@@ -71,10 +71,12 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v55-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v56-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v57-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/crucible-v58-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
           CUDA_VISIBLE_DEVICES="" ./target/release/askel models --all
           CUDA_VISIBLE_DEVICES="" ./target/release/askel pull qwen3-8b --dry-run
           CUDA_VISIBLE_DEVICES="" ./target/release/askel hw
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel tool find "pcm -> csv"
 
       - name: Run V20 security hardening verification
         run: ./target/release/crucible-runtime verify-v20

@@ -39,3 +39,6 @@ crucible-engine = { path = "../crucible-engine" }
 crucible-runtime = { path = "../../crucible/runtime" }
 crucible-trajectories = { path = "../trajectories" }
 serde_json = "1"
+wasm-encoder = "0.263.0"
+wit-component = { version = "0.263.0", default-features = false }
+wit-parser = "0.263.0"

@@ -337,6 +337,9 @@ dependencies = [
  "crucible-runtime",
  "crucible-trajectories",
  "serde_json",
+ "wasm-encoder",
+ "wit-component",
+ "wit-parser",
 ]
 
 [[package]]

@@ -570,9 +570,9 @@ impl ArrowSig {
     /// Extract explicit `[in -> out]` from `description` or infer a clean default signature.
     pub fn infer_for_entry(entry: &WasmToolEntry, wasm_bytes: Option<&[u8]>) -> Self {
         let desc = &entry.description;
-        if let (Some(lb), Some(rb)) = (desc.find('['), desc.rfind(']')) {
-            if lb < rb {
-                let inside = &desc[lb + 1..rb];
+        if let Some(lb) = desc.find('[') {
+            if let Some(rel_rb) = desc[lb + 1..].find(']') {
+                let inside = &desc[lb + 1..lb + 1 + rel_rb];
                 let stripped = inside.strip_prefix("sig:").unwrap_or(inside);
                 if let Some(sig) = Self::parse(stripped) {
                     return sig;
@@ -632,7 +632,7 @@ fn types_unify(out_ty: &str, in_ty: &str) -> bool {
     if out_ty == in_ty || out_ty == "bytes" || in_ty == "bytes" {
         return true;
     }
-    let text_family = ["utf8", "json", "svg", "csv"];
+    let text_family = ["utf8", "json", "svg", "csv", "hex"];
     if (out_ty == "utf8" && text_family.contains(&in_ty))
         || (in_ty == "utf8" && text_family.contains(&out_ty))
     {
@@ -799,6 +799,43 @@ pub(crate) fn builtin_seed_specs() -> &'static [SeededBuiltinCache] {
                 description: desc,
                 wasm_bytes,
                 rust_source,
+                test_cases,
+                max_selftest_fuel: max_fuel,
+            });
+        }
+        for (name, desc, src, wasm_bytes, raw_cases) in
+            crate::wasm_prelude_forge::prelude_seed_specs()
+        {
+            let test_cases: Vec<WasmToolTestCase> = raw_cases
+                .iter()
+                .filter(|(inp, exp)| !inp.is_empty() || !exp.is_empty())
+                .map(|(inp, exp)| WasmToolTestCase {
+                    input: (*inp).to_string(),
+                    expected_output_substr: (*exp).to_string(),
+                })
+                .collect();
+            let mut max_fuel = 0u64;
+            if let Some(ref sandbox) = sb {
+                if sandbox.load_component_bytes(name, wasm_bytes).is_ok() {
+                    for tc in &test_cases {
+                        if let Ok(r) = sandbox.run_tool_with_limits(
+                            name,
+                            &[],
+                            tc.input.as_bytes(),
+                            WasmResourceLimits::default(),
+                        ) {
+                            if r.ok {
+                                max_fuel = max_fuel.max(r.fuel_used);
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(SeededBuiltinCache {
+                name,
+                description: desc,
+                wasm_bytes: wasm_bytes.clone(),
+                rust_source: Some((*src).to_string()),
                 test_cases,
                 max_selftest_fuel: max_fuel,
             });

@@ -498,7 +498,20 @@ pub fn compile_rust_to_wasip2_contained(
             rust_source.len()
         ));
     }
-    let tc = discover_wasm_rustc()?;
+    if crate::wasm_prelude_forge::is_zero_rustc_kernel_source(rust_source) {
+        let (wasm_bytes, compile_ms) =
+            crate::wasm_prelude_forge::compile_zero_rustc_wasip2(rust_source)?;
+        return Ok((
+            wasm_bytes,
+            compile_ms,
+            "in-process-wasip2-encoder (0 rustc)".to_string(),
+        ));
+    }
+    let tc = discover_wasm_rustc().map_err(|e| {
+        format!(
+            "{e}; or forge immediately with 0 rustc using `pipe: t1 |> t2`, `stream: [in=csv|pcm|tone] [out=csv|json|svg|pcm] => <expr>`, or `shader: <W>x<H> r=<expr>; g=<expr>; b=<expr>`"
+        )
+    })?;
     let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let work_dir = env::temp_dir().join(format!(
         "crucible-wasm-forge-{}-{tmp_id}",

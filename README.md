@@ -53,7 +53,7 @@ askel pull qwen2.5-1.5b   # or: askel pull qwen4
 askel --auto
 ```
 
-To deploy without a Rust compiler on target hosts (`rustc` is only needed when forging new `.wasm` tools), package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` (SHA-256 verified before extraction).
+To deploy without a Rust compiler on target hosts (`askel` ships a 9-tool `WASIp2` Starter Orchestra and compiles `pipe:`, `stream:`, and `shader:` `.wasm` components in-process with `0` `rustc`; host `rustc` `wasm32-wasip2` is only needed for custom general-purpose Rust `.wasm` tools), package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` (SHA-256 verified before extraction).
 
 ## Pros and cons vs. a conventional OS + agent
 
@@ -68,10 +68,10 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 
 **Cons**
 
-- Linux only (`x86_64` and `aarch64`, plus `bubblewrap`); the bare-metal microVM path covers GPU compute queues while everyday host housekeeping stays on Linux. Forging new `.wasm` tools still invokes `rustc` (`wasm32-wasip2`), and `aarch64` has been verified under `qemu-aarch64` rather than benchmarked on physical ARM silicon.
+- Linux only (`x86_64` and `aarch64`, plus `bubblewrap`); the bare-metal microVM path covers GPU compute queues while everyday host housekeeping stays on Linux. Zero-`rustc` `.wasm` forging covers typed `pipe:`, `stream:` DSP/CSV/PCM/CAS, and `shader:` `P6` kernels, while arbitrary custom Rust `.wasm` tools still invoke `rustc` (`wasm32-wasip2`). `aarch64` has been verified under `qemu-aarch64` rather than benchmarked on physical ARM silicon.
 - `Qwen2.5`, `Qwen3`, and `Qwen4` run on CPU at `0 MiB` VRAM, and `qwen4_cuda.fatbin` builds native SASS for NVIDIA `sm_80` through `sm_120` (`Ampere` to `Blackwell`), though physical GPU benchmarks so far are on `sm_120` (`RTX 5090`). AMD and Apple GPUs are unsupported.
 - Raw hardware passthrough (`askel:hw/bus`) covers `SG_IO`, `usbfs` control/bulk/interrupt, `hidraw`, `termios` serial, `gpiochip` v2, framebuffers, cameras, and PCM audio capture and playback; `I2C`, `SPI`, and isochronous USB transfers are not wired yet.
 - Local model capability is bounded by your RAM and VRAM; prefill leads `llama.cpp` by `18-73%` and CPU decode sits within `0-3%`, while 3-GPU `125B` pipeline-parallel decode trails `llama.cpp` by ~`8%` (`88.2` vs `96.3 tok/s`).
 - Tools are self-contained `WASIp2` components and do not wrap mutable desktop apps or host shell scripts.
 
-Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V57](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V58](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).

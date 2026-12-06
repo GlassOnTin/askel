@@ -227,14 +227,62 @@ pub fn build_passive_setting_summary(tool_store: Option<&WasmToolStore>) -> Stri
     out
 }
 
+/// Passive (`0` subprocesses, `< 0.1 ms`) forge-tier probe: reports `"rustc+kernel"` when a
+/// `wasm32-wasip2` `rustc` sysroot exists on disk, or `"zero-rustc-kernel (pipe:/stream:/shader:; 0 rustc)"`
+/// on compiler-free machines (or when `ASKEL_WASM_RUSTC` points to a missing/non-wasip2 toolchain).
+pub fn passive_forge_tier_label() -> &'static str {
+    if let Ok(explicit) = crate::askel_env("WASM_RUSTC") {
+        let p = std::path::PathBuf::from(explicit.trim());
+        if p.is_file() {
+            let sys_has = p
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|sr| sr.join("lib/rustlib/wasm32-wasip2").is_dir())
+                || (p == Path::new("/usr/bin/rustc")
+                    && Path::new("/usr/lib/rustlib/wasm32-wasip2").is_dir());
+            if sys_has {
+                return "rustc+kernel";
+            }
+        }
+        return "zero-rustc-kernel (pipe:/stream:/shader:; 0 rustc)";
+    }
+    let rustup_home = env::var("RUSTUP_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env::var("HOME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".rustup"))
+        });
+    if let Some(rh) = rustup_home {
+        if let Ok(rd) = fs::read_dir(rh.join("toolchains")) {
+            for ent in rd.flatten() {
+                let d = ent.path();
+                if d.join("lib/rustlib/wasm32-wasip2").is_dir() && d.join("bin/rustc").is_file() {
+                    return "rustc+kernel";
+                }
+            }
+        }
+    }
+    if Path::new("/usr/bin/rustc").is_file()
+        && Path::new("/usr/lib/rustlib/wasm32-wasip2").is_dir()
+    {
+        return "rustc+kernel";
+    }
+    "zero-rustc-kernel (pipe:/stream:/shader:; 0 rustc)"
+}
+
 fn append_inventory_line(
     out: &mut String,
     tool_count: usize,
     cas_blobs: &[crate::wasm_cas::CasBlobInfo],
 ) {
+    let forge = passive_forge_tier_label();
     if cas_blobs.is_empty() {
         out.push_str(&format!(
-            "Inventory: {tool_count} verified WASIp2 tools, 0 CAS weight blobs\n"
+            "Inventory: {tool_count} verified WASIp2 tools, 0 CAS weight blobs, forge={forge}\n"
         ));
     } else {
         let previews: Vec<String> = cas_blobs
@@ -243,7 +291,7 @@ fn append_inventory_line(
             .map(|b| format!("{}..({}B)", &b.sha256[..12.min(b.sha256.len())], b.byte_len))
             .collect();
         out.push_str(&format!(
-            "Inventory: {tool_count} verified WASIp2 tools, {} CAS blobs [{}]\n",
+            "Inventory: {tool_count} verified WASIp2 tools, {} CAS blobs [{}], forge={forge}\n",
             cas_blobs.len(),
             previews.join(", ")
         ));
