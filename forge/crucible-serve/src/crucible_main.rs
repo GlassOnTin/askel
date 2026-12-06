@@ -27,7 +27,8 @@ use crucible_runtime::qwen_engine::QwenModel;
 use crucible_runtime::sha256::sha256_bytes;
 use crucible_serve::agent_loop::run_native_agent_task;
 use crucible_serve::cli_ux::{
-    build_compact_repo_context, default_state_dir, detect_git_branch, discover_all_models,
+    build_compact_repo_context, build_compact_repo_context_with_store, default_state_dir,
+    detect_git_branch, discover_all_models,
     discover_any_model, discover_artifact, discover_cuda_module, discover_model,
     discover_repo_root, format_size, missing_model_hint, parse_interactive_line, select_best_model,
     workspace_name_from_dir, DiscoveredModel, GpuTopology, SlashCommand, ToolsSubcommand,
@@ -901,7 +902,8 @@ impl CpuSession {
                 return Ok((name, toks, wake_ms, true));
             }
         }
-        let ctx_text = build_compact_repo_context(&canon);
+        let ctx_text =
+            build_compact_repo_context_with_store(&canon, self.tool_store.as_deref());
         let sys_prompt = self.interactive_system_prompt();
         let (toks, ms) = self.mgr.open_workspace_with_system_prompt(
             &name,
@@ -1575,7 +1577,7 @@ fn run_gpu_session(
         let t = mgr.get(&ws_name).map(|w| w.committed_tokens).unwrap_or(0);
         (t, startup_wake_ms + t0.elapsed().as_secs_f64() * 1000.0, true)
     } else {
-        let ctx_text = build_compact_repo_context(&canon);
+        let ctx_text = build_compact_repo_context_with_store(&canon, Some(&tool_store));
         let sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
         let (t, m) = mgr.open_workspace_with_system_prompt(
             &ws_name,

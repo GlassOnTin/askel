@@ -766,27 +766,44 @@ pub fn workspace_name_from_dir(ws_dir: &Path) -> String {
 pub const INTERACTIVE_CHAT_SYSTEM_PROMPT: &str =
     "<|im_start|>system\nYou are Crucible, a concise local engineering assistant. Answer directly in plain text using the workspace context provided. Do not emit <tool_call> XML.<|im_end|>\n";
 
-/// Build a bounded repository summary for zero-config workspace open.
+/// Build a bounded repository and passive hardware setting summary for zero-config workspace open.
 pub fn build_compact_repo_context(ws_dir: &Path) -> String {
+    build_compact_repo_context_with_store(ws_dir, None)
+}
+
+/// Build a bounded workspace + passive hardware setting + CAS/tool inventory summary (`< 1 ms`,
+/// `0` `/dev/*` opens, `0` subprocesses), supporting empty non-repo directories naturally (`V55`).
+pub fn build_compact_repo_context_with_store(
+    ws_dir: &Path,
+    tool_store: Option<&crate::wasm_tool_store::WasmToolStore>,
+) -> String {
     let name = workspace_name_from_dir(ws_dir);
     let mut out = format!("Workspace: {name}\n");
     if let Some(br) = detect_git_branch(ws_dir) {
         out.push_str(&format!("Branch: {br}\n"));
     }
+    out.push_str(&crate::hw_setting::build_passive_setting_summary(tool_store));
 
+    let mut has_visible_files = false;
     if let Ok(rd) = fs::read_dir(ws_dir) {
         let mut top: Vec<String> = rd
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| !matches!(n.as_str(), ".git" | "target" | "node_modules"))
+            .filter(|n| !n.starts_with('.') && !matches!(n.as_str(), "target" | "node_modules"))
             .collect();
         top.sort();
         top.truncate(32);
         if !top.is_empty() {
+            has_visible_files = true;
             out.push_str("Files: ");
             out.push_str(&top.join(", "));
             out.push('\n');
         }
+    }
+    if !has_visible_files {
+        out.push_str(
+            "Files: (empty bare directory; no code repository needed - forge, test, and compose WASIp2 tools directly via forge_wasm_tool and crucible_tools::call)\n",
+        );
     }
 
     let cargo_toml = ws_dir.join("Cargo.toml");

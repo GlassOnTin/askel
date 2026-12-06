@@ -637,11 +637,12 @@ Native workspace tools:\n\
 - grep_files(pattern): search workspace files for a substring\n\
 - edit_file(path, old_text, new_text): replace exact old_text with new_text (.git and .cargo are immutable)\n\
 - run_cargo_test(package?, filter?): run offline `cargo test` inside isolated bwrap (optional package crate name and test name filter)\n\
+- cow_branch(op, name?, from?, summary?): manage speculative in-turn copy-on-write design branches (`op=\"fork\"|\"select\"|\"rewind\"|\"list\"`, Clean workspaces only, emit as a single standalone `<tool_call>` step). `cow_branch(op=\"fork\", name=\"design_a\")` saves anchor `\"base\"` and enters `design_a`; `cow_branch(op=\"fork\", name=\"design_b\", from=\"base\", summary=\"design_a metric=...\")` parks `design_a` (KV+SSM + files + WASIp2 tool pins) and rewinds active context to `base` carrying only compact sibling notes; `cow_branch(op=\"select\", name=\"design_a\"|\"design_b\", summary=\"...\")` keeps/restores the winning branch and discards losing branches cleanly.\n\
 \n\
 Shared W^X WASIp2 tools (0 network, 0 filesystem, shared across all workspaces, directly callable by name or via invoke_wasm_tool):\n\
 - list_wasm_tools(name?, start_line?, end_line?): list registered shared WASIp2 tools, or pass `name` to inspect a tool's Rust source, WASI imports/exports, fuel, and regression test cases\n\
 - invoke_wasm_tool(name, input?, path?, filter?): run shared WASIp2 tool `name`. If `path` is given, host reads that workspace file and passes JSON {\"input\":\"...\",\"path\":\"...\",\"content\":\"...\"} on stdin; if `path` is omitted, host passes raw `input` on stdin.\n\
-- forge_wasm_tool(name, description, rust_source, test_input, expected_output_substr): create or upgrade a zero-dependency Rust `fn main()` (stdin -> stdout) wasm32-wasip2 tool in offline bwrap; upgrading an existing `name` re-runs all prior regression tests plus the new test before replacing it (keeping prev_sha256 for rollback).\n\
+- forge_wasm_tool(name, description, rust_source, test_input, expected_output_substr): create or upgrade a zero-dependency Rust `fn main()` (stdin -> stdout) wasm32-wasip2 tool in offline bwrap; upgrading an existing `name` re-runs all prior regression tests plus the new test before replacing it (keeping prev_sha256 for rollback). Once verified, the host automatically folds `rust_source` and any failed compile retries out of active KV+SSM context into a compact verified interface receipt so multi-layer tool stacks keep active context flat.\n\
 - Direct functional WASIp2 composition (`crucible:tools/compose@0.1.0`): when `rust_source` references `crucible_tools::`, `forge_wasm_tool` auto-links `crucible_tools::call(target: &str, input: &[u8]) -> Result<Vec<u8>, String>` and `crucible_tools::call_str(target: &str, input: &str) -> Result<String, String>` (`target` may be `\"tool_name\"`, `\"tool_name@<sha256>\"`, or `\"@<sha256>\"`) so higher-level WASIp2 tools compose verified pure functions directly in ~15 us under shared fuel and depth<=8 limits without LLM round-trips.\n\
 - WASIp2 UI, inline terminal graphics & pixel-stream convention: a WASIp2 tool reading JSON `{\"state\":{...},\"event\":{\"type\":\"init\"|\"change\"|\"click\"|\"pointerdown\"|\"key\"|\"tick\",\"id\"?:...,\"value\"?:...,\"x\"?:0,\"y\"?:0}}` on stdin may print JSON `{\"state\":{...},\"title\"?:...,\"fps\"?:0,\"ui\":[...],\"svg\"?:...}` (widgets: `{\"kind\":\"metric\",\"label\":...,\"value\":...}`, `{\"kind\":\"slider\",\"id\":...,\"label\":...,\"min\":0,\"max\":100,\"step\":1,\"value\":50}`, `{\"kind\":\"button\",\"id\":...,\"label\":...}`, `{\"kind\":\"input\",\"id\":...,\"label\":...,\"value\":...}`, `{\"kind\":\"table\",\"headers\":[...],\"rows\":[[...]]}`, `{\"kind\":\"plot\",\"label\":...,\"values\":[...]}`, `{\"kind\":\"code\",\"text\":...}`), OR binary Netpbm `P6\\n# state: {...}\\n# fps: 30\\n<W> <H>\\n255\\n<RGB>` (which renders inline in Haven/Mutiny terminals via Kitty/iTerm2/Sixel when invoked directly, runs interactively with touch/mouse in `/gfx <name>`, and streams `<canvas>` + `/stream/<name>` video in `/ui <name>`), OR standalone `<!doctype html>` (Canvas2D/WebGPU calling `window.crucible.step(event)`).\n\
 - Content-addressed read-only blobs (`crucible:blobs/cas@0.1.0`): when `rust_source` references `crucible_blobs::`, `forge_wasm_tool` auto-links `crucible_blobs::len(sha256: &str) -> Result<u64, String>`, `crucible_blobs::read(sha256: &str, offset: u64, max_len: u32) -> Result<Vec<u8>, String>`, and `crucible_blobs::read_f32_le(sha256: &str, float_offset: u64, count: u32) -> Result<Vec<f32>, String>` so pure WASIp2 tools stream `.safetensors`/`.gguf`/table slices by immutable SHA-256 with 0 filesystem authority.\n\
@@ -934,6 +935,23 @@ fn handle_decide_turn(root: &JsonVal) {
                         json_escape(&format!("invalid run_cargo_test filter '{flt}'"))
                     );
                     return;
+                }
+            }
+        } else if c.name == "cow_branch" {
+            for key in ["name", "from"] {
+                if let Some(bn) = c.params.get(key).map(|s| s.trim()) {
+                    if !bn.is_empty()
+                        && (bn.len() > 32
+                            || !bn
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+                    {
+                        println!(
+                            "{{\"decision\":\"DenyPolicy\",\"reason\":\"InvalidBranchName\",\"detail\":{}}}",
+                            json_escape(&format!("invalid cow_branch {key} '{bn}'"))
+                        );
+                        return;
+                    }
                 }
             }
         }

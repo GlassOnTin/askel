@@ -13,7 +13,7 @@
 //!   snapshot bound to `model_head4m_sha256` + `ledger_sha256`, with clean Canonical Replay Ledger
 //!   fallback on stale or corrupted snapshots.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,8 +25,7 @@ use crucible_engine::state_tree::{
     ParkedStageState, SnapshotError,
 };
 use crucible_runtime::gguf::QwenBpeTokenizer;
-use crucible_runtime::sha256::{digest_to_hex, sha256_bytes, Sha256Digest};
-use serde_json::{json, Value};
+use crucible_runtime::sha256::{sha256_bytes, Sha256Digest};
 
 use crate::context_mgmt::{
     active_gpu_branch_mem_mib, compact_ledger_entries, normalize_legacy_ledger_entries,
@@ -35,59 +34,24 @@ use crate::context_mgmt::{
 pub use crate::context_mgmt::{
     heal_dangling_tool_call_ledger, refresh_ledger_system_prompt, render_ledger_prompt,
 };
+use crate::cow_forge_fold::{
+    build_folded_forge_exchange, CowBranchSession, ForgeEpisode,
+};
 use crate::git_worktree::{
     create_worktree_fork, format_worktree_branch_name, git_worktree_diff,
     git_worktree_diff_verified, git_worktree_rollback, git_worktree_rollback_verified,
     is_git_repo, promote_to_git_branch_verified, remove_worktree, GitWorktreeMeta,
 };
+pub use crate::mux_types::*;
 use crate::resident_tools::{
     build_interactive_system_prompt, execute_resident_tool_call_cancellable, format_tool_trace,
     inject_step_limit_note, ToolAskMetrics, ToolCallStreamFilter,
 };
 use crate::sandbox_exec::{
-    is_immutable_rel_path, upgrade_legacy_interactive_immutables, write_workspace_file_nofollow,
-    WorkspaceSnapshot,
+    upgrade_legacy_interactive_immutables, write_workspace_file_nofollow, WorkspaceSnapshot,
 };
 use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use crate::wasm_tool_store::WasmToolStore;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceTaint {
-    Clean,
-    UntrustedExternal,
-    PrivateFinancial,
-}
-
-impl WorkspaceTaint {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            WorkspaceTaint::Clean => "Clean",
-            WorkspaceTaint::UntrustedExternal => "UntrustedExternal",
-            WorkspaceTaint::PrivateFinancial => "PrivateFinancial",
-        }
-    }
-
-    pub fn from_str(s: &str) -> Result<Self, String> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "clean" => Ok(WorkspaceTaint::Clean),
-            "untrusted" | "untrustedexternal" | "untrusted_external" => {
-                Ok(WorkspaceTaint::UntrustedExternal)
-            }
-            "financial" | "privatefinancial" | "private_financial" => {
-                Ok(WorkspaceTaint::PrivateFinancial)
-            }
-            other => Err(format!("unknown workspace taint '{other}'")),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct LedgerEntry {
-    pub seq: usize,
-    pub role: String,
-    pub content: String,
-    pub token_count: usize,
-}
 
 pub enum BranchSlot {
     ActiveGpu(ServerBranch),
@@ -112,368 +76,6 @@ pub struct WorkspaceEntry {
     pub poisoned: bool,
 }
 
-#[derive(Debug, Clone)]
-pub struct AskMetrics {
-    pub workspace: String,
-    pub answer: String,
-    pub out_tokens: usize,
-    pub prefill_ms: f64,
-    pub decode_ms: f64,
-    pub decode_tok_s: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct SwitchMetrics {
-    pub outgoing: Option<String>,
-    pub target: String,
-    pub park_ms: f64,
-    pub wake_ms: f64,
-    pub total_ms: f64,
-    pub outgoing_slabs_released: (usize, usize),
-    pub active_slabs_after: (usize, usize),
-}
-
-#[derive(Debug, Clone)]
-pub struct ForkMetrics {
-    pub parent: String,
-    pub child: String,
-    pub cow_fork_us: f64,
-    pub git_worktree_ms: f64,
-    pub parent_park_ms: f64,
-    pub active_slabs_after: (usize, usize),
-    pub git_branch: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorkspaceStatusRow {
-    pub name: String,
-    pub location: String,
-    pub committed_tokens: usize,
-    pub taint: String,
-    pub mem_mib: f64,
-    pub dirty_files: usize,
-    pub workspace_root: PathBuf,
-    pub ledger_entries: usize,
-}
-
-/// Unified diff summary between a workspace's baseline `WorkspaceSnapshot` and its current files.
-#[derive(Debug, Clone)]
-pub struct WorkspaceDiff {
-    pub modified_files: Vec<String>,
-    pub added_files: Vec<String>,
-    pub deleted_files: Vec<String>,
-    pub unified_diff: String,
-    pub diff_sha256: String,
-}
-
-impl WorkspaceDiff {
-    pub fn total_dirty(&self) -> usize {
-        self.modified_files.len() + self.added_files.len() + self.deleted_files.len()
-    }
-    pub fn is_clean(&self) -> bool {
-        self.total_dirty() == 0
-    }
-}
-
-/// Summary returned when promoting a verified workspace or sub-branch back to its target directory
-/// or reviewable Git branch.
-#[derive(Debug, Clone)]
-pub struct PromoteResult {
-    pub workspace: String,
-    pub target_root: PathBuf,
-    pub files_promoted: Vec<String>,
-    pub diff_sha256: String,
-    pub git_branch: Option<String>,
-    pub commit_sha: Option<String>,
-}
-
-pub fn capture_snapshot_or_empty(workspace_root: &Path) -> WorkspaceSnapshot {
-    if workspace_root.exists() {
-        WorkspaceSnapshot::capture(workspace_root).unwrap_or(WorkspaceSnapshot {
-            files: BTreeMap::new(),
-        })
-    } else {
-        WorkspaceSnapshot {
-            files: BTreeMap::new(),
-        }
-    }
-}
-
-/// Render a clean unified line-diff between two UTF-8 text files (context radius = 3 lines).
-fn unified_diff_file(rel: &str, old_text: &str, new_text: &str) -> String {
-    let old_lines: Vec<&str> = old_text.lines().collect();
-    let new_lines: Vec<&str> = new_text.lines().collect();
-    // Find minimal changed prefix/suffix window for concise, readable hunks.
-    let mut prefix = 0usize;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix + prefix < old_lines.len()
-        && suffix + prefix < new_lines.len()
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    if prefix == old_lines.len() && prefix == new_lines.len() {
-        return String::new();
-    }
-    let ctx = 3usize;
-    let old_start = prefix.saturating_sub(ctx);
-    let old_end = (old_lines.len() - suffix + ctx).min(old_lines.len());
-    let new_start = prefix.saturating_sub(ctx);
-    let new_end = (new_lines.len() - suffix + ctx).min(new_lines.len());
-
-    let mut out = format!(
-        "--- a/{rel}\n+++ b/{rel}\n@@ -{},{} +{},{} @@\n",
-        old_start + 1,
-        old_end - old_start,
-        new_start + 1,
-        new_end - new_start
-    );
-    for l in &old_lines[old_start..prefix] {
-        out.push(' ');
-        out.push_str(l);
-        out.push('\n');
-    }
-    for l in &old_lines[prefix..(old_lines.len() - suffix)] {
-        out.push('-');
-        out.push_str(l);
-        out.push('\n');
-    }
-    for l in &new_lines[prefix..(new_lines.len() - suffix)] {
-        out.push('+');
-        out.push_str(l);
-        out.push('\n');
-    }
-    let old_tail_start = old_lines.len() - suffix;
-    let tail_end = (old_tail_start + ctx).min(old_lines.len());
-    for l in &old_lines[old_tail_start..tail_end] {
-        out.push(' ');
-        out.push_str(l);
-        out.push('\n');
-    }
-    out
-}
-
-/// Compute a clean unified diff of every modified, added, or deleted file in `workspace_root`
-/// relative to `baseline`.
-pub fn compute_workspace_diff(
-    baseline: &WorkspaceSnapshot,
-    workspace_root: &Path,
-) -> Result<WorkspaceDiff, String> {
-    let current = capture_snapshot_or_empty(workspace_root);
-    let mut all_keys: BTreeSet<&PathBuf> = BTreeSet::new();
-    for k in baseline.files.keys() {
-        all_keys.insert(k);
-    }
-    for k in current.files.keys() {
-        all_keys.insert(k);
-    }
-
-    let mut modified_files = Vec::new();
-    let mut added_files = Vec::new();
-    let mut deleted_files = Vec::new();
-    let mut unified_diff = String::new();
-
-    for rel in all_keys {
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        match (baseline.files.get(rel), current.files.get(rel)) {
-            (Some(a), Some(b)) if a == b => {}
-            (Some(a), Some(b)) => {
-                modified_files.push(rel_str.clone());
-                let old_s = String::from_utf8_lossy(a);
-                let new_s = String::from_utf8_lossy(b);
-                unified_diff.push_str(&unified_diff_file(&rel_str, &old_s, &new_s));
-            }
-            (None, Some(b)) => {
-                added_files.push(rel_str.clone());
-                let new_s = String::from_utf8_lossy(b);
-                unified_diff.push_str(&format!("--- /dev/null\n+++ b/{rel_str}\n"));
-                for l in new_s.lines() {
-                    unified_diff.push('+');
-                    unified_diff.push_str(l);
-                    unified_diff.push('\n');
-                }
-            }
-            (Some(a), None) => {
-                deleted_files.push(rel_str.clone());
-                let old_s = String::from_utf8_lossy(a);
-                unified_diff.push_str(&format!("--- a/{rel_str}\n+++ /dev/null\n"));
-                for l in old_s.lines() {
-                    unified_diff.push('-');
-                    unified_diff.push_str(l);
-                    unified_diff.push('\n');
-                }
-            }
-            (None, None) => {}
-        }
-    }
-
-    let diff_sha256 = digest_to_hex(&sha256_bytes(unified_diff.as_bytes()));
-    Ok(WorkspaceDiff {
-        modified_files,
-        added_files,
-        deleted_files,
-        unified_diff,
-        diff_sha256,
-    })
-}
-
-/// Apply mutable file changes from `src_root` relative to `baseline` into `dst_root`, rejecting
-/// any attempt to promote changes touching `immutable_rel_paths` or tainted `UntrustedExternal`.
-pub fn apply_promoted_changes(
-    workspace_name: &str,
-    taint: WorkspaceTaint,
-    baseline: &WorkspaceSnapshot,
-    src_root: &Path,
-    dst_root: &Path,
-    immutable_rel_paths: &[String],
-) -> Result<PromoteResult, String> {
-    if taint == WorkspaceTaint::UntrustedExternal {
-        return Err(format!(
-            "TaintEscalationDenied: cannot promote UntrustedExternal workspace '{workspace_name}'"
-        ));
-    }
-    let diff = compute_workspace_diff(baseline, src_root)?;
-    let mut touched: Vec<String> = Vec::new();
-    touched.extend(diff.modified_files.iter().cloned());
-    touched.extend(diff.added_files.iter().cloned());
-    touched.extend(diff.deleted_files.iter().cloned());
-    for rel in &touched {
-        if is_immutable_rel_path(rel, immutable_rel_paths) {
-            return Err(format!(
-                "ImmutablePathDenied: refusing to promote change to immutable path '{rel}'"
-            ));
-        }
-    }
-    if src_root != dst_root {
-        let current = capture_snapshot_or_empty(src_root);
-        for rel in diff.modified_files.iter().chain(diff.added_files.iter()) {
-            if let Some(bytes) = current.files.get(Path::new(rel)) {
-                let dst = dst_root.join(rel);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-                }
-                fs::write(&dst, bytes).map_err(|e| format!("promote write {}: {e}", dst.display()))?;
-            }
-        }
-        for rel in &diff.deleted_files {
-            let dst = dst_root.join(rel);
-            if dst.exists() {
-                let _ = fs::remove_file(&dst);
-            }
-        }
-    }
-    Ok(PromoteResult {
-        workspace: workspace_name.to_string(),
-        target_root: dst_root.to_path_buf(),
-        files_promoted: touched,
-        diff_sha256: diff.diff_sha256,
-        git_branch: None,
-        commit_sha: None,
-    })
-}
-
-/// Render an aligned ASCII workspace table (`WORKSPACE | STATE | TOKENS | MEM (MiB) | TAINT | DIRTY | PATH`).
-pub fn format_workspace_table(rows: &[WorkspaceStatusRow]) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "{:<24} | {:<18} | {:>7} | {:>9} | {:<17} | {:>5} | {}\n",
-        "WORKSPACE", "STATE", "TOKENS", "MEM (MiB)", "TAINT", "DIRTY", "PATH"
-    ));
-    out.push_str(&format!(
-        "{:-<24}-+-{:-<18}-+-{:-<7}-+-{:-<9}-+-{:-<17}-+-{:-<5}-+-{:-<24}\n",
-        "", "", "", "", "", "", ""
-    ));
-    for r in rows {
-        out.push_str(&format!(
-            "{:<24} | {:<18} | {:>7} | {:>9.1} | {:<17} | {:>5} | {}\n",
-            r.name,
-            r.location,
-            r.committed_tokens,
-            r.mem_mib,
-            r.taint,
-            r.dirty_files,
-            r.workspace_root.display()
-        ));
-    }
-    out
-}
-
-pub fn sanitize_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '@' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-pub fn serialize_ledger_jsonl(entries: &[LedgerEntry]) -> String {
-    let mut out = String::new();
-    for e in entries {
-        let line = json!({
-            "seq": e.seq,
-            "role": e.role,
-            "content": e.content,
-            "token_count": e.token_count,
-        });
-        out.push_str(&line.to_string());
-        out.push('\n');
-    }
-    out
-}
-
-pub fn parse_ledger_jsonl(raw: &str) -> Result<Vec<LedgerEntry>, String> {
-    let mut entries = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let v: Value =
-            serde_json::from_str(t).map_err(|e| format!("ledger line {}: {e}", idx + 1))?;
-        entries.push(LedgerEntry {
-            seq: v.get("seq").and_then(Value::as_u64).unwrap_or(idx as u64) as usize,
-            role: v
-                .get("role")
-                .and_then(Value::as_str)
-                .unwrap_or("user")
-                .to_string(),
-            content: v
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            token_count: v.get("token_count").and_then(Value::as_u64).unwrap_or(0) as usize,
-        });
-    }
-    Ok(entries)
-}
-
-/// Auto-save manifest entry stored in `<auto_save_dir>/manifest.json`.
-#[derive(Debug, Clone)]
-pub struct AutoSaveWorkspaceMeta {
-    pub name: String,
-    pub subdir: String,
-    pub workspace_root: PathBuf,
-    pub parent_root: Option<PathBuf>,
-    pub taint: WorkspaceTaint,
-    pub immutable_rel_paths: Vec<String>,
-    pub was_active: bool,
-    pub git_worktree: Option<GitWorktreeMeta>,
-}
-
-pub const AUTO_SAVE_SCHEMA_VERSION: &str = "crucible-sessions-v2";
-
 fn empty_parked_placeholder() -> ParkedHybridState {
     ParkedHybridState::Single(ParkedStageState {
         tokens_committed: 0,
@@ -487,146 +89,6 @@ fn empty_parked_placeholder() -> ParkedHybridState {
         kv_layers: Vec::new(),
         gpu_slabs_released: 0,
     })
-}
-
-pub fn write_auto_save_manifest(
-    dir: &Path,
-    backend: &str,
-    items: &[AutoSaveWorkspaceMeta],
-) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let arr: Vec<Value> = items
-        .iter()
-        .map(|m| {
-            let wt_val = m.git_worktree.as_ref().map(|wt| {
-                json!({
-                    "parent_repo": wt.parent_repo.to_string_lossy(),
-                    "worktree_dir": wt.worktree_dir.to_string_lossy(),
-                    "branch_name": wt.branch_name,
-                    "base_head_sha": wt.base_head_sha,
-                    "trusted_git_dir": wt.trusted_git_dir.to_string_lossy(),
-                    "parent_dirty_files": wt.parent_dirty_files,
-                    "promoted_commit_sha": wt.promoted_commit_sha,
-                    "poisoned": wt.poisoned,
-                })
-            });
-            json!({
-                "name": m.name,
-                "subdir": m.subdir,
-                "workspace_root": m.workspace_root.to_string_lossy(),
-                "parent_root": m.parent_root.as_ref().map(|p| p.to_string_lossy().to_string()),
-                "taint": m.taint.as_str(),
-                "immutable_rel_paths": m.immutable_rel_paths,
-                "was_active": m.was_active,
-                "git_worktree": wt_val,
-            })
-        })
-        .collect();
-    let doc = json!({
-        "schema_version": AUTO_SAVE_SCHEMA_VERSION,
-        "backend": backend,
-        "workspaces": arr,
-    });
-    fs::write(dir.join("manifest.json"), doc.to_string())
-        .map_err(|e| format!("write manifest.json: {e}"))
-}
-
-pub fn read_auto_save_manifest(dir: &Path) -> Result<Option<(String, Vec<AutoSaveWorkspaceMeta>)>, String> {
-    let mp = dir.join("manifest.json");
-    if !mp.exists() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&mp).map_err(|e| format!("read {}: {e}", mp.display()))?;
-    let v: Value = serde_json::from_str(&raw).map_err(|e| format!("parse manifest.json: {e}"))?;
-    let schema = v.get("schema_version").and_then(Value::as_str).unwrap_or("");
-    if schema != AUTO_SAVE_SCHEMA_VERSION {
-        // Stale pre-V37 snapshot schema: ignore cleanly so workspaces rebuild with init_interactive.
-        return Ok(None);
-    }
-    let backend = v
-        .get("backend")
-        .and_then(Value::as_str)
-        .unwrap_or("gpu")
-        .to_string();
-    let mut out = Vec::new();
-    if let Some(arr) = v.get("workspaces").and_then(Value::as_array) {
-        for item in arr {
-            let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let subdir = item.get("subdir").and_then(Value::as_str).unwrap_or("").to_string();
-            let ws_root = PathBuf::from(
-                item.get("workspace_root")
-                    .and_then(Value::as_str)
-                    .unwrap_or("/tmp"),
-            );
-            let parent_root = item
-                .get("parent_root")
-                .and_then(Value::as_str)
-                .map(PathBuf::from);
-            let taint = WorkspaceTaint::from_str(
-                item.get("taint").and_then(Value::as_str).unwrap_or("Clean"),
-            )
-            .unwrap_or(WorkspaceTaint::Clean);
-            let imm: Vec<String> = item
-                .get("immutable_rel_paths")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| s.to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let was_active = item
-                .get("was_active")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let git_worktree = item.get("git_worktree").and_then(Value::as_object).and_then(|o| {
-                let parent_repo = PathBuf::from(o.get("parent_repo")?.as_str()?);
-                let worktree_dir = PathBuf::from(o.get("worktree_dir")?.as_str()?);
-                let branch_name = o.get("branch_name")?.as_str()?.to_string();
-                let base_head_sha = o.get("base_head_sha")?.as_str()?.to_string();
-                let trusted_git_dir = PathBuf::from(o.get("trusted_git_dir")?.as_str()?);
-                let parent_dirty_files = o
-                    .get("parent_dirty_files")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToOwned::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let promoted_commit_sha = o
-                    .get("promoted_commit_sha")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let poisoned = o.get("poisoned").and_then(Value::as_bool).unwrap_or(false);
-                Some(GitWorktreeMeta {
-                    parent_repo,
-                    worktree_dir,
-                    branch_name,
-                    base_head_sha,
-                    trusted_git_dir,
-                    parent_dirty_files,
-                    promoted_commit_sha,
-                    poisoned,
-                })
-            });
-            if !name.is_empty() && !subdir.is_empty() {
-                out.push(AutoSaveWorkspaceMeta {
-                    name,
-                    subdir,
-                    workspace_root: ws_root,
-                    parent_root,
-                    taint,
-                    immutable_rel_paths: imm,
-                    was_active,
-                    git_worktree,
-                });
-            }
-        }
-    }
-    Ok(Some((backend, out)))
 }
 
 /// Multi-workspace resident context switcher with single-active-GPU-workspace DDR5 parking.
@@ -1951,409 +1413,664 @@ impl WorkspaceManager {
         let mut total_prefill_ms = 0.0f64;
         let mut total_decode_ms = 0.0f64;
         let mut total_out_tokens = 0usize;
-        let mut total_committed_delta = 0usize;
         let mut visible_answer = String::new();
         let mut tool_steps = 0usize;
         let mut tool_calls_executed = Vec::new();
         let mut edited_files = Vec::new();
         let mut pre_turn_file_backups: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let pre_turn_tool_pins = tool_store.and_then(|s| s.snapshot_tool_pins().ok());
         let mut wasm_tool_exec_us = Vec::new();
         let mut orchestrator_latencies_us = Vec::new();
         let mut visual_frames_fed = 0usize;
         let mut visual_tokens_fed = 0usize;
         let mut pending_vision_chunks: Vec<crucible_engine::mmproj::EncodedVisionChunk> = Vec::new();
+        let mut forged_tools: Vec<String> = Vec::new();
+        let mut folded_forge_episodes = 0usize;
+        let mut evicted_forge_tokens = 0usize;
+        let mut forge_episode: Option<ForgeEpisode<ServerBranch>> = None;
+        let mut cow_session: CowBranchSession<ParkedHybridState> = CowBranchSession::default();
         let mut policy_denied = None;
         let mut turn_cancelled = false;
         let mut any_tool_forged = false;
 
-        for step_idx in 1..=(max_tool_steps + 1) {
-            if is_cancelled() {
-                turn_cancelled = true;
-                break;
-            }
-            let t_pf = Instant::now();
-            let step_vis = std::mem::take(&mut pending_vision_chunks);
-            let first_next_tok = {
-                let entry = self
-                    .workspaces
-                    .get_mut(&active)
-                    .ok_or_else(|| format!("active workspace '{active}' missing"))?;
-                let br = match &mut entry.slot {
-                    BranchSlot::ActiveGpu(b) => b,
-                    BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+        let loop_res: Result<(), String> = (|| {
+            for step_idx in 1..=(max_tool_steps + 1) {
+                if is_cancelled() {
+                    turn_cancelled = true;
+                    break;
+                }
+                let prefill_step_len = next_prefill_ids.len();
+                let t_pf = Instant::now();
+                let step_vis = std::mem::take(&mut pending_vision_chunks);
+                let (first_next_tok, mut step_pre_decode) = {
+                    let entry = self
+                        .workspaces
+                        .get_mut(&active)
+                        .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                    let br = match &mut entry.slot {
+                        BranchSlot::ActiveGpu(b) => b,
+                        BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+                    };
+                    let (st, _) = engine.prefill_tokens_with_vision(
+                        &next_prefill_ids,
+                        &step_vis,
+                        true,
+                        false,
+                        pools,
+                        br,
+                    )?;
+                    let fork_pre = engine.cow_fork(br, pools);
+                    (st.next_token, Some(fork_pre))
                 };
-                let (st, _) = engine.prefill_tokens_with_vision(
-                    &next_prefill_ids,
-                    &step_vis,
-                    true,
-                    false,
-                    pools,
-                    br,
-                )?;
-                total_committed_delta += next_prefill_ids.len();
-                st.next_token
-            };
-            total_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+                total_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+                let step_pre_ledger_len = new_ledger.len();
+                let step_pre_seq = next_seq;
 
-            if is_cancelled() {
-                turn_cancelled = true;
-                break;
-            }
+                if is_cancelled() {
+                    if let Some(mut b) = step_pre_decode.take() {
+                        b.release(pools);
+                    }
+                    turn_cancelled = true;
+                    break;
+                }
 
-            let mut filter = ToolCallStreamFilter::new();
-            let mut emit_visible = |piece: &str| {
-                visible_answer.push_str(piece);
-                on_piece(piece);
-            };
-
-            let t_dec = Instant::now();
-            let mut step_out = Vec::with_capacity(max_tokens_per_step);
-            let mut cur = first_next_tok;
-            let mut emitted_bytes = 0usize;
-            let mut res_slot = 0usize;
-
-            {
-                let entry = self
-                    .workspaces
-                    .get_mut(&active)
-                    .ok_or_else(|| format!("active workspace '{active}' missing"))?;
-                let br = match &mut entry.slot {
-                    BranchSlot::ActiveGpu(b) => b,
-                    BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+                let mut filter = ToolCallStreamFilter::new();
+                let mut emit_visible = |piece: &str| {
+                    visible_answer.push_str(piece);
+                    on_piece(piece);
                 };
-                while step_out.len() < max_tokens_per_step {
-                    if is_cancelled() {
-                        turn_cancelled = true;
-                        break;
-                    }
-                    if is_stop(cur) {
-                        break;
-                    }
-                    step_out.push(cur);
-                    let decoded = tok.decode(&step_out);
-                    if decoded.len() > emitted_bytes
-                        && !decoded[emitted_bytes..].contains('\u{FFFD}')
-                    {
-                        filter.push(&decoded[emitted_bytes..], &mut emit_visible);
-                        emitted_bytes = decoded.len();
-                    }
-                    if step_out.len() >= max_tokens_per_step || is_cancelled() {
+
+                let t_dec = Instant::now();
+                let mut step_out = Vec::with_capacity(max_tokens_per_step);
+                let mut cur = first_next_tok;
+                let mut emitted_bytes = 0usize;
+                let mut res_slot = 0usize;
+
+                let dec_res: Result<(), String> = (|| {
+                    let entry = self
+                        .workspaces
+                        .get_mut(&active)
+                        .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                    let br = match &mut entry.slot {
+                        BranchSlot::ActiveGpu(b) => b,
+                        BranchSlot::ParkedDdr5(_) => return Err("active workspace not on GPU".into()),
+                    };
+                    while step_out.len() < max_tokens_per_step {
                         if is_cancelled() {
                             turn_cancelled = true;
+                            break;
                         }
-                        break;
-                    }
+                        if is_stop(cur) {
+                            break;
+                        }
+                        step_out.push(cur);
+                        let decoded = tok.decode(&step_out);
+                        if decoded.len() > emitted_bytes
+                            && !decoded[emitted_bytes..].contains('\u{FFFD}')
+                        {
+                            filter.push(&decoded[emitted_bytes..], &mut emit_visible);
+                            emitted_bytes = decoded.len();
+                        }
+                        if step_out.len() >= max_tokens_per_step || is_cancelled() {
+                            if is_cancelled() {
+                                turn_cancelled = true;
+                            }
+                            break;
+                        }
 
-                    if mtp_enabled && step_out.len() + 1 < max_tokens_per_step {
-                        let trunk_pos = br.rope_pos().saturating_sub(1);
-                        let draft = engine.run_mtp_draft(cur, res_slot, trunk_pos, pools, br)?;
-                        let (k2, mut br_mid) =
-                            engine.forward_k2_with_mid(cur, draft.draft_token, pools, br)?;
+                        if mtp_enabled && step_out.len() + 1 < max_tokens_per_step {
+                            let trunk_pos = br.rope_pos().saturating_sub(1);
+                            let draft = engine.run_mtp_draft(cur, res_slot, trunk_pos, pools, br)?;
+                            let (k2, mut br_mid) =
+                                engine.forward_k2_with_mid(cur, draft.draft_token, pools, br)?;
 
-                        if k2.target_1 == draft.draft_token {
-                            if is_stop(k2.target_1) {
+                            if k2.target_1 == draft.draft_token {
+                                if is_stop(k2.target_1) {
+                                    br_mid.sync_mtp_kv_len_from(br);
+                                    br.release(pools);
+                                    *br = br_mid;
+                                    break;
+                                }
+                                br_mid.release(pools);
+                                step_out.push(k2.target_1);
+                                let decoded = tok.decode(&step_out);
+                                if decoded.len() > emitted_bytes
+                                    && !decoded[emitted_bytes..].contains('\u{FFFD}')
+                                {
+                                    filter.push(&decoded[emitted_bytes..], &mut emit_visible);
+                                    emitted_bytes = decoded.len();
+                                }
+                                cur = k2.bonus_2;
+                                res_slot = 1;
+                            } else {
                                 br_mid.sync_mtp_kv_len_from(br);
                                 br.release(pools);
                                 *br = br_mid;
-                                break;
+                                cur = k2.target_1;
+                                res_slot = 0;
                             }
-                            br_mid.release(pools);
-                            step_out.push(k2.target_1);
-                            let decoded = tok.decode(&step_out);
-                            if decoded.len() > emitted_bytes
-                                && !decoded[emitted_bytes..].contains('\u{FFFD}')
-                            {
-                                filter.push(&decoded[emitted_bytes..], &mut emit_visible);
-                                emitted_bytes = decoded.len();
-                            }
-                            cur = k2.bonus_2;
-                            res_slot = 1;
                         } else {
-                            br_mid.sync_mtp_kv_len_from(br);
-                            br.release(pools);
-                            *br = br_mid;
-                            cur = k2.target_1;
+                            let s = engine.forward_token(cur, true, pools, br)?;
+                            cur = s.next_token;
                             res_slot = 0;
                         }
-                    } else {
-                        let s = engine.forward_token(cur, true, pools, br)?;
-                        cur = s.next_token;
-                        res_slot = 0;
                     }
+                    Ok(())
+                })();
+                if let Err(e) = dec_res {
+                    if let Some(mut b) = step_pre_decode.take() {
+                        b.release(pools);
+                    }
+                    return Err(e);
                 }
-            }
-            total_decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
-            if turn_cancelled {
-                break;
-            }
-            let step_raw = tok.decode(&step_out);
-            if step_raw.len() > emitted_bytes {
-                filter.push(&step_raw[emitted_bytes..], &mut emit_visible);
-            }
-            filter.finish(&mut emit_visible);
-            drop(emit_visible);
-
-            total_out_tokens += step_out.len();
-            total_committed_delta += step_out.len();
-            new_ledger.push(LedgerEntry {
-                seq: next_seq,
-                role: "assistant".into(),
-                content: step_raw.clone(),
-                token_count: step_out.len(),
-            });
-            next_seq += 1;
-
-            let shared_names = tool_store
-                .map(WasmToolStore::list_tool_names)
-                .unwrap_or_default();
-            let (decision, orch_us) = orchestrator.decide_interactive_with_tools(
-                &step_raw,
-                taint.as_str(),
-                &imm_paths,
-                step_idx,
-                max_tool_steps,
-                false,
-                &shared_names,
-            )?;
-            orchestrator_latencies_us.push(orch_us);
-
-            match decision {
-                OrchestratorDecision::FinishSummary { .. }
-                | OrchestratorDecision::ContinueWithFeedback { .. }
-                | OrchestratorDecision::RequestRollbackAndRetry { .. } => {
+                total_decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
+                if turn_cancelled {
+                    if let Some(mut b) = step_pre_decode.take() {
+                        b.release(pools);
+                    }
                     break;
                 }
-                OrchestratorDecision::AbortBudget { .. } => {
-                    if is_cancelled() {
-                        turn_cancelled = true;
+                let step_raw = tok.decode(&step_out);
+                if step_raw.len() > emitted_bytes {
+                    filter.push(&step_raw[emitted_bytes..], &mut emit_visible);
+                }
+                filter.finish(&mut emit_visible);
+                drop(emit_visible);
+
+                total_out_tokens += step_out.len();
+                new_ledger.push(LedgerEntry {
+                    seq: next_seq,
+                    role: "assistant".into(),
+                    content: step_raw.clone(),
+                    token_count: step_out.len(),
+                });
+                next_seq += 1;
+
+                let shared_names = tool_store
+                    .map(WasmToolStore::list_tool_names)
+                    .unwrap_or_default();
+                let (decision, orch_us) = match orchestrator.decide_interactive_with_tools(
+                    &step_raw,
+                    taint.as_str(),
+                    &imm_paths,
+                    step_idx,
+                    max_tool_steps,
+                    false,
+                    &shared_names,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            b.release(pools);
+                        }
+                        return Err(e);
+                    }
+                };
+                orchestrator_latencies_us.push(orch_us);
+
+                match decision {
+                    OrchestratorDecision::FinishSummary { .. }
+                    | OrchestratorDecision::ContinueWithFeedback { .. }
+                    | OrchestratorDecision::RequestRollbackAndRetry { .. } => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            b.release(pools);
+                        }
                         break;
                     }
-                    // Safety net: model still emitted `<tool_call>` after step budget exhausted.
-                    // Close the dangling `<tool_call>` with a synthetic `<tool_response>` and force
-                    // one plain-text synthesis pass so stdout is never blank and ledger stays valid.
-                    let synth_prefix = "Based on the workspace files, ";
-                    let synth_user = "<tool_response>\n[tool limit reached; answer in plain text now]\n</tool_response>";
-                    let synth_chunk = format!(
-                        "<|im_end|>\n<|im_start|>user\n{synth_user}\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{synth_prefix}"
-                    );
-                    let synth_ids = tok.encode(&synth_chunk, true);
-                    new_ledger.push(LedgerEntry {
-                        seq: next_seq,
-                        role: "user".into(),
-                        content: synth_user.to_string(),
-                        token_count: synth_ids.len(),
-                    });
-                    next_seq += 1;
+                    OrchestratorDecision::AbortBudget { .. } => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            b.release(pools);
+                        }
+                        if let Some(mut ep) = forge_episode.take() {
+                            ep.base_branch.release(pools);
+                        }
+                        if is_cancelled() {
+                            turn_cancelled = true;
+                            break;
+                        }
+                        let synth_prefix = "Based on the workspace files, ";
+                        let synth_user = "<tool_response>\n[tool limit reached; answer in plain text now]\n</tool_response>";
+                        let synth_chunk = format!(
+                            "<|im_end|>\n<|im_start|>user\n{synth_user}\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{synth_prefix}"
+                        );
+                        let synth_ids = tok.encode(&synth_chunk, true);
+                        new_ledger.push(LedgerEntry {
+                            seq: next_seq,
+                            role: "user".into(),
+                            content: synth_user.to_string(),
+                            token_count: synth_ids.len(),
+                        });
+                        next_seq += 1;
 
-                    let t_spf = Instant::now();
-                    let first_synth_tok = {
-                        let entry = self
-                            .workspaces
-                            .get_mut(&active)
-                            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
-                        let br = match &mut entry.slot {
-                            BranchSlot::ActiveGpu(b) => b,
-                            BranchSlot::ParkedDdr5(_) => {
-                                return Err("active workspace not on GPU".into());
-                            }
+                        let t_spf = Instant::now();
+                        let first_synth_tok = {
+                            let entry = self
+                                .workspaces
+                                .get_mut(&active)
+                                .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                            let br = match &mut entry.slot {
+                                BranchSlot::ActiveGpu(b) => b,
+                                BranchSlot::ParkedDdr5(_) => {
+                                    return Err("active workspace not on GPU".into());
+                                }
+                            };
+                            let (st, _) =
+                                engine.prefill_tokens_batched(&synth_ids, true, false, pools, br)?;
+                            st.next_token
                         };
-                        let (st, _) = engine.prefill_tokens_batched(
-                            &synth_ids, true, false, pools, br,
-                        )?;
-                        total_committed_delta += synth_ids.len();
-                        st.next_token
-                    };
-                    total_prefill_ms += t_spf.elapsed().as_secs_f64() * 1000.0;
+                        total_prefill_ms += t_spf.elapsed().as_secs_f64() * 1000.0;
 
-                    let need_prefix = visible_answer.trim().is_empty();
-                    let mut emit_synth = |piece: &str| {
-                        visible_answer.push_str(piece);
-                        on_piece(piece);
-                    };
-                    if need_prefix {
-                        emit_synth(synth_prefix);
+                        let need_prefix = visible_answer.trim().is_empty();
+                        let mut emit_synth = |piece: &str| {
+                            visible_answer.push_str(piece);
+                            on_piece(piece);
+                        };
+                        if need_prefix {
+                            emit_synth(synth_prefix);
+                        }
+                        let mut sfilter = ToolCallStreamFilter::new();
+                        let t_sdec = Instant::now();
+                        let mut synth_out = Vec::with_capacity(max_tokens_per_step);
+                        let mut cur_s = first_synth_tok;
+                        let mut s_emitted = 0usize;
+                        {
+                            let entry = self
+                                .workspaces
+                                .get_mut(&active)
+                                .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                            let br = match &mut entry.slot {
+                                BranchSlot::ActiveGpu(b) => b,
+                                BranchSlot::ParkedDdr5(_) => {
+                                    return Err("active workspace not on GPU".into());
+                                }
+                            };
+                            while synth_out.len() < max_tokens_per_step {
+                                if is_cancelled() {
+                                    turn_cancelled = true;
+                                    break;
+                                }
+                                if is_stop(cur_s) {
+                                    break;
+                                }
+                                synth_out.push(cur_s);
+                                let decoded = tok.decode(&synth_out);
+                                if decoded.contains("<tool_call>") {
+                                    break;
+                                }
+                                if decoded.len() > s_emitted
+                                    && !decoded[s_emitted..].contains('\u{FFFD}')
+                                {
+                                    sfilter.push(&decoded[s_emitted..], &mut emit_synth);
+                                    s_emitted = decoded.len();
+                                }
+                                if synth_out.len() >= max_tokens_per_step {
+                                    break;
+                                }
+                                let s = engine.forward_token(cur_s, true, pools, br)?;
+                                cur_s = s.next_token;
+                            }
+                        }
+                        total_decode_ms += t_sdec.elapsed().as_secs_f64() * 1000.0;
+                        if turn_cancelled {
+                            break;
+                        }
+                        let s_raw = tok.decode(&synth_out);
+                        if s_raw.len() > s_emitted {
+                            sfilter.push(&s_raw[s_emitted..], &mut emit_synth);
+                        }
+                        sfilter.finish(&mut emit_synth);
+                        total_out_tokens += synth_out.len();
+                        new_ledger.push(LedgerEntry {
+                            seq: next_seq,
+                            role: "assistant".into(),
+                            content: format!(
+                                "{synth_prefix}{}",
+                                s_raw.split("<tool_call>").next().unwrap_or("")
+                            ),
+                            token_count: synth_out.len(),
+                        });
+                        break;
                     }
-                    let mut sfilter = ToolCallStreamFilter::new();
-                    let t_sdec = Instant::now();
-                    let mut synth_out = Vec::with_capacity(max_tokens_per_step);
-                    let mut cur_s = first_synth_tok;
-                    let mut s_emitted = 0usize;
-                    {
-                        let entry = self
-                            .workspaces
-                            .get_mut(&active)
-                            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
-                        let br = match &mut entry.slot {
-                            BranchSlot::ActiveGpu(b) => b,
-                            BranchSlot::ParkedDdr5(_) => {
-                                return Err("active workspace not on GPU".into());
+                    OrchestratorDecision::DenyPolicy { reason, detail } => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            b.release(pools);
+                        }
+                        let msg = format!("{reason}: {detail}");
+                        on_tool_event(&format!("denied: {msg}"));
+                        policy_denied = Some(msg);
+                        break;
+                    }
+                    OrchestratorDecision::ExecuteToolCalls { tool_calls, text, .. } => {
+                        tool_steps += 1;
+                        let trace = format_tool_trace(&tool_calls);
+                        on_tool_event(&trace);
+
+                        // Standalone model-driven `cow_branch(...)` execution:
+                        if tool_calls.len() == 1 && tool_calls[0].name == "cow_branch" {
+                            if let Some(mut ep) = forge_episode.take() {
+                                ep.base_branch.release(pools);
                             }
-                        };
-                        while synth_out.len() < max_tokens_per_step {
+                            tool_calls_executed.push("cow_branch".to_string());
+                            let pre_br = step_pre_decode.take().unwrap();
+                            let pre_ledger_slice = new_ledger[..step_pre_ledger_len].to_vec();
+                            let mut woke_branch: Option<ServerBranch> = None;
+                            let (out_msg, stub_opt) = cow_session.execute_call(
+                                pools,
+                                &tool_calls[0],
+                                taint,
+                                pre_br,
+                                pre_ledger_slice,
+                                pre_ledger_len,
+                                &ws_root,
+                                tool_store,
+                                &mut new_ledger,
+                                &mut next_seq,
+                                |p_ctx, b| engine.park_branch_to_ddr5(b, p_ctx),
+                                |p_ctx, p| engine.wake_branch_from_ddr5(p, p_ctx),
+                                |p_ctx, mut b| b.release(p_ctx),
+                                &mut woke_branch,
+                            )?;
+                            if let Some(woke) = woke_branch {
+                                let entry = self.workspaces.get_mut(&active).unwrap();
+                                if let BranchSlot::ActiveGpu(ref mut cur_br) = entry.slot {
+                                    cur_br.release(pools);
+                                }
+                                entry.slot = BranchSlot::ActiveGpu(woke);
+                            }
+
+                            let (fmt, fmt_us) =
+                                orchestrator.format_tool_response(&[("cow_branch", &out_msg)], 8192)?;
+                            orchestrator_latencies_us.push(fmt_us);
+                            let turn_body = if step_idx == max_tool_steps {
+                                inject_step_limit_note(&fmt.chatml_turn)
+                            } else {
+                                fmt.chatml_turn
+                            };
+                            if let Some(stub_asst) = stub_opt {
+                                let stub_toks = tok.encode(&stub_asst, true).len();
+                                new_ledger.push(LedgerEntry {
+                                    seq: next_seq,
+                                    role: "assistant".into(),
+                                    content: stub_asst.clone(),
+                                    token_count: stub_toks,
+                                });
+                                next_seq += 1;
+                                let chunk = format!("{stub_asst}<|im_end|>\n{turn_body}");
+                                next_prefill_ids = tok.encode(&chunk, true);
+                            } else {
+                                let delta_chunk = format!("<|im_end|>\n{turn_body}");
+                                next_prefill_ids = tok.encode(&delta_chunk, true);
+                            }
+                            let norm_resp = normalize_tool_response_chatml(&turn_body);
+                            let norm_toks = tok.encode(&norm_resp, true).len();
+                            new_ledger.push(LedgerEntry {
+                                seq: next_seq,
+                                role: "raw".into(),
+                                content: norm_resp,
+                                token_count: norm_toks,
+                            });
+                            next_seq += 1;
+                            continue;
+                        }
+
+                        // Check if this step is a pure `forge_wasm_tool` episode candidate:
+                        let is_pure_forge = !tool_calls.is_empty()
+                            && tool_calls.iter().all(|tc| tc.name == "forge_wasm_tool");
+                        if is_pure_forge {
+                            if let Some(ref mut ep) = forge_episode {
+                                if let Some(mut b) = step_pre_decode.take() {
+                                    b.release(pools);
+                                }
+                                ep.raw_tokens += prefill_step_len + step_out.len();
+                                ep.attempts += 1;
+                            } else if let Some(base_br) = step_pre_decode.take() {
+                                forge_episode = Some(ForgeEpisode {
+                                    base_branch: base_br,
+                                    base_ledger_len: step_pre_ledger_len,
+                                    base_seq: step_pre_seq,
+                                    raw_tokens: step_out.len(),
+                                    visible_prose: String::new(),
+                                    attempts: 1,
+                                });
+                            }
+                            if let Some(ref mut ep) = forge_episode {
+                                let t_trim = text.trim();
+                                if !t_trim.is_empty() {
+                                    if !ep.visible_prose.is_empty() {
+                                        ep.visible_prose.push('\n');
+                                    }
+                                    ep.visible_prose.push_str(t_trim);
+                                }
+                            }
+                        } else {
+                            if let Some(mut b) = step_pre_decode.take() {
+                                b.release(pools);
+                            }
+                            if let Some(mut ep) = forge_episode.take() {
+                                ep.base_branch.release(pools);
+                            }
+                        }
+
+                        let mut raw_outputs: Vec<(String, String)> =
+                            Vec::with_capacity(tool_calls.len());
+                        let mut step_encoded_frames: Vec<
+                            crucible_engine::mmproj::EncodedVisionChunk,
+                        > = Vec::new();
+                        let mut step_forges_ok = is_pure_forge;
+                        for tc in &tool_calls {
                             if is_cancelled() {
                                 turn_cancelled = true;
                                 break;
                             }
-                            if is_stop(cur_s) {
+                            if tc.name == "cow_branch" {
+                                tool_calls_executed.push("cow_branch".to_string());
+                                raw_outputs.push((
+                                    "cow_branch".to_string(),
+                                    "ERROR: emit cow_branch as a standalone single <tool_call> step so prior calls commit cleanly before branching".to_string(),
+                                ));
+                                continue;
+                            }
+                            tool_calls_executed.push(tc.name.clone());
+                            let res = execute_resident_tool_call_cancellable(
+                                tc,
+                                &ws_root,
+                                &imm_paths,
+                                taint,
+                                tool_store,
+                                cancel_flag,
+                            );
+                            if let Some((rel, orig_bytes)) = res.pre_edit_bytes {
+                                pre_turn_file_backups.entry(rel).or_insert(orig_bytes);
+                            }
+                            if res.cancelled || is_cancelled() {
+                                turn_cancelled = true;
                                 break;
                             }
-                            synth_out.push(cur_s);
-                            let decoded = tok.decode(&synth_out);
-                            if decoded.contains("<tool_call>") {
-                                break;
-                            }
-                            if decoded.len() > s_emitted
-                                && !decoded[s_emitted..].contains('\u{FFFD}')
-                            {
-                                sfilter.push(&decoded[s_emitted..], &mut emit_synth);
-                                s_emitted = decoded.len();
-                            }
-                            if synth_out.len() >= max_tokens_per_step {
-                                break;
-                            }
-                            let s = engine.forward_token(cur_s, true, pools, br)?;
-                            cur_s = s.next_token;
-                        }
-                    }
-                    total_decode_ms += t_sdec.elapsed().as_secs_f64() * 1000.0;
-                    if turn_cancelled {
-                        break;
-                    }
-                    let s_raw = tok.decode(&synth_out);
-                    if s_raw.len() > s_emitted {
-                        sfilter.push(&s_raw[s_emitted..], &mut emit_synth);
-                    }
-                    sfilter.finish(&mut emit_synth);
-                    total_out_tokens += synth_out.len();
-                    total_committed_delta += synth_out.len();
-                    new_ledger.push(LedgerEntry {
-                        seq: next_seq,
-                        role: "assistant".into(),
-                        content: format!("{synth_prefix}{}", s_raw.split("<tool_call>").next().unwrap_or("")),
-                        token_count: synth_out.len(),
-                    });
-                    break;
-                }
-                OrchestratorDecision::DenyPolicy { reason, detail } => {
-                    let msg = format!("{reason}: {detail}");
-                    on_tool_event(&format!("denied: {msg}"));
-                    policy_denied = Some(msg);
-                    break;
-                }
-                OrchestratorDecision::ExecuteToolCalls { tool_calls, .. } => {
-                    tool_steps += 1;
-                    let trace = format_tool_trace(&tool_calls);
-                    on_tool_event(&trace);
-
-                    let mut raw_outputs: Vec<(String, String)> = Vec::with_capacity(tool_calls.len());
-                    let mut step_encoded_frames: Vec<crucible_engine::mmproj::EncodedVisionChunk> =
-                        Vec::new();
-                    for tc in &tool_calls {
-                        if is_cancelled() {
-                            turn_cancelled = true;
-                            break;
-                        }
-                        tool_calls_executed.push(tc.name.clone());
-                        let res = execute_resident_tool_call_cancellable(
-                            tc,
-                            &ws_root,
-                            &imm_paths,
-                            taint,
-                            tool_store,
-                            cancel_flag,
-                        );
-                        if let Some((rel, orig_bytes)) = res.pre_edit_bytes {
-                            pre_turn_file_backups.entry(rel).or_insert(orig_bytes);
-                        }
-                        if res.cancelled || is_cancelled() {
-                            turn_cancelled = true;
-                            break;
-                        }
-                        if let Some(ef) = res.edited_file {
-                            if !edited_files.contains(&ef) {
-                                edited_files.push(ef);
-                            }
-                        }
-                        if let Some(we) = res.wasm_exec_us {
-                            wasm_tool_exec_us.push(we);
-                        }
-                        if res.forged_tool.is_some() {
-                            any_tool_forged = true;
-                        }
-                        let mut out_text = res.output;
-                        if engine.has_vision() {
-                            if let Some((pw, ph, ref rgb)) = res.visual_p6 {
-                                if let Ok(vis) = engine.encode_vision_ui_frame(pw, ph, rgb) {
-                                    out_text.push_str(&format!(
-                                        "\n[visual_self_attention: {pw}x{ph} rendered frame -> {}x{} ({} ViT tokens, {:.0}ms) attached below]",
-                                        vis.width,
-                                        vis.height,
-                                        vis.n_tokens(),
-                                        vis.encode_ms
-                                    ));
-                                    visual_frames_fed += 1;
-                                    visual_tokens_fed += vis.n_tokens();
-                                    step_encoded_frames.push(vis);
+                            if let Some(ef) = res.edited_file {
+                                if !edited_files.contains(&ef) {
+                                    edited_files.push(ef);
                                 }
                             }
+                            if let Some(we) = res.wasm_exec_us {
+                                wasm_tool_exec_us.push(we);
+                            }
+                            if let Some(ref ft) = res.forged_tool {
+                                any_tool_forged = true;
+                                if !forged_tools.contains(ft) {
+                                    forged_tools.push(ft.clone());
+                                }
+                            } else if tc.name == "forge_wasm_tool" {
+                                step_forges_ok = false;
+                            }
+                            let mut out_text = res.output;
+                            if engine.has_vision() {
+                                if let Some((pw, ph, ref rgb)) = res.visual_p6 {
+                                    if let Ok(vis) = engine.encode_vision_ui_frame(pw, ph, rgb) {
+                                        out_text.push_str(&format!(
+                                            "\n[visual_self_attention: {pw}x{ph} rendered frame -> {}x{} ({} ViT tokens, {:.0}ms) attached below]",
+                                            vis.width,
+                                            vis.height,
+                                            vis.n_tokens(),
+                                            vis.encode_ms
+                                        ));
+                                        visual_frames_fed += 1;
+                                        visual_tokens_fed += vis.n_tokens();
+                                        step_encoded_frames.push(vis);
+                                    }
+                                }
+                            }
+                            raw_outputs.push((res.tool_name, out_text));
                         }
-                        raw_outputs.push((res.tool_name, out_text));
-                    }
-                    if turn_cancelled {
-                        break;
-                    }
-
-                    let refs: Vec<(&str, &str)> = raw_outputs
-                        .iter()
-                        .map(|(n, o)| (n.as_str(), o.as_str()))
-                        .collect();
-                    let (fmt, fmt_us) = orchestrator.format_tool_response(&refs, 24_576)?;
-                    orchestrator_latencies_us.push(fmt_us);
-
-                    let turn_body = if step_idx == max_tool_steps {
-                        inject_step_limit_note(&fmt.chatml_turn)
-                    } else {
-                        fmt.chatml_turn
-                    };
-                    let delta_chunk = format!("<|im_end|>\n{turn_body}");
-                    if step_encoded_frames.is_empty() {
-                        next_prefill_ids = tok.encode(&delta_chunk, true);
-                    } else if let Some(split_pos) = delta_chunk.rfind("\n</tool_response>\n") {
-                        let (before, after) = delta_chunk.split_at(split_pos);
-                        let mut ids = tok.encode(before, true);
-                        for vis in &step_encoded_frames {
-                            ids.extend_from_slice(&tok.encode("\n", true));
-                            ids.push(crucible_engine::mmproj::VISION_START_TOKEN_ID);
-                            ids.extend(std::iter::repeat_n(
-                                crucible_engine::mmproj::IMAGE_PAD_TOKEN_ID,
-                                vis.n_tokens(),
-                            ));
-                            ids.push(crucible_engine::mmproj::VISION_END_TOKEN_ID);
+                        if turn_cancelled {
+                            break;
                         }
-                        ids.extend_from_slice(&tok.encode(after, true));
-                        next_prefill_ids = ids;
-                        pending_vision_chunks = step_encoded_frames;
-                    } else {
-                        next_prefill_ids = tok.encode(&delta_chunk, true);
+
+                        // Ephemeral CoW Forge Folding: when a pure `forge_wasm_tool` episode
+                        // succeeds, rewind KV+SSM to `ep.base_branch` and commit only the
+                        // compact verified interface receipt!
+                        if step_forges_ok && forge_episode.is_some() {
+                            let prose_ref = forge_episode
+                                .as_ref()
+                                .map(|e| e.visible_prose.as_str())
+                                .unwrap_or("");
+                            let (folded_asst, folded_outs, forged_names) =
+                                build_folded_forge_exchange(prose_ref, &tool_calls, tool_store);
+                            let f_refs: Vec<(&str, &str)> = folded_outs
+                                .iter()
+                                .map(|(n, o)| (n.as_str(), o.as_str()))
+                                .collect();
+                            let (f_fmt, f_us) = orchestrator.format_tool_response(&f_refs, 8192)?;
+                            orchestrator_latencies_us.push(f_us);
+                            let f_turn_body = if step_idx == max_tool_steps {
+                                inject_step_limit_note(&f_fmt.chatml_turn)
+                            } else {
+                                f_fmt.chatml_turn
+                            };
+                            let normal_refs: Vec<(&str, &str)> = raw_outputs
+                                .iter()
+                                .map(|(n, o)| (n.as_str(), o.as_str()))
+                                .collect();
+                            let (n_fmt, _) =
+                                orchestrator.format_tool_response(&normal_refs, 24_576)?;
+                            let raw_total = forge_episode.as_ref().unwrap().raw_tokens
+                                + tok
+                                    .encode(&format!("<|im_end|>\n{}", n_fmt.chatml_turn), true)
+                                    .len();
+                            let folded_chunk = format!("{folded_asst}<|im_end|>\n{f_turn_body}");
+                            let folded_ids = tok.encode(&folded_chunk, true);
+
+                            if raw_total > folded_ids.len() {
+                                let ep = forge_episode.take().unwrap();
+                                {
+                                    let entry = self.workspaces.get_mut(&active).unwrap();
+                                    if let BranchSlot::ActiveGpu(ref mut cur_br) = entry.slot {
+                                        cur_br.release(pools);
+                                    }
+                                    entry.slot = BranchSlot::ActiveGpu(ep.base_branch);
+                                }
+                                new_ledger.truncate(ep.base_ledger_len);
+                                next_seq = ep.base_seq;
+                                let f_asst_toks = tok.encode(&folded_asst, true).len();
+                                new_ledger.push(LedgerEntry {
+                                    seq: next_seq,
+                                    role: "assistant".into(),
+                                    content: folded_asst,
+                                    token_count: f_asst_toks,
+                                });
+                                next_seq += 1;
+                                let norm_resp = normalize_tool_response_chatml(&f_turn_body);
+                                let norm_toks = tok.encode(&norm_resp, true).len();
+                                new_ledger.push(LedgerEntry {
+                                    seq: next_seq,
+                                    role: "raw".into(),
+                                    content: norm_resp,
+                                    token_count: norm_toks,
+                                });
+                                next_seq += 1;
+                                let saved_toks = raw_total - folded_ids.len();
+                                folded_forge_episodes += 1;
+                                evicted_forge_tokens += saved_toks;
+                                on_tool_event(&format!(
+                                    "cow_fold: {} (attempts={}, -{} tokens evicted)",
+                                    forged_names.join(","),
+                                    ep.attempts,
+                                    saved_toks
+                                ));
+                                next_prefill_ids = folded_ids;
+                                continue;
+                            } else if let Some(mut ep) = forge_episode.take() {
+                                ep.base_branch.release(pools);
+                            }
+                        } else if step_idx == max_tool_steps {
+                            if let Some(mut ep) = forge_episode.take() {
+                                ep.base_branch.release(pools);
+                            }
+                        }
+
+                        let refs: Vec<(&str, &str)> = raw_outputs
+                            .iter()
+                            .map(|(n, o)| (n.as_str(), o.as_str()))
+                            .collect();
+                        let (fmt, fmt_us) = orchestrator.format_tool_response(&refs, 24_576)?;
+                        orchestrator_latencies_us.push(fmt_us);
+
+                        let turn_body = if step_idx == max_tool_steps {
+                            inject_step_limit_note(&fmt.chatml_turn)
+                        } else {
+                            fmt.chatml_turn
+                        };
+                        let delta_chunk = format!("<|im_end|>\n{turn_body}");
+                        if step_encoded_frames.is_empty() {
+                            next_prefill_ids = tok.encode(&delta_chunk, true);
+                        } else if let Some(split_pos) = delta_chunk.rfind("\n</tool_response>\n") {
+                            let (before, after) = delta_chunk.split_at(split_pos);
+                            let mut ids = tok.encode(before, true);
+                            for vis in &step_encoded_frames {
+                                ids.extend_from_slice(&tok.encode("\n", true));
+                                ids.push(crucible_engine::mmproj::VISION_START_TOKEN_ID);
+                                ids.extend(std::iter::repeat_n(
+                                    crucible_engine::mmproj::IMAGE_PAD_TOKEN_ID,
+                                    vis.n_tokens(),
+                                ));
+                                ids.push(crucible_engine::mmproj::VISION_END_TOKEN_ID);
+                            }
+                            ids.extend_from_slice(&tok.encode(after, true));
+                            next_prefill_ids = ids;
+                            pending_vision_chunks = step_encoded_frames;
+                        } else {
+                            next_prefill_ids = tok.encode(&delta_chunk, true);
+                        }
+                        let norm_resp = normalize_tool_response_chatml(&turn_body);
+                        let norm_toks = tok.encode(&norm_resp, true).len();
+                        new_ledger.push(LedgerEntry {
+                            seq: next_seq,
+                            role: "raw".into(),
+                            content: norm_resp,
+                            token_count: norm_toks,
+                        });
+                        next_seq += 1;
                     }
-                    let norm_resp = normalize_tool_response_chatml(&turn_body);
-                    let norm_toks = tok.encode(&norm_resp, true).len();
-                    new_ledger.push(LedgerEntry {
-                        seq: next_seq,
-                        role: "raw".into(),
-                        content: norm_resp,
-                        token_count: norm_toks,
-                    });
-                    next_seq += 1;
                 }
             }
+            Ok(())
+        })();
+
+        // Unconditionally release any unconsumed scratch CoW forge checkpoint (`0` GPU slab leaks).
+        if let Some(mut ep) = forge_episode.take() {
+            ep.base_branch.release(pools);
         }
+        let cow_branch_ops = std::mem::take(&mut cow_session.ops);
+        cow_session.clear();
+        loop_res?;
 
         if turn_cancelled {
             // Restore any workspace files edited during this cancelled turn and roll GPU KV+SSM
             // cleanly back to `pre_parked`, leaving `ledger.jsonl` untouched at `pre_ledger_len`.
             for (rel, orig_bytes) in &pre_turn_file_backups {
                 let _ = write_workspace_file_nofollow(&ws_root, rel, orig_bytes, &imm_paths);
+            }
+            if let (Some(store), Some(pins)) = (tool_store, pre_turn_tool_pins.as_ref()) {
+                let _ = store.restore_tool_pins(pins);
             }
             let entry = self
                 .workspaces
@@ -2367,6 +2084,7 @@ impl WorkspaceManager {
                 BranchSlot::ParkedDdr5(p) => engine.wake_branch_from_ddr5(p, pools)?,
                 BranchSlot::ActiveGpu(_) => unreachable!(),
             };
+            entry.committed_tokens = restored_br.tokens_committed();
             entry.slot = BranchSlot::ActiveGpu(restored_br);
 
             let decode_tok_s = if total_out_tokens == 0 {
@@ -2388,6 +2106,10 @@ impl WorkspaceManager {
                 orchestrator_latencies_us,
                 visual_frames_fed,
                 visual_tokens_fed,
+                forged_tools,
+                folded_forge_episodes,
+                evicted_forge_tokens,
+                cow_branch_ops,
                 policy_denied,
                 cancelled: true,
             });
@@ -2407,7 +2129,7 @@ impl WorkspaceManager {
             let _ = engine.prefill_tokens_batched(&end_ids, false, false, pools, br)?;
             entry.checkpoint_parked = Some(pre_parked);
             entry.checkpoint_ledger_len = Some(pre_ledger_len);
-            entry.committed_tokens += total_committed_delta + end_ids.len();
+            entry.committed_tokens = br.tokens_committed();
             entry.ledger_entries.extend(new_ledger);
             if any_tool_forged {
                 let refreshed_sys = build_interactive_system_prompt(Some(orchestrator), tool_store);
@@ -2441,6 +2163,10 @@ impl WorkspaceManager {
             orchestrator_latencies_us,
             visual_frames_fed,
             visual_tokens_fed,
+            forged_tools,
+            folded_forge_episodes,
+            evicted_forge_tokens,
+            cow_branch_ops,
             policy_denied,
             cancelled: false,
         })

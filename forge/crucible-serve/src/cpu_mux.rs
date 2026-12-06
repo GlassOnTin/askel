@@ -17,12 +17,16 @@ use crucible_engine::state_tree::{NvmeSnapshotMeta, SnapshotError};
 use crucible_runtime::gguf::QwenBpeTokenizer;
 use crucible_runtime::qwen_engine::{argmax_f32, NeuralKvBranch, QwenModel};
 use crucible_runtime::sha256::{sha256_bytes, Sha256Digest};
-use crucible_runtime::slab::{SlabKind, SlabStore};
+use crucible_runtime::slab::SlabStore;
 
 use crate::context_mgmt::{
     compact_ledger_entries, normalize_legacy_ledger_entries, normalize_tool_response_chatml,
     CompactMetrics,
 };
+use crate::cow_forge_fold::{
+    build_folded_forge_exchange, CowBranchSession, ForgeEpisode,
+};
+pub use crate::cpu_snapshot::*;
 use crate::git_worktree::{
     create_worktree_fork, format_worktree_branch_name, git_worktree_diff,
     git_worktree_diff_verified, git_worktree_rollback, git_worktree_rollback_verified,
@@ -45,252 +49,6 @@ use crate::workspace_mux::{
     write_auto_save_manifest, AskMetrics, AutoSaveWorkspaceMeta, LedgerEntry, PromoteResult,
     WorkspaceDiff, WorkspaceStatusRow, WorkspaceTaint,
 };
-
-pub const CPU_SNAPSHOT_MAGIC: [u8; 8] = *b"CRUCCPU\0";
-pub const CPU_SNAPSHOT_VERSION: u32 = 1;
-
-/// Complete parked CPU KV state in owned host RAM (`0` live slabs retained in `SlabStore`).
-#[derive(Clone)]
-pub struct ParkedCpuState {
-    pub n_layer: usize,
-    pub n_kv_embd: usize,
-    pub tokens_committed: usize,
-    /// Per-layer sequence of `(page_tokens, raw_kv_page_slab_bytes)`.
-    pub layer_pages: Vec<Vec<(usize, Vec<u8>)>>,
-    /// Optional hybrid `Qwen4FullBranch` serialized state (`SSM + PLE + KV + QSA`).
-    pub hybrid_bytes: Option<Vec<u8>>,
-}
-
-impl ParkedCpuState {
-    pub fn approx_bytes(&self) -> usize {
-        let dense: usize = self
-            .layer_pages
-            .iter()
-            .flat_map(|l| l.iter())
-            .map(|(_, b)| b.len() + 8)
-            .sum();
-        dense + self.hybrid_bytes.as_ref().map(|b| b.len()).unwrap_or(0)
-    }
-}
-
-pub fn park_cpu_branch(mut br: NeuralKvBranch) -> Result<ParkedCpuState, String> {
-    br.commit_all_tails()?;
-    let hybrid_bytes = match br.hybrid.take() {
-        Some(mut hb) => Some(hb.park_to_bytes()?),
-        None => None,
-    };
-    let mut layer_pages = Vec::with_capacity(br.n_layer);
-    for l in 0..br.n_layer {
-        let mut pages = Vec::with_capacity(br.pages[l].len());
-        for &(sid, p_toks) in br.pages[l].iter() {
-            let bytes = br.slabs.get(sid)?;
-            pages.push((p_toks, bytes));
-        }
-        layer_pages.push(pages);
-    }
-    let n_layer = br.n_layer;
-    let n_kv_embd = br.n_kv_embd;
-    let tokens_committed = br.tokens_committed;
-    let _ = br.release_all()?;
-    Ok(ParkedCpuState {
-        n_layer,
-        n_kv_embd,
-        tokens_committed,
-        layer_pages,
-        hybrid_bytes,
-    })
-}
-
-pub fn wake_cpu_branch(
-    parked: &ParkedCpuState,
-    slabs: Arc<SlabStore>,
-) -> Result<NeuralKvBranch, String> {
-    let mut br = NeuralKvBranch::new(Arc::clone(&slabs), parked.n_layer, parked.n_kv_embd);
-    for (l, pages) in parked.layer_pages.iter().enumerate() {
-        let vec_mut = Arc::make_mut(&mut br.pages[l]);
-        for (p_toks, bytes) in pages {
-            let sid = br.slabs.put(SlabKind::KvPage, bytes)?;
-            vec_mut.push((sid, *p_toks));
-        }
-    }
-    if let Some(ref hb_bytes) = parked.hybrid_bytes {
-        let hb = crucible_runtime::qwen4_full::Qwen4FullBranch::wake_from_bytes(slabs, hb_bytes)?;
-        br.hybrid = Some(Box::new(hb));
-    }
-    br.tokens_committed = parked.tokens_committed;
-    Ok(br)
-}
-
-/// Serialize a [`ParkedCpuState`] into a tamper-evident `"CRUCCPU\0"` NVMe snapshot bound to
-/// `model_head4m_sha256`, `ledger_sha256`, and full `payload_sha256`.
-pub fn save_cpu_parked_to_nvme(
-    parked: &ParkedCpuState,
-    path: &Path,
-    model_head4m_sha256: Sha256Digest,
-    ledger_sha256: Sha256Digest,
-) -> Result<NvmeSnapshotMeta, SnapshotError> {
-    let mut payload = Vec::with_capacity(parked.approx_bytes() + 256);
-    payload.extend_from_slice(&(parked.n_layer as u32).to_le_bytes());
-    payload.extend_from_slice(&(parked.n_kv_embd as u32).to_le_bytes());
-    payload.extend_from_slice(&(parked.tokens_committed as u64).to_le_bytes());
-    payload.extend_from_slice(&(parked.layer_pages.len() as u32).to_le_bytes());
-    for layer in &parked.layer_pages {
-        payload.extend_from_slice(&(layer.len() as u32).to_le_bytes());
-        for (p_toks, bytes) in layer {
-            payload.extend_from_slice(&(*p_toks as u32).to_le_bytes());
-            payload.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-            payload.extend_from_slice(bytes);
-        }
-    }
-    if let Some(ref hb) = parked.hybrid_bytes {
-        payload.extend_from_slice(b"CRUCHYB1");
-        payload.extend_from_slice(&(hb.len() as u64).to_le_bytes());
-        payload.extend_from_slice(hb);
-    }
-
-    let payload_sha256 = sha256_bytes(&payload);
-    let mut file_bytes = Vec::with_capacity(116 + payload.len());
-    file_bytes.extend_from_slice(&CPU_SNAPSHOT_MAGIC);
-    file_bytes.extend_from_slice(&CPU_SNAPSHOT_VERSION.to_le_bytes());
-    file_bytes.extend_from_slice(&model_head4m_sha256);
-    file_bytes.extend_from_slice(&ledger_sha256);
-    file_bytes.extend_from_slice(&payload_sha256);
-    file_bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    file_bytes.extend_from_slice(&payload);
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| SnapshotError::Io(format!("mkdir {}: {e}", parent.display())))?;
-    }
-    let tmp = path.with_extension("snap.tmp");
-    fs::write(&tmp, &file_bytes)
-        .map_err(|e| SnapshotError::Io(format!("write {}: {e}", tmp.display())))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| SnapshotError::Io(format!("rename {}: {e}", path.display())))?;
-
-    Ok(NvmeSnapshotMeta {
-        bytes_written: file_bytes.len(),
-        payload_sha256,
-        model_head4m_sha256,
-        ledger_sha256,
-    })
-}
-
-pub fn load_cpu_parked_from_nvme(
-    path: &Path,
-    expected_model_sha: Sha256Digest,
-    expected_ledger_sha: Sha256Digest,
-) -> Result<ParkedCpuState, SnapshotError> {
-    let raw =
-        fs::read(path).map_err(|e| SnapshotError::Io(format!("read {}: {e}", path.display())))?;
-    if raw.len() < 116 {
-        return Err(SnapshotError::SnapshotStaleOrCorrupt(
-            "CPU snapshot too short".into(),
-        ));
-    }
-    if &raw[0..8] != &CPU_SNAPSHOT_MAGIC {
-        return Err(SnapshotError::SnapshotStaleOrCorrupt(
-            "invalid CPU snapshot magic (expected CRUCCPU\\0)".into(),
-        ));
-    }
-    let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-    if ver != CPU_SNAPSHOT_VERSION {
-        return Err(SnapshotError::SnapshotStaleOrCorrupt(format!(
-            "unsupported CPU snapshot version {ver}"
-        )));
-    }
-    if &raw[12..44] != expected_model_sha.as_slice() {
-        return Err(SnapshotError::SnapshotStaleOrCorrupt(
-            "model_head4m_sha256 mismatch".into(),
-        ));
-    }
-    if &raw[44..76] != expected_ledger_sha.as_slice() {
-        return Err(SnapshotError::SnapshotStaleOrCorrupt(
-            "ledger_sha256 mismatch".into(),
-        ));
-    }
-    let stored_sha = &raw[76..108];
-    let payload_len = u64::from_le_bytes([
-        raw[108], raw[109], raw[110], raw[111], raw[112], raw[113], raw[114], raw[115],
-    ]) as usize;
-    let payload = &raw[116..];
-    if payload.len() != payload_len {
-        return Err(SnapshotError::SnapshotStaleOrCorrupt(
-            "CPU snapshot payload length mismatch".into(),
-        ));
-    }
-    let actual_sha = sha256_bytes(payload);
-    if actual_sha.as_slice() != stored_sha {
-        return Err(SnapshotError::SnapshotStaleOrCorrupt(
-            "payload_sha256 verification failed (1-byte or multi-byte corruption detected)".into(),
-        ));
-    }
-
-    let mut pos = 0usize;
-    let read_exact = |p: &mut usize, n: usize| -> Result<&[u8], SnapshotError> {
-        let end = p
-            .checked_add(n)
-            .ok_or_else(|| SnapshotError::SnapshotStaleOrCorrupt("overflow".into()))?;
-        if end > payload.len() {
-            return Err(SnapshotError::SnapshotStaleOrCorrupt("truncated".into()));
-        }
-        let s = &payload[*p..end];
-        *p = end;
-        Ok(s)
-    };
-    let read_u32 = |p: &mut usize| -> Result<u32, SnapshotError> {
-        let b = read_exact(p, 4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    let read_u64 = |p: &mut usize| -> Result<u64, SnapshotError> {
-        let b = read_exact(p, 8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    };
-
-    let n_layer = read_u32(&mut pos)? as usize;
-    let n_kv_embd = read_u32(&mut pos)? as usize;
-    let tokens_committed = read_u64(&mut pos)? as usize;
-    let nl = read_u32(&mut pos)? as usize;
-    let mut layer_pages = Vec::with_capacity(nl);
-    for _ in 0..nl {
-        let np = read_u32(&mut pos)? as usize;
-        let mut pages = Vec::with_capacity(np);
-        for _ in 0..np {
-            let p_toks = read_u32(&mut pos)? as usize;
-            let blen = read_u64(&mut pos)? as usize;
-            let bytes = read_exact(&mut pos, blen)?.to_vec();
-            pages.push((p_toks, bytes));
-        }
-        layer_pages.push(pages);
-    }
-    let hybrid_bytes = if pos < payload.len() {
-        let magic = read_exact(&mut pos, 8)?;
-        if magic != b"CRUCHYB1" {
-            return Err(SnapshotError::SnapshotStaleOrCorrupt(
-                "unexpected trailing trailer in CPU snapshot".into(),
-            ));
-        }
-        let hlen = read_u64(&mut pos)? as usize;
-        let hb = read_exact(&mut pos, hlen)?.to_vec();
-        if pos != payload.len() {
-            return Err(SnapshotError::SnapshotStaleOrCorrupt(
-                "trailing bytes after CRUCHYB1 trailer".into(),
-            ));
-        }
-        Some(hb)
-    } else {
-        None
-    };
-    Ok(ParkedCpuState {
-        n_layer,
-        n_kv_embd,
-        tokens_committed,
-        layer_pages,
-        hybrid_bytes,
-    })
-}
 
 pub enum CpuBranchSlot {
     Active(NeuralKvBranch),
@@ -1082,312 +840,590 @@ impl CpuWorkspaceManager {
         let mut tool_calls_executed = Vec::new();
         let mut edited_files = Vec::new();
         let mut pre_turn_file_backups: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let pre_turn_tool_pins = tool_store.and_then(|s| s.snapshot_tool_pins().ok());
         let mut wasm_tool_exec_us = Vec::new();
         let mut orchestrator_latencies_us = Vec::new();
+        let mut forged_tools: Vec<String> = Vec::new();
+        let mut folded_forge_episodes = 0usize;
+        let mut evicted_forge_tokens = 0usize;
+        let mut forge_episode: Option<ForgeEpisode<NeuralKvBranch>> = None;
+        let mut cow_session: CowBranchSession<ParkedCpuState> = CowBranchSession::default();
         let mut policy_denied = None;
         let mut turn_cancelled = false;
         let mut any_tool_forged = false;
 
-        for step_idx in 1..=(max_tool_steps + 1) {
-            if is_cancelled() {
-                turn_cancelled = true;
-                break;
-            }
-            let t_pf = Instant::now();
-            let mut logits = {
-                let entry = self
-                    .workspaces
-                    .get_mut(&active)
-                    .ok_or_else(|| format!("active workspace '{active}' missing"))?;
-                let br = match &mut entry.slot {
-                    CpuBranchSlot::Active(b) => b,
-                    CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
+        let loop_res: Result<(), String> = (|| {
+            for step_idx in 1..=(max_tool_steps + 1) {
+                if is_cancelled() {
+                    turn_cancelled = true;
+                    break;
+                }
+                let prefill_step_len = next_prefill_ids.len();
+                let t_pf = Instant::now();
+                let (mut logits, mut step_pre_decode) = {
+                    let entry = self
+                        .workspaces
+                        .get_mut(&active)
+                        .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                    let br = match &mut entry.slot {
+                        CpuBranchSlot::Active(b) => b,
+                        CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
+                    };
+                    let lg = model.prefill(&next_prefill_ids, br)?;
+                    let fork_pre = br.fork()?;
+                    (lg, Some(fork_pre))
                 };
-                model.prefill(&next_prefill_ids, br)?
-            };
-            total_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+                total_prefill_ms += t_pf.elapsed().as_secs_f64() * 1000.0;
+                let step_pre_ledger_len = new_ledger.len();
+                let step_pre_seq = next_seq;
 
-            if is_cancelled() {
-                turn_cancelled = true;
-                break;
-            }
+                if is_cancelled() {
+                    if let Some(mut b) = step_pre_decode.take() {
+                        let _ = b.release_all();
+                    }
+                    turn_cancelled = true;
+                    break;
+                }
 
-            let mut filter = ToolCallStreamFilter::new();
-            let mut emit_visible = |piece: &str| {
-                visible_answer.push_str(piece);
-                on_piece(piece);
-            };
-
-            let t_dec = Instant::now();
-            let mut step_out = Vec::with_capacity(max_tokens_per_step);
-            let mut emitted_bytes = 0usize;
-            {
-                let entry = self
-                    .workspaces
-                    .get_mut(&active)
-                    .ok_or_else(|| format!("active workspace '{active}' missing"))?;
-                let br = match &mut entry.slot {
-                    CpuBranchSlot::Active(b) => b,
-                    CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
+                let mut filter = ToolCallStreamFilter::new();
+                let mut emit_visible = |piece: &str| {
+                    visible_answer.push_str(piece);
+                    on_piece(piece);
                 };
-                for step in 0..max_tokens_per_step {
-                    if is_cancelled() {
-                        turn_cancelled = true;
-                        break;
-                    }
-                    let next = argmax_f32(&logits);
-                    if next == tok.eos_token_id || im_end_id == Some(next) || eot_id == Some(next) {
-                        break;
-                    }
-                    step_out.push(next);
-                    let decoded = tok.decode(&step_out);
-                    if decoded.len() > emitted_bytes
-                        && !decoded[emitted_bytes..].contains('\u{FFFD}')
-                    {
-                        filter.push(&decoded[emitted_bytes..], &mut emit_visible);
-                        emitted_bytes = decoded.len();
-                    }
-                    if step + 1 == max_tokens_per_step || is_cancelled() {
+
+                let t_dec = Instant::now();
+                let mut step_out = Vec::with_capacity(max_tokens_per_step);
+                let mut emitted_bytes = 0usize;
+                let dec_res: Result<(), String> = (|| {
+                    let entry = self
+                        .workspaces
+                        .get_mut(&active)
+                        .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                    let br = match &mut entry.slot {
+                        CpuBranchSlot::Active(b) => b,
+                        CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
+                    };
+                    for step in 0..max_tokens_per_step {
                         if is_cancelled() {
                             turn_cancelled = true;
+                            break;
+                        }
+                        let next = argmax_f32(&logits);
+                        if next == tok.eos_token_id
+                            || im_end_id == Some(next)
+                            || eot_id == Some(next)
+                        {
+                            break;
+                        }
+                        step_out.push(next);
+                        let decoded = tok.decode(&step_out);
+                        if decoded.len() > emitted_bytes
+                            && !decoded[emitted_bytes..].contains('\u{FFFD}')
+                        {
+                            filter.push(&decoded[emitted_bytes..], &mut emit_visible);
+                            emitted_bytes = decoded.len();
+                        }
+                        if step + 1 == max_tokens_per_step || is_cancelled() {
+                            if is_cancelled() {
+                                turn_cancelled = true;
+                            }
+                            break;
+                        }
+                        logits = model.forward_token(next, br)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = dec_res {
+                    if let Some(mut b) = step_pre_decode.take() {
+                        let _ = b.release_all();
+                    }
+                    return Err(e);
+                }
+                total_decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
+                if turn_cancelled {
+                    if let Some(mut b) = step_pre_decode.take() {
+                        let _ = b.release_all();
+                    }
+                    break;
+                }
+
+                let step_raw = tok.decode(&step_out);
+                if step_raw.len() > emitted_bytes {
+                    filter.push(&step_raw[emitted_bytes..], &mut emit_visible);
+                }
+                filter.finish(&mut emit_visible);
+                drop(emit_visible);
+
+                total_out_tokens += step_out.len();
+                new_ledger.push(LedgerEntry {
+                    seq: next_seq,
+                    role: "assistant".into(),
+                    content: step_raw.clone(),
+                    token_count: step_out.len(),
+                });
+                next_seq += 1;
+
+                let shared_names = tool_store
+                    .map(WasmToolStore::list_tool_names)
+                    .unwrap_or_default();
+                let (decision, orch_us) = match orchestrator.decide_interactive_with_tools(
+                    &step_raw,
+                    taint.as_str(),
+                    &imm_paths,
+                    step_idx,
+                    max_tool_steps,
+                    false,
+                    &shared_names,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            let _ = b.release_all();
+                        }
+                        return Err(e);
+                    }
+                };
+                orchestrator_latencies_us.push(orch_us);
+
+                match decision {
+                    OrchestratorDecision::FinishSummary { .. }
+                    | OrchestratorDecision::ContinueWithFeedback { .. }
+                    | OrchestratorDecision::RequestRollbackAndRetry { .. } => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            let _ = b.release_all();
                         }
                         break;
                     }
-                    logits = model.forward_token(next, br)?;
-                }
-            }
-            total_decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
-            if turn_cancelled {
-                break;
-            }
+                    OrchestratorDecision::AbortBudget { .. } => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            let _ = b.release_all();
+                        }
+                        if let Some(mut ep) = forge_episode.take() {
+                            let _ = ep.base_branch.release_all();
+                        }
+                        if is_cancelled() {
+                            turn_cancelled = true;
+                            break;
+                        }
+                        let synth_prefix = "Based on the workspace files, ";
+                        let synth_user = "<tool_response>\n[tool limit reached; answer in plain text now]\n</tool_response>";
+                        let synth_chunk = format!(
+                            "<|im_end|>\n<|im_start|>user\n{synth_user}\n<|im_end|>\n<|im_start|>assistant\n{synth_prefix}"
+                        );
+                        let synth_ids = tok.encode(&synth_chunk, true);
+                        new_ledger.push(LedgerEntry {
+                            seq: next_seq,
+                            role: "user".into(),
+                            content: synth_user.to_string(),
+                            token_count: synth_ids.len(),
+                        });
+                        next_seq += 1;
 
-            let step_raw = tok.decode(&step_out);
-            if step_raw.len() > emitted_bytes {
-                filter.push(&step_raw[emitted_bytes..], &mut emit_visible);
-            }
-            filter.finish(&mut emit_visible);
-            drop(emit_visible);
+                        let t_spf = Instant::now();
+                        let mut synth_logits = {
+                            let entry = self
+                                .workspaces
+                                .get_mut(&active)
+                                .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                            let br = match &mut entry.slot {
+                                CpuBranchSlot::Active(b) => b,
+                                CpuBranchSlot::Parked(_) => {
+                                    return Err("active workspace not live".into());
+                                }
+                            };
+                            model.prefill(&synth_ids, br)?
+                        };
+                        total_prefill_ms += t_spf.elapsed().as_secs_f64() * 1000.0;
 
-            total_out_tokens += step_out.len();
-            new_ledger.push(LedgerEntry {
-                seq: next_seq,
-                role: "assistant".into(),
-                content: step_raw.clone(),
-                token_count: step_out.len(),
-            });
-            next_seq += 1;
-
-            let shared_names = tool_store
-                .map(WasmToolStore::list_tool_names)
-                .unwrap_or_default();
-            let (decision, orch_us) = orchestrator.decide_interactive_with_tools(
-                &step_raw,
-                taint.as_str(),
-                &imm_paths,
-                step_idx,
-                max_tool_steps,
-                false,
-                &shared_names,
-            )?;
-            orchestrator_latencies_us.push(orch_us);
-
-            match decision {
-                OrchestratorDecision::FinishSummary { .. }
-                | OrchestratorDecision::ContinueWithFeedback { .. }
-                | OrchestratorDecision::RequestRollbackAndRetry { .. } => {
-                    break;
-                }
-                OrchestratorDecision::AbortBudget { .. } => {
-                    if is_cancelled() {
-                        turn_cancelled = true;
+                        let need_prefix = visible_answer.trim().is_empty();
+                        let mut emit_synth = |piece: &str| {
+                            visible_answer.push_str(piece);
+                            on_piece(piece);
+                        };
+                        if need_prefix {
+                            emit_synth(synth_prefix);
+                        }
+                        let mut sfilter = ToolCallStreamFilter::new();
+                        let t_sdec = Instant::now();
+                        let mut synth_out = Vec::with_capacity(max_tokens_per_step);
+                        let mut s_emitted = 0usize;
+                        {
+                            let entry = self
+                                .workspaces
+                                .get_mut(&active)
+                                .ok_or_else(|| format!("active workspace '{active}' missing"))?;
+                            let br = match &mut entry.slot {
+                                CpuBranchSlot::Active(b) => b,
+                                CpuBranchSlot::Parked(_) => {
+                                    return Err("active workspace not live".into());
+                                }
+                            };
+                            for sstep in 0..max_tokens_per_step {
+                                if is_cancelled() {
+                                    turn_cancelled = true;
+                                    break;
+                                }
+                                let next = argmax_f32(&synth_logits);
+                                if next == tok.eos_token_id
+                                    || im_end_id == Some(next)
+                                    || eot_id == Some(next)
+                                {
+                                    break;
+                                }
+                                synth_out.push(next);
+                                let decoded = tok.decode(&synth_out);
+                                if decoded.contains("<tool_call>") {
+                                    break;
+                                }
+                                if decoded.len() > s_emitted
+                                    && !decoded[s_emitted..].contains('\u{FFFD}')
+                                {
+                                    sfilter.push(&decoded[s_emitted..], &mut emit_synth);
+                                    s_emitted = decoded.len();
+                                }
+                                if sstep + 1 == max_tokens_per_step {
+                                    break;
+                                }
+                                synth_logits = model.forward_token(next, br)?;
+                            }
+                        }
+                        total_decode_ms += t_sdec.elapsed().as_secs_f64() * 1000.0;
+                        if turn_cancelled {
+                            break;
+                        }
+                        let s_raw = tok.decode(&synth_out);
+                        if s_raw.len() > s_emitted {
+                            sfilter.push(&s_raw[s_emitted..], &mut emit_synth);
+                        }
+                        sfilter.finish(&mut emit_synth);
+                        total_out_tokens += synth_out.len();
+                        new_ledger.push(LedgerEntry {
+                            seq: next_seq,
+                            role: "assistant".into(),
+                            content: format!(
+                                "{synth_prefix}{}",
+                                s_raw.split("<tool_call>").next().unwrap_or("")
+                            ),
+                            token_count: synth_out.len(),
+                        });
                         break;
                     }
-                    let synth_prefix = "Based on the workspace files, ";
-                    let synth_user = "<tool_response>\n[tool limit reached; answer in plain text now]\n</tool_response>";
-                    let synth_chunk = format!(
-                        "<|im_end|>\n<|im_start|>user\n{synth_user}\n<|im_end|>\n<|im_start|>assistant\n{synth_prefix}"
-                    );
-                    let synth_ids = tok.encode(&synth_chunk, true);
-                    new_ledger.push(LedgerEntry {
-                        seq: next_seq,
-                        role: "user".into(),
-                        content: synth_user.to_string(),
-                        token_count: synth_ids.len(),
-                    });
-                    next_seq += 1;
-
-                    let t_spf = Instant::now();
-                    let mut synth_logits = {
-                        let entry = self
-                            .workspaces
-                            .get_mut(&active)
-                            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
-                        let br = match &mut entry.slot {
-                            CpuBranchSlot::Active(b) => b,
-                            CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
-                        };
-                        model.prefill(&synth_ids, br)?
-                    };
-                    total_prefill_ms += t_spf.elapsed().as_secs_f64() * 1000.0;
-
-                    let need_prefix = visible_answer.trim().is_empty();
-                    let mut emit_synth = |piece: &str| {
-                        visible_answer.push_str(piece);
-                        on_piece(piece);
-                    };
-                    if need_prefix {
-                        emit_synth(synth_prefix);
+                    OrchestratorDecision::DenyPolicy { reason, detail } => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            let _ = b.release_all();
+                        }
+                        let msg = format!("{reason}: {detail}");
+                        on_tool_event(&format!("denied: {msg}"));
+                        policy_denied = Some(msg);
+                        break;
                     }
-                    let mut sfilter = ToolCallStreamFilter::new();
-                    let t_sdec = Instant::now();
-                    let mut synth_out = Vec::with_capacity(max_tokens_per_step);
-                    let mut s_emitted = 0usize;
-                    {
-                        let entry = self
-                            .workspaces
-                            .get_mut(&active)
-                            .ok_or_else(|| format!("active workspace '{active}' missing"))?;
-                        let br = match &mut entry.slot {
-                            CpuBranchSlot::Active(b) => b,
-                            CpuBranchSlot::Parked(_) => return Err("active workspace not live".into()),
-                        };
-                        for sstep in 0..max_tokens_per_step {
+                    OrchestratorDecision::ExecuteToolCalls { tool_calls, text, .. } => {
+                        tool_steps += 1;
+                        let trace = format_tool_trace(&tool_calls);
+                        on_tool_event(&trace);
+
+                        // Standalone model-driven `cow_branch(...)` execution:
+                        if tool_calls.len() == 1 && tool_calls[0].name == "cow_branch" {
+                            if let Some(mut ep) = forge_episode.take() {
+                                let _ = ep.base_branch.release_all();
+                            }
+                            tool_calls_executed.push("cow_branch".to_string());
+                            let pre_br = step_pre_decode.take().unwrap();
+                            let pre_ledger_slice = new_ledger[..step_pre_ledger_len].to_vec();
+                            let slabs_ref = Arc::clone(&self.slabs);
+                            let mut woke_branch: Option<NeuralKvBranch> = None;
+                            let mut unit_ctx = ();
+                            let (out_msg, stub_opt) = cow_session.execute_call(
+                                &mut unit_ctx,
+                                &tool_calls[0],
+                                taint,
+                                pre_br,
+                                pre_ledger_slice,
+                                pre_ledger_len,
+                                &ws_root,
+                                tool_store,
+                                &mut new_ledger,
+                                &mut next_seq,
+                                |_, b| park_cpu_branch(b),
+                                |_, p| wake_cpu_branch(p, Arc::clone(&slabs_ref)),
+                                |_, mut b| {
+                                    let _ = b.release_all();
+                                },
+                                &mut woke_branch,
+                            )?;
+                            if let Some(woke) = woke_branch {
+                                let entry = self.workspaces.get_mut(&active).unwrap();
+                                if let CpuBranchSlot::Active(ref mut cur_br) = entry.slot {
+                                    let _ = cur_br.release_all();
+                                }
+                                entry.slot = CpuBranchSlot::Active(woke);
+                            }
+
+                            let (fmt, fmt_us) =
+                                orchestrator.format_tool_response(&[("cow_branch", &out_msg)], 8192)?;
+                            orchestrator_latencies_us.push(fmt_us);
+                            let formatted_turn = if step_idx == max_tool_steps {
+                                inject_step_limit_note(&fmt.chatml_turn)
+                            } else {
+                                fmt.chatml_turn
+                            };
+                            let turn_clean = formatted_turn
+                                .strip_suffix("<think>\n\n</think>\n\n")
+                                .unwrap_or(&formatted_turn);
+                            if let Some(stub_asst) = stub_opt {
+                                let stub_toks = tok.encode(&stub_asst, true).len();
+                                new_ledger.push(LedgerEntry {
+                                    seq: next_seq,
+                                    role: "assistant".into(),
+                                    content: stub_asst.clone(),
+                                    token_count: stub_toks,
+                                });
+                                next_seq += 1;
+                                let chunk = format!("{stub_asst}<|im_end|>\n{turn_clean}");
+                                next_prefill_ids = tok.encode(&chunk, true);
+                            } else {
+                                let delta_chunk = format!("<|im_end|>\n{turn_clean}");
+                                next_prefill_ids = tok.encode(&delta_chunk, true);
+                            }
+                            let norm_resp = normalize_tool_response_chatml(turn_clean);
+                            let norm_toks = tok.encode(&norm_resp, true).len();
+                            new_ledger.push(LedgerEntry {
+                                seq: next_seq,
+                                role: "raw".into(),
+                                content: norm_resp,
+                                token_count: norm_toks,
+                            });
+                            next_seq += 1;
+                            continue;
+                        }
+
+                        // Check if this step is a pure `forge_wasm_tool` episode candidate:
+                        let is_pure_forge = !tool_calls.is_empty()
+                            && tool_calls.iter().all(|tc| tc.name == "forge_wasm_tool");
+                        if is_pure_forge {
+                            if let Some(ref mut ep) = forge_episode {
+                                if let Some(mut b) = step_pre_decode.take() {
+                                    let _ = b.release_all();
+                                }
+                                ep.raw_tokens += prefill_step_len + step_out.len();
+                                ep.attempts += 1;
+                            } else if let Some(base_br) = step_pre_decode.take() {
+                                forge_episode = Some(ForgeEpisode {
+                                    base_branch: base_br,
+                                    base_ledger_len: step_pre_ledger_len,
+                                    base_seq: step_pre_seq,
+                                    raw_tokens: step_out.len(),
+                                    visible_prose: String::new(),
+                                    attempts: 1,
+                                });
+                            }
+                            if let Some(ref mut ep) = forge_episode {
+                                let t_trim = text.trim();
+                                if !t_trim.is_empty() {
+                                    if !ep.visible_prose.is_empty() {
+                                        ep.visible_prose.push('\n');
+                                    }
+                                    ep.visible_prose.push_str(t_trim);
+                                }
+                            }
+                        } else {
+                            if let Some(mut b) = step_pre_decode.take() {
+                                let _ = b.release_all();
+                            }
+                            if let Some(mut ep) = forge_episode.take() {
+                                let _ = ep.base_branch.release_all();
+                            }
+                        }
+
+                        let mut raw_outputs: Vec<(String, String)> =
+                            Vec::with_capacity(tool_calls.len());
+                        let mut step_forges_ok = is_pure_forge;
+                        for tc in &tool_calls {
                             if is_cancelled() {
                                 turn_cancelled = true;
                                 break;
                             }
-                            let next = argmax_f32(&synth_logits);
-                            if next == tok.eos_token_id
-                                || im_end_id == Some(next)
-                                || eot_id == Some(next)
-                            {
+                            if tc.name == "cow_branch" {
+                                tool_calls_executed.push("cow_branch".to_string());
+                                raw_outputs.push((
+                                    "cow_branch".to_string(),
+                                    "ERROR: emit cow_branch as a standalone single <tool_call> step so prior calls commit cleanly before branching".to_string(),
+                                ));
+                                continue;
+                            }
+                            tool_calls_executed.push(tc.name.clone());
+                            let res = execute_resident_tool_call_cancellable(
+                                tc,
+                                &ws_root,
+                                &imm_paths,
+                                taint,
+                                tool_store,
+                                cancel_flag,
+                            );
+                            if let Some((rel, orig_bytes)) = res.pre_edit_bytes {
+                                pre_turn_file_backups.entry(rel).or_insert(orig_bytes);
+                            }
+                            if res.cancelled || is_cancelled() {
+                                turn_cancelled = true;
                                 break;
                             }
-                            synth_out.push(next);
-                            let decoded = tok.decode(&synth_out);
-                            if decoded.contains("<tool_call>") {
-                                break;
+                            if let Some(ef) = res.edited_file {
+                                if !edited_files.contains(&ef) {
+                                    edited_files.push(ef);
+                                }
                             }
-                            if decoded.len() > s_emitted
-                                && !decoded[s_emitted..].contains('\u{FFFD}')
-                            {
-                                sfilter.push(&decoded[s_emitted..], &mut emit_synth);
-                                s_emitted = decoded.len();
+                            if let Some(we) = res.wasm_exec_us {
+                                wasm_tool_exec_us.push(we);
                             }
-                            if sstep + 1 == max_tokens_per_step {
-                                break;
+                            if let Some(ref ft) = res.forged_tool {
+                                any_tool_forged = true;
+                                if !forged_tools.contains(ft) {
+                                    forged_tools.push(ft.clone());
+                                }
+                            } else if tc.name == "forge_wasm_tool" {
+                                step_forges_ok = false;
                             }
-                            synth_logits = model.forward_token(next, br)?;
+                            raw_outputs.push((res.tool_name, res.output));
                         }
-                    }
-                    total_decode_ms += t_sdec.elapsed().as_secs_f64() * 1000.0;
-                    if turn_cancelled {
-                        break;
-                    }
-                    let s_raw = tok.decode(&synth_out);
-                    if s_raw.len() > s_emitted {
-                        sfilter.push(&s_raw[s_emitted..], &mut emit_synth);
-                    }
-                    sfilter.finish(&mut emit_synth);
-                    total_out_tokens += synth_out.len();
-                    new_ledger.push(LedgerEntry {
-                        seq: next_seq,
-                        role: "assistant".into(),
-                        content: format!(
-                            "{synth_prefix}{}",
-                            s_raw.split("<tool_call>").next().unwrap_or("")
-                        ),
-                        token_count: synth_out.len(),
-                    });
-                    break;
-                }
-                OrchestratorDecision::DenyPolicy { reason, detail } => {
-                    let msg = format!("{reason}: {detail}");
-                    on_tool_event(&format!("denied: {msg}"));
-                    policy_denied = Some(msg);
-                    break;
-                }
-                OrchestratorDecision::ExecuteToolCalls { tool_calls, .. } => {
-                    tool_steps += 1;
-                    let trace = format_tool_trace(&tool_calls);
-                    on_tool_event(&trace);
-
-                    let mut raw_outputs: Vec<(String, String)> = Vec::with_capacity(tool_calls.len());
-                    for tc in &tool_calls {
-                        if is_cancelled() {
-                            turn_cancelled = true;
+                        if turn_cancelled {
                             break;
                         }
-                        tool_calls_executed.push(tc.name.clone());
-                        let res = execute_resident_tool_call_cancellable(
-                            tc,
-                            &ws_root,
-                            &imm_paths,
-                            taint,
-                            tool_store,
-                            cancel_flag,
-                        );
-                        if let Some((rel, orig_bytes)) = res.pre_edit_bytes {
-                            pre_turn_file_backups.entry(rel).or_insert(orig_bytes);
-                        }
-                        if res.cancelled || is_cancelled() {
-                            turn_cancelled = true;
-                            break;
-                        }
-                        if let Some(ef) = res.edited_file {
-                            if !edited_files.contains(&ef) {
-                                edited_files.push(ef);
+
+                        // Ephemeral CoW Forge Folding on CPU:
+                        if step_forges_ok && forge_episode.is_some() {
+                            let prose_ref = forge_episode
+                                .as_ref()
+                                .map(|e| e.visible_prose.as_str())
+                                .unwrap_or("");
+                            let (folded_asst, folded_outs, forged_names) =
+                                build_folded_forge_exchange(prose_ref, &tool_calls, tool_store);
+                            let f_refs: Vec<(&str, &str)> = folded_outs
+                                .iter()
+                                .map(|(n, o)| (n.as_str(), o.as_str()))
+                                .collect();
+                            let (f_fmt, f_us) = orchestrator.format_tool_response(&f_refs, 8192)?;
+                            orchestrator_latencies_us.push(f_us);
+                            let f_formatted = if step_idx == max_tool_steps {
+                                inject_step_limit_note(&f_fmt.chatml_turn)
+                            } else {
+                                f_fmt.chatml_turn
+                            };
+                            let f_turn_clean = f_formatted
+                                .strip_suffix("<think>\n\n</think>\n\n")
+                                .unwrap_or(&f_formatted);
+
+                            let normal_refs: Vec<(&str, &str)> = raw_outputs
+                                .iter()
+                                .map(|(n, o)| (n.as_str(), o.as_str()))
+                                .collect();
+                            let (n_fmt, _) =
+                                orchestrator.format_tool_response(&normal_refs, 24_576)?;
+                            let n_clean = n_fmt
+                                .chatml_turn
+                                .strip_suffix("<think>\n\n</think>\n\n")
+                                .unwrap_or(&n_fmt.chatml_turn);
+                            let raw_total = forge_episode.as_ref().unwrap().raw_tokens
+                                + tok.encode(&format!("<|im_end|>\n{n_clean}"), true).len();
+                            let folded_chunk = format!("{folded_asst}<|im_end|>\n{f_turn_clean}");
+                            let folded_ids = tok.encode(&folded_chunk, true);
+
+                            if raw_total > folded_ids.len() {
+                                let ep = forge_episode.take().unwrap();
+                                {
+                                    let entry = self.workspaces.get_mut(&active).unwrap();
+                                    if let CpuBranchSlot::Active(ref mut cur_br) = entry.slot {
+                                        let _ = cur_br.release_all();
+                                    }
+                                    entry.slot = CpuBranchSlot::Active(ep.base_branch);
+                                }
+                                new_ledger.truncate(ep.base_ledger_len);
+                                next_seq = ep.base_seq;
+                                let f_asst_toks = tok.encode(&folded_asst, true).len();
+                                new_ledger.push(LedgerEntry {
+                                    seq: next_seq,
+                                    role: "assistant".into(),
+                                    content: folded_asst,
+                                    token_count: f_asst_toks,
+                                });
+                                next_seq += 1;
+                                let norm_resp = normalize_tool_response_chatml(f_turn_clean);
+                                let norm_toks = tok.encode(&norm_resp, true).len();
+                                new_ledger.push(LedgerEntry {
+                                    seq: next_seq,
+                                    role: "raw".into(),
+                                    content: norm_resp,
+                                    token_count: norm_toks,
+                                });
+                                next_seq += 1;
+                                let saved_toks = raw_total - folded_ids.len();
+                                folded_forge_episodes += 1;
+                                evicted_forge_tokens += saved_toks;
+                                on_tool_event(&format!(
+                                    "cow_fold: {} (attempts={}, -{} tokens evicted)",
+                                    forged_names.join(","),
+                                    ep.attempts,
+                                    saved_toks
+                                ));
+                                next_prefill_ids = folded_ids;
+                                continue;
+                            } else if let Some(mut ep) = forge_episode.take() {
+                                let _ = ep.base_branch.release_all();
+                            }
+                        } else if step_idx == max_tool_steps {
+                            if let Some(mut ep) = forge_episode.take() {
+                                let _ = ep.base_branch.release_all();
                             }
                         }
-                        if let Some(we) = res.wasm_exec_us {
-                            wasm_tool_exec_us.push(we);
-                        }
-                        if res.forged_tool.is_some() {
-                            any_tool_forged = true;
-                        }
-                        raw_outputs.push((res.tool_name, res.output));
-                    }
-                    if turn_cancelled {
-                        break;
-                    }
 
-                    let refs: Vec<(&str, &str)> = raw_outputs
-                        .iter()
-                        .map(|(n, o)| (n.as_str(), o.as_str()))
-                        .collect();
-                    let (fmt, fmt_us) = orchestrator.format_tool_response(&refs, 24_576)?;
-                    orchestrator_latencies_us.push(fmt_us);
+                        let refs: Vec<(&str, &str)> = raw_outputs
+                            .iter()
+                            .map(|(n, o)| (n.as_str(), o.as_str()))
+                            .collect();
+                        let (fmt, fmt_us) = orchestrator.format_tool_response(&refs, 24_576)?;
+                        orchestrator_latencies_us.push(fmt_us);
 
-                    let formatted_turn = if step_idx == max_tool_steps {
-                        inject_step_limit_note(&fmt.chatml_turn)
-                    } else {
-                        fmt.chatml_turn
-                    };
-                    // CPU Qwen2.5 does not use `<think>\n\n</think>\n\n` prefill header
-                    let turn_clean = formatted_turn
-                        .strip_suffix("<think>\n\n</think>\n\n")
-                        .unwrap_or(&formatted_turn);
-                    let delta_chunk = format!("<|im_end|>\n{turn_clean}");
-                    next_prefill_ids = tok.encode(&delta_chunk, true);
-                    let norm_resp = normalize_tool_response_chatml(turn_clean);
-                    let norm_toks = tok.encode(&norm_resp, true).len();
-                    new_ledger.push(LedgerEntry {
-                        seq: next_seq,
-                        role: "raw".into(),
-                        content: norm_resp,
-                        token_count: norm_toks,
-                    });
-                    next_seq += 1;
+                        let formatted_turn = if step_idx == max_tool_steps {
+                            inject_step_limit_note(&fmt.chatml_turn)
+                        } else {
+                            fmt.chatml_turn
+                        };
+                        let turn_clean = formatted_turn
+                            .strip_suffix("<think>\n\n</think>\n\n")
+                            .unwrap_or(&formatted_turn);
+                        let delta_chunk = format!("<|im_end|>\n{turn_clean}");
+                        next_prefill_ids = tok.encode(&delta_chunk, true);
+                        let norm_resp = normalize_tool_response_chatml(turn_clean);
+                        let norm_toks = tok.encode(&norm_resp, true).len();
+                        new_ledger.push(LedgerEntry {
+                            seq: next_seq,
+                            role: "raw".into(),
+                            content: norm_resp,
+                            token_count: norm_toks,
+                        });
+                        next_seq += 1;
+                    }
                 }
             }
+            Ok(())
+        })();
+
+        if let Some(mut ep) = forge_episode.take() {
+            let _ = ep.base_branch.release_all();
         }
+        let cow_branch_ops = std::mem::take(&mut cow_session.ops);
+        cow_session.clear();
+        loop_res?;
 
         if turn_cancelled {
             for (rel, orig_bytes) in &pre_turn_file_backups {
                 let _ = write_workspace_file_nofollow(&ws_root, rel, orig_bytes, &imm_paths);
             }
+            if let (Some(store), Some(pins)) = (tool_store, pre_turn_tool_pins.as_ref()) {
+                let _ = store.restore_tool_pins(pins);
+            }
             let restored = wake_cpu_branch(&pre_parked, Arc::clone(&self.slabs))?;
             if let Some(entry) = self.workspaces.get_mut(&active) {
+                entry.committed_tokens = restored.tokens_committed;
                 let old_slot = std::mem::replace(&mut entry.slot, CpuBranchSlot::Active(restored));
                 if let CpuBranchSlot::Active(mut dirty_br) = old_slot {
                     let _ = dirty_br.release_all();
@@ -1412,6 +1448,10 @@ impl CpuWorkspaceManager {
                 orchestrator_latencies_us,
                 visual_frames_fed: 0,
                 visual_tokens_fed: 0,
+                forged_tools,
+                folded_forge_episodes,
+                evicted_forge_tokens,
+                cow_branch_ops,
                 policy_denied,
                 cancelled: true,
             });
@@ -1465,6 +1505,10 @@ impl CpuWorkspaceManager {
             orchestrator_latencies_us,
             visual_frames_fed: 0,
             visual_tokens_fed: 0,
+            forged_tools,
+            folded_forge_episodes,
+            evicted_forge_tokens,
+            cow_branch_ops,
             policy_denied,
             cancelled: false,
         })

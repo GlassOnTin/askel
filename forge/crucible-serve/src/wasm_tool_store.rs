@@ -346,7 +346,7 @@ impl ToolComposer for WasmToolStoreInner {
         if t.is_empty() {
             return Err("InvalidComposeTarget: empty target".into());
         }
-        let sandbox_key = if let Some((opt_name, sha)) = t.split_once('@') {
+        let (sandbox_key, has_cas) = if let Some((opt_name, sha)) = t.split_once('@') {
             if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!(
                     "InvalidComposeDigest: expected 64-char hex sha256 after '@', got '{sha}'"
@@ -360,6 +360,7 @@ impl ToolComposer for WasmToolStoreInner {
                 opt_name
             };
             let wasm_bytes = store.verify_and_read_blob(label, &sha_lc)?;
+            let cas_flag = wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
             let key = format!("@blob_{sha_lc}");
             let already = self
                 .loaded_sha
@@ -375,7 +376,7 @@ impl ToolComposer for WasmToolStoreInner {
                     g.insert(key.clone(), sha_lc);
                 }
             }
-            key
+            (key, cas_flag)
         } else {
             validate_tool_name(t)?;
             let map = store.read_index_map()?;
@@ -384,6 +385,7 @@ impl ToolComposer for WasmToolStoreInner {
             })?;
             store.verify_entry_signature(entry)?;
             let wasm_bytes = store.verify_and_read_blob(t, &entry.sha256)?;
+            let cas_flag = wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
             let already = self
                 .loaded_sha
                 .lock()
@@ -398,12 +400,17 @@ impl ToolComposer for WasmToolStoreInner {
                     g.insert(t.to_string(), entry.sha256.clone());
                 }
             }
-            t.to_string()
+            (t.to_string(), cas_flag)
         };
 
+        let base_limits = if has_cas {
+            WasmResourceLimits::compute()
+        } else {
+            WasmResourceLimits::default()
+        };
         let limits = WasmResourceLimits {
             max_fuel: fuel_budget.max(1),
-            ..WasmResourceLimits::default()
+            ..base_limits
         };
         // Zero ambient hardware escalation: composed inner calls never inherit `hw_bus`.
         let res = self.sandbox.run_tool_with_all_caps(
@@ -529,6 +536,24 @@ impl WasmToolStore {
 
     pub fn proc_maps_audit() -> Result<ProcessMapsAudit, String> {
         inspect_proc_self_maps()
+    }
+
+    /// Snapshot the signed active tool index (`name -> WasmToolEntry`) for CoW design branches.
+    pub fn snapshot_tool_pins(&self) -> Result<BTreeMap<String, WasmToolEntry>, String> {
+        self.read_index_map()
+    }
+
+    /// Atomically restore a previously snapshotted signed tool index, re-verifying every Ed25519
+    /// signature and invalidating in-memory `loaded_sha` caches so reverted tools reload cleanly.
+    pub fn restore_tool_pins(&self, pins: &BTreeMap<String, WasmToolEntry>) -> Result<(), String> {
+        for entry in pins.values() {
+            self.verify_entry_signature(entry)?;
+        }
+        self.write_index_map_atomic(pins)?;
+        if let Ok(mut g) = self.loaded_sha.lock() {
+            g.clear();
+        }
+        Ok(())
     }
 
     fn seed_builtin_artifacts(&self) {

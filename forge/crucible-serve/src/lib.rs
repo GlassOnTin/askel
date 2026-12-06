@@ -5,15 +5,19 @@
 pub mod agent_loop;
 pub mod cli_ux;
 pub mod context_mgmt;
+pub mod cow_forge_fold;
 pub mod cpu_mux;
+pub mod cpu_snapshot;
 pub mod git_worktree;
 pub mod hw_bus;
 pub(crate) mod hw_pcm;
 pub(crate) mod hw_probe;
+pub mod hw_setting;
 pub(crate) mod hw_spec;
 pub mod line_editor;
 pub mod model_catalog;
 pub(crate) mod model_pull;
+pub mod mux_types;
 #[allow(dead_code)]
 pub mod protocol;
 pub mod resident_tools;

@@ -341,6 +341,10 @@ pub struct ToolAskMetrics {
     pub orchestrator_latencies_us: Vec<f64>,
     pub visual_frames_fed: usize,
     pub visual_tokens_fed: usize,
+    pub forged_tools: Vec<String>,
+    pub folded_forge_episodes: usize,
+    pub evicted_forge_tokens: usize,
+    pub cow_branch_ops: Vec<String>,
     pub policy_denied: Option<String>,
     pub cancelled: bool,
 }
@@ -617,6 +621,24 @@ pub fn format_tool_trace(calls: &[ParsedToolCall]) -> String {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            "cow_branch" => {
+                let op = c
+                    .input
+                    .get("op")
+                    .or_else(|| c.input.get("action"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let name = c
+                    .input
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match name {
+                    Some(n) => format!("op={op}, name={n}"),
+                    None => format!("op={op}"),
+                }
+            }
             "run_cargo_test" => {
                 let pkg = c
                     .input
