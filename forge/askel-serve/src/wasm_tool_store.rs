@@ -79,6 +79,7 @@ pub struct WasmToolEntry {
     pub prev_sha256: Option<String>,
     pub max_selftest_fuel: u64,
     pub test_cases: Vec<WasmToolTestCase>,
+    pub quickcheck_laws: Vec<String>,
 }
 
 /// Telemetry and output from a verified `invoke_wasm_tool` execution.
@@ -561,15 +562,8 @@ impl WasmToolStore {
                 }
             }
             let _ = self.register_signed_version(
-                spec.name,
-                spec.description,
-                &spec.wasm_bytes,
-                spec.rust_source.as_deref(),
-                None,
-                1,
-                spec.max_selftest_fuel,
-                &spec.test_cases,
-                false,
+                spec.name, spec.description, &spec.wasm_bytes, spec.rust_source.as_deref(),
+                None, 1, spec.max_selftest_fuel, &spec.test_cases, &[], false,
             );
         }
     }
@@ -610,6 +604,12 @@ impl WasmToolStore {
             .collect()
     }
 
+    fn parse_string_vec_json(val: Option<&Value>) -> Vec<String> {
+        val.and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
     fn read_index_map(&self) -> Result<BTreeMap<String, WasmToolEntry>, String> {
         if !self.index_path.exists() {
             return Ok(BTreeMap::new());
@@ -621,56 +621,22 @@ impl WasmToolStore {
         let mut map = BTreeMap::new();
         if let Some(arr) = doc.get("tools").and_then(Value::as_array) {
             for item in arr {
+                let s_field = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let opt_s = |k: &str| item.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
                 let entry = WasmToolEntry {
-                    name: item.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-                    description: item
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    sha256: item
-                        .get("sha256")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    byte_len: item
-                        .get("byte_len")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize,
-                    author_pubkey_hex: item
-                        .get("author_pubkey_hex")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    signature_hex: item
-                        .get("signature_hex")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    sig_version: item
-                        .get("sig_version")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1) as u8,
-                    version: item
-                        .get("version")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1)
-                        .max(1) as u32,
-                    source_sha256: item
-                        .get("source_sha256")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                    prev_sha256: item
-                        .get("prev_sha256")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                    max_selftest_fuel: item
-                        .get("max_selftest_fuel")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
+                    name: s_field("name"),
+                    description: s_field("description"),
+                    sha256: s_field("sha256"),
+                    byte_len: item.get("byte_len").and_then(Value::as_u64).unwrap_or(0) as usize,
+                    author_pubkey_hex: s_field("author_pubkey_hex"),
+                    signature_hex: s_field("signature_hex"),
+                    sig_version: item.get("sig_version").and_then(Value::as_u64).unwrap_or(1) as u8,
+                    version: item.get("version").and_then(Value::as_u64).unwrap_or(1).max(1) as u32,
+                    source_sha256: opt_s("source_sha256"),
+                    prev_sha256: opt_s("prev_sha256"),
+                    max_selftest_fuel: item.get("max_selftest_fuel").and_then(Value::as_u64).unwrap_or(0),
                     test_cases: Self::parse_test_cases_json(item.get("test_cases")),
+                    quickcheck_laws: Self::parse_string_vec_json(item.get("quickcheck_laws")),
                 };
                 if !entry.name.is_empty() {
                     map.insert(entry.name.clone(), entry);
@@ -697,6 +663,7 @@ impl WasmToolStore {
                     "prev_sha256": e.prev_sha256,
                     "max_selftest_fuel": e.max_selftest_fuel,
                     "test_cases": Self::test_cases_to_json(&e.test_cases),
+                    "quickcheck_laws": e.quickcheck_laws,
                 })
             })
             .collect();
@@ -825,6 +792,7 @@ impl WasmToolStore {
         version: u32,
         max_selftest_fuel: u64,
         test_cases: &[WasmToolTestCase],
+        quickcheck_laws: &[String],
         precompile_now: bool,
     ) -> Result<(WasmToolEntry, WasmStaticInspection, f64), String> {
         validate_tool_name(name)?;
@@ -848,6 +816,7 @@ impl WasmToolStore {
             "prev_sha256": prev_sha256,
             "max_selftest_fuel": max_selftest_fuel,
             "test_cases": Self::test_cases_to_json(test_cases),
+            "quickcheck_laws": quickcheck_laws,
         });
         let meta_path = self.meta_dir.join(format!("{sha256}.json"));
         Self::write_file_atomic(
@@ -880,6 +849,7 @@ impl WasmToolStore {
             prev_sha256,
             max_selftest_fuel,
             test_cases: test_cases.to_vec(),
+            quickcheck_laws: quickcheck_laws.to_vec(),
         };
 
         let aot_ms = if precompile_now {
@@ -1078,8 +1048,14 @@ impl WasmToolStore {
             si.imports.len(),
             si.exports.join(", ")
         ));
+        let replay_cap = if si.blob_imports.is_empty() { 50_000_000u64 } else { 500_000_000u64 };
+        let laws_lbl = if e.quickcheck_laws.is_empty() {
+            "(none)".to_string()
+        } else {
+            e.quickcheck_laws.join(", ")
+        };
         out.push_str(&format!(
-            "selftest: {} regression case(s), max_fuel_used={} / 10000000\n",
+            "selftest: {} regression case(s), quickcheck_laws=[{laws_lbl}], max_fuel_used={} / {replay_cap}\n",
             e.test_cases.len(),
             e.max_selftest_fuel
         ));
@@ -1313,7 +1289,10 @@ impl WasmToolStore {
                 ));
             }
             if !tc.expected_output_substr.is_empty()
-                && !st_res.stdout.contains(&tc.expected_output_substr)
+                && !crate::wasm_guest_shims::output_satisfies_expectation(
+                    &st_res.stdout,
+                    &tc.expected_output_substr,
+                )
             {
                 let preview: String = if st_res.stdout.chars().count() > 320 {
                     let head: String = st_res.stdout.chars().take(320).collect();
@@ -1346,8 +1325,19 @@ impl WasmToolStore {
                 };
         }
 
+        let mut cumulative_laws: Vec<String> = prev_entry
+            .as_ref()
+            .map(|p| p.quickcheck_laws.clone())
+            .unwrap_or_default();
         if let Some(ref law) = parsed_law {
-            let qc = run_quickcheck_on_loaded(&self.sandbox, &selftest_key, self, law, 64)?;
+            let lbl = law.label();
+            if !cumulative_laws.contains(&lbl) {
+                cumulative_laws.push(lbl);
+            }
+        }
+        for law_spec in &cumulative_laws {
+            let law = QuickCheckLaw::parse(law_spec)?;
+            let qc = run_quickcheck_on_loaded(&self.sandbox, &selftest_key, self, &law, 64)?;
             total_selftest_us += qc.total_exec_us;
             max_selftest_fuel = max_selftest_fuel.max(qc.max_fuel);
         }
@@ -1363,8 +1353,6 @@ impl WasmToolStore {
             None => (1, None, None),
         };
 
-        // Do not store empty no-op `("", "")` synthetic test cases if `expected_output_substr` was empty
-        // unless it was the sole case and `test_input` was non-empty.
         let persisted_cases: Vec<WasmToolTestCase> = cumulative
             .into_iter()
             .filter(|c| !c.input.is_empty() || !c.expected_output_substr.is_empty())
@@ -1372,15 +1360,8 @@ impl WasmToolStore {
         let total_test_cases = persisted_cases.len();
 
         let (entry, _, aot_ms) = self.register_signed_version(
-            name,
-            desc,
-            &wasm_bytes,
-            Some(rust_source),
-            prev_sha_link,
-            next_version,
-            max_selftest_fuel,
-            &persisted_cases,
-            true,
+            name, desc, &wasm_bytes, Some(rust_source), prev_sha_link,
+            next_version, max_selftest_fuel, &persisted_cases, &cumulative_laws, true,
         )?;
         self.forge_count.fetch_add(1, Ordering::Relaxed);
         Ok(ForgeOutcome {
@@ -1435,6 +1416,20 @@ impl WasmToolStore {
         wasm_bytes: &[u8],
         rust_source: Option<&str>,
         extra_cases: &[WasmToolTestCase],
+    ) -> Result<ForgeOutcome, String> {
+        self.import_wasm_bytes_with_meta(name, description, wasm_bytes, rust_source, extra_cases, 1, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_wasm_bytes_with_meta(
+        &self,
+        name: &str,
+        description: &str,
+        wasm_bytes: &[u8],
+        rust_source: Option<&str>,
+        extra_cases: &[WasmToolTestCase],
+        min_version: u32,
+        quickcheck_laws: &[String],
     ) -> Result<ForgeOutcome, String> {
         validate_tool_name(name)?;
         let desc = description.trim();
@@ -1501,7 +1496,10 @@ impl WasmToolStore {
                 ));
             }
             if !tc.expected_output_substr.is_empty()
-                && !st_res.stdout.contains(&tc.expected_output_substr)
+                && !crate::wasm_guest_shims::output_satisfies_expectation(
+                    &st_res.stdout,
+                    &tc.expected_output_substr,
+                )
             {
                 let kind = if idx < prior_count {
                     "RegressionRatchetFailed"
@@ -1519,27 +1517,30 @@ impl WasmToolStore {
             last_stdout = st_res.stdout;
         }
 
+        let mut merged_laws: Vec<String> = prev_entry
+            .as_ref()
+            .map(|p| p.quickcheck_laws.clone())
+            .unwrap_or_default();
+        for l in quickcheck_laws {
+            if !merged_laws.contains(l) {
+                merged_laws.push(l.clone());
+            }
+        }
         let new_sha = digest_to_hex(&sha256_bytes(wasm_bytes));
+        let min_v = min_version.max(1);
         let (next_version, prev_sha_link, upgraded_from) = match prev_entry {
             Some(ref p) if p.sha256 != new_sha => (
-                p.version.saturating_add(1),
+                p.version.saturating_add(1).max(min_v),
                 Some(p.sha256.clone()),
                 Some(p.sha256.clone()),
             ),
-            Some(ref p) => (p.version, p.prev_sha256.clone(), None),
-            None => (1, None, None),
+            Some(ref p) => (p.version.max(min_v), p.prev_sha256.clone(), None),
+            None => (min_v, None, None),
         };
         let total_test_cases = cumulative.len();
         let (entry, _, aot_ms) = self.register_signed_version(
-            name,
-            desc,
-            wasm_bytes,
-            rust_source,
-            prev_sha_link,
-            next_version,
-            max_selftest_fuel,
-            &cumulative,
-            true,
+            name, desc, wasm_bytes, rust_source, prev_sha_link,
+            next_version, max_selftest_fuel, &cumulative, &merged_laws, true,
         )?;
         self.forge_count.fetch_add(1, Ordering::Relaxed);
         Ok(ForgeOutcome {
@@ -1580,7 +1581,7 @@ impl WasmToolStore {
         let _ = self.audit_wasm_bytes(&wasm_bytes)?;
 
         let meta_path = self.meta_dir.join(format!("{prev_sha}.json"));
-        let (desc, version, src_sha, older_prev, max_fuel, cases) = if meta_path.is_file() {
+        let (desc, version, src_sha, older_prev, max_fuel, cases, laws) = if meta_path.is_file() {
             let raw = fs::read_to_string(&meta_path).map_err(|e| format!("read {}: {e}", meta_path.display()))?;
             let doc: Value = serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", meta_path.display()))?;
             let d = doc.get("description").and_then(Value::as_str).unwrap_or(&cur.description).to_string();
@@ -1589,9 +1590,10 @@ impl WasmToolStore {
             let p_sha = doc.get("prev_sha256").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
             let mf = doc.get("max_selftest_fuel").and_then(Value::as_u64).unwrap_or(0);
             let tc = Self::parse_test_cases_json(doc.get("test_cases"));
-            (d, v, s_sha, p_sha, mf, tc)
+            let ql = Self::parse_string_vec_json(doc.get("quickcheck_laws"));
+            (d, v, s_sha, p_sha, mf, tc, ql)
         } else {
-            (cur.description.clone(), cur.version.saturating_sub(1).max(1), None, None, 0, Vec::new())
+            (cur.description.clone(), cur.version.saturating_sub(1).max(1), None, None, 0, Vec::new(), Vec::new())
         };
 
         let rust_src = self.verify_and_read_source(name, &prev_sha, src_sha.as_deref())?;
@@ -1602,14 +1604,34 @@ impl WasmToolStore {
                 &selftest_key, &[], tc.input.as_bytes(), WasmResourceLimits::compute(),
                 None, Some(self.composer_handle()), Some(self.blob_reader_handle()), 0,
             )?;
-            if !r.ok || (!tc.expected_output_substr.is_empty() && !r.stdout.contains(&tc.expected_output_substr)) {
+            if !r.ok || (!tc.expected_output_substr.is_empty() && !crate::wasm_guest_shims::output_satisfies_expectation(&r.stdout, &tc.expected_output_substr)) {
                 return Err(format!("RollbackSelfTestFailed: restored case[{idx}] failed (ok={}, trap={:?})", r.ok, r.trap));
             }
         }
         let (restored, _, _) = self.register_signed_version(
-            name, &desc, &wasm_bytes, rust_src.as_deref(), older_prev, version, max_fuel, &cases, true,
+            name, &desc, &wasm_bytes, rust_src.as_deref(), older_prev, version, max_fuel, &cases, &laws, true,
         )?;
         Ok(restored)
+    }
+
+    /// Remove a tool entry from `<tools_dir>/index.json` (`askel tool rm <name> [--force]`).
+    pub fn remove_tool(&self, name: &str, force: bool) -> Result<WasmToolEntry, String> {
+        validate_tool_name(name)?;
+        if !force && builtin_seed_specs().iter().any(|s| s.name == name) {
+            return Err(format!(
+                "BuiltinToolProtected: '{name}' is part of the Starter Orchestra (pass `--force` to remove)"
+            ));
+        }
+        let mut map = self.read_index_map()?;
+        let removed = map
+            .remove(name)
+            .ok_or_else(|| format!("ToolNotFound: shared WASIp2 tool '{name}' is not registered"))?;
+        self.write_index_map_atomic(&map)?;
+        self.store_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut g) = self.loaded_sha.lock() {
+            g.remove(name);
+        }
+        Ok(removed)
     }
 }
 

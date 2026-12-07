@@ -552,6 +552,7 @@ fn normalize_type_atom(raw: &str) -> String {
         .to_ascii_lowercase();
     match t.as_str() {
         "" | "*" | "_" | "any" => "bytes".into(),
+        "unit" | "none" | "void" | "empty" | "()" => "unit".into(),
         "str" | "string" | "text" | "utf-8" => "utf8".into(),
         "ppm" | "p6_frame" | "image" => "p6".into(),
         "s16le" | "audio" | "pcm_s16le" => "pcm".into(),
@@ -632,6 +633,9 @@ fn types_unify(out_ty: &str, in_ty: &str) -> bool {
     if out_ty == in_ty || out_ty == "bytes" || in_ty == "bytes" {
         return true;
     }
+    if in_ty == "unit" && matches!(out_ty, "unit" | "json" | "utf8") {
+        return true;
+    }
     let text_family = ["utf8", "json", "svg", "csv", "hex"];
     if (out_ty == "utf8" && text_family.contains(&in_ty))
         || (in_ty == "utf8" && text_family.contains(&out_ty))
@@ -658,6 +662,16 @@ pub fn check_pipe_compatibility(
     }
 }
 
+fn keyword_matches_text(haystack_low: &str, kw_low: &str) -> bool {
+    if kw_low.len() <= 3 {
+        haystack_low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == kw_low)
+    } else {
+        haystack_low.contains(kw_low)
+    }
+}
+
 /// Hoogle-style search over registered `WASIp2` tools by arrow signature (`"-> p6"`, `"pcm -> p6"`,
 /// `"json ->"`) or keyword.
 pub fn hoogle_search_tools(
@@ -676,10 +690,11 @@ pub fn hoogle_search_tools(
     let kw_low = q.to_ascii_lowercase();
 
     for entry in tools {
-        let wasm_opt = store
-            .read_verified_tool_bundle(&entry.name)
-            .ok()
-            .map(|(_, _, b, _)| b);
+        let bundle_opt = store.read_verified_tool_bundle(&entry.name).ok();
+        let has_blob_cap = bundle_opt
+            .as_ref()
+            .is_some_and(|(_, insp, _, _)| !insp.blob_imports.is_empty());
+        let wasm_opt = bundle_opt.map(|(_, _, b, _)| b);
         let sig = ArrowSig::infer_for_entry(&entry, wasm_opt.as_deref());
         let ok = if let Some((ref ql, ref qr)) = arrow_q {
             let in_ok = ql.is_empty()
@@ -692,10 +707,12 @@ pub fn hoogle_search_tools(
                 || normalize_type_atom(qr) == sig.output;
             in_ok && out_ok
         } else {
+            let cap_hit = matches!(kw_low.as_str(), "cas" | "blob" | "blobs") && has_blob_cap;
             q.is_empty()
-                || entry.name.to_ascii_lowercase().contains(&kw_low)
-                || entry.description.to_ascii_lowercase().contains(&kw_low)
-                || sig.to_string().contains(&kw_low)
+                || cap_hit
+                || keyword_matches_text(&entry.name.to_ascii_lowercase(), &kw_low)
+                || keyword_matches_text(&entry.description.to_ascii_lowercase(), &kw_low)
+                || keyword_matches_text(&sig.to_string(), &kw_low)
         };
         if ok {
             matches.push((entry, sig));

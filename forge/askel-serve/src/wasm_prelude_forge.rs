@@ -411,7 +411,7 @@ pub(crate) fn parse_kernel_ir(source: &str) -> Result<KernelIr, String> {
     if let Some(rest) = joined.strip_prefix("shader:") {
         let rest = rest.trim();
         let (dim_tok, body) = rest.split_once(char::is_whitespace).ok_or_else(|| {
-            "KernelSyntaxError: usage `shader: <W>x<H> r=<expr>; g=<expr>; b=<expr>`".to_string()
+            "KernelSyntaxError: usage `shader: <W>x<H> r=<expr>; g=<expr>; b=<expr>` (r/g/b output 0..255 bytes; u,v are 0.0..1.0)".to_string()
         })?;
         let (ws, hs) = dim_tok.split_once('x').ok_or_else(|| {
             format!("KernelSyntaxError: expected `<W>x<H>` dimension in shader, got '{dim_tok}'")
@@ -611,7 +611,7 @@ pub fn validate_and_describe_zero_rustc_kernel(
     let ir = parse_kernel_ir(source)?;
     let (in_ty, out_ty, fallback) = match &ir {
         KernelIr::Shader { width, height, .. } => (
-            "json".to_string(),
+            "unit".to_string(),
             "p6".to_string(),
             format!("Zero-rustc {width}x{height} P6 shader"),
         ),
@@ -625,7 +625,27 @@ pub fn validate_and_describe_zero_rustc_kernel(
             "bytes".to_string(),
             "Zero-rustc hex decoder".to_string(),
         ),
-        KernelIr::Stream { inp, out, .. } => {
+        KernelIr::Stream { inp, out, cas_spec, .. } => {
+            if let Some((ref sha, cnt)) = cas_spec {
+                let need_bytes = (*cnt as usize) * 4;
+                if let Ok(raw) = store.cas().read_all_bytes(sha) {
+                    let looks_ascii_text = !raw.is_empty()
+                        && raw.iter().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+                        && raw.iter().any(|b| matches!(*b, b'=' | b',' | b'\n'));
+                    if looks_ascii_text {
+                        return Err(format!(
+                            "CasFormatMismatch: `stream: cas={sha}:{cnt}` expects raw 4-byte little-endian IEEE-754 f32 binary data ({need_bytes} B), but CAS blob looks like UTF-8/CSV text ({} B); pack raw f32 bytes for `stream:` or read text blobs from a Rust WASIp2 tool via `askel_blobs::read` (run `askel tool sdk`)",
+                            raw.len()
+                        ));
+                    }
+                    if raw.len() < need_bytes {
+                        return Err(format!(
+                            "CasLengthTooShort: CAS blob {sha} is {} B, need at least {need_bytes} B for {cnt} little-endian f32 values",
+                            raw.len()
+                        ));
+                    }
+                }
+            }
             let i_s = match inp {
                 StreamIn::Csv => "csv",
                 StreamIn::Pcm => "pcm",

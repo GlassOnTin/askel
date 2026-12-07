@@ -659,3 +659,558 @@ pub fn compile_rust_to_wasip2_contained(
     let _ = fs::remove_dir_all(&work_dir);
     Ok((wasm_bytes, compile_ms, containment))
 }
+
+// ---------------------------------------------------------------------------
+// CLI Help, Guest SDK Reference, Smart Stdin & JSON-Subset Ratchet Helpers
+// ---------------------------------------------------------------------------
+
+/// Concise reference for the auto-injected Rust `wasm32-wasip2` guest modules (`askel tool sdk`).
+pub fn format_guest_sdk_reference() -> &'static str {
+    "\
+=== Askel Rust WASIp2 Guest SDK (zero external crates, auto-injected on reference) ===
+
+Compile any single-file Rust program (`fn main()`) reading `std::io::stdin()` and writing
+`std::io::stdout()` via:
+  askel tool forge <name> @tool.rs --desc \"...\" --sig \"csv -> json\" [--test-in ... --test-expect ...] [--quickcheck json]
+
+When your `.rs` source mentions `askel_blobs`, `askel_tools`, or `askel_hw`, Askel automatically
+links the corresponding zero-dependency Canonical ABI guest module (`0` network / `0` filesystem):
+
+1. `askel_blobs` (`askel:blobs/cas@0.1.0`: content-addressed read-only blob store):
+   - `askel_blobs::len(sha256_hex: &str) -> Result<u64, String>`
+   - `askel_blobs::read(sha256_hex: &str, offset: u64, max_len: u32) -> Result<Vec<u8>, String>`
+     (returns up to `max_len` bytes starting at `offset`, clamped to EOF; cap `4 MiB` per call)
+   - `askel_blobs::read_f32_le(sha256_hex: &str, float_offset: u64, count: u32) -> Result<Vec<f32>, String>`
+   Note: `askel pack` automatically bundles any 64-hex CAS digest literal referenced in your source!
+
+2. `askel_tools` (`askel:tools/compose@0.1.0`: direct verified WASIp2-to-WASIp2 composition):
+   - `askel_tools::call(target: &str, input: &[u8]) -> Result<Vec<u8>, String>`
+     (`target` can be `\"tool_name\"`, `\"tool_name@<64hex_sha256>\"`, or `\"@<64hex_sha256>\"`)
+   - `askel_tools::call_str(target: &str, input: &str) -> Result<String, String>`
+
+3. `askel_hw` (`askel:hw/bus@0.1.0`: capability-gated hardware packet/PCM bus; requires `--hw <spec>`):
+   - `askel_hw::info() -> Result<String, String>`
+   - `askel_hw::xfer(tx: &[u8], rx_len: u32) -> Result<Vec<u8>, String>`
+   - `askel_hw::pcm_write(samples_s16le: &[u8]) -> Result<u32, String>` / `pcm_read(bytes, timeout_ms)`
+
+Minimal CAS text/CSV reader example (`@calib_reader.rs`):
+```rust
+use std::io::{self, Read};
+
+const CALIB_SHA: &str = \"<64-hex-sha256-from-askel-tool-blob-put>\";
+
+fn main() {
+    let raw_cal = askel_blobs::read(CALIB_SHA, 0, 65536).expect(\"read CAS blob\");
+    let cal_txt = String::from_utf8_lossy(&raw_cal);
+    let mut stdin_bytes = Vec::new();
+    io::stdin().read_to_end(&mut stdin_bytes).unwrap();
+    let input = String::from_utf8_lossy(&stdin_bytes);
+    println!(\"{{{{\\\"cal_bytes\\\":{},\\\"input_len\\\":{}}}}}\", cal_txt.len(), input.trim().len());
+}
+```
+"
+}
+
+/// Detailed per-subcommand `--help` text for `askel tool [subcmd] --help` and top-level aliases.
+pub fn format_tool_cli_help(subcmd: Option<&str>) -> Option<&'static str> {
+    match subcmd.unwrap_or("") {
+        "" | "help" => Some(
+            "\
+askel tool - manage, forge, compose, verify, and package W^X WASIp2 functional blocks
+
+Usage:
+  askel tool list                           list registered WASIp2 tools, versions, signatures, hashes, and test counts
+  askel tool find <query>                   search tools by arrow type (e.g. \"pcm -> csv\", \"-> p6\") or keyword
+  askel tool forge <name> <src|@file.rs>    forge a zero-rustc kernel (stream:/pipe:/shader:) or Rust WASIp2 block
+  askel tool sdk                            print Rust WASIp2 guest SDK (askel_blobs, askel_tools, askel_hw) & examples
+  askel tool run <name> [flags]             execute a tool standalone at 0 MiB VRAM (--input, --input-file, -o, --hw)
+  askel tool pipe <t1> <t2> [t3...] [flags] statically type-check and run a multi-stage WASIp2 pipeline
+  askel tool inspect <name|file.ask>        inspect ML-DSA-65 signature, WASI audit, tests, laws, and source
+  askel tool verify [name|--all|file.ask]   re-verify ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox test/law replay
+  askel tool rollback <name>                atomically revert a tool to its previous content-addressed version
+  askel tool rm <name> [--force]            remove a user-forged tool from the active store index
+  askel tool import <name> <file.wasm>      audit, test, sign, and register a precompiled wasm32-wasip2 component
+  askel tool blob-put [-q] <path>           store a file in the Content-Addressed Store (CAS) and print its SHA-256
+  askel tool blobs                          list all CAS blobs and byte sizes in the active store
+  askel tool pack <tool...> [-o out.ask]    export a signed single-file .ask stack cartridge (transitive tools + CAS)
+  askel tool unpack <file.ask> [trust]      verify and import a signed .ask cartridge (0 rustc, 0 MiB VRAM)
+
+Run `askel tool <subcmd> --help` (for example `askel tool forge --help`) for detailed flags and DSL syntax.
+",
+        ),
+        "forge" => Some(
+            "\
+usage: askel tool forge <name> <source_or_@file.rs> [options]
+
+Options:
+  --desc, -d <text>             human description (required for Rust tools; auto-generated if omitted on DSL kernels)
+  --sig <in -> out>             explicit port signature (e.g. --sig \"csv -> json\"; overrides heuristic inference)
+  --test-in <stdin_text>        deterministic regression stdin (repeatable with paired --test-expect)
+  --test-expect <substr|json>   expected stdout substring (or JSON object subset when both parse as `{...}`)
+  --quickcheck, --law <law>     property check (64 inputs + binary-chop shrinking):
+                                  no_trap | utf8 | json | p6 | idempotent | roundtrip:<inv> | bytes_roundtrip:<inv>
+
+Tier A - Zero-rustc in-process WASIp2 kernels (~1 ms compile, 0 host compiler):
+  1. `stream: in=<csv|pcm|tone> out=<csv|json|svg|pcm> [cas=<64hex>:<f32_count>] => <expr>`
+     - Variables: `x`, `i`, `n`, `prev`, `prev2`, `y_prev`, `y_prev2`, `freq`, `amp` (constants: `pi`, `tau`, `e`)
+     - Functions: `sin(x)`, `cos(x)`, `sqrt(x)`, `abs(x)`, `floor(x)`, `ceil(x)`, `round(x)`,
+                  `min(a,b)`, `max(a,b)`, `clamp(x,lo,hi)`, `if(cond,t,f)`, `cas(idx)`, `fir()`
+     - Notes: `out=csv` formats samples to 4 decimals (`0.0000`); `out=json` emits fixed summary stats
+       `{count,min,max,mean,rms,peak}`; `cas=` reads raw 4-byte little-endian `f32` binary arrays
+       (for UTF-8/CSV text blobs or custom JSON schemas, use Tier B Rust `@file.rs` + `askel tool sdk`).
+  2. `pipe: stage1 |> stage2 [|> stage3...]`
+     - Statically type-checks adjacent `in -> out` ports and fuses calls via `askel:tools/compose@0.1.0`.
+  3. `shader: <W>x<H> r=<expr>; g=<expr>; b=<expr>`
+     - Variables: `x`, `y`, `w`, `h` (pixels), `u`, `v` (normalized `0.0..1.0`), `t` (seconds from optional JSON stdin `{\"state\":{\"t\":...}}`).
+     - IMPORTANT: `r`, `g`, `b` evaluate directly to `0..255` byte channels (use `r=255.0*u`, NOT `r=u`).
+
+Tier B - Custom Rust WASIp2 (`@path/to/tool.rs`, compiled offline in `bwrap` via `rustc --target=wasm32-wasip2`):
+  - Run `askel tool sdk` to see auto-injected `askel_blobs`, `askel_tools`, and `askel_hw` guest APIs.
+  - Regression ratchet: prior test cases replay cumulatively on upgrades. Substring expectations match via
+    `contains`; JSON object expectations (`{...}`) also pass additive schema upgrades via JSON key-subset check.
+",
+        ),
+        "sdk" | "wit" => Some(
+            "\
+usage: askel tool sdk
+  Prints the auto-injected Rust `wasm32-wasip2` guest API (`askel_blobs`, `askel_tools`, `askel_hw`)
+  and a minimal working example for reading CAS blobs and composing WASIp2 tools.
+",
+        ),
+        "run" => Some(
+            "\
+usage: askel tool run <name> [options] [-- <args...>]
+
+Options:
+  --input <text|@path>       provide explicit stdin text (or `@file` to read bytes from disk)
+  --input-file, -i <path>    read tool stdin directly from `<path>` (avoids blocking on open pipes)
+  --output, -o <path>        write raw tool stdout bytes (e.g. binary Netpbm P6 or JSON) to `<path>`
+  --compute                  raise sandbox budget to compute tier (500M fuel, 128 MiB RAM)
+  --hw <spec>                grant explicit hardware bus capability (e.g. hw:pcm, hw:mic, hw:usb, hw:replay:<file>)
+  --record <trace.hwjsonl>   record hardware bus traffic alongside `--hw <spec>`
+
+Note: If no `--input`/`--input-file` is passed and stdin is redirected/piped, `run` reads stdin to EOF
+(procedural `shader:` tools auto-continue with empty input if an unclosed pipe sends 0 bytes within 50 ms).
+",
+        ),
+        "pipe" => Some(
+            "\
+usage: askel tool pipe <tool1> <tool2> [tool3...] [--input <text|@path>] [--input-file <path>] [-o <path>]
+
+Statically verifies every adjacent `in -> out` ArrowSig before executing the pipeline in memory at 0 MiB VRAM.
+Note: `csv -> csv` stream stages serialize intermediate values as 4-decimal ASCII numbers (`0.0000`).
+",
+        ),
+        "find" | "hoogle" => Some(
+            "\
+usage: askel tool find <query>
+  Search registered WASIp2 tools by arrow signature (`\"pcm -> csv\"`, `\"-> p6\"`, `\"csv ->\"`) or keyword.
+",
+        ),
+        "list" | "ls" => Some(
+            "\
+usage: askel tool list
+  List all registered WASIp2 tools in ASKEL_TOOLS_DIR (default ~/.local/share/askel/tools).
+",
+        ),
+        "inspect" => Some(
+            "\
+usage: askel tool inspect <tool_name | file.ask>
+  Verify ML-DSA-65 signature and display arrow signature, WASI capability audit, pinned regression
+  tests, attached QuickCheck laws, fuel usage, and line-numbered source (or inspect a `.ask` cartridge).
+",
+        ),
+        "verify" => Some(
+            "\
+usage: askel verify [tool_name | --all | file.ask] [--quickcheck <law>] [--cases <N>]
+  Re-verify ML-DSA-65 signatures, on-disk `.wasm`/`.rs` SHA-256 digests, `0`-net/`0`-FS WASI purity,
+  pinned regression test replay, and any persisted QuickCheck property laws (or verify a `.ask` cartridge).
+",
+        ),
+        "pack" | "export" => Some(
+            "\
+usage: askel pack <entry_tool> [extra_tool...] [-o <out.ask>] [--blob <64hex_sha256>]
+  Export an ML-DSA-65-signed single-file `.ask` (`ASKELCB1`) stack cartridge bundling the named tool(s),
+  all transitive `askel:tools/compose` callees, any 64-hex CAS blob digests referenced in tool source/wasm
+  (plus any explicit `--blob <sha256>`), regression tests, and QuickCheck laws.
+",
+        ),
+        "unpack" | "import-cartridge" => Some(
+            "\
+usage: askel unpack <file.ask> [--trust-pubkey <64hex_or_full_pk> | --trust-author]
+  Verify ML-DSA-65 signature and SHA-256 digests, enforce author trust (rejecting unknown keys by default
+  with zero disk side effects), replay all bundled tests with `hw_bus = None` and `0` `rustc`, and import
+  into `ASKEL_TOOLS_DIR` while preserving tool version numbers.
+",
+        ),
+        "cartridge" | "inspect-cartridge" | "crb" => Some(
+            "\
+usage: askel cartridge <inspect <file.ask> | pack <tool...> [-o out.ask] | unpack <file.ask> [trust_flags]>
+  Inspect, export, or import ML-DSA-65-signed `.ask` (`ASKELCB1`) stack cartridges without modifying host state on inspect.
+",
+        ),
+        "import" => Some(
+            "\
+usage: askel tool import <name> <file.wasm> [--desc <text>] [--sig <in->out>] [--test-in <s1> --test-expect <s2>]
+  Audit (`0` net / `0` FS imports), self-test, ML-DSA-65-sign, and register a precompiled `wasm32-wasip2` component.
+",
+        ),
+        "rollback" => Some(
+            "\
+usage: askel tool rollback <name>
+  Atomically revert `<name>` to its previous content-addressed `prev_sha256` version and test suite.
+",
+        ),
+        "rm" | "delete" | "remove" => Some(
+            "\
+usage: askel tool rm <name> [--force]
+  Remove `<name>` from the active tool store index (pass `--force` to remove a built-in Starter Orchestra tool).
+",
+        ),
+        "blob-put" => Some(
+            "\
+usage: askel tool blob-put [-q | --quiet] <path>
+  Store `<path>` in the Content-Addressed Store (`cas/<sha256>.blob`) and print `<sha256>  <bytes> B`
+  (or bare `<sha256>` with `-q` / `--quiet` for shell `SHA=$(askel tool blob-put -q file)` capture).
+",
+        ),
+        "blobs" => Some(
+            "\
+usage: askel tool blobs
+  List all content-addressed blobs (`sha256` and byte length) in `<ASKEL_TOOLS_DIR>/cas`.
+",
+        ),
+        _ => None,
+    }
+}
+
+fn json_is_subset(expected: &serde_json::Value, actual: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (expected, actual) {
+        (Value::Object(exp_map), Value::Object(act_map)) => exp_map
+            .iter()
+            .all(|(k, ev)| act_map.get(k).is_some_and(|av| json_is_subset(ev, av))),
+        (Value::Number(en), Value::Number(an)) => {
+            en == an
+                || match (en.as_f64(), an.as_f64()) {
+                    (Some(a), Some(b)) => (a - b).abs() <= 1e-9,
+                    _ => false,
+                }
+        }
+        _ => expected == actual,
+    }
+}
+
+/// Check whether `actual_stdout` satisfies `expected`:
+/// 1. Exact substring containment (`actual_stdout.contains(expected)`), OR
+/// 2. Structural JSON object key-subset match when both `expected` and `actual_stdout` parse as
+///    JSON objects (`{...}`), permitting additive schema evolution (`v1 -> v2` adding new fields)
+///    while still rejecting any mutated or deleted `v1` field.
+pub fn output_satisfies_expectation(actual_stdout: &str, expected: &str) -> bool {
+    if expected.is_empty() || actual_stdout.contains(expected) {
+        return true;
+    }
+    let exp_t = expected.trim();
+    let act_t = actual_stdout.trim();
+    if exp_t.starts_with('{') && exp_t.ends_with('}') && act_t.starts_with('{') && act_t.ends_with('}') {
+        if let (Ok(ev), Ok(av)) = (
+            serde_json::from_str::<serde_json::Value>(exp_t),
+            serde_json::from_str::<serde_json::Value>(act_t),
+        ) {
+            if ev.is_object() && av.is_object() {
+                return json_is_subset(&ev, &av);
+            }
+        }
+    }
+    false
+}
+
+/// Warn when a `shader:` kernel renders an all-near-zero frame (`max RGB <= 2`), typically caused
+/// by writing normalized `0.0..1.0` expressions instead of `0..255` byte values.
+pub fn detect_near_black_shader_warning(source: &str, ppm_rgb: &[u8]) -> Option<String> {
+    let trimmed = source.trim_start();
+    if !trimmed.starts_with("shader:") && !source.lines().any(|l| l.trim_start().starts_with("shader:")) {
+        return None;
+    }
+    if ppm_rgb.is_empty() {
+        return None;
+    }
+    let max_b = ppm_rgb.iter().copied().max().unwrap_or(0);
+    if max_b <= 2 {
+        Some(format!(
+            "warning: shader rendered near-black pixels (max RGB byte = {max_b} / 255); shader `r`, `g`, `b` expressions use 0..255 byte scale while `u`, `v` are 0.0..1.0 (e.g. `r=255.0*u`)"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Read stdin bytes for `askel tool run`: when `no_input_procedural` is true (e.g. a `shader:`
+/// block) and stdin is an open non-TTY pipe with 0 bytes ready within 50 ms, return empty `Vec`
+/// instead of blocking indefinitely on an unclosed parent pipe.
+pub fn read_cli_stdin_smart(no_input_procedural: bool) -> Result<Vec<u8>, String> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return Ok(Vec::new());
+    }
+    if no_input_procedural {
+        #[cfg(target_os = "linux")]
+        {
+            use crate::term_gfx::LinuxPollFd;
+            unsafe extern "C" {
+                fn poll(fds: *mut LinuxPollFd, nfds: u64, timeout: i32) -> i32;
+            }
+            let mut pfd = LinuxPollFd {
+                fd: 0,
+                events: 0x0001, // POLLIN
+                revents: 0,
+            };
+            let rc = unsafe { poll(&mut pfd, 1, 50) };
+            if rc <= 0 {
+                return Ok(Vec::new());
+            }
+        }
+    }
+    let mut buf = Vec::new();
+    std::io::stdin()
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read stdin: {e}"))?;
+    Ok(buf)
+}
+
+/// Resolve `--input <text|@path>` into raw bytes.
+pub fn resolve_cli_input_arg(raw: &str) -> Result<Vec<u8>, String> {
+    if let Some(p) = raw.strip_prefix('@') {
+        fs::read(p).map_err(|e| format!("read input file '{p}': {e}"))
+    } else {
+        Ok(raw.as_bytes().to_vec())
+    }
+}
+
+/// Prefix an explicit `[in -> out]` arrow signature onto `desc` after validating `in -> out` syntax.
+pub fn apply_explicit_sig_prefix(sig_opt: Option<&str>, desc: &str) -> Result<String, String> {
+    let Some(raw_sig) = sig_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(desc.to_string());
+    };
+    let parsed = crate::wasm_laws::ArrowSig::parse(raw_sig).ok_or_else(|| {
+        format!("InvalidArrowSig: expected `<in> -> <out>` (e.g. `csv -> json`), got '{raw_sig}'")
+    })?;
+    let clean_desc = desc.trim();
+    if clean_desc.is_empty() {
+        Ok(format!("[{parsed}]"))
+    } else {
+        Ok(format!("[{parsed}] {clean_desc}"))
+    }
+}
+
+/// Parse `askel unpack` CLI arguments into `(cartridge_path, CartridgeTrustPolicy)`.
+pub fn parse_unpack_cli_args(
+    args: &[String],
+) -> Result<(PathBuf, crate::wasm_cartridge::CartridgeTrustPolicy), String> {
+    use crate::wasm_cartridge::CartridgeTrustPolicy;
+    let usage = "usage: askel unpack <file.ask> [--trust-pubkey <64hex> | --trust-author]";
+    let mut crb_path: Option<PathBuf> = None;
+    let mut trust_author = false;
+    let mut trust_pubkey: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trust-author" => {
+                trust_author = true;
+                i += 1;
+            }
+            "--trust-pubkey" if i + 1 < args.len() => {
+                trust_pubkey = Some(args[i + 1].clone());
+                i += 2;
+            }
+            tok if tok.starts_with('-') => return Err(format!("unknown flag '{tok}'; {usage}")),
+            tok if crb_path.is_none() => {
+                crb_path = Some(PathBuf::from(tok));
+                i += 1;
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    let path = crb_path.ok_or_else(|| usage.to_string())?;
+    let policy = if trust_author {
+        CartridgeTrustPolicy::TrustAnyValidAuthor
+    } else if let Some(pk) = trust_pubkey {
+        CartridgeTrustPolicy::TrustExpectedPubkey(pk)
+    } else {
+        CartridgeTrustPolicy::LocalOrTrustedOnly
+    };
+    Ok((path, policy))
+}
+
+#[cfg(test)]
+mod ux_feedback_tests {
+    use super::*;
+    use crate::wasm_cartridge::{
+        export_cartridge_file, import_cartridge_file, preflight_cartridge_trust_at_dir,
+        verify_tool_proofs, CartridgeTrustPolicy,
+    };
+    use crate::wasm_laws::{hoogle_search_tools, ArrowSig};
+    use crate::wasm_tool_store::WasmToolStore;
+
+    #[test]
+    fn cloud_feedback_fixes_json_ratchet_laws_cas_diag_shader_fuel_and_clean_unpack() {
+        let base = env::temp_dir().join(format!("askel-ux-fixes-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let store_a = WasmToolStore::open(base.join("store-a")).unwrap();
+
+        // 1. Subcommand help & SDK reference cover every verb and guest module
+        for verb in ["", "forge", "sdk", "run", "pipe", "inspect", "verify", "pack", "unpack", "cartridge", "rm", "blob-put", "blobs"] {
+            let h = format_tool_cli_help(Some(verb)).expect(verb);
+            assert!(h.contains("askel"), "missing help body for '{verb}'");
+        }
+        let sdk = format_guest_sdk_reference();
+        assert!(sdk.contains("askel_blobs::read") && sdk.contains("askel_tools::call") && sdk.contains("askel_hw::xfer"));
+
+        // 2. `hoogle_search_tools("cas")` does NOT match `hex_encode` ("lowercase")
+        let cas_hits = hoogle_search_tools(&store_a, "cas").unwrap();
+        assert!(
+            !cas_hits.iter().any(|(e, _)| e.name == "hex_encode"),
+            "short keyword 'cas' falsely matched 'lowercase' in hex_encode"
+        );
+
+        // 3. `stream: cas=` rejects UTF-8/CSV text blobs cleanly instead of silently reading ASCII as IEEE-754 f32
+        let txt_blob = store_a.cas().put_bytes(b"scale_mm_s=12.50\ndc_offset=0.04\n").unwrap();
+        let bad_cas_err = store_a
+            .forge_tool(
+                "bad_text_cas",
+                "",
+                &format!("stream: in=csv out=csv cas={}:2 => cas(0)", txt_blob.sha256),
+                "1,2",
+                "",
+            )
+            .unwrap_err();
+        assert!(bad_cas_err.contains("CasFormatMismatch"), "got: {bad_cas_err}");
+
+        // 4. `fir(x)` arity error explains `fir()` takes 0 args
+        let raw_f32_blob = store_a
+            .cas()
+            .put_bytes(&[0.5f32.to_le_bytes(), 0.5f32.to_le_bytes()].concat())
+            .unwrap();
+        let fir_err = store_a
+            .forge_tool(
+                "bad_fir_arity",
+                "",
+                &format!("stream: in=csv out=csv cas={}:2 => fir(x)", raw_f32_blob.sha256),
+                "1,2",
+                "",
+            )
+            .unwrap_err();
+        assert!(fir_err.contains("`fir()` takes 0 arguments"), "got: {fir_err}");
+
+        // 5. `shader:` infers `unit -> p6`, triggers near-black warning on 0..1 channels, and passes >10M fuel in `verify`
+        let black_out = store_a
+            .forge_tool_with_cases_and_law(
+                "black_sh",
+                "",
+                "shader: 16x16 r=u; g=v; b=0.25",
+                "",
+                "P6",
+                &[],
+                Some("p6"),
+            )
+            .unwrap();
+        assert_eq!(ArrowSig::infer_for_entry(&black_out.entry, None).to_string(), "unit -> p6");
+        let (_, _, ref black_rgb) = black_out.selftest_ppm.expect("ppm");
+        assert!(detect_near_black_shader_warning("shader: 16x16 r=u; g=v; b=0.25", black_rgb).is_some());
+
+        // Heavy 160x80 two-harmonic shader (>10M fuel) passes both `forge` AND `verify_tool_proofs`
+        let heavy_src = "shader: 160x80 r=128+127*sin(6.283*u)*cos(6.283*v); g=128+127*sin(12.566*u+v); b=255*u";
+        let heavy = store_a
+            .forge_tool_with_cases_and_law("heavy_sh", "", heavy_src, "", "P6", &[], Some("p6"))
+            .unwrap();
+        let (_, _, ref bright_rgb) = heavy.selftest_ppm.expect("bright ppm");
+        assert!(detect_near_black_shader_warning(heavy_src, bright_rgb).is_none());
+        let v_heavy = verify_tool_proofs(&store_a, "heavy_sh").expect("verify >10M fuel shader");
+        assert_eq!(v_heavy.laws_checked, vec!["p6".to_string()]);
+
+        // 6. Additive JSON schema evolution (`v1` full `{...}` with trailing `}` -> `v2` adds field; `v3` mutation still rejected!)
+        let v1_src = r#"
+            use std::io::{self, Read};
+            fn main() {
+                let mut b = Vec::new();
+                let _ = io::stdin().read_to_end(&mut b);
+                println!("{{\"sample_count\":3,\"iso_zone\":\"NOMINAL\"}}");
+            }
+        "#;
+        let desc_v1 = apply_explicit_sig_prefix(Some("csv -> json"), "Vibration judge").unwrap();
+        let j1 = store_a
+            .forge_tool_with_cases_and_law(
+                "judge_evol",
+                &desc_v1,
+                v1_src,
+                "0.1,0.2,0.1",
+                r#"{"sample_count":3,"iso_zone":"NOMINAL"}"#,
+                &[],
+                Some("json"),
+            )
+            .unwrap();
+        assert_eq!(j1.entry.version, 1);
+        assert_eq!(ArrowSig::infer_for_entry(&j1.entry, None).to_string(), "csv -> json");
+
+        let v2_src = r#"
+            use std::io::{self, Read};
+            fn main() {
+                let mut b = Vec::new();
+                let _ = io::stdin().read_to_end(&mut b);
+                println!("{{\"sample_count\":3,\"iso_zone\":\"NOMINAL\",\"margin_mm_s\":5.7062}}");
+            }
+        "#;
+        let j2 = store_a
+            .forge_tool_with_cases_and_law(
+                "judge_evol",
+                &desc_v1,
+                v2_src,
+                "0.1,0.2,0.1",
+                r#""margin_mm_s":5.7062"#,
+                &[],
+                None, // inherits v1 `json` law automatically!
+            )
+            .unwrap();
+        assert_eq!(j2.entry.version, 2);
+        assert_eq!(j2.entry.quickcheck_laws, vec!["json".to_string()]);
+        let insp_txt = store_a.format_tool_inspection("judge_evol", None, None).unwrap();
+        assert!(insp_txt.contains("quickcheck_laws=[json]"), "insp={insp_txt}");
+
+        let v3_broken = r#"
+            fn main() {
+                println!("{{\"sample_count\":3,\"iso_zone\":\"OK\",\"margin_mm_s\":5.7062}}");
+            }
+        "#;
+        let ratchet_err = store_a
+            .forge_tool("judge_evol", &desc_v1, v3_broken, "0.1,0.2,0.1", "")
+            .unwrap_err();
+        assert!(ratchet_err.contains("RegressionRatchetFailed"), "got: {ratchet_err}");
+
+        // 7. `remove_tool` protects Starter Orchestra without --force and removes scratch tools
+        assert!(store_a.remove_tool("num_stats", false).unwrap_err().contains("BuiltinToolProtected"));
+        store_a.remove_tool("black_sh", false).unwrap();
+        assert!(!store_a.has_tool("black_sh"));
+
+        // 8. Cartridge export -> preflight untrusted check leaves empty dir with 0 files -> trusted unpack preserves `v2` & `laws`!
+        let ask_path = base.join("judge_evol.ask");
+        export_cartridge_file(&store_a, &["judge_evol".to_string()], &[], &ask_path).unwrap();
+
+        let empty_target = base.join("clean-empty-target");
+        let untrusted_err = preflight_cartridge_trust_at_dir(
+            &empty_target,
+            &ask_path,
+            &CartridgeTrustPolicy::LocalOrTrustedOnly,
+        )
+        .unwrap_err();
+        assert!(untrusted_err.contains("UntrustedAuthor"));
+        assert!(!empty_target.exists(), "preflight UntrustedAuthor must not create target store dir");
+
+        let store_b = WasmToolStore::open(empty_target).unwrap();
+        import_cartridge_file(&store_b, &ask_path, &CartridgeTrustPolicy::TrustAnyValidAuthor).unwrap();
+        let b_insp = store_b.inspect_tool("judge_evol").unwrap();
+        assert_eq!(b_insp.entry.version, 2, "unpacked v2 tool must preserve version=2");
+        assert_eq!(b_insp.entry.quickcheck_laws, vec!["json".to_string()]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

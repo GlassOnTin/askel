@@ -51,8 +51,10 @@ forged ema_lp -> v1 (1e779d08b807, 5531 B, compile=0.55 ms [in-process-wasip2-en
 $ askel tool forge scope "pipe: tone_pcm |> pcm_samples |> ema_lp |> plot_svg |> svg_render" --test-in "660,12,0.85" --test-expect "P6"
 forged scope -> v1 (58b2e8c5183f, 5981 B, compile=0.77 ms [in-process-wasip2-encoder (0 rustc)], aot=4.8 ms, tests=1, fuel=9212404)
 $ askel pack scope -o scope.ask
-packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, sha256=7d3d114bcda2, 0 ambient hw grants)
+packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, payload_sha256=7d3d114bcda2, 0 ambient hw grants)
 ```
+
+Run `askel tool forge --help` for the built-in `stream:`, `pipe:`, and `shader:` (`0..255` RGB byte scale) DSL reference, and `askel tool sdk` for the auto-injected Rust `WASIp2` guest APIs (`askel_blobs`, `askel_tools`, `askel_hw`) and `CAS` commands (`askel tool blob-put -q <file>`, `askel tool blobs`).
 
 ## Why WebAssembly
 

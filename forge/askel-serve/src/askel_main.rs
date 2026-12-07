@@ -116,12 +116,13 @@ fn print_main_help() {
          \n\
          Usage:\n\
          \x20 askel [dir]                 open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)\n\
-         \x20 askel tour [--blocks]       zero-model interactive capability tour (< 2s, 0 GGUF, 0 rustc, 0 MiB VRAM)\n\
+         \x20 askel tour [--no-gfx|--blocks] zero-model capability tour (--blocks renders ANSI art; use `askel tool list` for inventory)\n\
          \x20 askel models [--all]        inspect hardware fit, local models (#1..#N), and Qwen presets\n\
          \x20 askel pull <preset|url>     download a curated Qwen GGUF (supports multi-shard & --dry-run)\n\
-         \x20 askel tool <subcmd...>      list, find, forge, pipe, inspect, verify, pack, unpack, import, or run WASIp2 tools\n\
+         \x20 askel tool <subcmd...>      list, find, forge, sdk, pipe, run, inspect, verify, rollback, rm, blob-put, blobs, import\n\
          \x20 askel pack <tool...>        export a signed single-file .ask stack cartridge (with CAS + proofs)\n\
          \x20 askel unpack <file.ask>     verify and import a signed .ask cartridge (0 rustc, 0 MiB VRAM)\n\
+         \x20 askel cartridge <inspect..> inspect, pack, or unpack signed .ask stack cartridges\n\
          \x20 askel verify [tool|ask]     re-verify ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
          \x20 askel hw                    passive /sys hardware capability scan (0 /dev opens)\n\
          \x20 askel trace <img.png|ppm>   trace raster image into editable SVG at 0 MiB VRAM (Unlimited-SVG)\n\
@@ -2550,11 +2551,11 @@ pub(crate) fn run() -> Result<(), String> {
             break;
         }
         match a {
-            "-h" | "--help" => {
+            "-h" | "--help" if pos.is_empty() => {
                 print_main_help();
                 return Ok(());
             }
-            "-V" | "--version" => {
+            "-V" | "--version" if pos.is_empty() => {
                 println!("askel {VERSION}");
                 return Ok(());
             }
@@ -2634,47 +2635,187 @@ pub(crate) fn run() -> Result<(), String> {
             _ => {
                 pos.push(raw_args[i].clone());
                 i += 1;
+                if pos.len() == 1
+                    && matches!(
+                        pos[0].as_str(),
+                        "tool"
+                            | "tools"
+                            | "pack"
+                            | "unpack"
+                            | "cartridge"
+                            | "crb"
+                            | "verify"
+                            | "tour"
+                            | "trace"
+                            | "hw"
+                            | "gfx"
+                            | "help"
+                    )
+                {
+                    while i < raw_args.len() {
+                        if raw_args[i] == "--" {
+                            passthrough.extend_from_slice(&raw_args[i + 1..]);
+                            break;
+                        }
+                        pos.push(raw_args[i].clone());
+                        i += 1;
+                    }
+                    break;
+                }
             }
         }
     }
 
+    let sub_has_help = pos.len() >= 2 && pos[1..].iter().any(|x| x == "-h" || x == "--help");
+
     match pos.first().map(String::as_str) {
         Some("help") => {
+            if let Some(topic) = pos.get(1).map(String::as_str) {
+                if let Some(txt) = askel_serve::wasm_guest_shims::format_tool_cli_help(
+                    if topic == "tool" || topic == "tools" {
+                        pos.get(2).map(String::as_str)
+                    } else {
+                        Some(topic)
+                    },
+                ) {
+                    print!("{txt}");
+                    return Ok(());
+                }
+            }
             print_main_help();
             Ok(())
         }
-        Some("doctor") => run_doctor(&cfg),
-        Some("models") | Some("model") => run_models_command(&cfg),
+        Some("doctor") => {
+            if sub_has_help {
+                println!("usage: askel doctor\n  Check bubblewrap, rustc wasm32-wasip2, Starter Orchestra WASIp2 tools, cached GGUF models, and GPUs.");
+                return Ok(());
+            }
+            run_doctor(&cfg)
+        }
+        Some("models") | Some("model") => {
+            if sub_has_help {
+                println!("usage: askel models [--all]\n  Inspect host RAM/VRAM fit, discovered local GGUF models (#1..#N), and curated Qwen presets.");
+                return Ok(());
+            }
+            run_models_command(&cfg)
+        }
         Some("pull") => {
+            if sub_has_help {
+                println!("usage: askel pull <preset|url> [--dir <dir>] [--dry-run] [--force]\n  Download a curated Qwen GGUF preset (e.g. qwen2.5-1.5b, qwen4) or direct GGUF URL.");
+                return Ok(());
+            }
             let target = pos.get(1).map(String::as_str).unwrap_or("");
             run_pull_command(&cfg, target)
         }
         Some("tool") | Some("tools") => {
+            let sub = pos.get(1).map(String::as_str).unwrap_or("list");
+            if matches!(sub, "-h" | "--help" | "help")
+                || (passthrough.is_empty() && pos[2..].iter().any(|a| a == "-h" || a == "--help"))
+            {
+                let topic = if matches!(sub, "-h" | "--help" | "help") {
+                    pos.get(2).map(String::as_str)
+                } else {
+                    Some(sub)
+                };
+                if let Some(txt) = askel_serve::wasm_guest_shims::format_tool_cli_help(topic) {
+                    print!("{txt}");
+                    return Ok(());
+                }
+            }
+            if matches!(sub, "sdk" | "wit") {
+                print!("{}", askel_serve::wasm_guest_shims::format_guest_sdk_reference());
+                return Ok(());
+            }
+            if matches!(sub, "unpack" | "import-cartridge") {
+                let (cpath, cpol) = askel_serve::wasm_guest_shims::parse_unpack_cli_args(&pos[2..])?;
+                askel_serve::wasm_cartridge::preflight_cartridge_trust_at_dir(
+                    &askel_serve::wasm_tool_store::default_tools_dir(),
+                    &cpath,
+                    &cpol,
+                )?;
+            }
             let store = WasmToolStore::open_default()?;
             run_tool_cli_subcommand(&store, &pos[1..], &passthrough)
         }
         Some("pack") => {
+            if sub_has_help {
+                print!("{}", askel_serve::wasm_guest_shims::format_tool_cli_help(Some("pack")).unwrap_or(""));
+                return Ok(());
+            }
             let store = WasmToolStore::open_default()?;
             run_pack_cli(&store, &pos[1..])
         }
         Some("unpack") => {
+            if sub_has_help {
+                print!("{}", askel_serve::wasm_guest_shims::format_tool_cli_help(Some("unpack")).unwrap_or(""));
+                return Ok(());
+            }
+            let (cpath, cpol) = askel_serve::wasm_guest_shims::parse_unpack_cli_args(&pos[1..])?;
+            askel_serve::wasm_cartridge::preflight_cartridge_trust_at_dir(
+                &askel_serve::wasm_tool_store::default_tools_dir(),
+                &cpath,
+                &cpol,
+            )?;
             let store = WasmToolStore::open_default()?;
             run_unpack_cli(&store, &pos[1..])
         }
         Some("cartridge") | Some("crb") => {
+            if sub_has_help {
+                print!("{}", askel_serve::wasm_guest_shims::format_tool_cli_help(Some("cartridge")).unwrap_or(""));
+                return Ok(());
+            }
+            if matches!(pos.get(1).map(String::as_str), Some("inspect") | Some("verify")) {
+                let file = pos.get(2).ok_or_else(|| "usage: askel cartridge inspect <file.ask>".to_string())?;
+                let insp = inspect_cartridge_file(Path::new(file))?;
+                print!("{}", format_cartridge_inspection(&insp));
+                return Ok(());
+            }
+            if matches!(pos.get(1).map(String::as_str), Some("unpack") | Some("import")) {
+                let (cpath, cpol) = askel_serve::wasm_guest_shims::parse_unpack_cli_args(&pos[2..])?;
+                askel_serve::wasm_cartridge::preflight_cartridge_trust_at_dir(
+                    &askel_serve::wasm_tool_store::default_tools_dir(),
+                    &cpath,
+                    &cpol,
+                )?;
+            }
             let store = WasmToolStore::open_default()?;
             run_cartridge_cli(&store, &pos[1..])
         }
         Some("verify") => {
+            if sub_has_help {
+                print!("{}", askel_serve::wasm_guest_shims::format_tool_cli_help(Some("verify")).unwrap_or(""));
+                return Ok(());
+            }
+            if let Some(target) = pos.get(1).map(String::as_str) {
+                if target.ends_with(".ask") || target.ends_with(".crb") || Path::new(target).is_file() {
+                    let insp = inspect_cartridge_file(Path::new(target))?;
+                    print!("{}", format_cartridge_inspection(&insp));
+                    return Ok(());
+                }
+            }
             let store = WasmToolStore::open_default()?;
             run_verify_cli(&store, &pos[1..])
         }
         Some("hw") => {
+            if sub_has_help {
+                println!("usage: askel hw\n  Run passive /sys hardware capability discovery (0 /dev/* opens).");
+                return Ok(());
+            }
             print!("{}", build_detailed_hw_scan_report(None));
             Ok(())
         }
-        Some("trace") => run_trace_command(&pos[1..], cfg.threads),
+        Some("trace") => {
+            if sub_has_help {
+                println!("usage: askel trace <image.png|ppm> [--size 1024|2048] [--max-tokens N] [--out out.svg] [--svg-model <dir>]");
+                return Ok(());
+            }
+            run_trace_command(&pos[1..], cfg.threads)
+        }
         Some("gfx") => {
+            if sub_has_help {
+                println!("usage: askel gfx <tool> [kitty|iterm2|sixel|blocks] [path_or_hw:cdrom]");
+                return Ok(());
+            }
             let cmd_line = format!("/gfx {}", pos[1..].join(" "));
             match parse_interactive_line(&cmd_line) {
                 Some(SlashCommand::Gfx {
@@ -2700,6 +2841,10 @@ pub(crate) fn run() -> Result<(), String> {
             }
         }
         Some("test") => {
+            if sub_has_help {
+                println!("usage: askel test [dir] [-- <cargo_test_args...>]");
+                return Ok(());
+            }
             let dir = pos
                 .get(1)
                 .map(PathBuf::from)
@@ -2708,16 +2853,31 @@ pub(crate) fn run() -> Result<(), String> {
             run_contained_test_dir(&dir, &extra_ref)
         }
         Some("tour") => askel_serve::tour_doctor::run_zero_model_tour(VERSION, &pos[1..]),
-        Some("demo") => run_demo(&cfg, demo_auto),
+        Some("demo") => {
+            if sub_has_help {
+                println!("usage: askel demo [--auto]");
+                return Ok(());
+            }
+            run_demo(&cfg, demo_auto)
+        }
         Some("ask") => {
+            if sub_has_help {
+                println!("usage: askel [--model <alias|path>] ask <prompt...>");
+                return Ok(());
+            }
             let prompt = pos[1..].join(" ");
             run_single_ask(&cfg, Path::new("."), &prompt)
         }
         Some(dir_str) => {
             let dir = PathBuf::from(dir_str);
             if !dir.is_dir() {
+                if matches!(dir_str, "cas" | "blob" | "blobs") {
+                    return Err(format!(
+                        "unknown command '{dir_str}' (for CAS blobs use `askel tool blob-put [-q] <path>` or `askel tool blobs`)"
+                    ));
+                }
                 return Err(format!(
-                    "unknown command or missing directory '{dir_str}' (run `askel --help`, `askel tour`, or `askel models`)"
+                    "unknown command or missing directory '{dir_str}' (run `askel --help`, `askel tool --help`, or `askel tour`)"
                 ));
             }
             run_interactive_entry(&cfg, &dir)

@@ -309,8 +309,14 @@ fn emit_expr(
                 emit!(f, LocalGet(scratch_f64));
             }
             _ => {
+                if fname == "fir" {
+                    return Err(format!(
+                        "KernelSyntaxError: `fir()` takes 0 arguments (got {}) and convolves input `x` with `cas=<64hex_sha256>:<tap_count>` little-endian f32 taps",
+                        args.len()
+                    ));
+                }
                 return Err(format!(
-                    "KernelUnknownFunc: unsupported function `{fname}` with {} arg(s) (supported: sin, cos, sqrt, abs, floor, ceil, round, min, max, clamp, if, cas, fir)",
+                    "KernelUnknownFunc: unsupported function `{fname}` with {} arg(s) (supported: sin(x), cos(x), sqrt(x), abs(x), floor(x), ceil(x), round(x), min(a,b), max(a,b), clamp(x,lo,hi), if(c,t,f), cas(idx), fir())",
                     args.len()
                 ));
             }

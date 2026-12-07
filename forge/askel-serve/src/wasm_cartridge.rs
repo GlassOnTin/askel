@@ -74,6 +74,7 @@ pub struct CartridgeToolSummary {
     pub wasm_len: usize,
     pub has_source: bool,
     pub test_cases: Vec<WasmToolTestCase>,
+    pub quickcheck_laws: Vec<String>,
     pub compose_deps: Vec<String>,
     pub cas_deps: Vec<String>,
     pub capabilities: Vec<String>,
@@ -129,6 +130,7 @@ pub struct ToolVerifyReceipt {
     pub byte_len: usize,
     pub capabilities: Vec<String>,
     pub tests_run: usize,
+    pub laws_checked: Vec<String>,
     pub max_fuel: u64,
     pub total_exec_us: f64,
 }
@@ -248,6 +250,7 @@ struct RawToolNode {
     source_sha256: Option<String>,
     source_bytes: Option<Vec<u8>>,
     test_cases: Vec<WasmToolTestCase>,
+    quickcheck_laws: Vec<String>,
     compose_deps: Vec<String>,
     cas_deps: Vec<String>,
     capabilities: Vec<String>,
@@ -367,6 +370,7 @@ pub fn export_cartridge_bytes(
                 source_sha256: entry.source_sha256,
                 source_bytes: src_opt.map(String::into_bytes),
                 test_cases: entry.test_cases,
+                quickcheck_laws: entry.quickcheck_laws,
                 compose_deps,
                 cas_deps: tool_cas.into_iter().collect(),
                 capabilities: caps,
@@ -420,6 +424,7 @@ pub fn export_cartridge_bytes(
             "source_offset": src_off,
             "source_len": src_len,
             "test_cases": cases_json,
+            "quickcheck_laws": node.quickcheck_laws,
             "compose_deps": node.compose_deps,
             "cas_deps": node.cas_deps,
             "capabilities": node.capabilities,
@@ -747,6 +752,12 @@ fn parse_and_verify_cartridge<'a>(raw: &'a [u8]) -> Result<ParsedCartridge<'a>, 
             })
             .unwrap_or_default();
 
+        let quickcheck_laws: Vec<String> = item
+            .get("quickcheck_laws")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+
         let summary = CartridgeToolSummary {
             name: name.to_string(),
             description,
@@ -755,6 +766,7 @@ fn parse_and_verify_cartridge<'a>(raw: &'a [u8]) -> Result<ParsedCartridge<'a>, 
             wasm_len,
             has_source: src_str_opt.is_some(),
             test_cases,
+            quickcheck_laws,
             compose_deps,
             cas_deps,
             capabilities: caps,
@@ -848,13 +860,8 @@ pub fn format_cartridge_inspection(insp: &CartridgeInspection) -> String {
     for t in &insp.tools {
         let short = &t.wasm_sha256[..12];
         out.push_str(&format!(
-            "  - {:<18} v{:<2} {short}  {:>7} B  tests={}  deps={:?}  caps={:?}\n",
-            t.name,
-            t.version,
-            t.wasm_len,
-            t.test_cases.len(),
-            t.compose_deps,
-            t.capabilities
+            "  - {:<18} v{:<2} {short}  {:>7} B  tests={}  laws={:?}  deps={:?}  caps={:?}\n",
+            t.name, t.version, t.wasm_len, t.test_cases.len(), t.quickcheck_laws, t.compose_deps, t.capabilities
         ));
     }
     if !insp.cas_blobs.is_empty() {
@@ -866,9 +873,29 @@ pub fn format_cartridge_inspection(insp: &CartridgeInspection) -> String {
     out
 }
 
+fn enforce_cartridge_trust_policy(
+    author: &str,
+    author_fp: &str,
+    locally_trusted: bool,
+    trust_policy: &CartridgeTrustPolicy,
+) -> Result<(), String> {
+    match trust_policy {
+        CartridgeTrustPolicy::LocalOrTrustedOnly if !locally_trusted => Err(format!(
+            "UntrustedAuthor: cartridge signed by external ML-DSA-65 key '{author_fp}' (inspect with `askel cartridge inspect <file.ask>`, then pass `--trust-pubkey {author_fp}` or `--trust-author`)"
+        )),
+        CartridgeTrustPolicy::TrustExpectedPubkey(expected) => {
+            let clean_exp = expected.trim().to_ascii_lowercase();
+            if !locally_trusted && !author.eq_ignore_ascii_case(&clean_exp) && !author_fp.eq_ignore_ascii_case(&clean_exp) {
+                return Err(format!("UntrustedAuthor: cartridge key '{author_fp}' != expected '--trust-pubkey {clean_exp}'"));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Verify and import a `.ask` cartridge into `store`: enforces `trust_policy`, writes `CAS` blobs
-/// first, then imports tools in topological dependency order (re-running all regression tests
-/// inside `Wasip2Sandbox` with `hw_bus = None`).
+/// first, then imports tools in topological dependency order (`hw_bus = None`).
 pub fn import_cartridge_bytes(
     store: &WasmToolStore,
     raw: &[u8],
@@ -878,27 +905,7 @@ pub fn import_cartridge_bytes(
     let author = &parsed.inspection.author_pubkey_hex;
     let author_fp = &parsed.inspection.author_fingerprint_hex;
     let locally_trusted = store.is_trusted_author(author) || store.is_trusted_author(author_fp);
-
-    match trust_policy {
-        CartridgeTrustPolicy::LocalOrTrustedOnly => {
-            if !locally_trusted {
-                return Err(format!(
-                    "UntrustedAuthor: cartridge signed by external ML-DSA-65 key '{author_fp}' (inspect with `askel cartridge inspect <file.ask>`, then pass `--trust-pubkey {author_fp}` or `--trust-author`)"
-                ));
-            }
-        }
-        CartridgeTrustPolicy::TrustExpectedPubkey(expected) => {
-            let clean_exp = expected.trim().to_ascii_lowercase();
-            let matches_full = author.eq_ignore_ascii_case(&clean_exp);
-            let matches_fp = author_fp.eq_ignore_ascii_case(&clean_exp);
-            if !locally_trusted && !matches_full && !matches_fp {
-                return Err(format!(
-                    "UntrustedAuthor: cartridge key '{author_fp}' != expected '--trust-pubkey {clean_exp}'"
-                ));
-            }
-        }
-        CartridgeTrustPolicy::TrustAnyValidAuthor => {}
-    }
+    enforce_cartridge_trust_policy(author, author_fp, locally_trusted, trust_policy)?;
 
     let mut cas_imported = Vec::with_capacity(parsed.cas_raw.len());
     for (expected_sha, cbytes) in &parsed.cas_raw {
@@ -915,12 +922,14 @@ pub fn import_cartridge_bytes(
     let mut tools_imported = Vec::with_capacity(parsed.tools_raw.len());
     let mut total_tests_passed = 0usize;
     for (summary, wasm_bytes, src_opt) in &parsed.tools_raw {
-        let outcome = store.import_wasm_bytes_with_source(
+        let outcome = store.import_wasm_bytes_with_meta(
             &summary.name,
             &summary.description,
             wasm_bytes,
             *src_opt,
             &summary.test_cases,
+            summary.version,
+            &summary.quickcheck_laws,
         )?;
         total_tests_passed += outcome.total_test_cases;
         tools_imported.push(summary.name.clone());
@@ -945,14 +954,41 @@ pub fn import_cartridge_file(
     import_cartridge_bytes(store, &raw, trust_policy)
 }
 
+/// Pre-verify `.ask` signature and trust policy BEFORE opening/initializing an uninitialized
+/// `store_dir`, so an `UntrustedAuthor` rejection leaves empty target directories untouched.
+pub fn preflight_cartridge_trust_at_dir(
+    store_dir: &Path,
+    cartridge_path: &Path,
+    trust_policy: &CartridgeTrustPolicy,
+) -> Result<(), String> {
+    if store_dir.join("owner.pub").is_file() {
+        return Ok(());
+    }
+    let raw = fs::read(cartridge_path).map_err(|e| format!("read {}: {e}", cartridge_path.display()))?;
+    let parsed = parse_and_verify_cartridge(&raw)?;
+    enforce_cartridge_trust_policy(
+        &parsed.inspection.author_pubkey_hex,
+        &parsed.inspection.author_fingerprint_hex,
+        false,
+        trust_policy,
+    )
+}
+
 /// Live on-demand verification of one registered `WASIp2` tool: checks ML-DSA-65 signature,
 /// recomputes `.wasm` and `.rs` `SHA-256` digests on disk, audits `0` net/FS WASI imports,
-/// and re-executes every pinned regression test inside `Wasip2Sandbox` (`hw_bus = None`).
+/// and re-executes every pinned regression test and persisted QuickCheck law (`hw_bus = None`).
 pub fn verify_tool_proofs(store: &WasmToolStore, name: &str) -> Result<ToolVerifyReceipt, String> {
-    let (entry, insp, wasm_bytes, _src) = store.read_verified_tool_bundle(name)?;
+    let (entry, insp, wasm_bytes, src_opt) = store.read_verified_tool_bundle(name)?;
     let sb = Wasip2Sandbox::new()?;
     let verify_key = format!("__verify_{name}");
     let _ = sb.load_component_bytes(&verify_key, &wasm_bytes)?;
+    prewarm_composed_callees(
+        store,
+        name,
+        !insp.compose_imports.is_empty(),
+        &wasm_bytes,
+        src_opt.as_deref(),
+    );
 
     let mut caps = Vec::new();
     for c in insp
@@ -970,7 +1006,11 @@ pub fn verify_tool_proofs(store: &WasmToolStore, name: &str) -> Result<ToolVerif
     let limits = if !insp.blob_imports.is_empty() {
         WasmResourceLimits::compute()
     } else {
-        WasmResourceLimits::default()
+        WasmResourceLimits {
+            max_fuel: 50_000_000,
+            max_memory_mib: 64,
+            max_wall_ms: 5_000,
+        }
     };
 
     let mut max_fuel = 0u64;
@@ -995,13 +1035,25 @@ pub fn verify_tool_proofs(store: &WasmToolStore, name: &str) -> Result<ToolVerif
             ));
         }
         if !tc.expected_output_substr.is_empty()
-            && !res.stdout.contains(&tc.expected_output_substr)
+            && !crate::wasm_guest_shims::output_satisfies_expectation(
+                &res.stdout,
+                &tc.expected_output_substr,
+            )
         {
             return Err(format!(
                 "VerifyProofFailed({name}): test_case[{idx}] stdout missing expected {:?}",
                 tc.expected_output_substr
             ));
         }
+    }
+
+    let mut laws_checked = Vec::with_capacity(entry.quickcheck_laws.len());
+    for law_spec in &entry.quickcheck_laws {
+        let law = crate::wasm_laws::QuickCheckLaw::parse(law_spec)?;
+        let qc = crate::wasm_laws::run_quickcheck_on_loaded(&sb, &verify_key, store, &law, 32)?;
+        total_exec_us += qc.total_exec_us;
+        max_fuel = max_fuel.max(qc.max_fuel);
+        laws_checked.push(qc.law);
     }
 
     Ok(ToolVerifyReceipt {
@@ -1011,6 +1063,7 @@ pub fn verify_tool_proofs(store: &WasmToolStore, name: &str) -> Result<ToolVerif
         byte_len: entry.byte_len,
         capabilities: caps,
         tests_run: entry.test_cases.len(),
+        laws_checked,
         max_fuel,
         total_exec_us,
     })
@@ -1038,8 +1091,15 @@ pub fn format_verify_receipts(receipts: &[ToolVerifyReceipt]) -> String {
         } else {
             r.capabilities.join("+")
         };
+        let laws_sfx = if !r.laws_checked.is_empty() {
+            format!("  laws=[{}]", r.laws_checked.join(","))
+        } else if r.tests_run == 0 {
+            "  (static-only)".to_string()
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "  PASS  {:<20} v{:<2} {short}  {:>7} B  tests={:<2}  fuel={:<9}  exec={:>7.1} us  caps={cap_lbl}\n",
+            "  PASS  {:<20} v{:<2} {short}  {:>7} B  tests={:<2}  fuel={:<9}  exec={:>7.1} us  caps={cap_lbl}{laws_sfx}\n",
             r.name, r.version, r.byte_len, r.tests_run, r.max_fuel, r.total_exec_us
         ));
     }
