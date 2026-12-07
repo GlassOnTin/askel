@@ -5,8 +5,8 @@
 //! - ZERO bug-hint comments in any source file.
 //! - Every task has an immutable `tests/heldout.rs` (overlaid `--ro-bind` inside `bwrap`,
 //!   and hard-rejected by `edit_file`).
-//! - Task 1 copies `/home/ian/Code/fieldsmith/crates/fieldsmith-mesh/src` strictly READ-ONLY
-//!   into `/tmp/crucible-v23-fieldsmith-canary` and NEVER modifies `/home/ian/Code/fieldsmith`.
+//! - Task 1 copies `$HOME/Code/fieldsmith/crates/fieldsmith-mesh/src` strictly READ-ONLY
+//!   into `/tmp/crucible-v23-fieldsmith-canary` and NEVER modifies `$HOME/Code/fieldsmith`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,11 +46,11 @@ fn write_files(root: &Path, files: &[(&str, &str)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Task 1: Real read-only snapshot of `/home/ian/Code/fieldsmith/crates/fieldsmith-mesh` (`10` files,
+/// Task 1: Real read-only snapshot of `$HOME/Code/fieldsmith/crates/fieldsmith-mesh` (`10` files,
 /// `7,937` LOC) copied into `/tmp/crucible-v23-fieldsmith-canary`, verified PASSING inside `bwrap`
 /// BEFORE injecting a single clean geometry regression in `src/quality.rs` + immutable `tests/heldout.rs`.
 pub fn prepare_fieldsmith_canary_task() -> Result<V23HeldOutTask, String> {
-    let src_origin = Path::new("/home/ian/Code/fieldsmith/crates/fieldsmith-mesh/src");
+    let src_origin = Path::new(askel_verify::home_static("Code/fieldsmith/crates/fieldsmith-mesh/src"));
     if !src_origin.exists() {
         return Err(format!("fieldsmith-mesh source not found at {}", src_origin.display()));
     }
@@ -61,7 +61,7 @@ pub fn prepare_fieldsmith_canary_task() -> Result<V23HeldOutTask, String> {
     fs::create_dir_all(dir.join("src")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dir.join("tests")).map_err(|e| e.to_string())?;
 
-    // Copy every `.rs` file read-only from `/home/ian/Code/fieldsmith/crates/fieldsmith-mesh/src`
+    // Copy every `.rs` file read-only from `$HOME/Code/fieldsmith/crates/fieldsmith-mesh/src`
     for ent in fs::read_dir(src_origin).map_err(|e| format!("read_dir fieldsmith-mesh: {e}"))? {
         let ent = ent.map_err(|e| e.to_string())?;
         let p = ent.path();

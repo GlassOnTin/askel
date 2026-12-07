@@ -21,6 +21,7 @@ exclude = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+authors = ["GlassOnTin"]
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/GlassOnTin/askel"
 description = "Resident Rust tensor runtime, O(1) CoW hybrid SSM+KV workspace switcher, bwrap sandbox, and W^X WASIp2 microkernel"

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 GlassOnTin
+
 //! Authoritative `crucible-engine` GPU inference library.
 //!
 //! Single shared source of truth for the `sm_120` `Qwen3.8-Flash-Next` (`125B` hybrid

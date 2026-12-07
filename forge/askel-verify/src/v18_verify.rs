@@ -2,7 +2,7 @@
 //!
 //! Spawns real resident `crucible-serve --bind 127.0.0.1:18791 --gpus 0,1 --max-ctx 4096`
 //! (`125B` `Qwen3.8-Flash-Next` on Dual-5090 `01:00.0` + `19:00.0`, leaving `0000:49:00.0` = `0 MiB`),
-//! then proves empirically against REAL `/home/ian/.local/bin/claude` (`2.1.291`):
+//! then proves empirically against REAL `$HOME/.local/bin/claude` (`2.1.291`):
 //! - **Test 2A (Simple Turn):** Real `claude` CLI pointed at `http://127.0.0.1:18791` -> exit `0` + `"Paris"`.
 //! - **Test 2B (Multi-Turn `Read` Tool-Use Loop + `O(1)` CoW `36×SSM + 12×KV` Prefix Hit):**
 //!   Writes `/tmp/crucible-v18-canary.txt` (`CRUCIBLE-CANARY-7492-AL6061`), invokes real `claude`
@@ -24,7 +24,7 @@ use askel_runtime::bridge::http_request;
 use serde_json::{json, Value};
 
 const SERVE_BIN: &str = "target/release/askel-serve";
-const CLAUDE_BIN: &str = "/home/ian/.local/bin/claude";
+fn claude_bin() -> &'static str { askel_verify::home_static(".local/bin/claude") }
 const BIND_ADDR: &str = "127.0.0.1:18791";
 const BASE_URL: &str = "http://127.0.0.1:18791";
 const CANARY_PATH: &str = "/tmp/crucible-v18-canary.txt";
@@ -145,8 +145,8 @@ fn main() -> Result<(), String> {
     if !Path::new(SERVE_BIN).is_file() {
         return Err(format!("missing {SERVE_BIN}; build crucible-serve --release first"));
     }
-    if !Path::new(CLAUDE_BIN).is_file() {
-        return Err(format!("missing real claude binary at {CLAUDE_BIN}"));
+    if !Path::new(claude_bin()).is_file() {
+        return Err(format!("missing real claude binary at {}", claude_bin()));
     }
 
     // Write empty MCP config so `claude` does not load 9 external MCP servers
@@ -207,11 +207,11 @@ fn main() -> Result<(), String> {
     );
 
     // -------------------------------------------------------------------------
-    // Test 2A: Real `/home/ian/.local/bin/claude` Simple Turn
+    // Test 2A: Real `$HOME/.local/bin/claude` Simple Turn
     // -------------------------------------------------------------------------
-    println!("\n[Test 2A] Real /home/ian/.local/bin/claude Simple Turn...");
+    println!("\n[Test 2A] Real $HOME/.local/bin/claude Simple Turn...");
     let t_2a = Instant::now();
-    let out_2a = Command::new(CLAUDE_BIN)
+    let out_2a = Command::new(claude_bin())
         .env("ANTHROPIC_BASE_URL", BASE_URL)
         .env("ANTHROPIC_API_KEY", "crucible-local")
         .env("ANTHROPIC_AUTH_TOKEN", "crucible-local")
@@ -251,11 +251,11 @@ fn main() -> Result<(), String> {
     let turns_after_2a = h_after_2a["turns"].as_array().map(|a| a.len()).unwrap_or(0);
 
     // -------------------------------------------------------------------------
-    // Test 2B: Real `/home/ian/.local/bin/claude` Multi-Turn `Read` Tool-Use Loop + CoW Prefix Hit!
+    // Test 2B: Real `$HOME/.local/bin/claude` Multi-Turn `Read` Tool-Use Loop + CoW Prefix Hit!
     // -------------------------------------------------------------------------
-    println!("\n[Test 2B] Real /home/ian/.local/bin/claude Multi-Turn Read Tool-Use Loop + O(1) CoW Prefix Hit...");
+    println!("\n[Test 2B] Real $HOME/.local/bin/claude Multi-Turn Read Tool-Use Loop + O(1) CoW Prefix Hit...");
     let t_2b = Instant::now();
-    let out_2b = Command::new(CLAUDE_BIN)
+    let out_2b = Command::new(claude_bin())
         .env("ANTHROPIC_BASE_URL", BASE_URL)
         .env("ANTHROPIC_API_KEY", "crucible-local")
         .env("ANTHROPIC_AUTH_TOKEN", "crucible-local")

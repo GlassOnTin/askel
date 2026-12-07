@@ -29,10 +29,30 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - name: Install system dependencies and minimal CUDA 13.3 compiler (sm_80..sm_120)
         run: |
+          . /etc/os-release
+          UBU_SLUG="ubuntu${VERSION_ID//./}"
+          curl -fsSL "https://developer.download.nvidia.com/compute/cuda/repos/${UBU_SLUG}/x86_64/cuda-keyring_1.1-1_all.deb" \
+            -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          rm -f /tmp/cuda-keyring.deb
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap ${{ matrix.cross_apt }}
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap \
+            cuda-nvcc-13-3 \
+            cuda-nvdisasm-13-3 \
+            cuda-cuobjdump-13-3 \
+            ${{ matrix.cross_apt }}
+          sudo ln -sfn /usr/local/cuda-13.3 /usr/local/cuda
+          /usr/local/cuda/bin/nvcc --version
+
+      - name: Compile multi-arch CUDA fatbin (sm_80..sm_120) and audit 0-spill sm_120 SASS
+        run: |
+          chmod +x host/build-cuda-fatbin.sh
+          ./host/build-cuda-fatbin.sh target
+          PATH="/usr/local/cuda/bin:${PATH}" python3 ./scripts/verify_sass_sm120.py
+          test -s target/qwen4_cuda.fatbin
 
       - name: Install pinned Rust toolchain and targets
         run: |
@@ -50,7 +70,8 @@ jobs:
             tool="${entry%%:*}"
             manifest="${entry#*:}"
             dir="$(dirname "${manifest}")"
-            cargo build --manifest-path "${manifest}" \
+            RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build" \
+              cargo build --manifest-path "${manifest}" \
               --target wasm32-wasip2 --release --locked
             cp "${dir}/target/wasm32-wasip2/release/${tool}.wasm" "artifacts/${tool}.wasm"
           done
@@ -59,10 +80,11 @@ jobs:
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --locked --target "${{ matrix.target }}" \
+          RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build" \
+            cargo build --release --locked --target "${{ matrix.target }}" \
             -p askel-runtime -p askel-serve
 
-      - name: Package release tarball and verify zero-compiler install
+      - name: Package release tarball and verify zero-compiler install + CUDA fatbin + NOTICE
         run: |
           VER="${GITHUB_REF_NAME}"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
@@ -71,6 +93,16 @@ jobs:
           chmod +x host/package-release.sh install.sh
           ./host/package-release.sh "${{ matrix.target }}" "${VER}" dist \
             "target/${{ matrix.target }}/release"
+          TARBALL="dist/askel-${VER}-${{ matrix.target }}.tar.gz"
+          for req_entry in \
+            "share/askel/artifacts/qwen4_cuda.fatbin" \
+            "LICENSE" \
+            "NOTICE"; do
+            if ! tar -tzf "${TARBALL}" | grep -q "/${req_entry}$"; then
+              echo "ERROR: ${TARBALL} is missing required entry ${req_entry}" >&2
+              exit 1
+            fi
+          done
           TMP_HOME="$(mktemp -d)"
           if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
             env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" \

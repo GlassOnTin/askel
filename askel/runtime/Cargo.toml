@@ -2,6 +2,7 @@
 name = "askel-runtime"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
 description = "Horizon 3 resident tensor runtime: CoW Hybrid KV+SSM State Trees, AVX-512 grammar masking, in-loop W^X WASIp2, and native Streamable HTTP MCP + Bridges"
 

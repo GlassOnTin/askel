@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 GlassOnTin
+
 //! Askel Horizon 3 Resident Runtime (`askel-runtime`).
 //!
 //! Combines content-addressed CoW Hybrid KV+SSM State Trees ("KV-Cache Apps"),

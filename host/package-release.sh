@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 GlassOnTin
+#
 # Package a precompiled Askel Linux release tarball + SHA256SUMS.txt entry.
 # Usage: ./host/package-release.sh <target> <version> <out_dir> [bin_dir]
 set -euo pipefail
@@ -63,6 +66,9 @@ fi
 
 if [ -f "${REPO_ROOT}/LICENSE" ]; then
     install -m 0644 "${REPO_ROOT}/LICENSE" "${STAGE}/LICENSE"
+fi
+if [ -f "${REPO_ROOT}/NOTICE" ]; then
+    install -m 0644 "${REPO_ROOT}/NOTICE" "${STAGE}/NOTICE"
 fi
 
 TARBALL="${OUT_DIR}/${PKG_NAME}.tar.gz"

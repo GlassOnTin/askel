@@ -43,8 +43,9 @@ use askel_verify::legacy_helpers::{
     emit_and_validate_race_trajectories, run_cow_rollback_proof_for_file_with_opts,
 };
 
-const DEFAULT_MODEL_125B: &str =
-    "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf";
+fn default_model_125b() -> &'static str {
+    askel_verify::home_static("models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf")
+}
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
 const SELFHOST_DIR: &str = "/tmp/crucible-v27-selfhost";
 const TRAJECTORY_OUT: &str = "forge/trajectories/horizon4-v27-selfhost.jsonl";
@@ -495,7 +496,7 @@ fn run_gate2(orch: &WasmTurnOrchestrator, git_rev: &str) -> Result<String, Strin
     // 3. Load Dual-5090 125B engine (01:00.0 + 19:00.0; 49:00.0 strictly untouched at 0 MiB!)
     std::env::set_var("CUDA_VISIBLE_DEVICES", "0,1");
     assert_gpu49_zero("pre-cuda-init")?;
-    let model_pb = Path::new(DEFAULT_MODEL_125B);
+    let model_pb = Path::new(default_model_125b());
     let cubin_pb = Path::new(DEFAULT_CUBIN_PATH);
     let cubin_sha = sha256_file_full(cubin_pb)?;
     let gguf = Arc::new(GgufFile::open(model_pb)?);

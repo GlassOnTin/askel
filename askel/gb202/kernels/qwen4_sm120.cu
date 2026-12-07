@@ -1,4 +1,7 @@
-// Crucible Horizon 4 Pre-Flight (V12) — Blackwell `sm_120` SASS Kernel Suite
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 GlassOnTin
+//
+// Askel Blackwell `sm_120` / Multi-Arch (`sm_80..sm_120`) CUDA Kernel Suite
 //
 // Zero cuBLAS, zero cuDNN: every quantized GEMV, `qwen4exp` architectural operator,
 // and `Qwen2.5` full-model decode primitive is implemented directly for `sm_120`

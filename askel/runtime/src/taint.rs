@@ -207,10 +207,10 @@ mod tests {
 
     #[test]
     fn email_digest_changes_on_single_byte_tamper() {
-        let d0 = email_send_digest("ian@safe.example", "Status", "All checks passed.");
+        let d0 = email_send_digest("alice@safe.example", "Status", "All checks passed.");
         let d_rcpt = email_send_digest("evil@attacker.example", "Status", "All checks passed.");
-        let d_subj = email_send_digest("ian@safe.example", "Statut", "All checks passed.");
-        let d_body = email_send_digest("ian@safe.example", "Status", "All checks passed!");
+        let d_subj = email_send_digest("alice@safe.example", "Statut", "All checks passed.");
+        let d_body = email_send_digest("alice@safe.example", "Status", "All checks passed!");
         assert_ne!(d0, d_rcpt);
         assert_ne!(d0, d_subj);
         assert_ne!(d0, d_body);

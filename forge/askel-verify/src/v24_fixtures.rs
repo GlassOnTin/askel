@@ -3,11 +3,11 @@
 //! Hard invariants:
 //! - ZERO spoiler / bug-hint comments anywhere in any source or test file.
 //! - Prompts name ZERO filenames (the agent must explore via tools).
-//! - Task 1 (`fieldsmith-mesh-hard-canary`) copies `/home/ian/Code/fieldsmith/crates/fieldsmith-mesh`
+//! - Task 1 (`fieldsmith-mesh-hard-canary`) copies `$HOME/Code/fieldsmith/crates/fieldsmith-mesh`
 //!   read-only into `/tmp/crucible-v24-fieldsmith-hard-canary`, verifies unmodified code PASSES
 //!   `3/3` immutable held-out tests inside `bwrap --offline --locked`, then injects 2 interacting
 //!   geometry/winding regressions across `src/quality.rs` and `src/export.rs`.
-//! - `/home/ian/Code/fieldsmith` is NEVER modified in place.
+//! - `$HOME/Code/fieldsmith` is NEVER modified in place.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,10 +38,10 @@ fn write_files(root: &Path, files: &[(&str, &str)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Task 1: Read-only snapshot of `/home/ian/Code/fieldsmith/crates/fieldsmith-mesh` (`10` `.rs`
+/// Task 1: Read-only snapshot of `$HOME/Code/fieldsmith/crates/fieldsmith-mesh` (`10` `.rs`
 /// files, `7,937` LOC) with 2 interacting geometry/winding regressions across 2 `src/` files.
 pub fn prepare_fieldsmith_hard_canary_task() -> Result<V24HeldOutTask, String> {
-    let src_origin = Path::new("/home/ian/Code/fieldsmith/crates/fieldsmith-mesh/src");
+    let src_origin = Path::new(askel_verify::home_static("Code/fieldsmith/crates/fieldsmith-mesh/src"));
     if !src_origin.exists() {
         return Err(format!(
             "fieldsmith-mesh source not found at {}",

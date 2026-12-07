@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 GlassOnTin
+
 //! `askel` - Minimalist Single-Entry Zero-Config CLI (`V32`).
 //!
 //! Entry modes:
@@ -2763,7 +2766,9 @@ pub(crate) fn run() -> Result<(), String> {
                 return Ok(());
             }
             "-V" | "--version" if pos.is_empty() => {
-                println!("askel {VERSION}");
+                println!(
+                    "askel {VERSION}\nCopyright (C) 2026 GlassOnTin\nLicense AGPL-3.0-or-later: GNU Affero GPL version 3 or later <https://www.gnu.org/licenses/agpl-3.0.html>"
+                );
                 return Ok(());
             }
             "--gpu" => {

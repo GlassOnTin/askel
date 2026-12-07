@@ -35,11 +35,13 @@ use askel_verify::legacy_helpers::{
     create_hertz_bugfix_crate, emit_and_validate_v21_trajectory, run_cow_rollback_proof,
 };
 
-const DEFAULT_MODEL_125B: &str =
-    "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf";
+fn default_model_125b() -> &'static str {
+    askel_verify::home_static("models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf")
+}
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
-const LLAMA_COMPLETION_BIN: &str =
-    "/home/ian/models/llama.cpp/build-cuda-master/bin/llama-completion";
+fn llama_completion_bin() -> &'static str {
+    askel_verify::home_static("models/llama.cpp/build-cuda-master/bin/llama-completion")
+}
 const PROMPT_1: &str = "The capital of France is";
 const PROMPT_2: &str = "def fibonacci(n):\n    if n <= 1:\n        return n\n";
 
@@ -98,10 +100,10 @@ fn run_llama_completion_ref(
     n_predict: usize,
     ctx_size: usize,
 ) -> Result<LlamaBenchOut, String> {
-    let mut cmd = Command::new(LLAMA_COMPLETION_BIN);
+    let mut cmd = Command::new(llama_completion_bin());
     cmd.env("CUDA_VISIBLE_DEVICES", "0,1").args([
         "-m",
-        DEFAULT_MODEL_125B,
+        default_model_125b(),
         "-n",
         &n_predict.to_string(),
         "-c",
@@ -236,7 +238,7 @@ fn main() -> Result<(), String> {
     // Phase 0: Offline `llama-completion` reference parity + 2,220-tok benchmark
     //          (run BEFORE Crucible allocates VRAM so both run uncontended on 01:00 + 19:00!)
     // -------------------------------------------------------------------------
-    let (llama_p1, llama_p2, llama_2220) = if !skip_llama && Path::new(LLAMA_COMPLETION_BIN).exists() {
+    let (llama_p1, llama_p2, llama_2220) = if !skip_llama && Path::new(llama_completion_bin()).exists() {
         println!("[Phase 0] Running offline llama-completion comparator on 01:00.0 + 19:00.0...");
         let r1 = run_llama_completion_ref(PROMPT_1, 16, 1024)?;
         let r2 = run_llama_completion_ref(PROMPT_2, 16, 1024)?;
@@ -270,7 +272,7 @@ fn main() -> Result<(), String> {
     let cubin_path = Path::new(DEFAULT_CUBIN_PATH);
     let cubin = fs::read(cubin_path).map_err(|e| format!("read {}: {e}", cubin_path.display()))?;
     let cubin_sha = sha256_file_hex(cubin_path);
-    let gguf = Arc::new(GgufFile::open(Path::new(DEFAULT_MODEL_125B))?);
+    let gguf = Arc::new(GgufFile::open(Path::new(default_model_125b()))?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let cpu_threads = askel_engine::moe_pool::default_moe_threads();
 

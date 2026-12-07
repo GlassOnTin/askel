@@ -39,12 +39,15 @@ use askel_serve::sandbox_exec::default_immutable_rel_paths;
 use askel_serve::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use askel_serve::workspace_mux::WorkspaceTaint;
 
-const DEFAULT_MODEL_15B_Q8: &str =
-    "/home/ian/models/e2e-share/qwen2.5-1.5b-instruct-q8_0.gguf";
-const LLAMA_QUANTIZE_BIN: &str =
-    "/home/ian/models/llama.cpp/build-cuda-master/bin/llama-quantize";
-const LLAMA_COMPLETION_BIN: &str =
-    "/home/ian/models/llama.cpp/build-cuda-master/bin/llama-completion";
+fn default_model_15b_q8() -> &'static str {
+    askel_verify::home_static("models/e2e-share/qwen2.5-1.5b-instruct-q8_0.gguf")
+}
+fn llama_quantize_bin() -> &'static str {
+    askel_verify::home_static("models/llama.cpp/build-cuda-master/bin/llama-quantize")
+}
+fn llama_completion_bin() -> &'static str {
+    askel_verify::home_static("models/llama.cpp/build-cuda-master/bin/llama-completion")
+}
 const QUANT_DIR: &str = "/tmp/crucible-v26-quants";
 const CPU_THREADS: usize = 16;
 
@@ -136,7 +139,7 @@ fn median_min_max(vals: &[f64]) -> (f64, f64, f64) {
 }
 
 fn ensure_local_quants() -> Result<Vec<(&'static str, PathBuf)>, String> {
-    let src = Path::new(DEFAULT_MODEL_15B_Q8);
+    let src = Path::new(default_model_15b_q8());
     if !src.exists() {
         return Err(format!("missing source model: {}", src.display()));
     }
@@ -153,7 +156,7 @@ fn ensure_local_quants() -> Result<Vec<(&'static str, PathBuf)>, String> {
         if !valid {
             let _ = fs::remove_file(&dst);
             println!("  [setup] Quantizing {qname} -> {} ...", dst.display());
-            let out = Command::new(LLAMA_QUANTIZE_BIN)
+            let out = Command::new(llama_quantize_bin())
                 .env("CUDA_VISIBLE_DEVICES", "")
                 .args([
                     "--allow-requantize",
@@ -182,7 +185,7 @@ fn run_llama_completion_text(
     prompt: &str,
     n_predict: usize,
 ) -> Result<String, String> {
-    let out = Command::new(LLAMA_COMPLETION_BIN)
+    let out = Command::new(llama_completion_bin())
         .env("CUDA_VISIBLE_DEVICES", "")
         .args([
             "-m",
@@ -254,7 +257,7 @@ fn run_llama_completion_bench(
     prompt_file: &Path,
     n_predict: usize,
 ) -> Result<(f64, f64), String> {
-    let out = Command::new(LLAMA_COMPLETION_BIN)
+    let out = Command::new(llama_completion_bin())
         .env("CUDA_VISIBLE_DEVICES", "")
         .args([
             "-m",

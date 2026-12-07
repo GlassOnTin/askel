@@ -2,8 +2,9 @@
 name = "askel-verify"
 version = "0.1.0"
 edition = "2021"
+authors = ["GlassOnTin"]
 license = "AGPL-3.0-or-later"
-description = "Dedicated empirical verification harnesses for Crucible (separated from production askel-serve)"
+description = "Dedicated empirical verification harnesses for Askel (separated from production askel-serve)"
 
 [[bin]]
 name = "askel-v18-verify"

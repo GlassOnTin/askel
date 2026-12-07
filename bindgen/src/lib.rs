@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 GlassOnTin
+
 pub mod extract;
 pub mod layout_check;
 pub mod pack;

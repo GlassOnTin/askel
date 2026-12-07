@@ -31,7 +31,8 @@ jobs:
       - name: Rebuild agent-orchestrator.wasm, code-outline.wasm, and svg-render.wasm from source and audit WASI imports
         run: |
           for tool in agent-orchestrator code-outline svg-render; do
-            cargo build --manifest-path "askel/wasm-tools/${tool}/Cargo.toml" \
+            RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build" \
+              cargo build --manifest-path "askel/wasm-tools/${tool}/Cargo.toml" \
               --target wasm32-wasip2 --release --locked
             BUILT="askel/wasm-tools/${tool}/target/wasm32-wasip2/release/${tool}.wasm"
             python3 - "$BUILT" "$tool" <<'PY'

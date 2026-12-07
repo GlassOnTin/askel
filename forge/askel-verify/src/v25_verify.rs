@@ -45,10 +45,12 @@ use askel_serve::sandbox_exec::{default_immutable_rel_paths, WorkspaceSnapshot};
 use askel_serve::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use askel_serve::workspace_mux::{compute_workspace_diff, WorkspaceTaint};
 
-const DEFAULT_MODEL_125B: &str =
-    "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf";
-const DEFAULT_MODEL_CPU_05B: &str =
-    "/home/ian/models/e2e-share/qwen2.5-0.5b-instruct-q8_0.gguf";
+fn default_model_125b() -> &'static str {
+    askel_verify::home_static("models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf")
+}
+fn default_model_cpu_05b() -> &'static str {
+    askel_verify::home_static("models/e2e-share/qwen2.5-0.5b-instruct-q8_0.gguf")
+}
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
 
 fn sha256_file_head4m(path: &Path) -> Result<Sha256Digest, String> {
@@ -148,7 +150,7 @@ fn read_f32_le(path: &Path) -> Result<Vec<f32>, String> {
 /// proving exact `0.000e0` cross-process CPU NVMe cold wake + 1-byte tamper rejection + `0 MiB` VRAM!
 fn run_cpu_wake_child(snap_dir: &Path) -> Result<(), String> {
     assert_all_gpus_zero("cpu-wake-child-start")?;
-    let model_pb = Path::new(DEFAULT_MODEL_CPU_05B);
+    let model_pb = Path::new(default_model_cpu_05b());
     let model_sha = sha256_file_head4m(model_pb)?;
     let gguf = Arc::new(GgufFile::open(model_pb)?);
     let model = QwenModel::from_gguf(Arc::clone(&gguf), 8)?;
@@ -235,7 +237,7 @@ fn run_cpu_gate1() -> Result<(), String> {
         fs::write(d.join("src/lib.rs"), "pub fn val() -> i32 { 10 }\n").map_err(|e| e.to_string())?;
     }
 
-    let model_pb = Path::new(DEFAULT_MODEL_CPU_05B);
+    let model_pb = Path::new(default_model_cpu_05b());
     let model_sha = sha256_file_head4m(model_pb)?;
     let gguf = Arc::new(GgufFile::open(model_pb)?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
@@ -367,7 +369,7 @@ fn run_cpu_gate1() -> Result<(), String> {
             "--backend",
             "cpu",
             "--model",
-            DEFAULT_MODEL_CPU_05B,
+            default_model_cpu_05b(),
             "--state-dir",
             &base.join("cli_state").to_string_lossy(),
             "--auto-save",
@@ -389,7 +391,7 @@ fn run_cpu_gate1() -> Result<(), String> {
             "--backend",
             "cpu",
             "--model",
-            DEFAULT_MODEL_CPU_05B,
+            default_model_cpu_05b(),
             "--state-dir",
             &base.join("cli_state").to_string_lossy(),
             "--auto-save",
@@ -435,7 +437,7 @@ fn main() -> Result<(), String> {
         .unwrap_or_default()
         .as_secs();
     let crucible_rev = git_rev_short(".");
-    let model_sha = sha256_file_head4m(Path::new(DEFAULT_MODEL_125B))?;
+    let model_sha = sha256_file_head4m(Path::new(default_model_125b()))?;
     let model_sha_hex = digest_to_hex(&model_sha);
     let cubin_sha = sha256_file_full(Path::new(DEFAULT_CUBIN_PATH))?;
 
@@ -559,7 +561,7 @@ fn main() -> Result<(), String> {
             "--backend",
             "gpu",
             "--model",
-            DEFAULT_MODEL_125B,
+            default_model_125b(),
             "--cubin",
             DEFAULT_CUBIN_PATH,
             "--state-dir",
@@ -588,7 +590,7 @@ fn main() -> Result<(), String> {
             "--backend",
             "gpu",
             "--model",
-            DEFAULT_MODEL_125B,
+            default_model_125b(),
             "--cubin",
             DEFAULT_CUBIN_PATH,
             "--state-dir",
@@ -619,7 +621,7 @@ fn main() -> Result<(), String> {
             "--backend",
             "gpu",
             "--model",
-            DEFAULT_MODEL_125B,
+            default_model_125b(),
             "--cubin",
             DEFAULT_CUBIN_PATH,
             "--state-dir",
@@ -652,7 +654,7 @@ fn main() -> Result<(), String> {
     if !skip_gate3 {
         println!("\n[Gate 3] Test-First + Grep + Ranged Read Agent (`max_turns=12`) on 2-Bug `fieldsmith-mesh` Canary + 3 Multi-Bug Crates...");
         let cubin = fs::read(DEFAULT_CUBIN_PATH).map_err(|e| format!("read cubin: {e}"))?;
-        let gguf = Arc::new(GgufFile::open(Path::new(DEFAULT_MODEL_125B))?);
+        let gguf = Arc::new(GgufFile::open(Path::new(default_model_125b()))?);
         let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
         let cpu_threads = default_moe_threads();
 
@@ -763,14 +765,14 @@ fn main() -> Result<(), String> {
         );
 
         let fs_status = Command::new("git")
-            .args(["-C", "/home/ian/Code/fieldsmith", "status", "--short"])
+            .args(["-C", askel_verify::home_static("Code/fieldsmith"), "status", "--short"])
             .output()
             .map_err(|e| format!("git status fieldsmith: {e}"))?;
         let fs_dirty = String::from_utf8_lossy(&fs_status.stdout).trim().to_string();
         if !fs_dirty.is_empty() {
-            return Err(format!("/home/ian/Code/fieldsmith was modified: {fs_dirty}"));
+            return Err(format!("$HOME/Code/fieldsmith was modified: {fs_dirty}"));
         }
-        println!("  /home/ian/Code/fieldsmith git status: CLEAN (never modified in place)");
+        println!("  $HOME/Code/fieldsmith git status: CLEAN (never modified in place)");
 
         if !fs_solved {
             return Err(

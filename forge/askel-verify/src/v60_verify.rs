@@ -44,6 +44,7 @@ fn audit_docs_and_links() -> Result<(), String> {
         "SECURITY.md",
         "AGENTS.md",
         "forge/verification",
+        "NOTICE",
         "LICENSE",
     ] {
         if !Path::new(req_link).exists() {

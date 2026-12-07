@@ -4,6 +4,7 @@
 name = "svg-render"
 version = "0.1.0"
 edition = "2024"
+authors = ["GlassOnTin"]
 license = "AGPL-3.0-or-later"
 description = "W^X WASIp2 SVG-to-PPM-P6 vector renderer with embedded stroke font and zero network or filesystem imports"
 

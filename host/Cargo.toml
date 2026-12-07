@@ -2,6 +2,7 @@
 name = "askel-host"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
 description = "Thin Linux Horizon 0 supervisor tooling: PCIe/USB4 audit, ReBAR planning, tenancy-guarded vfio-pci bind/release, and FLR gate"
 

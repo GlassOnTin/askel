@@ -322,9 +322,9 @@ mod tests {
     #[test]
     fn parses_compute_apps_and_merges_fd_holders() {
         let sample = "\
-00000000:49:00.0, 3945178, /home/ian/Code/radio-translator/.venv/bin/python, 4270
-00000000:49:00.0, 1817107, /home/ian/Code/fieldsmith/target/release/fieldsmith-mcp, 500
-00000000:49:00.0, 1221079, /home/ian/models/llama.cpp/build-cuda-master/bin/llama-server, 25598
+00000000:49:00.0, 3945178, /opt/radio-translator/.venv/bin/python, 4270
+00000000:49:00.0, 1817107, /opt/fieldsmith/target/release/fieldsmith-mcp, 500
+00000000:49:00.0, 1221079, /opt/models/llama.cpp/build-cuda-master/bin/llama-server, 25598
 ";
         let apps = parse_compute_apps_csv(sample).unwrap();
         assert_eq!(apps.len(), 3);

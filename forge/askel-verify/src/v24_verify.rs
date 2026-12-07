@@ -39,8 +39,9 @@ use askel_serve::sandbox_exec::default_immutable_rel_paths;
 use askel_serve::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
 use askel_serve::workspace_mux::{WorkspaceManager, WorkspaceTaint};
 
-const DEFAULT_MODEL_125B: &str =
-    "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf";
+fn default_model_125b() -> &'static str {
+    askel_verify::home_static("models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf")
+}
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
 
 fn sha256_file_head4m(path: &Path) -> Result<Sha256Digest, String> {
@@ -127,7 +128,7 @@ fn read_f32_le(path: &Path) -> Result<Vec<f32>, String> {
 
 /// Build realistic multi-file repository context text for Gate 1 workspaces.
 fn build_fieldsmith_context_text() -> Result<String, String> {
-    let base = Path::new("/home/ian/Code/fieldsmith/crates/fieldsmith-mesh/src");
+    let base = Path::new(askel_verify::home_static("Code/fieldsmith/crates/fieldsmith-mesh/src"));
     let mut out = String::from("Project workspace: ws/fieldsmith (read-only fieldsmith-mesh snapshot)\n\n");
     for fname in ["lib.rs", "quality.rs", "weld.rs", "slice.rs"] {
         let p = base.join(fname);
@@ -195,9 +196,9 @@ fn run_nvme_wake_child(snap_dir: &Path) -> Result<(), String> {
     }
     assert_gpu49_zero("child-start")?;
 
-    let model_sha = sha256_file_head4m(Path::new(DEFAULT_MODEL_125B))?;
+    let model_sha = sha256_file_head4m(Path::new(default_model_125b()))?;
     let cubin = fs::read(DEFAULT_CUBIN_PATH).map_err(|e| format!("read cubin: {e}"))?;
-    let gguf = Arc::new(GgufFile::open(Path::new(DEFAULT_MODEL_125B))?);
+    let gguf = Arc::new(GgufFile::open(Path::new(default_model_125b()))?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
 
     let ctx0 = CudaContext::init_device(0, "01:00.0")?;
@@ -373,7 +374,7 @@ fn main() -> Result<(), String> {
         .unwrap_or_default()
         .as_secs();
     let crucible_rev = git_rev_short(".");
-    let model_sha = sha256_file_head4m(Path::new(DEFAULT_MODEL_125B))?;
+    let model_sha = sha256_file_head4m(Path::new(default_model_125b()))?;
     let model_sha_hex = digest_to_hex(&model_sha);
     let cubin_sha = sha256_file_full(Path::new(DEFAULT_CUBIN_PATH))?;
 
@@ -454,7 +455,7 @@ fn main() -> Result<(), String> {
     // Load Dual-RTX-5090 Engine ONCE for Gate 1 (+ NVMe save for Gate 2)
     // =========================================================================
     let cubin = fs::read(DEFAULT_CUBIN_PATH).map_err(|e| format!("read cubin: {e}"))?;
-    let gguf = Arc::new(GgufFile::open(Path::new(DEFAULT_MODEL_125B))?);
+    let gguf = Arc::new(GgufFile::open(Path::new(default_model_125b()))?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let cpu_threads = default_moe_threads();
     println!(
@@ -832,14 +833,14 @@ fn main() -> Result<(), String> {
         println!("  Contract #4 trajectories: {} -> {traj_summary}", traj_path.display());
 
         let fs_status = Command::new("git")
-            .args(["-C", "/home/ian/Code/fieldsmith", "status", "--short"])
+            .args(["-C", askel_verify::home_static("Code/fieldsmith"), "status", "--short"])
             .output()
             .map_err(|e| format!("git status fieldsmith: {e}"))?;
         let fs_dirty = String::from_utf8_lossy(&fs_status.stdout).trim().to_string();
         if !fs_dirty.is_empty() {
-            return Err(format!("/home/ian/Code/fieldsmith was modified: {fs_dirty}"));
+            return Err(format!("$HOME/Code/fieldsmith was modified: {fs_dirty}"));
         }
-        println!("  /home/ian/Code/fieldsmith git status: CLEAN (never modified in place)");
+        println!("  $HOME/Code/fieldsmith git status: CLEAN (never modified in place)");
 
         if race_pass < 3 {
             return Err(format!(

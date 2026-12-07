@@ -2,6 +2,7 @@
 name = "askel-bindgen"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 license.workspace = true
 description = "Version-pinned NVIDIA 595.99.02 GB202 GSP firmware verifier, binding extractor, and C-vs-Rust layout checker"
 

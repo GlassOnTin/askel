@@ -2,6 +2,7 @@
 name = "statement-parse"
 version = "0.1.0"
 edition = "2024"
+authors = ["GlassOnTin"]
 license = "AGPL-3.0-or-later"
 description = "Read-only WASIp2 CSV/OFX bank statement parser with zero network or filesystem imports"
 

@@ -39,12 +39,14 @@ use askel_serve::sandbox_exec::{run_all_containment_probes, run_contained_cargo_
 
 use crate::v23_fixtures::prepare_all_six_v23_tasks;
 
-const DEFAULT_MODEL_125B: &str =
-    "/home/ian/models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf";
+fn default_model_125b() -> &'static str {
+    askel_verify::home_static("models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf")
+}
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
-const LLAMA_COMPLETION_BIN: &str =
-    "/home/ian/models/llama.cpp/build-cuda-master/bin/llama-completion";
-const LLAMA_REPO_DIR: &str = "/home/ian/models/llama.cpp";
+fn llama_completion_bin() -> &'static str {
+    askel_verify::home_static("models/llama.cpp/build-cuda-master/bin/llama-completion")
+}
+fn llama_repo_dir() -> &'static str { askel_verify::home_static("models/llama.cpp") }
 
 fn build_2239_tok_bench_prompt() -> String {
     let mut s = String::from(
@@ -139,11 +141,11 @@ struct LlamaTrial {
 fn run_llama_matched_trial(prompt: &str, n_predict: usize) -> Result<LlamaTrial, String> {
     let tmp_prompt = Path::new("/tmp/crucible-v23-llama-prompt.txt");
     fs::write(tmp_prompt, prompt).map_err(|e| format!("write llama prompt: {e}"))?;
-    let out = Command::new(LLAMA_COMPLETION_BIN)
+    let out = Command::new(llama_completion_bin())
         .env("CUDA_VISIBLE_DEVICES", "0,1")
         .args([
             "-m",
-            DEFAULT_MODEL_125B,
+            default_model_125b(),
             "-f",
             tmp_prompt.to_str().unwrap(),
             "-n",
@@ -414,8 +416,8 @@ fn main() -> Result<(), String> {
         .unwrap_or(0);
     let t_total = Instant::now();
     let crucible_rev = git_short_rev(".");
-    let llama_rev = git_short_rev(LLAMA_REPO_DIR);
-    let model_head_sha = sha256_head_4mib_hex(Path::new(DEFAULT_MODEL_125B));
+    let llama_rev = git_short_rev(llama_repo_dir());
+    let model_head_sha = sha256_head_4mib_hex(Path::new(default_model_125b()));
     let cubin_sha = sha256_file_hex(Path::new(DEFAULT_CUBIN_PATH));
 
     println!("=== CRUCIBLE V23 PRE-REGISTERED EMPIRICAL VERIFICATION (run_id={run_id}) ===");
@@ -440,7 +442,7 @@ fn main() -> Result<(), String> {
     // -------------------------------------------------------------------------
     let bench_prompt = build_2239_tok_bench_prompt();
     let mut llama_trials: Vec<LlamaTrial> = Vec::new();
-    if !skip_llama && Path::new(LLAMA_COMPLETION_BIN).exists() {
+    if !skip_llama && Path::new(llama_completion_bin()).exists() {
         println!(
             "\n[Gate 3A] Running N=3 Controlled `llama-completion` Trials (rev={llama_rev}, -t 16 -tb 16 -b 2048 -ub 1024 -fa on)..."
         );
@@ -459,7 +461,7 @@ fn main() -> Result<(), String> {
 
     // Load Crucible Dual-RTX 5090 engine ONCE for Gates 2, 3B, 4, 5
     let cubin = fs::read(DEFAULT_CUBIN_PATH).map_err(|e| format!("read cubin: {e}"))?;
-    let gguf = Arc::new(GgufFile::open(Path::new(DEFAULT_MODEL_125B))?);
+    let gguf = Arc::new(GgufFile::open(Path::new(default_model_125b()))?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let cpu_threads = default_moe_threads();
     println!(
@@ -1024,18 +1026,18 @@ fn main() -> Result<(), String> {
             traj_summary
         );
 
-        // Verify `/home/ian/Code/fieldsmith` was NEVER touched!
+        // Verify `$HOME/Code/fieldsmith` was NEVER touched!
         let fs_status = Command::new("git")
-            .args(["-C", "/home/ian/Code/fieldsmith", "status", "--short"])
+            .args(["-C", askel_verify::home_static("Code/fieldsmith"), "status", "--short"])
             .output()
             .map_err(|e| format!("git status fieldsmith: {e}"))?;
         let fs_dirty = String::from_utf8_lossy(&fs_status.stdout).trim().to_string();
         if !fs_dirty.is_empty() {
             return Err(format!(
-                "/home/ian/Code/fieldsmith modified unexpectedly: {fs_dirty:?}"
+                "$HOME/Code/fieldsmith modified unexpectedly: {fs_dirty:?}"
             ));
         }
-        println!("  /home/ian/Code/fieldsmith git status: CLEAN (never modified in place)");
+        println!("  $HOME/Code/fieldsmith git status: CLEAN (never modified in place)");
     } else {
         println!("\n[Gate 5] Skipping 6-task CoW branch-racing suite (--skip-race)");
     }

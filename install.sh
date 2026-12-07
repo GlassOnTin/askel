@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 GlassOnTin
 # Minimal checksum-verified binary installer for Askel (Linux x86_64 & aarch64).
 # Installs `askel` and verified WASIp2 tools with zero Rust compiler required on the host.
 set -eu

@@ -2,6 +2,7 @@
 name = "askel-serve"
 version = "0.1.0"
 edition = "2021"
+authors = ["GlassOnTin"]
 license = "AGPL-3.0-or-later"
 description = "Askel CLI, loopback HTTP server, and contained WASIp2 coding agent"
 default-run = "askel"

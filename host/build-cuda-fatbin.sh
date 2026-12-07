@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Build Crucible's multi-architecture CUDA kernel fatbin (`sm_80` Ampere, `sm_86`,
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 GlassOnTin
+#
+# Build Askel's multi-architecture CUDA kernel fatbin (`sm_80` Ampere, `sm_86`,
 # `sm_89` Ada, `sm_90` Hopper, `sm_120` Blackwell + `compute_80` PTX forward-compat)
 # and verify 0 register spills across every compiled kernel.
 set -euo pipefail

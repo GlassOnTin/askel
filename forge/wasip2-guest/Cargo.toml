@@ -2,6 +2,7 @@
 name = "kv-stats"
 version = "0.1.0"
 edition = "2024"
+authors = ["GlassOnTin"]
 license = "AGPL-3.0-or-later"
 description = "Portable WASIp2 data-transform micro-tool for Askel telemetry/KV stats and sandbox capability probes"
 
