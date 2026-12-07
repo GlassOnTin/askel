@@ -2474,15 +2474,222 @@ fn run_demo(cfg: &CliConfig, auto: bool) -> Result<(), String> {
 // Mode 4: `crucible ask <prompt...>` (single-shot streamed question)
 // ---------------------------------------------------------------------------
 
+fn run_single_gpu_ask(
+    cfg: &CliConfig,
+    discovered: DiscoveredModel,
+    ws_dir: &Path,
+    prompt: &str,
+) -> Result<(), String> {
+    let cubin_path = resolve_cubin(cfg).ok_or_else(|| {
+        "missing target/qwen4_sm120.cubin (set ASKEL_CUBIN or build cubin)".to_string()
+    })?;
+    let wasm_path = resolve_wasm(cfg).ok_or_else(|| {
+        "missing artifacts/agent-orchestrator.wasm (set ASKEL_WASM)".to_string()
+    })?;
+    let orch = WasmTurnOrchestrator::load(&wasm_path)?;
+    let tool_store = Arc::new(WasmToolStore::open_default()?);
+    if let Some(ref ple_p) = cfg.explicit_ple {
+        env::set_var("ASKEL_PLE", ple_p);
+    }
+    let hw = HardwareProfile::detect(true);
+    let topo = resolve_gpu_topology_for_hardware(
+        cfg.explicit_gpus.as_deref(),
+        cfg.initial_cuda_visible.as_deref(),
+        discovered.file_bytes,
+        &hw,
+    );
+    let ords: Vec<i32> = if cfg.initial_cuda_visible.is_some() {
+        match topo {
+            GpuTopology::Single { .. } => vec![0],
+            GpuTopology::Dual { .. } => vec![0, 1],
+            GpuTopology::Tri { .. } => vec![0, 1, 2],
+        }
+    } else if let Some(parsed) = topo.parsed_ordinals() {
+        parsed
+    } else {
+        env::set_var("CUDA_VISIBLE_DEVICES", topo.cuda_visible_devices());
+        match topo {
+            GpuTopology::Single { .. } => vec![0],
+            GpuTopology::Dual { .. } => vec![0, 1],
+            GpuTopology::Tri { .. } => vec![0, 1, 2],
+        }
+    };
+
+    let model_sha = sha256_file_head4m(&discovered.path)?;
+    let gguf = Arc::new(GgufFile::open(&discovered.path)?);
+    let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
+    let cubin = fs::read(&cubin_path)
+        .map_err(|e| format!("read cubin {}: {e}", cubin_path.display()))?;
+
+    let (ctx0, ctx1_opt, ctx2_opt) = match ords.as_slice() {
+        [o0, o1, o2, ..] => (
+            CudaContext::init_device_allow_all(*o0, "")?,
+            Some(CudaContext::init_device_allow_all(*o1, "")?),
+            Some(CudaContext::init_device_allow_all(*o2, "")?),
+        ),
+        [o0, o1] => (
+            CudaContext::init_device_allow_all(*o0, "")?,
+            Some(CudaContext::init_device_allow_all(*o1, "")?),
+            None,
+        ),
+        [o0] => (CudaContext::init_device_allow_all(*o0, "")?, None, None),
+        [] => (CudaContext::init_device_allow_all(0, "")?, None, None),
+    };
+    let mod0 = ctx0.load_cubin(&cubin)?;
+    let mod1_opt = match ctx1_opt.as_ref() {
+        Some(c1) => Some(c1.load_cubin(&cubin)?),
+        None => None,
+    };
+    let mod2_opt = match ctx2_opt.as_ref() {
+        Some(c2) => Some(c2.load_cubin(&cubin)?),
+        None => None,
+    };
+    let (mut engine, mut pools) = match (
+        ctx1_opt.as_ref(),
+        mod1_opt.as_ref(),
+        ctx2_opt.as_ref(),
+        mod2_opt.as_ref(),
+    ) {
+        (Some(c1), Some(m1), Some(c2), Some(m2)) => {
+            let tri =
+                TriQwen4Engine::load(&ctx0, &mod0, c1, m1, c2, m2, Arc::clone(&gguf), cfg.threads, 0)?;
+            (ServerEngine::Tri(tri), ServerPools::Tri(TriSlabPools::new()))
+        }
+        (Some(c1), Some(m1), None, None) => {
+            let mut dual =
+                DualQwen4V17Engine::load(&ctx0, &mod0, c1, m1, Arc::clone(&gguf), cfg.threads, 0)?;
+            let _ = dual.prewarm_hot_cache()?;
+            (
+                ServerEngine::Dual(dual),
+                ServerPools::Dual(DualSlabPools::new()),
+            )
+        }
+        _ => {
+            let mut single =
+                HybridQwen4V17Engine::load(&ctx0, &mod0, Arc::clone(&gguf), cfg.threads, 0)?;
+            let _ = single.prewarm_hot_cache()?;
+            (
+                ServerEngine::Single(single),
+                ServerPools::Single(GpuSlabPool::new()),
+            )
+        }
+    };
+
+    let state_dir = resolve_state_dir(cfg);
+    let mut mgr = WorkspaceManager::new(state_dir.clone())?;
+    let current_sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
+    if !cfg.no_save {
+        let _ = mgr.auto_load_dir_with_prompt(
+            &state_dir,
+            model_sha,
+            &mut engine,
+            &mut pools,
+            &tok,
+            Some(&current_sys_prompt),
+        );
+    }
+    let canon = fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
+    let ws_name = workspace_name_from_dir(&canon);
+    if mgr.get(&ws_name).is_some() {
+        if mgr.active_name() != Some(ws_name.as_str()) {
+            let _ = mgr.switch_workspace(&ws_name, &mut engine, &mut pools)?;
+        }
+    } else {
+        let ctx_text = build_compact_repo_context_with_store(&canon, Some(&tool_store));
+        let _ = mgr.open_workspace_with_system_prompt(
+            &ws_name,
+            canon,
+            interactive_immutable_rel_paths(),
+            WorkspaceTaint::Clean,
+            &ctx_text,
+            &current_sys_prompt,
+            &mut engine,
+            &mut pools,
+            &tok,
+        )?;
+    }
+
+    let io_pipes = ReplIoPipes::from_cli_specs(cfg.pipe_in.as_deref(), cfg.pipe_out.as_deref())?;
+    let mut stdout = io::stdout();
+    let sigint = SigintTurnGuard::install();
+    let mut reply_buf = String::new();
+    let ask_res = mgr.ask_streaming_with_tools_cancellable(
+        prompt,
+        &mut engine,
+        &mut pools,
+        &tok,
+        &orch,
+        Some(&tool_store),
+        8192,
+        24,
+        Some(sigint.flag()),
+        |piece| {
+            reply_buf.push_str(piece);
+            let _ = stdout.write_all(piece.as_bytes());
+            let _ = stdout.flush();
+        },
+        |trace| print_tool_event(trace),
+    );
+
+    let finish_res = match ask_res {
+        Ok(m) => {
+            if m.cancelled {
+                println!("\n^C (turn cancelled; workspace state preserved)");
+            } else if m.visual_frames_fed > 0 {
+                println!(
+                    "\n({} tok · {:.1} tok/s · {} tool step(s) · {} visual frame(s), {} ViT tok · {})",
+                    m.out_tokens,
+                    m.decode_tok_s,
+                    m.tool_steps,
+                    m.visual_frames_fed,
+                    m.visual_tokens_fed,
+                    topo.label()
+                );
+            } else if m.tool_steps > 0 {
+                println!(
+                    "\n({} tok · {:.1} tok/s · {} tool step(s) · {})",
+                    m.out_tokens,
+                    m.decode_tok_s,
+                    m.tool_steps,
+                    topo.label()
+                );
+            } else {
+                println!(
+                    "\n({} tok · {:.1} tok/s · {})",
+                    m.out_tokens,
+                    m.decode_tok_s,
+                    topo.label()
+                );
+            }
+            if !m.cancelled {
+                if let Err(e) = io_pipes.emit_reply(Some(&tool_store), &reply_buf, WorkspaceTaint::Clean) {
+                    eprintln!("pipe error: {e}");
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
+
+    if !cfg.no_save && finish_res.is_ok() {
+        let _ = mgr.auto_save_all(&state_dir, model_sha, &mut engine, &mut pools);
+        mgr.close_all_preserving_worktrees(&engine, &mut pools);
+    } else {
+        mgr.close_all(&engine, &mut pools);
+    }
+    finish_res
+}
+
 fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), String> {
     if prompt.trim().is_empty() {
-        return Err("usage: askel ask <prompt...>".into());
+        return Err("usage: askel [--gpu | --gpus <list> | --auto] [--model <alias|path>] ask <prompt...>".into());
     }
-    if cfg.prefer_gpu {
-        return Err("single-shot `askel ask` currently runs on 0 MiB VRAM CPU; omit --gpu or use interactive `askel --gpu`".into());
+    let (discovered, use_gpu) = resolve_startup_model_and_backend(cfg)?;
+    if use_gpu {
+        return run_single_gpu_ask(cfg, discovered, ws_dir, prompt);
     }
     let state_dir = resolve_state_dir(cfg);
-    let mut session = CpuSession::boot(cfg, state_dir, true)?;
+    let mut session = CpuSession::boot_with_model(cfg, discovered, state_dir, true, None)?;
     let _ = session.open_or_wake_dir(ws_dir, WorkspaceTaint::Clean)?;
     let mut stdout = io::stdout();
     let sigint = SigintTurnGuard::install();
@@ -2862,7 +3069,7 @@ pub(crate) fn run() -> Result<(), String> {
         }
         Some("ask") => {
             if sub_has_help {
-                println!("usage: askel [--model <alias|path>] ask <prompt...>");
+                println!("usage: askel [--gpu | --gpus <list> | --auto] [--model <alias|path>] [--no-save] ask <prompt...>");
                 return Ok(());
             }
             let prompt = pos[1..].join(" ");

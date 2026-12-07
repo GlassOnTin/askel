@@ -182,7 +182,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         {
             let mut pqkv = qkv_ptr;
             let mut pcw = w.ssm_conv1d.ptr;
-            let mut pco = self.sc.conv_out.ptr;
+            let mut pco = self.sc.conv_out.ptr(0);
             let mut qd = qkv_dim as i32;
             let mut ck = c.ssm_conv_kernel as i32;
             let mut a: [*mut c_void; 6] = [
@@ -197,9 +197,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         }
         {
             let qk_bytes = (c.ssm_group_count * c.ssm_state_size * 4) as u64;
-            let mut pq = self.sc.conv_out.ptr;
-            let mut pk = self.sc.conv_out.ptr + qk_bytes;
-            let mut pv = self.sc.conv_out.ptr + 2 * qk_bytes;
+            let mut pq = self.sc.conv_out.ptr(0);
+            let mut pk = self.sc.conv_out.ptr(0) + qk_bytes;
+            let mut pv = self.sc.conv_out.ptr(0) + 2 * qk_bytes;
             let mut pz = z_ptr;
             let mut pa = alpha_ptr;
             let mut pb = beta_ptr;
@@ -900,8 +900,15 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ];
             self.ctx.launch_on(st, f_gu, [n_ff.div_ceil(4) as u32, top_k as u32, 2], [128, 1, 1], 0, &mut a)?;
         }
-        self.launch_quantize_q8_1(self.sc.ind_inter.ptr(0), self.sc.ind_inter_q8.ptr(0), top_k, n_ff)?;
-        self.launch_quantize_q8_1(self.sc.ind_inter.ptr(1), self.sc.ind_inter_q8.ptr(1), top_k, n_ff)?;
+        self.launch_quantize_q8_1_dual(
+            self.sc.ind_inter.ptr(0),
+            self.sc.ind_inter_q8.ptr(0),
+            self.sc.ind_inter.ptr(1),
+            self.sc.ind_inter_q8.ptr(1),
+            top_k,
+            n_ff,
+            2,
+        )?;
         {
             let mut pa = self.hot_cache.arena_ptr_for_layer(cache_layer);
             let mut ss = self.hot_cache.slot_stride_for_layer(cache_layer) as u64;
@@ -1398,83 +1405,30 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
 
     /// Zero-Per-Layer-Sync Speculative Fast-Path MoE (`K=1`):
     pub(crate) fn run_dense_ffn_k1(&self, d: &GpuDenseFfn<'ctx>) -> Result<(), String> {
-        let n_embd = self.cfg.n_embd;
-        self.launch_gemv(&d.gate, self.sc.cur.ptr(0), self.sc.shexp_g.ptr(0), d.n_ff, n_embd)?;
-        self.launch_gemv(&d.up, self.sc.cur.ptr(0), self.sc.shexp_u.ptr(0), d.n_ff, n_embd)?;
-        self.launch_swiglu_down_k1(
-            self.sc.shexp_g.ptr(0),
-            self.sc.shexp_u.ptr(0),
+        self.launch_ffn_gu_swiglu_down_k1(
+            &d.gate,
+            &d.up,
             &d.down,
             self.sc.layer_out.ptr(0),
-            0,
             d.n_ff,
-            n_embd,
+            self.cfg.n_embd,
         )
     }
 
     pub(crate) fn run_dense_ffn_k2(&self, d: &GpuDenseFfn<'ctx>) -> Result<(), String> {
-        let n_embd = self.cfg.n_embd;
-        self.launch_gemv2(&d.gate, &self.sc.cur, &self.sc.shexp_g, d.n_ff, n_embd)?;
-        self.launch_gemv2(&d.up, &self.sc.cur, &self.sc.shexp_u, d.n_ff, n_embd)?;
-        self.launch_swiglu_down_k2(&self.sc.shexp_g, &self.sc.shexp_u, &d.down, &self.sc.layer_out, d.n_ff, n_embd)
+        self.launch_ffn_gu_swiglu_down_k2(
+            &d.gate,
+            &d.up,
+            &d.down,
+            &self.sc.layer_out,
+            d.n_ff,
+            self.cfg.n_embd,
+        )
     }
 
     /// Atomically increments `d_total_misses` on any miss — ZERO host synchronization!
     pub(crate) fn run_moe_zero_sync_k1(&self, layer_idx: usize) -> Result<(), String> {
-        if let HybridFfn::Dense(ref d) = self.layers[layer_idx].ffn {
-            return self.run_dense_ffn_k1(d);
-        }
-        let n_embd = self.cfg.n_embd;
-        let n_exp = self.cfg.expert_count;
-        let n_sh = self.cfg.n_ff_shexp;
-        let st = self.stream.stream;
-        let moe = self.layers[layer_idx].ffn.as_moe()?;
-
-        self.launch_gemv(&moe.gate_inp, self.sc.cur.ptr(0), self.sc.router_logits.ptr(0), n_exp, n_embd)?;
-        self.launch_moe_router_lookup(0, layer_idx, 0, self.sc.total_misses.ptr)?;
-
-        self.launch_gemv(&moe.shexp_gate, self.sc.cur.ptr(0), self.sc.shexp_g.ptr(0), n_sh, n_embd)?;
-        self.launch_gemv(&moe.shexp_up, self.sc.cur.ptr(0), self.sc.shexp_u.ptr(0), n_sh, n_embd)?;
-        self.launch_swiglu_down_k1(
-            self.sc.shexp_g.ptr(0),
-            self.sc.shexp_u.ptr(0),
-            &moe.shexp_down,
-            self.sc.shexp_d.ptr(0),
-            0,
-            n_sh,
-            n_embd,
-        )?;
-
-        self.launch_indirect_cached_moe_slot(
-            layer_idx,
-            moe.gate_exps.ggml_type,
-            moe.down_exps.ggml_type,
-            moe.up_off_in_slot,
-            moe.down_off_in_slot,
-            0,
-        )?;
-
-        let mut pgi = moe.shexp_gate_inp.ptr;
-        let mut pcur = self.sc.cur.ptr(0);
-        let mut psh = self.sc.shexp_d.ptr(0);
-        let mut pga = self.sc.moe_gpu_acc.ptr(0);
-        let mut pcm = self.sc.moe_cpu.ptr(0);
-        let mut pout = self.sc.layer_out.ptr(0);
-        let mut ne = n_embd as i32;
-        let mut hg: i32 = 1;
-        let mut hc: i32 = 0;
-        let mut a: [*mut c_void; 9] = [
-            &mut pgi as *mut _ as *mut c_void,
-            &mut pcur as *mut _ as *mut c_void,
-            &mut psh as *mut _ as *mut c_void,
-            &mut pga as *mut _ as *mut c_void,
-            &mut pcm as *mut _ as *mut c_void,
-            &mut pout as *mut _ as *mut c_void,
-            &mut ne as *mut _ as *mut c_void,
-            &mut hg as *mut _ as *mut c_void,
-            &mut hc as *mut _ as *mut c_void,
-        ];
-        self.ctx.launch_on(st, self.k.moe_merge, [1, 1, 1], [256, 1, 1], 0, &mut a)
+        self.run_moe_zero_sync_layer_k1(&self.layers[layer_idx].ffn, layer_idx)
     }
 
     /// Zero-Per-Layer-Sync Speculative Fast-Path MoE (`K=2`):
@@ -1486,17 +1440,19 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let n_embd = self.cfg.n_embd;
         let n_exp = self.cfg.expert_count;
         let n_sh = self.cfg.n_ff_shexp;
-        let st = self.stream.stream;
         let moe = self.layers[layer_idx].ffn.as_moe()?;
 
         self.launch_gemv2(&moe.gate_inp, &self.sc.cur, &self.sc.router_logits, n_exp, n_embd)?;
-        for slot in 0..2 {
-            self.launch_moe_router_lookup(slot, layer_idx, 0, self.sc.total_misses.ptr)?;
-        }
+        self.launch_moe_router_lookup_2slot(layer_idx, 0, 0, self.sc.total_misses.ptr, 2)?;
 
-        self.launch_gemv2(&moe.shexp_gate, &self.sc.cur, &self.sc.shexp_g, n_sh, n_embd)?;
-        self.launch_gemv2(&moe.shexp_up, &self.sc.cur, &self.sc.shexp_u, n_sh, n_embd)?;
-        self.launch_swiglu_down_k2(&self.sc.shexp_g, &self.sc.shexp_u, &moe.shexp_down, &self.sc.shexp_d, n_sh, n_embd)?;
+        self.launch_ffn_gu_swiglu_down_k2(
+            &moe.shexp_gate,
+            &moe.shexp_up,
+            &moe.shexp_down,
+            &self.sc.shexp_d,
+            n_sh,
+            n_embd,
+        )?;
 
         self.launch_indirect_cached_moe_k2_concurrent(
             layer_idx,
@@ -1506,30 +1462,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             moe.down_off_in_slot,
         )?;
 
-        for slot in 0..2 {
-            let mut pgi = moe.shexp_gate_inp.ptr;
-            let mut pcur = self.sc.cur.ptr(slot);
-            let mut psh = self.sc.shexp_d.ptr(slot);
-            let mut pga = self.sc.moe_gpu_acc.ptr(slot);
-            let mut pcm = self.sc.moe_cpu.ptr(slot);
-            let mut pout = self.sc.layer_out.ptr(slot);
-            let mut ne = n_embd as i32;
-            let mut hg: i32 = 1;
-            let mut hc: i32 = 0;
-            let mut a: [*mut c_void; 9] = [
-                &mut pgi as *mut _ as *mut c_void,
-                &mut pcur as *mut _ as *mut c_void,
-                &mut psh as *mut _ as *mut c_void,
-                &mut pga as *mut _ as *mut c_void,
-                &mut pcm as *mut _ as *mut c_void,
-                &mut pout as *mut _ as *mut c_void,
-                &mut ne as *mut _ as *mut c_void,
-                &mut hg as *mut _ as *mut c_void,
-                &mut hc as *mut _ as *mut c_void,
-            ];
-            self.ctx.launch_on(st, self.k.moe_merge, [1, 1, 1], [256, 1, 1], 0, &mut a)?;
-        }
-        Ok(())
+        self.launch_moe_merge_2slot(moe.shexp_gate_inp.ptr, 1, 0, 0, 2)
     }
 
     pub(crate) fn run_hybrid_moe_k2(&mut self, layer_idx: usize) -> Result<(), String> {
@@ -2342,6 +2275,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         pool: &mut GpuSlabPool<'ctx>,
         branch: &mut HybridCowBranch,
     ) -> Result<MtpDraftResult, String> {
+        if let Some(res) = self.try_run_mtp_draft_graph(next_tok, res_slot, trunk_pos, pool, branch)? {
+            return Ok(res);
+        }
         self.ctx.set_current()?;
         let t0 = Instant::now();
         let n_embd = self.cfg.n_embd;
@@ -2353,55 +2289,59 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         self.lookup_token_embd_into(next_tok, 0)?;
         self.ctx.copy_htod_async(self.sc.embd.ptr(0), self.pin.embd[0].as_slice(), st)?;
 
-        {
-            let mtp = self.mtp.as_ref().ok_or("stage has no MTP")?;
-            let mut px = self.sc.embd.ptr(0);
-            let mut pw = mtp.enorm.ptr;
-            let mut po = self.sc.mtp_enorm.ptr;
-            let mut n = n_embd as i32;
-            let mut eps = self.cfg.rms_eps;
-            let mut a: [*mut c_void; 5] = [
-                &mut px as *mut _ as *mut c_void,
-                &mut pw as *mut _ as *mut c_void,
-                &mut po as *mut _ as *mut c_void,
-                &mut n as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-            ];
-            self.ctx.launch_on(st, self.k.rmsnorm, [1, 1, 1], [256, 1, 1], 0, &mut a)?;
-        }
-        {
-            let mtp = self.mtp.as_ref().ok_or("stage has no MTP")?;
-            let mut px = self.sc.res_hc.ptr(res_slot);
-            let mut pw = mtp.hnorm.ptr;
-            let mut po = self.sc.mtp_hnorm.ptr;
-            let mut ne = n_embd as i32;
-            let mut eps = self.cfg.rms_eps;
-            let mut a: [*mut c_void; 5] = [
-                &mut px as *mut _ as *mut c_void,
-                &mut pw as *mut _ as *mut c_void,
-                &mut po as *mut _ as *mut c_void,
-                &mut ne as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-            ];
-            self.ctx.launch_on(st, self.k.hc_norm, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
-        }
-        for c in 0..hc {
-            let mtp = self.mtp.as_ref().ok_or("stage has no MTP")?;
-            let mut pe = self.sc.mtp_enorm.ptr;
-            let mut ph = self.sc.mtp_hnorm.ptr;
-            let mut pc = self.sc.mtp_eh_cat.ptr;
-            let mut ne = n_embd as i32;
-            let mut si = c as i32;
-            let mut a: [*mut c_void; 5] = [
-                &mut pe as *mut _ as *mut c_void,
-                &mut ph as *mut _ as *mut c_void,
-                &mut pc as *mut _ as *mut c_void,
-                &mut ne as *mut _ as *mut c_void,
-                &mut si as *mut _ as *mut c_void,
-            ];
-            self.ctx.launch_on(st, self.k.mtp_cat, [n_embd.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
-            let dst_ptr = self.sc.mtp_res_hc.ptr + (c * n_embd * 4) as u64;
-            self.launch_gemv(&mtp.eh_proj, self.sc.mtp_eh_cat.ptr, dst_ptr, n_embd, 2 * n_embd)?;
+        if self.use_mmvq && n_embd % 32 == 0 {
+            self.launch_mtp_eh_proj_all4(res_slot)?;
+        } else {
+            {
+                let mtp = self.mtp.as_ref().ok_or("stage has no MTP")?;
+                let mut px = self.sc.embd.ptr(0);
+                let mut pw = mtp.enorm.ptr;
+                let mut po = self.sc.mtp_enorm.ptr;
+                let mut n = n_embd as i32;
+                let mut eps = self.cfg.rms_eps;
+                let mut a: [*mut c_void; 5] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut n as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.rmsnorm, [1, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            {
+                let mtp = self.mtp.as_ref().ok_or("stage has no MTP")?;
+                let mut px = self.sc.res_hc.ptr(res_slot);
+                let mut pw = mtp.hnorm.ptr;
+                let mut po = self.sc.mtp_hnorm.ptr;
+                let mut ne = n_embd as i32;
+                let mut eps = self.cfg.rms_eps;
+                let mut a: [*mut c_void; 5] = [
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut po as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.hc_norm, [hc as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+            }
+            for c in 0..hc {
+                let mtp = self.mtp.as_ref().ok_or("stage has no MTP")?;
+                let mut pe = self.sc.mtp_enorm.ptr;
+                let mut ph = self.sc.mtp_hnorm.ptr;
+                let mut pc = self.sc.mtp_eh_cat.ptr;
+                let mut ne = n_embd as i32;
+                let mut si = c as i32;
+                let mut a: [*mut c_void; 5] = [
+                    &mut pe as *mut _ as *mut c_void,
+                    &mut ph as *mut _ as *mut c_void,
+                    &mut pc as *mut _ as *mut c_void,
+                    &mut ne as *mut _ as *mut c_void,
+                    &mut si as *mut _ as *mut c_void,
+                ];
+                self.ctx.launch_on(st, self.k.mtp_cat, [n_embd.div_ceil(256) as u32, 1, 1], [256, 1, 1], 0, &mut a)?;
+                let dst_ptr = self.sc.mtp_res_hc.ptr + (c * n_embd * 4) as u64;
+                self.launch_gemv(&mtp.eh_proj, self.sc.mtp_eh_cat.ptr, dst_ptr, n_embd, 2 * n_embd)?;
+            }
         }
 
         let (mtp_kv_slot, mtp_wr) = {

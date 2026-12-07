@@ -46,15 +46,15 @@ pub const MAX_QSA_BLOCKS: usize = MAX_SEQ_LEN / QSA_POOL_RATIO;
 pub const MAX_PREFILL_BATCH: usize = 1024;
 pub(crate) const SPLIT_KV_STRIPES: usize = 8;
 
-// Static `cuGraphExec` indirect slab pointer table layout (`121 <= 128` u64s = 1 KiB).
-pub(crate) const MAX_GRAPH_SLABS: usize = 128;
+// Static `cuGraphExec` indirect slab pointer table layout (`137 <= 144` u64s, supporting 48 trunk + MTP).
+pub(crate) const MAX_GRAPH_SLABS: usize = 144;
 pub(crate) const PLE_PTR_IDX: usize = 0;
 pub(crate) const SSM_CONV_PTR_BASE: usize = 1; // up to 36 SSM layers: 1..37
 pub(crate) const SSM_STATE_PTR_BASE: usize = 37; // up to 36 SSM layers: 37..73
-pub(crate) const KV_K_PTR_BASE: usize = 73; // up to 12 KV layers: 73..85
-pub(crate) const KV_V_PTR_BASE: usize = 85; // up to 12 KV layers: 85..97
-pub(crate) const IDX_RAW_PTR_BASE: usize = 97; // up to 12 KV layers: 97..109
-pub(crate) const IDX_POOL_PTR_BASE: usize = 109; // up to 12 KV layers: 109..121
+pub(crate) const KV_K_PTR_BASE: usize = 73; // up to 16 KV layers (trunk + MTP): 73..89
+pub(crate) const KV_V_PTR_BASE: usize = 89; // up to 16 KV layers (trunk + MTP): 89..105
+pub(crate) const IDX_RAW_PTR_BASE: usize = 105; // up to 16 KV layers (trunk + MTP): 105..121
+pub(crate) const IDX_POOL_PTR_BASE: usize = 121; // up to 16 KV layers (trunk + MTP): 121..137
 
 /// Partition `n_trunk` transformer layers evenly across `n_stages` pipeline GPUs.
 /// Remainder layers are placed on the trailing stages (e.g., `40` across `3` -> `13/13/14`;
@@ -147,6 +147,7 @@ pub struct HybridQwen4V17Engine<'ctx> {
     pub(crate) graph_k1_lm: Option<CudaGraphExec<'ctx>>,
     pub(crate) graph_k2_nolm: Option<CudaGraphExec<'ctx>>,
     pub(crate) graph_k2_lm: Option<CudaGraphExec<'ctx>>,
+    pub(crate) graph_mtp: [Option<CudaGraphExec<'ctx>>; 2],
     pub(crate) token_embd_off: usize,
     pub(crate) token_embd_type: GgmlType,
     pub(crate) token_embd_row_bytes: usize,
@@ -721,7 +722,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             cur: DualBuf::alloc(ctx, n_embd * 4)?,
             inject: DualBuf::alloc(ctx, hc_mult * 4)?,
             qkv: DualBuf::alloc(ctx, qkv_dim * 4)?,
-            conv_out: ctx.alloc_zeroed(qkv_dim * 4)?,
+            conv_out: DualBuf::alloc(ctx, qkv_dim * 4)?,
             z_gate: DualBuf::alloc(ctx, ssm_inner_size * 4)?,
             alpha: DualBuf::alloc(ctx, ssm_time_step_rank * 4)?,
             beta: DualBuf::alloc(ctx, ssm_time_step_rank * 4)?,
@@ -774,13 +775,16 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ptrs1: ctx.alloc_zeroed(MAX_GRAPH_SLABS * 8)?,
             lora_mid: ctx.alloc_zeroed(64 * 4)?,
             logits: DualBuf::alloc(ctx, vocab_size * 4)?,
-            arg_vals: ctx.alloc_zeroed(256 * 4)?,
-            arg_idxs: ctx.alloc_zeroed(256 * 4)?,
+            arg_vals: ctx.alloc_zeroed(2 * 256 * 4)?,
+            arg_idxs: ctx.alloc_zeroed(2 * 256 * 4)?,
             arg_out_v: DualBuf::alloc(ctx, 4)?,
             arg_out_i: DualBuf::alloc(ctx, 4)?,
             mtp_enorm: ctx.alloc_zeroed(n_embd * 4)?,
             mtp_hnorm: ctx.alloc_zeroed(hc_dim * 4)?,
-            mtp_eh_cat: ctx.alloc_zeroed(2 * n_embd * 4)?,
+            mtp_eh_cat: ctx.alloc_zeroed(hc_mult.max(4) * 2 * n_embd * 4)?,
+            mtp_eh_q8: ctx.alloc_zeroed(
+                hc_mult.max(4) * (2 * n_embd).div_ceil(32) * Q8_1_BLOCK_BYTES,
+            )?,
             mtp_res_hc: ctx.alloc_zeroed(hc_dim * 4)?,
             batch,
         };
@@ -951,6 +955,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             graph_k1_lm: None,
             graph_k2_nolm: None,
             graph_k2_lm: None,
+            graph_mtp: [None, None],
             token_embd_off,
             token_embd_type,
             token_embd_row_bytes,
@@ -1012,6 +1017,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.graph_k1_lm = None;
             self.graph_k2_nolm = None;
             self.graph_k2_lm = None;
+            self.graph_mtp = [None, None];
         }
     }
 
@@ -1026,6 +1032,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.graph_k1_lm = None;
             self.graph_k2_nolm = None;
             self.graph_k2_lm = None;
+            self.graph_mtp = [None, None];
         }
     }
 
@@ -1551,6 +1558,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             ];
             return self.ctx.launch_on(s, self.k.gemv_q8_0, grid, block, 0, &mut args);
         }
+        if let Some(res) = self.try_launch_wide_gemv_k1(w_ptr, ggml_type, x_ptr, y_ptr, n_rows, n_cols) {
+            return res;
+        }
 
         let func = match ggml_type {
             GgmlType::Q4K => self.k.gemv_q4_k,
@@ -1699,6 +1709,9 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let mut py1 = y.ptr(1);
         let mut nr = n_rows as i32;
         let mut nc = n_cols as i32;
+        if let Some(res) = self.try_launch_wide_gemv_k2(w_ptr, ggml_type, px0, px1, py0, py1, n_rows, n_cols) {
+            return res;
+        }
         let func = match ggml_type {
             GgmlType::Q8_0 => self.k.gemv2_q8_0,
             GgmlType::Q4K => self.k.gemv2_q4_k,
