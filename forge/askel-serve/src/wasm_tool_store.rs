@@ -216,6 +216,8 @@ pub struct WasmToolStoreInner {
     blobs_dir: PathBuf,
     sources_dir: PathBuf,
     meta_dir: PathBuf,
+    aot_dir: PathBuf,
+    aot_mac_key: [u8; 32],
     index_path: PathBuf,
     cas: Arc<CasBlobStore>,
     keypair: AuthorKeypair,
@@ -279,8 +281,7 @@ impl ToolComposer for WasmToolStoreInner {
                     .map(|s| s == sha_lc)
                     .unwrap_or(false);
                 if !already {
-                    let _ = store.audit_wasm_bytes(&wasm_bytes)?;
-                    let _ = self.sandbox.load_component_bytes(&key, &wasm_bytes)?;
+                    let _ = store.load_or_compile_aot(&key, &sha_lc, &wasm_bytes)?;
                     if let Ok(mut g) = self.loaded_sha.lock() {
                         g.insert(key.clone(), sha_lc.clone());
                     }
@@ -304,8 +305,7 @@ impl ToolComposer for WasmToolStoreInner {
                     .map(|s| s == entry.sha256)
                     .unwrap_or(false);
                 if !already {
-                    let _ = store.audit_wasm_bytes(&wasm_bytes)?;
-                    let _ = self.sandbox.load_component_bytes(t, &wasm_bytes)?;
+                    let _ = store.load_or_compile_aot(t, &entry.sha256, &wasm_bytes)?;
                     if let Ok(mut g) = self.loaded_sha.lock() {
                         g.insert(t.to_string(), entry.sha256.clone());
                     }
@@ -370,13 +370,14 @@ impl WasmToolStore {
         let blobs_dir = root_dir.join("blobs");
         let sources_dir = root_dir.join("sources");
         let meta_dir = root_dir.join("meta");
-        for dir in [&blobs_dir, &sources_dir, &meta_dir] {
+        let aot_dir = root_dir.join("aot");
+        for dir in [&blobs_dir, &sources_dir, &meta_dir, &aot_dir] {
             fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         }
 
         let key_path = root_dir.join("owner.key");
         let pub_path = root_dir.join("owner.pub");
-        let keypair = if key_path.is_file() {
+        let (owner_seed, keypair) = if key_path.is_file() {
             let hex = fs::read_to_string(&key_path)
                 .map_err(|e| format!("read {}: {e}", key_path.display()))?;
             let bytes = decode_hex(hex.trim())
@@ -384,7 +385,7 @@ impl WasmToolStore {
             let seed: [u8; 32] = bytes
                 .try_into()
                 .map_err(|_| format!("{} must be 32 bytes (64 hex chars)", key_path.display()))?;
-            AuthorKeypair::from_seed(seed)
+            (seed, AuthorKeypair::from_seed(seed))
         } else {
             let mut seed = [0u8; 32];
             let mut f = fs::File::open("/dev/urandom")
@@ -401,8 +402,9 @@ impl WasmToolStore {
             let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
             fs::write(&pub_path, kp.public_key_hex())
                 .map_err(|e| format!("write {}: {e}", pub_path.display()))?;
-            kp
+            (seed, kp)
         };
+        let aot_mac_key = crate::wasm_guest_shims::derive_aot_mac_key(&owner_seed);
 
         let expected_pub = keypair.public_key_hex();
         let existing_pub = fs::read_to_string(&pub_path).ok();
@@ -424,6 +426,8 @@ impl WasmToolStore {
                 blobs_dir,
                 sources_dir,
                 meta_dir,
+                aot_dir,
+                aot_mac_key,
                 index_path,
                 cas,
                 keypair,
@@ -482,30 +486,44 @@ impl WasmToolStore {
         self.trusted_keys.is_trusted(pubkey_hex)
     }
 
+    pub(crate) fn sandbox_ref(&self) -> &Wasip2Sandbox {
+        &self.sandbox
+    }
+
+    pub(crate) fn load_or_compile_aot(
+        &self,
+        sandbox_key: &str,
+        wasm_sha256: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<f64, String> {
+        if let Some(cwasm) = crate::wasm_guest_shims::read_authenticated_aot_cwasm(
+            &self.aot_dir,
+            &self.aot_mac_key,
+            wasm_sha256,
+        ) {
+            // SAFETY: `cwasm` passed `O_NOFOLLOW` regular-file checks and constant-time RFC 2104
+            // `HMAC-SHA256` authentication under this store's `0600` owner secret bound to `wasm_sha256`.
+            if let Ok((_, _, ms)) =
+                unsafe { self.sandbox.load_authenticated_cwasm(sandbox_key, wasm_bytes.len(), &cwasm) }
+            {
+                return Ok(ms);
+            }
+        }
+        let _ = self.audit_wasm_bytes(wasm_bytes)?;
+        let (cwasm, _, ms) = self.sandbox.precompile_and_load_with_cwasm(sandbox_key, wasm_bytes)?;
+        crate::wasm_guest_shims::write_authenticated_aot_cwasm(
+            &self.aot_dir,
+            &self.aot_mac_key,
+            wasm_sha256,
+            &cwasm,
+        );
+        Ok(ms)
+    }
+
     pub(crate) fn ensure_tool_prewarmed(
         &self,
         name: &str,
-    ) -> Result<(WasmToolEntry, WasmStaticInspection, Vec<u8>, Option<String>), String> {
-        let (entry, insp, wasm_bytes, src) = self.read_verified_tool_bundle(name)?;
-        let already = self
-            .loaded_sha
-            .lock()
-            .ok()
-            .and_then(|g| g.get(name).cloned())
-            .is_some_and(|s| s == entry.sha256);
-        if !already {
-            let _ = self.sandbox.load_component_bytes(name, &wasm_bytes)?;
-            if let Ok(mut g) = self.loaded_sha.lock() {
-                g.insert(name.to_string(), entry.sha256.clone());
-            }
-        }
-        Ok((entry, insp, wasm_bytes, src))
-    }
-
-    pub fn read_verified_tool_bundle(
-        &self,
-        name: &str,
-    ) -> Result<(WasmToolEntry, WasmStaticInspection, Vec<u8>, Option<String>), String> {
+    ) -> Result<(WasmToolEntry, bool, Vec<u8>, Option<String>), String> {
         validate_tool_name(name)?;
         let map = self.read_index_map()?;
         let entry = map
@@ -514,6 +532,43 @@ impl WasmToolStore {
             .ok_or_else(|| format!("ToolNotFound: shared WASIp2 tool '{name}' is not registered"))?;
         self.verify_entry_signature(&entry)?;
         let wasm_bytes = self.verify_and_read_blob(name, &entry.sha256)?;
+        let src = self.verify_and_read_source(name, &entry.sha256, entry.source_sha256.as_deref())?;
+        let has_compose = wasm_bytes.windows(12).any(|w| w == b"askel:tools/");
+        let already = self
+            .loaded_sha
+            .lock()
+            .ok()
+            .and_then(|g| g.get(name).cloned())
+            .is_some_and(|s| s == entry.sha256);
+        if !already {
+            let _ = self.load_or_compile_aot(name, &entry.sha256, &wasm_bytes)?;
+            if let Ok(mut g) = self.loaded_sha.lock() {
+                g.insert(name.to_string(), entry.sha256.clone());
+            }
+        }
+        Ok((entry, has_compose, wasm_bytes, src))
+    }
+
+    pub fn read_verified_entry_and_blob(
+        &self,
+        name: &str,
+    ) -> Result<(WasmToolEntry, Vec<u8>), String> {
+        validate_tool_name(name)?;
+        let map = self.read_index_map()?;
+        let entry = map
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("ToolNotFound: shared WASIp2 tool '{name}' is not registered"))?;
+        self.verify_entry_signature(&entry)?;
+        let wasm_bytes = self.verify_and_read_blob(name, &entry.sha256)?;
+        Ok((entry, wasm_bytes))
+    }
+
+    pub fn read_verified_tool_bundle(
+        &self,
+        name: &str,
+    ) -> Result<(WasmToolEntry, WasmStaticInspection, Vec<u8>, Option<String>), String> {
+        let (entry, wasm_bytes) = self.read_verified_entry_and_blob(name)?;
         let insp = self.audit_wasm_bytes(&wasm_bytes)?;
         let src = self.verify_and_read_source(name, &entry.sha256, entry.source_sha256.as_deref())?;
         Ok((entry, insp, wasm_bytes, src))
@@ -552,6 +607,9 @@ impl WasmToolStore {
 
     fn seed_builtin_artifacts(&self) {
         let existing = self.read_index_map().unwrap_or_default();
+        if crate::wasm_guest_shims::all_builtins_already_seeded(&existing) {
+            return;
+        }
         for spec in builtin_seed_specs() {
             let builtin_sha = digest_to_hex(&sha256_bytes(&spec.wasm_bytes));
             if let Some(cur) = existing.get(spec.name) {
@@ -569,27 +627,20 @@ impl WasmToolStore {
     }
 
     fn parse_test_cases_json(val: Option<&Value>) -> Vec<WasmToolTestCase> {
-        let Some(arr) = val.and_then(Value::as_array) else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(arr.len());
-        for tc in arr {
-            let input = tc
-                .get("input")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let expected_output_substr = tc
-                .get("expected_output_substr")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            out.push(WasmToolTestCase {
-                input,
-                expected_output_substr,
-            });
-        }
-        out
+        val.and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|tc| WasmToolTestCase {
+                        input: tc.get("input").and_then(Value::as_str).unwrap_or("").to_string(),
+                        expected_output_substr: tc
+                            .get("expected_output_substr")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn test_cases_to_json(cases: &[WasmToolTestCase]) -> Vec<Value> {
@@ -853,7 +904,13 @@ impl WasmToolStore {
         };
 
         let aot_ms = if precompile_now {
-            let (_, _, ms) = self.sandbox.load_component_bytes(name, wasm_bytes)?;
+            let (cwasm, _, ms) = self.sandbox.precompile_and_load_with_cwasm(name, wasm_bytes)?;
+            crate::wasm_guest_shims::write_authenticated_aot_cwasm(
+                &self.aot_dir,
+                &self.aot_mac_key,
+                &sha256,
+                &cwasm,
+            );
             if let Ok(mut g) = self.loaded_sha.lock() {
                 g.insert(name.to_string(), sha256);
             }
@@ -954,9 +1011,9 @@ impl WasmToolStore {
             .unwrap_or(false);
 
         if !already_loaded {
-            let insp = self.audit_wasm_bytes(&wasm_bytes)?;
-            crate::wasm_cartridge::prewarm_composed_callees(self, name, !insp.compose_imports.is_empty(), &wasm_bytes, None);
-            let _ = self.sandbox.load_component_bytes(name, &wasm_bytes)?;
+            let has_compose = wasm_bytes.windows(12).any(|w| w == b"askel:tools/");
+            crate::wasm_cartridge::prewarm_composed_callees(self, name, has_compose, &wasm_bytes, None);
+            let _ = self.load_or_compile_aot(name, &entry.sha256, &wasm_bytes)?;
             if let Ok(mut g) = self.loaded_sha.lock() {
                 g.insert(name.to_string(), entry.sha256.clone());
             }
@@ -1060,11 +1117,7 @@ impl WasmToolStore {
             e.max_selftest_fuel
         ));
         for (idx, tc) in e.test_cases.iter().enumerate() {
-            let inp_preview: String = tc.input.chars().take(160).collect();
-            out.push_str(&format!(
-                "  case[{idx}]: input={inp_preview:?} -> expects {:?}\n",
-                tc.expected_output_substr
-            ));
+            out.push_str(&crate::wasm_guest_shims::format_test_case_line(idx, tc));
         }
 
         match info.rust_source {
@@ -1259,35 +1312,17 @@ impl WasmToolStore {
         let mut last_ppm: Option<(u32, u32, Vec<u8>)> = None;
 
         for (idx, tc) in cumulative.iter().enumerate() {
+            let in_bytes = crate::wasm_guest_shims::decode_test_input_bytes(&tc.input)?;
             let st_res = self.sandbox.run_tool_with_all_caps(
-                &selftest_key,
-                &[],
-                tc.input.as_bytes(),
-                WasmResourceLimits {
-                    max_fuel: 50_000_000,
-                    max_memory_mib: 64,
-                    max_wall_ms: 5_000,
-                },
-                None,
-                Some(self.composer_handle()),
-                Some(self.blob_reader_handle()),
-                0,
+                &selftest_key, &[], &in_bytes,
+                WasmResourceLimits { max_fuel: 50_000_000, max_memory_mib: 64, max_wall_ms: 5_000 },
+                None, Some(self.composer_handle()), Some(self.blob_reader_handle()), 0,
             )?;
             total_selftest_us += st_res.instantiate_us + st_res.run_us;
             max_selftest_fuel = max_selftest_fuel.max(st_res.fuel_used);
             if !st_res.ok {
-                if idx < prior_count {
-                    return Err(format!(
-                        "RegressionRatchetFailed: prior test_case[{idx}] trapped: trap={:?} stderr={}",
-                        st_res.trap,
-                        st_res.stderr.trim()
-                    ));
-                }
-                return Err(format!(
-                    "SelfTestTrapped: case[{idx}] trap={:?} stderr={}",
-                    st_res.trap,
-                    st_res.stderr.trim()
-                ));
+                let kind = if idx < prior_count { "RegressionRatchetFailed: prior test_case" } else { "SelfTestTrapped: case" };
+                return Err(format!("{kind}[{idx}] trap={:?} stderr={}", st_res.trap, st_res.stderr.trim()));
             }
             if st_res.stdout_bytes.starts_with(b"P6")
                 && st_res.stdout_bytes.get(2).is_some_and(u8::is_ascii_whitespace)
@@ -1299,28 +1334,11 @@ impl WasmToolStore {
                     st_res.stdout_bytes.len()
                 ));
             }
-            if !tc.expected_output_substr.is_empty()
-                && !crate::wasm_guest_shims::output_satisfies_expectation(
-                    &st_res.stdout,
-                    &tc.expected_output_substr,
-                )
-            {
-                let preview: String = if st_res.stdout.chars().count() > 320 {
-                    let head: String = st_res.stdout.chars().take(320).collect();
-                    format!("{head}... ({} B total)", st_res.stdout_bytes.len())
-                } else {
-                    st_res.stdout.clone()
-                };
-                if idx < prior_count {
-                    return Err(format!(
-                        "RegressionRatchetFailed: prior test_case[{idx}] stdout {preview:?} missing expected {:?}",
-                        tc.expected_output_substr
-                    ));
-                }
-                return Err(format!(
-                    "SelfTestMismatch: stdout {preview:?} does not contain expected {:?}",
-                    tc.expected_output_substr
-                ));
+            if let Err(detail) = crate::wasm_guest_shims::evaluate_test_case_expectation(
+                &tc.expected_output_substr, &st_res.stdout, &st_res.stdout_bytes, st_res.stderr.trim(),
+            ) {
+                let kind = if idx < prior_count { format!("RegressionRatchetFailed: prior test_case[{idx}]") } else { "SelfTestMismatch:".to_string() };
+                return Err(format!("{kind} {detail}"));
             }
             last_stdout =
                 if let Some(ppm) = crate::wasm_ui_server::parse_ppm_p6(&st_res.stdout_bytes) {
@@ -1482,45 +1500,22 @@ impl WasmToolStore {
         let mut last_ppm: Option<(u32, u32, Vec<u8>)> = None;
 
         for (idx, tc) in cumulative.iter().enumerate() {
+            let in_bytes = crate::wasm_guest_shims::decode_test_input_bytes(&tc.input)?;
             let st_res = self.sandbox.run_tool_with_all_caps(
-                &selftest_key,
-                &[],
-                tc.input.as_bytes(),
-                WasmResourceLimits::compute(),
-                None,
-                Some(self.composer_handle()),
-                Some(self.blob_reader_handle()),
-                0,
+                &selftest_key, &[], &in_bytes, WasmResourceLimits::compute(),
+                None, Some(self.composer_handle()), Some(self.blob_reader_handle()), 0,
             )?;
             total_selftest_us += st_res.instantiate_us + st_res.run_us;
             max_selftest_fuel = max_selftest_fuel.max(st_res.fuel_used);
             if !st_res.ok {
-                let kind = if idx < prior_count {
-                    "RegressionRatchetFailed"
-                } else {
-                    "SelfTestTrapped"
-                };
-                return Err(format!(
-                    "{kind}: case[{idx}] trap={:?} stderr={}",
-                    st_res.trap,
-                    st_res.stderr.trim()
-                ));
+                let kind = if idx < prior_count { "RegressionRatchetFailed" } else { "SelfTestTrapped" };
+                return Err(format!("{kind}: case[{idx}] trap={:?} stderr={}", st_res.trap, st_res.stderr.trim()));
             }
-            if !tc.expected_output_substr.is_empty()
-                && !crate::wasm_guest_shims::output_satisfies_expectation(
-                    &st_res.stdout,
-                    &tc.expected_output_substr,
-                )
-            {
-                let kind = if idx < prior_count {
-                    "RegressionRatchetFailed"
-                } else {
-                    "SelfTestMismatch"
-                };
-                return Err(format!(
-                    "{kind}: case[{idx}] stdout does not contain expected {:?}",
-                    tc.expected_output_substr
-                ));
+            if let Err(detail) = crate::wasm_guest_shims::evaluate_test_case_expectation(
+                &tc.expected_output_substr, &st_res.stdout, &st_res.stdout_bytes, st_res.stderr.trim(),
+            ) {
+                let kind = if idx < prior_count { "RegressionRatchetFailed" } else { "SelfTestMismatch" };
+                return Err(format!("{kind}: case[{idx}] {detail}"));
             }
             if let Some(ppm) = crate::wasm_ui_server::parse_ppm_p6(&st_res.stdout_bytes) {
                 last_ppm = Some((ppm.width, ppm.height, ppm.rgb.to_vec()));

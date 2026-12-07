@@ -22,7 +22,7 @@ use crate::wasm_laws::{
     check_pipe_compatibility, hoogle_search_tools, run_quickcheck_registered, ArrowSig,
     QuickCheckLaw,
 };
-use crate::wasm_tool_store::{validate_tool_name, WasmToolStore, WasmToolTestCase};
+use crate::wasm_tool_store::{validate_tool_name, WasmToolStore};
 
 /// One bound `.wasm` I/O endpoint (`tool` name + optional `hw:*` capability grant).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,56 +338,8 @@ pub fn run_tool_cli_subcommand(
             Ok(())
         }
         "import" => {
-            let name = args.get(1).ok_or_else(|| {
-                "usage: askel tool import <name> <file.wasm> [--desc <text>] [--test-in <s1> --test-expect <s2>]"
-                    .to_string()
-            })?;
-            let file_s = args.get(2).ok_or_else(|| {
-                "usage: askel tool import <name> <file.wasm> [--desc <text>]".to_string()
-            })?;
-            let mut desc = format!("Imported WASIp2 component {name}");
-            let mut sig_opt: Option<String> = None;
-            let mut test_in: Option<String> = None;
-            let mut test_exp: Option<String> = None;
-            let mut idx = 3usize;
-            while idx < args.len() {
-                match args[idx].as_str() {
-                    "--desc" | "-d" if idx + 1 < args.len() => {
-                        desc = args[idx + 1].clone();
-                        idx += 2;
-                    }
-                    "--sig" if idx + 1 < args.len() => {
-                        sig_opt = Some(args[idx + 1].clone());
-                        idx += 2;
-                    }
-                    "--test-in" if idx + 1 < args.len() => {
-                        test_in = Some(args[idx + 1].clone());
-                        idx += 2;
-                    }
-                    "--test-expect" if idx + 1 < args.len() => {
-                        test_exp = Some(args[idx + 1].clone());
-                        idx += 2;
-                    }
-                    other => {
-                        desc = args[idx..].join(" ");
-                        let _ = other;
-                        break;
-                    }
-                }
-            }
-            desc = crate::wasm_guest_shims::apply_explicit_sig_prefix(sig_opt.as_deref(), &desc)?;
-            let cases = match (test_in, test_exp) {
-                (Some(inp), Some(exp)) => vec![WasmToolTestCase {
-                    input: inp,
-                    expected_output_substr: exp,
-                }],
-                (Some(inp), None) => vec![WasmToolTestCase {
-                    input: inp,
-                    expected_output_substr: String::new(),
-                }],
-                _ => Vec::new(),
-            };
-            let out = store.import_wasm_file(name, &desc, Path::new(file_s), &cases)?;
+            let (name, file_s, desc, cases) = crate::wasm_guest_shims::parse_import_cli_args(args)?;
+            let out = store.import_wasm_file(&name, &desc, Path::new(&file_s), &cases)?;
             let short = &out.entry.sha256[..out.entry.sha256.len().min(12)];
             println!(
                 "imported {} v{} ({short}, {} B, aot={:.1} ms, net_imports=0, fs_imports=0)",
@@ -442,13 +394,15 @@ pub fn run_tool_cli_subcommand(
                 }
             }
             tool_args.extend(passthrough.iter().cloned());
-            let is_no_input = store
-                .inspect_tool(name)
-                .ok()
-                .is_some_and(|i| ArrowSig::infer_for_entry(&i.entry, None).input == "unit");
             let stdin_bytes = match explicit_input {
                 Some(b) => b,
-                None => crate::wasm_guest_shims::read_cli_stdin_smart(is_no_input)?,
+                None => {
+                    let is_no_input = store
+                        .read_verified_entry_and_blob(name)
+                        .ok()
+                        .is_some_and(|(e, wb)| ArrowSig::infer_for_entry(&e, Some(&wb)).input == "unit");
+                    crate::wasm_guest_shims::read_cli_stdin_smart(is_no_input)?
+                }
             };
             let hw_cap = match hw_spec {
                 Some(ref spec) => {
@@ -589,7 +543,7 @@ pub fn run_tool_cli_subcommand(
             }
             let mut sigs = Vec::with_capacity(chain.len());
             for tname in &chain {
-                let (entry, _, wasm_bytes, _) = store.read_verified_tool_bundle(tname)?;
+                let (entry, wasm_bytes) = store.read_verified_entry_and_blob(tname)?;
                 sigs.push(ArrowSig::infer_for_entry(&entry, Some(&wasm_bytes)));
             }
             for w in 0..(chain.len() - 1) {
@@ -638,65 +592,16 @@ pub fn run_forge_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Strin
         print!("{}", crate::wasm_guest_shims::format_tool_cli_help(Some("forge")).unwrap_or(""));
         return Ok(());
     }
-    let usage = "usage: askel tool forge <name> <source_or_@file> [--desc <text>] [--sig <in->out>] [--test-in <s1> --test-expect <s2>]... [--quickcheck <law>] (run `askel tool forge --help` or `askel tool sdk`)";
-    let name = args.first().ok_or_else(|| usage.to_string())?;
-    let raw_src = args.get(1).ok_or_else(|| usage.to_string())?;
-    let source = if let Some(file_p) = raw_src.strip_prefix('@') {
-        std::fs::read_to_string(file_p).map_err(|e| format!("read '{file_p}': {e}"))?
-    } else if !raw_src.contains('\n') && (raw_src.ends_with(".rs") || Path::new(raw_src).is_file()) {
-        return Err(format!(
-            "source argument '{raw_src}' looks like a file path; prefix it with '@' to compile from disk: `askel tool forge {name} @{raw_src} ...`"
-        ));
-    } else {
-        raw_src.clone()
-    };
-    let mut desc = String::new();
-    let mut sig_opt: Option<String> = None;
-    let mut cases: Vec<WasmToolTestCase> = Vec::new();
-    let mut pending_in: Option<String> = None;
-    let mut quickcheck: Option<String> = None;
-    let mut i = 2usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--desc" | "--description" | "-d" if i + 1 < args.len() => {
-                desc = args[i + 1].clone();
-                i += 2;
-            }
-            "--sig" if i + 1 < args.len() => {
-                sig_opt = Some(args[i + 1].clone());
-                i += 2;
-            }
-            "--test-in" if i + 1 < args.len() => {
-                if let Some(prev) = pending_in.replace(args[i + 1].clone()) {
-                    cases.push(WasmToolTestCase { input: prev, expected_output_substr: String::new() });
-                }
-                i += 2;
-            }
-            "--test-expect" if i + 1 < args.len() => {
-                let inp = pending_in.take().unwrap_or_default();
-                cases.push(WasmToolTestCase { input: inp, expected_output_substr: args[i + 1].clone() });
-                i += 2;
-            }
-            "--quickcheck" | "--law" if i + 1 < args.len() => {
-                quickcheck = Some(args[i + 1].clone());
-                i += 2;
-            }
-            other => return Err(format!("unknown flag '{other}'; {usage}")),
-        }
-    }
-    if let Some(inp) = pending_in.take() {
-        cases.push(WasmToolTestCase { input: inp, expected_output_substr: String::new() });
-    }
-    desc = crate::wasm_guest_shims::apply_explicit_sig_prefix(sig_opt.as_deref(), &desc)?;
-    let (first_in, first_exp, extra) = match cases.split_first() {
+    let p = crate::wasm_guest_shims::parse_forge_cli_args(args)?;
+    let (first_in, first_exp, extra) = match p.cases.split_first() {
         Some((first, rest)) => (first.input.as_str(), first.expected_output_substr.as_str(), rest),
         None => ("", "", &[][..]),
     };
     let out = store.forge_tool_with_cases_and_law(
-        name, &desc, &source, first_in, first_exp, extra, quickcheck.as_deref(),
+        &p.name, &p.desc, &p.source, first_in, first_exp, extra, p.quickcheck.as_deref(),
     )?;
     if let Some((_, _, ref rgb)) = out.selftest_ppm {
-        if let Some(warn) = crate::wasm_guest_shims::detect_near_black_shader_warning(&source, rgb) {
+        if let Some(warn) = crate::wasm_guest_shims::detect_near_black_shader_warning(&p.source, rgb) {
             eprintln!("{warn}");
         }
     }

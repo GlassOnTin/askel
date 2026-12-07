@@ -756,8 +756,13 @@ usage: askel tool forge <name> <source_or_@file.rs> [options]
 Options:
   --desc, -d <text>             human description (required on v1 Rust forge unless `--sig` is set; inherited on v2+ upgrades)
   --sig <in -> out>             explicit port signature (e.g. --sig \"csv -> json\"; overrides heuristic inference)
-  --test-in <stdin_text>        deterministic regression stdin (repeatable; optional for `unit -> *` tools)
+  --test-in <text|@path>        deterministic regression stdin (repeatable; `@file` reads raw text or binary bytes)
+  --test-in-hex <hex>           deterministic raw binary stdin given as even-length hex (e.g. `00ff80fe`)
   --test-expect <substr|json>   expected stdout substring (or JSON object key-subset when stdout & expect parse as `{...}`)
+  --test-expect-exact <s|@path> expected exact byte-for-byte stdout (`@file` reads raw expected bytes)
+  --test-expect-hex <hex>       expected exact byte-for-byte stdout given as hex
+  --test-expect-empty           expected exact 0-byte stdout (locks clean rejection without matching non-empty output)
+  --test-expect-stderr <substr> expected diagnostic substring on guest stderr (combinable with any stdout expectation)
   --quickcheck, --law <law>     property check (64 generated inputs in 0..=64 B + binary-chop shrinking):
                                   no_trap | utf8 | json | p6 | idempotent | roundtrip:<inv> | bytes_roundtrip:<inv>
                                 (`roundtrip:<inv>` checks UTF-8 strings; `bytes_roundtrip:<inv>` checks arbitrary raw bytes;
@@ -875,7 +880,7 @@ usage: askel cartridge <inspect <file.ask> | pack <tool...> [-o out.ask] [--blob
         ),
         "import" => Some(
             "\
-usage: askel tool import <name> <file.wasm> [--desc <text>] [--sig <in->out>] [--test-in <s1> --test-expect <s2>]
+usage: askel tool import <name> <file.wasm> [--desc <text>] [--sig <in->out>] [--test-in <s|@path>|--test-in-hex <hex>] [--test-expect <s|json>|--test-expect-exact <s|@path>|--test-expect-hex <hex>|--test-expect-empty] [--test-expect-stderr <s>]
   Audit (`0` net / `0` FS imports), self-test, ML-DSA-65-sign, and register a precompiled `wasm32-wasip2` component.
 ",
         ),
@@ -1369,6 +1374,567 @@ pub fn parse_inspect_cli_args(args: &[String]) -> Result<(String, Option<usize>,
     }
     let name = target.ok_or_else(|| usage.to_string())?;
     Ok((name, start_line, end_line))
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated Local `.cwasm` AOT Cache (`ASKLAOT1` + RFC 2104 `HMAC-SHA256`)
+// & Rich Binary/Exact/Empty/Stderr Regression Test Case Codec (`V62`)
+// ---------------------------------------------------------------------------
+
+const AOT_CACHE_MAGIC: [u8; 8] = *b"ASKLAOT1";
+const AOT_CACHE_HDR_LEN: usize = 40; // 8-byte magic + 32-byte HMAC-SHA256
+const RICH_INPUT_HEX_PFX: &str = "__askel_in_hex__:";
+const RICH_EXPECT_V1_PFX: &str = "__askel_expect_v1__:";
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const AOT_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+const AOT_O_NOFOLLOW: i32 = 0o400000;
+
+/// Derive a domain-separated 32-byte local AOT MAC key from `owner.key`'s 32-byte secret seed.
+pub fn derive_aot_mac_key(owner_seed: &[u8; 32]) -> [u8; 32] {
+    use askel_runtime::sha256::sha256_bytes;
+    let mut buf = [0u8; 22 + 32];
+    buf[..22].copy_from_slice(b"askel-aot-mac-key-v1\0\0");
+    buf[22..].copy_from_slice(owner_seed);
+    sha256_bytes(&buf)
+}
+
+/// Compute RFC 2104 `HMAC-SHA256(mac_key, b"askel-aot-v1\0" || wasm_sha256 || b"\0" || cwasm_bytes)`.
+pub fn compute_aot_cwasm_mac(
+    mac_key: &[u8; 32],
+    wasm_sha256_hex: &str,
+    cwasm_bytes: &[u8],
+) -> [u8; 32] {
+    use askel_runtime::sha256::sha256_bytes;
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= mac_key[i];
+        opad[i] ^= mac_key[i];
+    }
+    let mut inner = Vec::with_capacity(64 + 16 + wasm_sha256_hex.len() + cwasm_bytes.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(b"askel-aot-v1\0");
+    inner.extend_from_slice(wasm_sha256_hex.as_bytes());
+    inner.push(0);
+    inner.extend_from_slice(cwasm_bytes);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = [0u8; 64 + 32];
+    outer[..64].copy_from_slice(&opad);
+    outer[64..].copy_from_slice(&inner_hash);
+    sha256_bytes(&outer)
+}
+
+/// Read and authenticate `<aot_dir>/<wasm_sha256>.cwasm` using `O_NOFOLLOW` + regular-file check
+/// + constant-time `HMAC-SHA256`. Returns `None` on any miss, symlink, truncation, or MAC mismatch.
+pub fn read_authenticated_aot_cwasm(
+    aot_dir: &Path,
+    mac_key: &[u8; 32],
+    wasm_sha256: &str,
+) -> Option<Vec<u8>> {
+    let path = aot_dir.join(format!("{wasm_sha256}.cwasm"));
+    let lmeta = fs::symlink_metadata(&path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(lmeta.len() as usize);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(AOT_O_NOFOLLOW)
+            .open(&path)
+            .ok()?;
+        if !f.metadata().ok()?.is_file() {
+            return None;
+        }
+        f.read_to_end(&mut raw).ok()?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        raw = fs::read(&path).ok()?;
+    }
+    if raw.len() <= AOT_CACHE_HDR_LEN || raw[..8] != AOT_CACHE_MAGIC {
+        return None;
+    }
+    let cwasm = &raw[AOT_CACHE_HDR_LEN..];
+    let expected = compute_aot_cwasm_mac(mac_key, wasm_sha256, cwasm);
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= raw[8 + i] ^ expected[i];
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some(cwasm.to_vec())
+}
+
+/// Atomically persist `<aot_dir>/<wasm_sha256>.cwasm` (`0o600`) with `ASKLAOT1` + `HMAC-SHA256`.
+pub fn write_authenticated_aot_cwasm(
+    aot_dir: &Path,
+    mac_key: &[u8; 32],
+    wasm_sha256: &str,
+    cwasm_bytes: &[u8],
+) {
+    if fs::create_dir_all(aot_dir).is_err() {
+        return;
+    }
+    let mac = compute_aot_cwasm_mac(mac_key, wasm_sha256, cwasm_bytes);
+    let mut payload = Vec::with_capacity(AOT_CACHE_HDR_LEN + cwasm_bytes.len());
+    payload.extend_from_slice(&AOT_CACHE_MAGIC);
+    payload.extend_from_slice(&mac);
+    payload.extend_from_slice(cwasm_bytes);
+
+    let tmp = aot_dir.join(format!(
+        "{wasm_sha256}.cwasm.tmp.{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let dst = aot_dir.join(format!("{wasm_sha256}.cwasm"));
+    if fs::write(&tmp, &payload).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        let _ = fs::rename(&tmp, &dst);
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Fast-path `< 0.2 ms` check for `WasmToolStore::open`: returns `true` when all Starter Orchestra
+/// tools are already present in `existing` with `v2` provenance (`source_sha256.is_some()`),
+/// avoiding `builtin_seed_specs()`'s throwaway `Wasip2Sandbox` + 9 Cranelift compilations.
+pub fn all_builtins_already_seeded(
+    existing: &std::collections::BTreeMap<String, crate::wasm_tool_store::WasmToolEntry>,
+) -> bool {
+    use crate::cli_ux::discover_artifact;
+    for prelude_name in [
+        "num_stats",
+        "pcm_samples",
+        "tone_pcm",
+        "plot_svg",
+        "hex_encode",
+        "hex_decode",
+    ] {
+        if !existing
+            .get(prelude_name)
+            .is_some_and(|e| e.source_sha256.is_some())
+        {
+            return false;
+        }
+    }
+    for (art_name, wasm_rel) in [
+        ("code_outline", "artifacts/code-outline.wasm"),
+        ("svg_render", "artifacts/svg-render.wasm"),
+        ("statement-parse", "artifacts/statement-parse.wasm"),
+    ] {
+        if discover_artifact("", wasm_rel).is_some()
+            && !existing
+                .get(art_name)
+                .is_some_and(|e| e.source_sha256.is_some())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Encode raw binary test input bytes into `WasmToolTestCase::input` (preserving plain UTF-8 when valid).
+pub fn encode_test_input_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) if !s.starts_with(RICH_INPUT_HEX_PFX) && !bytes.contains(&0) => s.to_string(),
+        _ => format!("{RICH_INPUT_HEX_PFX}{}", bytes_to_lower_hex(bytes)),
+    }
+}
+
+/// Decode `WasmToolTestCase::input` into exact guest `stdin` bytes.
+pub fn decode_test_input_bytes(raw_field: &str) -> Result<Vec<u8>, String> {
+    if let Some(hex_s) = raw_field.strip_prefix(RICH_INPUT_HEX_PFX) {
+        askel_runtime::sigil::decode_hex(hex_s.trim())
+            .map_err(|e| format!("InvalidTestInputHex: {e}"))
+    } else {
+        Ok(raw_field.as_bytes().to_vec())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct RichExpectBuilder {
+    mode: Option<&'static str>, // "substr" | "exact" | "hex" | "empty"
+    val: String,
+    stderr_substr: Option<String>,
+}
+
+impl RichExpectBuilder {
+    fn is_empty(&self) -> bool {
+        self.mode.is_none() && self.stderr_substr.is_none()
+    }
+
+    fn build(self) -> String {
+        if self.stderr_substr.is_none() {
+            match self.mode {
+                None => return String::new(),
+                Some("substr") if !self.val.starts_with(RICH_EXPECT_V1_PFX) => return self.val,
+                _ => {}
+            }
+        }
+        let doc = serde_json::json!({
+            "mode": self.mode.unwrap_or("any"),
+            "val": self.val,
+            "stderr": self.stderr_substr.unwrap_or_default(),
+        });
+        format!("{RICH_EXPECT_V1_PFX}{doc}")
+    }
+}
+
+/// Evaluate a `WasmToolTestCase::expected_output_substr` (supporting both legacy substring/JSON-subset
+/// expectations and `__askel_expect_v1__:{mode,val,stderr}` exact/hex/empty/stderr specs).
+pub fn evaluate_test_case_expectation(
+    expected_field: &str,
+    stdout_trimmed: &str,
+    stdout_raw: &[u8],
+    stderr_trimmed: &str,
+) -> Result<(), String> {
+    if expected_field.is_empty() {
+        return Ok(());
+    }
+    if let Some(json_s) = expected_field.strip_prefix(RICH_EXPECT_V1_PFX) {
+        let v: serde_json::Value = serde_json::from_str(json_s)
+            .map_err(|e| format!("corrupt rich test expectation: {e}"))?;
+        let mode = v.get("mode").and_then(serde_json::Value::as_str).unwrap_or("any");
+        let val = v.get("val").and_then(serde_json::Value::as_str).unwrap_or("");
+        let exp_stderr = v.get("stderr").and_then(serde_json::Value::as_str).unwrap_or("");
+        match mode {
+            "any" => {}
+            "empty" => {
+                if !stdout_raw.is_empty() {
+                    return Err(format!(
+                        "expected empty 0-byte stdout, got {} B ({:?})",
+                        stdout_raw.len(),
+                        String::from_utf8_lossy(&stdout_raw[..stdout_raw.len().min(120)])
+                    ));
+                }
+            }
+            "exact" => {
+                if stdout_raw != val.as_bytes() {
+                    return Err(format!(
+                        "exact stdout mismatch: got {} B ({:?}) != expected {} B ({val:?})",
+                        stdout_raw.len(),
+                        String::from_utf8_lossy(&stdout_raw[..stdout_raw.len().min(160)]),
+                        val.len()
+                    ));
+                }
+            }
+            "hex" => {
+                let exp_bytes = askel_runtime::sigil::decode_hex(val)
+                    .map_err(|e| format!("invalid expected hex: {e}"))?;
+                if stdout_raw != exp_bytes.as_slice() {
+                    return Err(format!(
+                        "hex stdout mismatch: got 0x{} ({} B) != expected 0x{val} ({} B)",
+                        bytes_to_lower_hex(&stdout_raw[..stdout_raw.len().min(48)]),
+                        stdout_raw.len(),
+                        exp_bytes.len()
+                    ));
+                }
+            }
+            "substr" => {
+                if !val.is_empty() && !output_satisfies_expectation(stdout_trimmed, val) {
+                    return Err(format!("stdout {stdout_trimmed:?} does not satisfy expected {val:?}"));
+                }
+            }
+            other => return Err(format!("unknown expectation mode '{other}'")),
+        }
+        if !exp_stderr.is_empty() && !stderr_trimmed.contains(exp_stderr) {
+            return Err(format!(
+                "stderr {:?} missing expected diagnostic {:?}",
+                stderr_trimmed, exp_stderr
+            ));
+        }
+        return Ok(());
+    }
+    if output_satisfies_expectation(stdout_trimmed, expected_field) {
+        Ok(())
+    } else {
+        let preview: String = if stdout_trimmed.chars().count() > 320 {
+            let head: String = stdout_trimmed.chars().take(320).collect();
+            format!("{head}... ({} B total)", stdout_raw.len())
+        } else {
+            stdout_trimmed.to_string()
+        };
+        Err(format!("stdout {preview:?} does not contain expected {expected_field:?}"))
+    }
+}
+
+/// Human-readable one-line summary of a `WasmToolTestCase` for `askel tool inspect`.
+pub fn format_test_case_line(idx: usize, tc: &crate::wasm_tool_store::WasmToolTestCase) -> String {
+    let inp_disp = if let Some(hex_s) = tc.input.strip_prefix(RICH_INPUT_HEX_PFX) {
+        let clip: String = hex_s.chars().take(48).collect();
+        format!("0x{clip}{} ({} B)", if hex_s.len() > 48 { "..." } else { "" }, hex_s.len() / 2)
+    } else {
+        let p: String = tc.input.chars().take(160).collect();
+        format!("{p:?}")
+    };
+    let exp_disp = if let Some(json_s) = tc.expected_output_substr.strip_prefix(RICH_EXPECT_V1_PFX) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_s) {
+            let mode = v.get("mode").and_then(serde_json::Value::as_str).unwrap_or("any");
+            let val = v.get("val").and_then(serde_json::Value::as_str).unwrap_or("");
+            let err = v.get("stderr").and_then(serde_json::Value::as_str).unwrap_or("");
+            let mut parts = Vec::new();
+            match mode {
+                "empty" => parts.push("<empty 0 B>".to_string()),
+                "exact" => parts.push(format!("exact({val:?})")),
+                "hex" => {
+                    let clip: String = val.chars().take(48).collect();
+                    parts.push(format!("hex(0x{clip}{})", if val.len() > 48 { "..." } else { "" }));
+                }
+                "substr" if !val.is_empty() => parts.push(format!("{val:?}")),
+                _ => {}
+            }
+            if !err.is_empty() {
+                parts.push(format!("stderr~{err:?}"));
+            }
+            if parts.is_empty() { "\"\"".to_string() } else { parts.join(" + ") }
+        } else {
+            format!("{:?}", tc.expected_output_substr)
+        }
+    } else {
+        format!("{:?}", tc.expected_output_substr)
+    };
+    format!("  case[{idx}]: input={inp_disp} -> expects {exp_disp}\n")
+}
+
+pub struct ParsedForgeCliArgs {
+    pub name: String,
+    pub source: String,
+    pub desc: String,
+    pub cases: Vec<crate::wasm_tool_store::WasmToolTestCase>,
+    pub quickcheck: Option<String>,
+}
+
+fn parse_test_flags_step(
+    args: &[String],
+    i: &mut usize,
+    cases: &mut Vec<crate::wasm_tool_store::WasmToolTestCase>,
+    pending_in: &mut Option<String>,
+    pending_exp: &mut RichExpectBuilder,
+) -> Result<bool, String> {
+    use crate::wasm_tool_store::WasmToolTestCase;
+    let flush = |cases: &mut Vec<WasmToolTestCase>,
+                 p_in: &mut Option<String>,
+                 p_exp: &mut RichExpectBuilder| {
+        if p_in.is_some() || !p_exp.is_empty() {
+            let inp = p_in.take().unwrap_or_default();
+            let exp = std::mem::take(p_exp).build();
+            cases.push(WasmToolTestCase {
+                input: inp,
+                expected_output_substr: exp,
+            });
+        }
+    };
+    match args[*i].as_str() {
+        "--test-in" if *i + 1 < args.len() => {
+            flush(cases, pending_in, pending_exp);
+            let raw = &args[*i + 1];
+            let encoded = if let Some(p) = raw.strip_prefix('@') {
+                let bytes = fs::read(p).map_err(|e| format!("read --test-in '@{p}': {e}"))?;
+                encode_test_input_bytes(&bytes)
+            } else {
+                raw.clone()
+            };
+            *pending_in = Some(encoded);
+            *i += 2;
+            Ok(true)
+        }
+        "--test-in-file" if *i + 1 < args.len() => {
+            flush(cases, pending_in, pending_exp);
+            let p = &args[*i + 1];
+            let bytes = fs::read(p).map_err(|e| format!("read --test-in-file '{p}': {e}"))?;
+            *pending_in = Some(encode_test_input_bytes(&bytes));
+            *i += 2;
+            Ok(true)
+        }
+        "--test-in-hex" if *i + 1 < args.len() => {
+            flush(cases, pending_in, pending_exp);
+            let clean: String = args[*i + 1].chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let bytes = askel_runtime::sigil::decode_hex(&clean)
+                .map_err(|e| format!("invalid --test-in-hex: {e}"))?;
+            *pending_in = Some(format!("{RICH_INPUT_HEX_PFX}{}", bytes_to_lower_hex(&bytes)));
+            *i += 2;
+            Ok(true)
+        }
+        "--test-expect" if *i + 1 < args.len() => {
+            if pending_exp.mode.is_some() {
+                flush(cases, pending_in, pending_exp);
+            }
+            pending_exp.mode = Some("substr");
+            pending_exp.val = args[*i + 1].clone();
+            *i += 2;
+            Ok(true)
+        }
+        "--test-expect-exact" if *i + 1 < args.len() => {
+            if pending_exp.mode.is_some() {
+                flush(cases, pending_in, pending_exp);
+            }
+            let bytes = resolve_cli_input_arg(&args[*i + 1])?;
+            match std::str::from_utf8(&bytes) {
+                Ok(s) if !bytes.contains(&0) => {
+                    pending_exp.mode = Some("exact");
+                    pending_exp.val = s.to_string();
+                }
+                _ => {
+                    pending_exp.mode = Some("hex");
+                    pending_exp.val = bytes_to_lower_hex(&bytes);
+                }
+            }
+            *i += 2;
+            Ok(true)
+        }
+        "--test-expect-hex" if *i + 1 < args.len() => {
+            if pending_exp.mode.is_some() {
+                flush(cases, pending_in, pending_exp);
+            }
+            let clean: String = args[*i + 1].chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let bytes = askel_runtime::sigil::decode_hex(&clean)
+                .map_err(|e| format!("invalid --test-expect-hex: {e}"))?;
+            pending_exp.mode = Some("hex");
+            pending_exp.val = bytes_to_lower_hex(&bytes);
+            *i += 2;
+            Ok(true)
+        }
+        "--test-expect-empty" => {
+            if pending_exp.mode.is_some() {
+                flush(cases, pending_in, pending_exp);
+            }
+            pending_exp.mode = Some("empty");
+            pending_exp.val.clear();
+            *i += 1;
+            Ok(true)
+        }
+        "--test-expect-stderr" if *i + 1 < args.len() => {
+            if pending_exp.stderr_substr.is_some() {
+                flush(cases, pending_in, pending_exp);
+            }
+            pending_exp.stderr_substr = Some(args[*i + 1].clone());
+            *i += 2;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Parse `askel tool forge <name> <source_or_@file> [options]` CLI arguments.
+pub fn parse_forge_cli_args(args: &[String]) -> Result<ParsedForgeCliArgs, String> {
+    let usage = "usage: askel tool forge <name> <source_or_@file> [--desc <text>] [--sig <in->out>] [--test-in <s|@path>|--test-in-hex <hex>] [--test-expect <s|json>|--test-expect-exact <s|@path>|--test-expect-hex <hex>|--test-expect-empty] [--test-expect-stderr <s>] [--quickcheck <law>]";
+    let name = args.first().ok_or_else(|| usage.to_string())?.clone();
+    let raw_src = args.get(1).ok_or_else(|| usage.to_string())?;
+    let source = if let Some(file_p) = raw_src.strip_prefix('@') {
+        fs::read_to_string(file_p).map_err(|e| format!("read '{file_p}': {e}"))?
+    } else if !raw_src.contains('\n') && (raw_src.ends_with(".rs") || Path::new(raw_src).is_file()) {
+        return Err(format!(
+            "source argument '{raw_src}' looks like a file path; prefix it with '@' to compile from disk: `askel tool forge {name} @{raw_src} ...`"
+        ));
+    } else {
+        raw_src.clone()
+    };
+    let mut desc = String::new();
+    let mut sig_opt: Option<String> = None;
+    let mut cases = Vec::new();
+    let mut pending_in: Option<String> = None;
+    let mut pending_exp = RichExpectBuilder::default();
+    let mut quickcheck: Option<String> = None;
+    let mut i = 2usize;
+    while i < args.len() {
+        if parse_test_flags_step(args, &mut i, &mut cases, &mut pending_in, &mut pending_exp)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--desc" | "--description" | "-d" if i + 1 < args.len() => {
+                desc = args[i + 1].clone();
+                i += 2;
+            }
+            "--sig" if i + 1 < args.len() => {
+                sig_opt = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--quickcheck" | "--law" if i + 1 < args.len() => {
+                quickcheck = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown flag '{other}'; {usage}")),
+        }
+    }
+    if pending_in.is_some() || !pending_exp.is_empty() {
+        cases.push(crate::wasm_tool_store::WasmToolTestCase {
+            input: pending_in.unwrap_or_default(),
+            expected_output_substr: pending_exp.build(),
+        });
+    }
+    desc = apply_explicit_sig_prefix(sig_opt.as_deref(), &desc)?;
+    Ok(ParsedForgeCliArgs {
+        name,
+        source,
+        desc,
+        cases,
+        quickcheck,
+    })
+}
+
+/// Parse `askel tool import <name> <file.wasm> [options]` CLI arguments.
+pub fn parse_import_cli_args(
+    args: &[String],
+) -> Result<(String, String, String, Vec<crate::wasm_tool_store::WasmToolTestCase>), String> {
+    let usage = "usage: askel tool import <name> <file.wasm> [--desc <text>] [--sig <in->out>] [--test-in <s|@path>|--test-in-hex <hex>] [--test-expect <s|json>|--test-expect-exact <s|@path>|--test-expect-hex <hex>|--test-expect-empty] [--test-expect-stderr <s>]";
+    let name = args.get(1).ok_or_else(|| usage.to_string())?.clone();
+    let file_s = args.get(2).ok_or_else(|| usage.to_string())?.clone();
+    let mut desc = format!("Imported WASIp2 component {name}");
+    let mut sig_opt: Option<String> = None;
+    let mut cases = Vec::new();
+    let mut pending_in: Option<String> = None;
+    let mut pending_exp = RichExpectBuilder::default();
+    let mut i = 3usize;
+    while i < args.len() {
+        if parse_test_flags_step(args, &mut i, &mut cases, &mut pending_in, &mut pending_exp)? {
+            continue;
+        }
+        match args[i].as_str() {
+            "--desc" | "-d" if i + 1 < args.len() => {
+                desc = args[i + 1].clone();
+                i += 2;
+            }
+            "--sig" if i + 1 < args.len() => {
+                sig_opt = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                desc = args[i..].join(" ");
+                break;
+            }
+            other => return Err(format!("unknown flag '{other}'; {usage}")),
+        }
+    }
+    if pending_in.is_some() || !pending_exp.is_empty() {
+        cases.push(crate::wasm_tool_store::WasmToolTestCase {
+            input: pending_in.unwrap_or_default(),
+            expected_output_substr: pending_exp.build(),
+        });
+    }
+    desc = apply_explicit_sig_prefix(sig_opt.as_deref(), &desc)?;
+    Ok((name, file_s, desc, cases))
 }
 
 #[cfg(test)]

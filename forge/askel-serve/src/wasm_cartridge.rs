@@ -229,8 +229,8 @@ pub(crate) fn prewarm_composed_callees(
         if !visited.insert(callee.clone()) {
             continue;
         }
-        if let Ok((_entry, insp, c_bytes, c_src)) = store.ensure_tool_prewarmed(&callee) {
-            if !insp.compose_imports.is_empty() {
+        if let Ok((_entry, has_comp, c_bytes, c_src)) = store.ensure_tool_prewarmed(&callee) {
+            if has_comp {
                 for sub in discover_composed_callees(&callee, true, &c_bytes, c_src.as_deref(), &known) {
                     if !visited.contains(&sub) {
                         queue.push(sub);
@@ -981,9 +981,9 @@ pub fn preflight_cartridge_trust_at_dir(
 /// and re-executes every pinned regression test and persisted QuickCheck law (`hw_bus = None`).
 pub fn verify_tool_proofs(store: &WasmToolStore, name: &str) -> Result<ToolVerifyReceipt, String> {
     let (entry, insp, wasm_bytes, src_opt) = store.read_verified_tool_bundle(name)?;
-    let sb = Wasip2Sandbox::new()?;
     let verify_key = format!("__verify_{name}");
-    let _ = sb.load_component_bytes(&verify_key, &wasm_bytes)?;
+    let _ = store.load_or_compile_aot(&verify_key, &entry.sha256, &wasm_bytes)?;
+    let sb = store.sandbox_ref();
     prewarm_composed_callees(
         store,
         name,
@@ -1018,10 +1018,11 @@ pub fn verify_tool_proofs(store: &WasmToolStore, name: &str) -> Result<ToolVerif
     let mut max_fuel = 0u64;
     let mut total_exec_us = 0.0f64;
     for (idx, tc) in entry.test_cases.iter().enumerate() {
+        let in_bytes = crate::wasm_guest_shims::decode_test_input_bytes(&tc.input)?;
         let res = sb.run_tool_with_all_caps(
             &verify_key,
             &[],
-            tc.input.as_bytes(),
+            &in_bytes,
             limits,
             None,
             Some(store.composer_handle()),
@@ -1036,23 +1037,20 @@ pub fn verify_tool_proofs(store: &WasmToolStore, name: &str) -> Result<ToolVerif
                 res.trap
             ));
         }
-        if !tc.expected_output_substr.is_empty()
-            && !crate::wasm_guest_shims::output_satisfies_expectation(
-                &res.stdout,
-                &tc.expected_output_substr,
-            )
-        {
-            return Err(format!(
-                "VerifyProofFailed({name}): test_case[{idx}] stdout missing expected {:?}",
-                tc.expected_output_substr
-            ));
+        if let Err(detail) = crate::wasm_guest_shims::evaluate_test_case_expectation(
+            &tc.expected_output_substr,
+            &res.stdout,
+            &res.stdout_bytes,
+            res.stderr.trim(),
+        ) {
+            return Err(format!("VerifyProofFailed({name}): test_case[{idx}] {detail}"));
         }
     }
 
     let mut laws_checked = Vec::with_capacity(entry.quickcheck_laws.len());
     for law_spec in &entry.quickcheck_laws {
         let law = crate::wasm_laws::QuickCheckLaw::parse(law_spec)?;
-        let qc = crate::wasm_laws::run_quickcheck_on_loaded(&sb, &verify_key, store, &law, 32)?;
+        let qc = crate::wasm_laws::run_quickcheck_on_loaded(sb, &verify_key, store, &law, 32)?;
         total_exec_us += qc.total_exec_us;
         max_fuel = max_fuel.max(qc.max_fuel);
         laws_checked.push(qc.law);

@@ -226,14 +226,17 @@ pub struct Wasip2Sandbox {
     linker: Linker<SandboxState>,
     tools: Mutex<HashMap<String, LoadedTool>>,
     epoch_stop: Arc<AtomicBool>,
-    epoch_thread: Option<JoinHandle<()>>,
+    epoch_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for Wasip2Sandbox {
     fn drop(&mut self) {
         self.epoch_stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.epoch_thread.take() {
-            let _ = h.join();
+        if let Ok(mut g) = self.epoch_thread.lock() {
+            if let Some(h) = g.take() {
+                h.thread().unpark();
+                let _ = h.join();
+            }
         }
     }
 }
@@ -412,31 +415,47 @@ impl Wasip2Sandbox {
                 .map_err(|e| format!("func_wrap({blob_ns}.get) failed: {e}"))?;
         }
 
-        let epoch_stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&epoch_stop);
-        let eng_bg = engine.clone();
-        let epoch_thread = thread::Builder::new()
-            .name("askel-wasm-epoch".into())
-            .spawn(move || {
-                while !stop_bg.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(5));
-                    eng_bg.increment_epoch();
-                }
-            })
-            .map_err(|e| format!("failed to spawn wasm epoch ticker: {e}"))?;
-
         Ok(Self {
             engine,
             linker,
             tools: Mutex::new(HashMap::new()),
-            epoch_stop,
-            epoch_thread: Some(epoch_thread),
+            epoch_stop: Arc::new(AtomicBool::new(false)),
+            epoch_thread: Mutex::new(None),
         })
     }
 
-    /// Load, validate WASIp2 component magic, AOT-precompile into `r-xp` code, and pre-link a
-    /// `.wasm` tool under `name` directly from in-memory bytes.
-    pub fn load_component_bytes(&self, name: &str, wasm_bytes: &[u8]) -> Result<(usize, usize, f64), String> {
+    fn ensure_epoch_ticker(&self) -> Result<(), String> {
+        let mut guard = self
+            .epoch_thread
+            .lock()
+            .map_err(|_| "wasm epoch lock poisoned".to_string())?;
+        if guard.is_none() {
+            let stop_bg = Arc::clone(&self.epoch_stop);
+            let eng_bg = self.engine.clone();
+            let h = thread::Builder::new()
+                .name("askel-wasm-epoch".into())
+                .spawn(move || {
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        thread::park_timeout(Duration::from_millis(5));
+                        if stop_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        eng_bg.increment_epoch();
+                    }
+                })
+                .map_err(|e| format!("failed to spawn wasm epoch ticker: {e}"))?;
+            *guard = Some(h);
+        }
+        Ok(())
+    }
+
+    /// Load, validate WASIp2 component magic, AOT-precompile into `r-xp` code, pre-link under
+    /// `name`, and return the serialized `.cwasm` image for local owner-keyed caching.
+    pub fn precompile_and_load_with_cwasm(
+        &self,
+        name: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<(Vec<u8>, usize, f64), String> {
         if wasm_bytes.len() < 8
             || wasm_bytes[0..4] != [0x00, 0x61, 0x73, 0x6d]
             || wasm_bytes[4..8] != [0x0d, 0x00, 0x01, 0x00]
@@ -452,7 +471,26 @@ impl Wasip2Sandbox {
         let aot_compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         // SAFETY: `cwasm_bytes` was just produced by `self.engine.precompile_component` in-process.
-        let component = unsafe { Component::deserialize(&self.engine, &cwasm_bytes) }
+        let (_, cwasm_len, _) =
+            unsafe { self.load_authenticated_cwasm(name, wasm_bytes.len(), &cwasm_bytes) }?;
+        Ok((cwasm_bytes, cwasm_len, aot_compile_ms))
+    }
+
+    /// Deserialize and pre-link a precompiled `.cwasm` image into `r-xp` memory without invoking
+    /// Cranelift.
+    ///
+    /// # Safety
+    /// Caller MUST have verified that `cwasm_bytes` was produced by Wasmtime on this host and
+    /// authenticated against tampering (e.g. via `WasmToolStore`'s `0600` owner-keyed `HMAC-SHA256`
+    /// bound to the ML-DSA-65-verified `wasm_sha256`).
+    pub unsafe fn load_authenticated_cwasm(
+        &self,
+        name: &str,
+        wasm_bytes_len: usize,
+        cwasm_bytes: &[u8],
+    ) -> Result<(usize, usize, f64), String> {
+        let t0 = Instant::now();
+        let component = unsafe { Component::deserialize(&self.engine, cwasm_bytes) }
             .map_err(|e| format!("AOT Component::deserialize({name}) failed: {e}"))?;
         let inst_pre = self
             .linker
@@ -460,19 +498,29 @@ impl Wasip2Sandbox {
             .map_err(|e| format!("instantiate_pre({name}) failed: {e}"))?;
         let cmd_pre = CommandPre::new(inst_pre)
             .map_err(|e| format!("CommandPre::new({name}) failed: {e}"))?;
-
-        let meta = (wasm_bytes.len(), cwasm_bytes.len(), aot_compile_ms);
-        let mut guard = self.tools.lock().map_err(|_| "sandbox lock poisoned".to_string())?;
+        let deser_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let meta = (wasm_bytes_len, cwasm_bytes.len(), deser_ms);
+        let mut guard = self
+            .tools
+            .lock()
+            .map_err(|_| "sandbox lock poisoned".to_string())?;
         guard.insert(
             name.to_string(),
             LoadedTool {
                 cmd_pre,
-                wasm_bytes_len: wasm_bytes.len(),
+                wasm_bytes_len,
                 cwasm_bytes_len: cwasm_bytes.len(),
-                aot_compile_ms,
+                aot_compile_ms: deser_ms,
             },
         );
         Ok(meta)
+    }
+
+    /// Load, validate WASIp2 component magic, AOT-precompile into `r-xp` code, and pre-link a
+    /// `.wasm` tool under `name` directly from in-memory bytes.
+    pub fn load_component_bytes(&self, name: &str, wasm_bytes: &[u8]) -> Result<(usize, usize, f64), String> {
+        let (_cwasm, cwasm_len, aot_ms) = self.precompile_and_load_with_cwasm(name, wasm_bytes)?;
+        Ok((wasm_bytes.len(), cwasm_len, aot_ms))
     }
 
     /// Load, validate WASIp2 component magic, AOT-precompile into `r-xp` code, and pre-link a
@@ -656,6 +704,7 @@ impl Wasip2Sandbox {
         blobs: Option<Arc<dyn BlobReader>>,
         compose_depth: u32,
     ) -> Result<WasmExecResult, String> {
+        self.ensure_epoch_ticker()?;
         let cmd_pre = {
             let guard = self
                 .tools
@@ -806,6 +855,7 @@ impl Wasip2Sandbox {
         export_fn: &str,
         limits_cfg: WasmResourceLimits,
     ) -> Result<WasmExecResult, String> {
+        self.ensure_epoch_ticker()?;
         let module = Module::new(&self.engine, wasm_bytes)
             .map_err(|e| format!("core Wasm compile failed: {e}"))?;
         let mem_cap = (limits_cfg.max_memory_mib as usize) * 1024 * 1024;
