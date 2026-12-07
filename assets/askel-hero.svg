@@ -1,0 +1,1847 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 740" width="1280" height="740" role="img" aria-label="Askel: a blank hardware-floor session forging and composing reusable WASIp2 tools into an RF spectrum analyzer, an orbital slingshot game, and a live USB finite-element engineering studio">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#05080f"/>
+      <stop offset="55%" stop-color="#070c17"/>
+      <stop offset="100%" stop-color="#050811"/>
+    </linearGradient>
+    <linearGradient id="jupiterGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#78350f"/>
+      <stop offset="22%" stop-color="#d97706"/>
+      <stop offset="42%" stop-color="#fde68a"/>
+      <stop offset="62%" stop-color="#b45309"/>
+      <stop offset="82%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#451a03"/>
+    </linearGradient>
+    <linearGradient id="orbitGrad" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="55%" stop-color="#fde68a"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="stressGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="38%" stop-color="#34d399"/>
+      <stop offset="72%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#fb7185"/>
+    </linearGradient>
+    <pattern id="gridPat" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#0e1729" stroke-width="0.9"/>
+    </pattern>
+    <filter id="glowCyan" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="0" stdDeviation="3.5" flood-color="#38bdf8" flood-opacity="0.32"/>
+    </filter>
+    <filter id="glowGold" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="0" stdDeviation="4.0" flood-color="#fbbf24" flood-opacity="0.38"/>
+    </filter>
+    <style><![CDATA[
+
+@keyframes pulseGlow {
+  0%, 100% { opacity: 0.75; }
+  50% { opacity: 1; }
+}
+@keyframes cursorBlink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+@keyframes dashFlow {
+  from { stroke-dashoffset: 36; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes askelCtxBar {
+  0%, 5%   { transform: scaleX(0.22); }
+  12%, 33% { transform: scaleX(0.24); }
+  45%, 66% { transform: scaleX(0.25); }
+  78%, 96% { transform: scaleX(0.26); }
+  100%     { transform: scaleX(0.22); }
+}
+@keyframes bloatCtxBar {
+  0%, 4%   { transform: scaleX(0.06); }
+  30%      { transform: scaleX(0.36); }
+  63%      { transform: scaleX(0.68); }
+  95%      { transform: scaleX(0.98); }
+  99%,100% { transform: scaleX(0.06); }
+}
+
+@keyframes pillAct1 {
+  0% { opacity: 1; transform: translate(0px, 0px); }
+  0.67%, 32.00% { opacity: 1; transform: translate(0px, 0px); }
+  33.17%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes pillAct2 {
+  0%, 33.33% { opacity: 0; transform: translate(0px, 0.0px); }
+  34.17%, 65.33% { opacity: 1; transform: translate(0px, 0px); }
+  66.50%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes pillAct3 {
+  0%, 66.67% { opacity: 0; transform: translate(0px, 0.0px); }
+  67.50%, 98.67% { opacity: 1; transform: translate(0px, 0px); }
+  99.83%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes blank1 {
+  0% { opacity: 1; transform: translate(0px, 0px); }
+  0.50%, 4.83% { opacity: 1; transform: translate(0px, 0px); }
+  6.17%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes blank2 {
+  0%, 33.33% { opacity: 0; transform: translate(0px, 0.0px); }
+  34.00%, 38.17% { opacity: 1; transform: translate(0px, 0px); }
+  39.50%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes blank3 {
+  0%, 66.67% { opacity: 0; transform: translate(0px, 0.0px); }
+  67.33%, 71.50% { opacity: 1; transform: translate(0px, 0px); }
+  72.83%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes prompt1 {
+  0%, 2.83% { opacity: 0; transform: translate(0px, 4.0px); }
+  4.17%, 31.50% { opacity: 1; transform: translate(0px, 0px); }
+  32.83%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes badge1a {
+  0%, 4.50% { opacity: 0; transform: translate(0px, 4.0px); }
+  5.67%, 31.50% { opacity: 1; transform: translate(0px, 0px); }
+  32.83%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes badge1b {
+  0%, 6.83% { opacity: 0; transform: translate(0px, 4.0px); }
+  8.00%, 31.50% { opacity: 1; transform: translate(0px, 0px); }
+  32.83%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes prompt2 {
+  0%, 36.17% { opacity: 0; transform: translate(0px, 4.0px); }
+  37.50%, 64.83% { opacity: 1; transform: translate(0px, 0px); }
+  66.17%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes badge2a {
+  0%, 37.83% { opacity: 0; transform: translate(0px, 4.0px); }
+  39.00%, 64.83% { opacity: 1; transform: translate(0px, 0px); }
+  66.17%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes badge2b {
+  0%, 40.17% { opacity: 0; transform: translate(0px, 4.0px); }
+  41.33%, 64.83% { opacity: 1; transform: translate(0px, 0px); }
+  66.17%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes prompt3 {
+  0%, 69.50% { opacity: 0; transform: translate(0px, 4.0px); }
+  70.83%, 98.17% { opacity: 1; transform: translate(0px, 0px); }
+  99.50%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes badge3a {
+  0%, 71.17% { opacity: 0; transform: translate(0px, 4.0px); }
+  72.33%, 98.17% { opacity: 1; transform: translate(0px, 0px); }
+  99.50%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes badge3b {
+  0%, 73.50% { opacity: 0; transform: translate(0px, 4.0px); }
+  74.67%, 98.17% { opacity: 1; transform: translate(0px, 0px); }
+  99.50%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes act1Scaffold {
+  0%, 5.50% { opacity: 0; transform: translate(0px, 0.0px); }
+  6.67%, 11.83% { opacity: 1; transform: translate(0px, 0px); }
+  13.17%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes act1App {
+  0%, 12.17% { opacity: 0; transform: translate(0px, 6.0px); }
+  13.83%, 30.83% { opacity: 1; transform: translate(0px, 0px); }
+  32.50%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes act2Scaffold {
+  0%, 38.83% { opacity: 0; transform: translate(0px, 0.0px); }
+  40.00%, 45.17% { opacity: 1; transform: translate(0px, 0px); }
+  46.50%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes act2App {
+  0%, 45.50% { opacity: 0; transform: translate(0px, 6.0px); }
+  47.17%, 64.17% { opacity: 1; transform: translate(0px, 0px); }
+  65.83%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes act3Scaffold {
+  0%, 72.17% { opacity: 0; transform: translate(0px, 0.0px); }
+  73.33%, 78.50% { opacity: 1; transform: translate(0px, 0px); }
+  79.83%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes act3App {
+  0%, 78.83% { opacity: 0; transform: translate(0px, 6.0px); }
+  80.50%, 97.50% { opacity: 1; transform: translate(0px, 0px); }
+  99.17%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes cartDrop1 {
+  0%, 25.50% { opacity: 0; transform: translate(0px, -54.0px); }
+  27.67%, 98.50% { opacity: 1; transform: translate(0px, 0px); }
+  99.73%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes cartDrop2 {
+  0%, 58.83% { opacity: 0; transform: translate(0px, -54.0px); }
+  61.00%, 98.50% { opacity: 1; transform: translate(0px, 0px); }
+  99.73%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes cartDrop3 {
+  0%, 90.50% { opacity: 0; transform: translate(0px, -54.0px); }
+  92.67%, 98.67% { opacity: 1; transform: translate(0px, 0px); }
+  99.80%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes dropArc1 {
+  0%, 24.50% { opacity: 0; transform: translate(0px, 0.0px); }
+  25.50%, 29.00% { opacity: 1; transform: translate(0px, 0px); }
+  30.33%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes dropArc2 {
+  0%, 57.83% { opacity: 0; transform: translate(0px, 0.0px); }
+  58.83%, 62.33% { opacity: 1; transform: translate(0px, 0px); }
+  63.67%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes dropArc3 {
+  0%, 89.50% { opacity: 0; transform: translate(0px, 0.0px); }
+  90.50%, 95.33% { opacity: 1; transform: translate(0px, 0px); }
+  97.00%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes edim_0 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_0 {
+  0% { opacity: 0.00; }
+  5.83% { opacity: 0.00; }
+  7.00% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes edim_1 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_1 {
+  0% { opacity: 0.00; }
+  5.83% { opacity: 0.00; }
+  7.00% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes edim_2 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_2 {
+  0% { opacity: 0.00; }
+  5.83% { opacity: 0.00; }
+  7.00% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_2 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes edim_3 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_3 {
+  0% { opacity: 0.00; }
+  5.83% { opacity: 0.00; }
+  7.00% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes edim_4 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_4 {
+  0% { opacity: 0.00; }
+  5.83% { opacity: 0.00; }
+  7.00% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_4 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes edim_5 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_5 {
+  0% { opacity: 0.00; }
+  5.83% { opacity: 0.00; }
+  7.00% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_6 {
+  0% { opacity: 0.00; }
+  5.83% { opacity: 0.00; }
+  7.00% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_6 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  37.83% { opacity: 0.00; }
+  39.00% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_7 {
+  0% { opacity: 0.00; }
+  5.83% { opacity: 0.00; }
+  7.00% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_7 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  37.83% { opacity: 0.00; }
+  39.00% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes edim_8 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_8 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  37.83% { opacity: 0.00; }
+  39.00% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_9 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  37.83% { opacity: 0.00; }
+  39.00% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes edim_10 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_10 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  39.17% { opacity: 0.00; }
+  40.33% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_11 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  37.83% { opacity: 0.00; }
+  39.00% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes edim_12 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_12 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  39.17% { opacity: 0.00; }
+  40.33% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes edim_13 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_13 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  39.17% { opacity: 0.00; }
+  40.33% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_14 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  72.50% { opacity: 0.00; }
+  73.67% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_15 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_16 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  72.50% { opacity: 0.00; }
+  73.67% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_17 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes egld_18 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ecyn_19 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  72.50% { opacity: 0.00; }
+  73.67% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ndim_0 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_0 {
+  0% { opacity: 0.00; }
+  3.50% { opacity: 0.00; }
+  4.67% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ndim_1 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_1 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  36.83% { opacity: 0.00; }
+  38.00% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_2 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  70.17% { opacity: 0.00; }
+  71.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ndim_3 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_3 {
+  0% { opacity: 0.00; }
+  4.50% { opacity: 0.00; }
+  5.67% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_4 {
+  0% { opacity: 0.00; }
+  5.50% { opacity: 0.00; }
+  6.67% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ngld_4 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  36.83% { opacity: 0.00; }
+  38.00% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  70.17% { opacity: 0.00; }
+  71.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_5 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  71.17% { opacity: 0.00; }
+  72.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ndim_6 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_6 {
+  0% { opacity: 0.00; }
+  6.50% { opacity: 0.00; }
+  7.67% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ngld_6 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  70.87% { opacity: 0.00; }
+  72.03% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ndim_7 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_7 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  38.50% { opacity: 0.00; }
+  39.67% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_8 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  39.50% { opacity: 0.00; }
+  40.67% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ngld_8 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  70.63% { opacity: 0.00; }
+  71.80% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ndim_9 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.32; }
+  65.50% { opacity: 0.32; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_9 {
+  0% { opacity: 0.00; }
+  7.50% { opacity: 0.00; }
+  8.67% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ndim_10 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.32; }
+  98.83% { opacity: 0.32; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_10 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  40.50% { opacity: 0.00; }
+  41.67% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_11 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  73.17% { opacity: 0.00; }
+  74.33% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_12 {
+  0% { opacity: 0.00; }
+  8.17% { opacity: 0.00; }
+  9.33% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ngld_12 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  38.70% { opacity: 0.00; }
+  39.87% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  72.03% { opacity: 0.00; }
+  73.20% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_13 {
+  0% { opacity: 0.00; }
+  8.83% { opacity: 0.00; }
+  10.00% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ngld_13 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  39.17% { opacity: 0.00; }
+  40.33% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  72.50% { opacity: 0.00; }
+  73.67% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ncyn_14 {
+  0% { opacity: 0.00; }
+  9.50% { opacity: 0.00; }
+  10.67% { opacity: 1.00; }
+  32.17% { opacity: 1.00; }
+  33.17% { opacity: 0.00; }
+  33.83% { opacity: 0.00; }
+  65.50% { opacity: 0.00; }
+  67.17% { opacity: 0.00; }
+  98.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes ngld_14 {
+  0% { opacity: 0.00; }
+  0.50% { opacity: 0.00; }
+  32.17% { opacity: 0.00; }
+  39.63% { opacity: 0.00; }
+  40.80% { opacity: 1.00; }
+  65.50% { opacity: 1.00; }
+  66.50% { opacity: 0.00; }
+  72.97% { opacity: 0.00; }
+  74.13% { opacity: 1.00; }
+  98.83% { opacity: 1.00; }
+  99.83% { opacity: 0.00; }
+  100% { opacity: 0.00; }
+}
+@keyframes dagStat1 {
+  0%, 1.00% { opacity: 0; transform: translate(0px, 0.0px); }
+  3.00%, 31.67% { opacity: 1; transform: translate(0px, 0px); }
+  33.17%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes dagStat2 {
+  0%, 34.00% { opacity: 0; transform: translate(0px, 0.0px); }
+  36.00%, 65.00% { opacity: 1; transform: translate(0px, 0px); }
+  66.50%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+@keyframes dagStat3 {
+  0%, 67.33% { opacity: 0; transform: translate(0px, 0.0px); }
+  69.33%, 98.33% { opacity: 1; transform: translate(0px, 0px); }
+  99.83%, 100% { opacity: 0; transform: translate(0px, 0.0px); }
+}
+    ]]></style>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect width="1280" height="740" rx="16" fill="url(#bgGrad)"/>
+  <rect width="1280" height="740" rx="16" fill="url(#gridPat)" opacity="0.65"/>
+  <rect x="1" y="1" width="1278" height="738" rx="15" fill="none" stroke="#1e2d45" stroke-width="1.5"/>
+
+  <!-- TOP CHROME & FLAT-CONTEXT COMPARISON BAR -->
+  <rect x="18" y="14" width="1244" height="44" rx="8" fill="#0a101d" stroke="#1e2d45" stroke-width="1.2"/>
+  <text x="34" y="41" fill="#f8fafc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15.5" font-weight="700">askel</text>
+  <text x="94" y="40" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5">hardware floor · WASIp2 W^X · CoW state tree</text>
+
+  <!-- Context Flatness vs Conventional Harness Bloat -->
+  <line x1="398" y1="21" x2="398" y2="51" stroke="#1e2d45" stroke-width="1.2"/>
+  <text x="412" y="31" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" font-weight="700">ASKEL CTX (cow_fold):</text>
+  <rect x="556" y="22" width="166" height="8" rx="4" fill="#0f1c2e"/>
+  <g transform="translate(556,22)">
+    <rect width="166" height="8" rx="4" fill="#34d399" style="transform-origin: 0 0; animation: askelCtxBar 30s linear infinite;"/>
+  </g>
+  <text x="730" y="31" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" font-weight="700">3.3k tok FLAT</text>
+
+  <text x="412" y="48" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.2">FILE-EDIT HARNESS:</text>
+  <rect x="556" y="40" width="166" height="7" rx="3.5" fill="#0f1c2e"/>
+  <g transform="translate(556,40)">
+    <rect width="166" height="7" rx="3.5" fill="#f43f5e" fill-opacity="0.82" style="transform-origin: 0 0; animation: bloatCtxBar 30s linear infinite;"/>
+  </g>
+  <text x="730" y="48" fill="#fda4af" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.2">3k -&gt; 148k bloat</text>
+
+  <!-- 3 Act Indicator Pills -->
+  <g transform="translate(866,23)">
+    <rect width="122" height="26" rx="7" fill="#0f172a" stroke="#1e293b"/>
+    <text x="61" y="17" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">01 · RF SCOPE</text>
+    <g style="animation: pillAct1 30s linear infinite;">
+      <rect width="122" height="26" rx="7" fill="#172554" stroke="#38bdf8" stroke-width="1.4"/>
+      <text x="61" y="17" text-anchor="middle" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0" font-weight="700">01 · RF SCOPE</text>
+    </g>
+  </g>
+  <g transform="translate(996,23)">
+    <rect width="122" height="26" rx="7" fill="#0f172a" stroke="#1e293b"/>
+    <text x="61" y="17" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">02 · SLINGSHOT</text>
+    <g style="animation: pillAct2 30s linear infinite;">
+      <rect width="122" height="26" rx="7" fill="#271c09" stroke="#fbbf24" stroke-width="1.4"/>
+      <text x="61" y="17" text-anchor="middle" fill="#fef3c7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0" font-weight="700">02 · SLINGSHOT</text>
+    </g>
+  </g>
+  <g transform="translate(1126,23)">
+    <rect width="122" height="26" rx="7" fill="#0f172a" stroke="#1e293b"/>
+    <text x="61" y="17" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">03 · FEM + USB</text>
+    <g style="animation: pillAct3 30s linear infinite;">
+      <rect width="122" height="26" rx="7" fill="#07291e" stroke="#34d399" stroke-width="1.4"/>
+      <text x="61" y="17" text-anchor="middle" fill="#d1fae5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0" font-weight="700">03 · FEM + USB</text>
+    </g>
+  </g>
+
+  <!-- LEFT TOP: PLAIN-ENGLISH SESSION & COW_FOLD STREAM -->
+  <rect x="18" y="68" width="724" height="122" rx="8" fill="#080d17" stroke="#1e2d45" stroke-width="1.2"/>
+  <rect x="18" y="68" width="724" height="26" rx="8" fill="#0b1322"/>
+  <line x1="18" y1="94" x2="742" y2="94" stroke="#1e2d45" stroke-width="1.0"/>
+  <text x="34" y="85" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700">session :: askel --auto</text>
+  <text x="726" y="85" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">0 shell scripts · 0 mutable files</text>
+
+  <!-- Blank Prompt Cursor at start of each Act -->
+  <g style="animation: blank1 30s linear infinite;">
+    <text x="34" y="122" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700">&gt;</text>
+    <rect x="50" y="110" width="9" height="15" fill="#fbbf24" style="animation: cursorBlink 0.8s steps(1) infinite;"/>
+    <text x="70" y="122" fill="#475569" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12">empty session · 0 custom tools · describe what you want to exist...</text>
+  </g>
+  <g style="animation: blank2 30s linear infinite;">
+    <text x="34" y="122" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700">&gt;</text>
+    <rect x="50" y="110" width="9" height="15" fill="#fbbf24" style="animation: cursorBlink 0.8s steps(1) infinite;"/>
+    <text x="70" y="122" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12">7 verified WASIp2 tools ready in store · 3,240 tok active context...</text>
+  </g>
+  <g style="animation: blank3 30s linear infinite;">
+    <text x="34" y="122" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700">&gt;</text>
+    <rect x="50" y="110" width="9" height="15" fill="#fbbf24" style="animation: cursorBlink 0.8s steps(1) infinite;"/>
+    <text x="70" y="122" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12">11 verified WASIp2 tools ready in store · 3,310 tok active context...</text>
+  </g>
+
+  <!-- Act 1 Prompt + Forge/Fold Pills -->
+  <g style="animation: prompt1 30s linear infinite;">
+    <text x="34" y="118" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.2" font-weight="700">&gt;</text>
+    <text x="50" y="118" fill="#f8fafc" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="12.5" font-weight="600">"Build a live RF &amp; audio spectrum desk with a phosphor waterfall, peak markers, and SNR readout."</text>
+  </g>
+  <g style="animation: badge1a 30s linear infinite;">
+    <rect x="34" y="130" width="334" height="22" rx="6" fill="#0c2238" stroke="#38bdf8" stroke-width="0.9"/>
+    <text x="44" y="145" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">+ forged 6 pure WASIp2 blocks (0.7 ms · 0 rustc)</text>
+    <rect x="378" y="130" width="348" height="22" rx="6" fill="#09241c" stroke="#34d399" stroke-width="0.9"/>
+    <text x="388" y="145" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">ok QuickCheck 200/200 · cow_fold (-612 tok)</text>
+  </g>
+  <g style="animation: badge1b 30s linear infinite;">
+    <rect x="34" y="158" width="692" height="22" rx="5" fill="#160f26" stroke="#a855f7" stroke-width="0.9"/>
+    <text x="44" y="173" fill="#e9d5ff" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">mmproj ViT inspected P6 frame (0 MiB VRAM) -&gt; locked dBFS graticule &amp; 660 Hz harmonic tags</text>
+  </g>
+
+  <!-- Act 2 Prompt + Forge/Fold Pills -->
+  <g style="animation: prompt2 30s linear infinite;">
+    <text x="34" y="118" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.2" font-weight="700">&gt;</text>
+    <text x="50" y="118" fill="#f8fafc" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="12.5" font-weight="600">"Turn that foundation into a Jovian gravity-slingshot game with orbit preview and instant CoW rewind."</text>
+  </g>
+  <g style="animation: badge2a 30s linear infinite;">
+    <rect x="34" y="130" width="326" height="22" rx="6" fill="#261c08" stroke="#fbbf24" stroke-width="1.0"/>
+    <text x="44" y="145" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">reused 4 blocks (ema_lp, plot_svg, hud, svg)</text>
+    <rect x="370" y="130" width="356" height="22" rx="6" fill="#0c2238" stroke="#38bdf8" stroke-width="0.9"/>
+    <text x="380" y="145" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">+ forged grav_well + rk4_solve + starfield_p6</text>
+  </g>
+  <g style="animation: badge2b 30s linear infinite;">
+    <rect x="34" y="158" width="692" height="22" rx="6" fill="#09241c" stroke="#34d399" stroke-width="0.9"/>
+    <text x="44" y="173" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">ok energy-conservation law · CoW branch #a crash rewound in 0.2 ms · context flat at 3,290 tok</text>
+  </g>
+
+  <!-- Act 3 Prompt + Forge/Fold Pills -->
+  <g style="animation: prompt3 30s linear infinite;">
+    <text x="34" y="118" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.2" font-weight="700">&gt;</text>
+    <text x="50" y="118" fill="#f8fafc" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="12.5" font-weight="600">"Connect my USB load cell and build a live 2D truss finite-element stress &amp; safety-factor studio."</text>
+  </g>
+  <g style="animation: badge3a 30s linear infinite;">
+    <rect x="34" y="130" width="336" height="22" rx="6" fill="#261c08" stroke="#fbbf24" stroke-width="1.0"/>
+    <text x="44" y="145" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">reused 6 blocks across signal, RK4 &amp; UI tiers</text>
+    <rect x="380" y="130" width="346" height="22" rx="6" fill="#0c2238" stroke="#38bdf8" stroke-width="0.9"/>
+    <text x="390" y="145" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">+ forged usb_hid (hw/bus) + crc16 + fem_truss_2d</text>
+  </g>
+  <g style="animation: badge3b 30s linear infinite;">
+    <rect x="34" y="158" width="692" height="22" rx="6" fill="#09241c" stroke="#34d399" stroke-width="0.9"/>
+    <text x="44" y="173" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">ok nodal equilibrium K*u=F · explicit --hw usb grant · active context still flat at 3,360 tok</text>
+  </g>
+
+  <!-- LEFT MAIN STAGE: EMERGENT LIVE APPLICATION CANVAS -->
+  <rect x="18" y="198" width="724" height="442" rx="8" fill="#080d17" stroke="#1e2d45" stroke-width="1.2"/>
+  <text x="34" y="220" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700">output :: WASIp2 -&gt; P6 framebuffer</text>
+  <text x="726" y="220" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">mmproj ViT feedback loop</text>
+
+  <!-- Blank Hardware Floor Canvas State -->
+  <g style="animation: blank1 30s linear infinite;">
+    <rect x="34" y="236" width="692" height="386" rx="10" fill="#050811" stroke="#162235" stroke-width="1.2"/>
+    <line x1="360" y1="414" x2="400" y2="414" stroke="#1e3a5f" stroke-width="1.2"/>
+    <line x1="380" y1="394" x2="380" y2="434" stroke="#1e3a5f" stroke-width="1.2"/>
+    <text x="380" y="458" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">BLANK HARDWARE FLOOR</text>
+    <text x="380" y="478" text-anchor="middle" fill="#334155" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5">0 pre-baked apps · tools forged on demand as pure functions</text>
+  </g>
+  <g style="animation: blank2 30s linear infinite;">
+    <rect x="34" y="236" width="692" height="386" rx="10" fill="#050811" stroke="#162235" stroke-width="1.2"/>
+    <text x="380" y="434" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">NEW GOAL · CLEAN WORKSPACE</text>
+    <text x="380" y="454" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5">prior verified WASIp2 functions remain composable in topology tree -&gt;</text>
+  </g>
+  <g style="animation: blank3 30s linear infinite;">
+    <rect x="34" y="236" width="692" height="386" rx="10" fill="#050811" stroke="#162235" stroke-width="1.2"/>
+    <text x="380" y="434" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">NEW GOAL · HARDWARE + SIMULATION</text>
+    <text x="380" y="454" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5">composing 11 resident WASIp2 functions with live askel:hw/bus -&gt;</text>
+  </g>
+
+  
+    <!-- ACT 1 WIREFRAME SCAFFOLD (1.6s - 3.9s) -->
+    <g style="animation: act1Scaffold 30s linear infinite;">
+      <rect x="38" y="240" width="684" height="378" rx="10" fill="#070d18" stroke="#1e3a5f" stroke-dasharray="5 5"/>
+      <text x="58" y="268" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">building pipeline: tone_iq |&gt; pcm_f32 |&gt; ema_lp |&gt; fft_peaks |&gt; waterfall_p6 |&gt; svg_render ...</text>
+      <polyline points="68,385 118,378 142,275 168,376 218,302 246,379 294,322 324,382 470,384" fill="none" stroke="#38bdf8" stroke-width="2" stroke-dasharray="4 4"/>
+      <rect x="58" y="424" width="424" height="170" rx="6" fill="none" stroke="#334155" stroke-dasharray="4 4"/>
+      <rect x="440" y="286" width="264" height="44" rx="8" fill="#1e1033" stroke="#c084fc" stroke-width="1.3"/>
+      <text x="454" y="305" fill="#e9d5ff" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0" font-weight="700">mmproj ViT inspecting P6 frame #1</text>
+      <text x="454" y="321" fill="#c084fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">adding dBFS graticule + harmonic markers</text>
+    </g>
+
+    <!-- ACT 1 FULL PRODUCT: Phosphor RF & Audio Spectrum Desk (3.6s - 9.3s) -->
+    <g style="animation: act1App 30s linear infinite;">
+      <rect x="34" y="236" width="692" height="386" rx="10" fill="#070d17" stroke="#253b59" stroke-width="1.4"/>
+      <!-- App Top Toolbar -->
+      <rect x="34" y="236" width="692" height="30" rx="10" fill="#0d1829"/>
+      <circle cx="52" cy="251" r="4.5" fill="#34d399" style="animation: pulseGlow 1.1s ease-in-out infinite;"/>
+      <text x="64" y="255" fill="#f8fafc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.2" font-weight="700">PHOSPHOR RF / AUDIO SPECTRUM DESK</text>
+      <text x="342" y="255" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">48.0 kHz · FFT-512 · Hann · EMA α=0.35</text>
+      <rect x="628" y="242" width="86" height="18" rx="4" fill="#062e22" stroke="#34d399" stroke-width="0.9"/>
+      <text x="671" y="254" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" font-weight="700">60 FPS P6</text>
+
+      <!-- Upper Spectrum Analyzer CRT -->
+      <rect x="46" y="274" width="444" height="132" rx="7" fill="#050911" stroke="#1b2e4b" stroke-width="1.1"/>
+      <line x1="64" y1="298" x2="480" y2="298" stroke="#132238" stroke-width="1"/>
+      <line x1="64" y1="328" x2="480" y2="328" stroke="#132238" stroke-width="1"/>
+      <line x1="64" y1="358" x2="480" y2="358" stroke="#132238" stroke-width="1"/>
+      <line x1="64" y1="388" x2="480" y2="388" stroke="#1e3352" stroke-width="1.1"/>
+      <text x="50" y="301" fill="#475569" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.2">0</text>
+      <text x="48" y="331" fill="#475569" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.2">-30</text>
+      <text x="48" y="361" fill="#475569" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.2">-60</text>
+
+      
+        <rect x="68.0" y="376" width="10" height="12" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="376;376;376" dur="1.10s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="12;12;12" dur="1.10s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="82.5" y="373" width="10" height="15" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="373;374;373" dur="1.33s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="15;14;15" dur="1.33s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="97.0" y="370" width="10" height="18" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="370;372;370" dur="1.56s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="18;16;18" dur="1.56s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="111.5" y="360" width="10" height="28" rx="2" fill="#38bdf8" fill-opacity="0.88">
+          <animate attributeName="y" values="360;367;360" dur="1.79s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="28;21;28" dur="1.79s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="126.0" y="330" width="10" height="58" rx="2" fill="#ffb547" fill-opacity="0.88">
+          <animate attributeName="y" values="330;346;330" dur="2.02s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="58;42;58" dur="2.02s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="140.5" y="298" width="10" height="90" rx="2" fill="#ffb547" fill-opacity="0.88">
+          <animate attributeName="y" values="298;311;298" dur="1.10s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="90;77;90" dur="1.10s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="155.0" y="334" width="10" height="54" rx="2" fill="#38bdf8" fill-opacity="0.88">
+          <animate attributeName="y" values="334;337;334" dur="1.33s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="54;51;54" dur="1.33s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="169.5" y="366" width="10" height="22" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="366;369;366" dur="1.56s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="22;19;22" dur="1.56s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="184.0" y="371" width="10" height="17" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="371;376;371" dur="1.79s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="17;12;17" dur="1.79s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="198.5" y="350" width="10" height="38" rx="2" fill="#38bdf8" fill-opacity="0.88">
+          <animate attributeName="y" values="350;360;350" dur="2.02s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="38;28;38" dur="2.02s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="213.0" y="314" width="10" height="74" rx="2" fill="#ffb547" fill-opacity="0.88">
+          <animate attributeName="y" values="314;323;314" dur="1.10s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="74;65;74" dur="1.10s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="227.5" y="348" width="10" height="40" rx="2" fill="#38bdf8" fill-opacity="0.88">
+          <animate attributeName="y" values="348;350;348" dur="1.33s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="40;38;40" dur="1.33s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="242.0" y="369" width="10" height="19" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="369;372;369" dur="1.56s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="19;16;19" dur="1.56s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="256.5" y="372" width="10" height="16" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="372;376;372" dur="1.79s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="16;12;16" dur="1.79s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="271.0" y="356" width="10" height="32" rx="2" fill="#38bdf8" fill-opacity="0.88">
+          <animate attributeName="y" values="356;364;356" dur="2.02s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="32;24;32" dur="2.02s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="285.5" y="330" width="10" height="58" rx="2" fill="#ffb547" fill-opacity="0.88">
+          <animate attributeName="y" values="330;336;330" dur="1.10s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="58;52;58" dur="1.10s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="300.0" y="358" width="10" height="30" rx="2" fill="#38bdf8" fill-opacity="0.88">
+          <animate attributeName="y" values="358;360;358" dur="1.33s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="30;28;30" dur="1.33s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="314.5" y="373" width="10" height="15" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="373;376;373" dur="1.56s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="15;12;15" dur="1.56s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="329.0" y="374" width="10" height="14" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="374;376;374" dur="1.79s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="14;12;14" dur="1.79s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="343.5" y="363" width="10" height="25" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="363;369;363" dur="2.02s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="25;19;25" dur="2.02s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="358.0" y="346" width="10" height="42" rx="2" fill="#38bdf8" fill-opacity="0.88">
+          <animate attributeName="y" values="346;349;346" dur="1.10s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="42;39;42" dur="1.10s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="372.5" y="366" width="10" height="22" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="366;368;366" dur="1.33s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="22;20;22" dur="1.33s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="387.0" y="374" width="10" height="14" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="374;376;374" dur="1.56s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="14;12;14" dur="1.56s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="401.5" y="376" width="10" height="12" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="376;376;376" dur="1.79s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="12;12;12" dur="1.79s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="416.0" y="370" width="10" height="18" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="370;374;370" dur="2.02s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="18;14;18" dur="2.02s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="430.5" y="362" width="10" height="26" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="362;364;362" dur="1.10s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="26;24;26" dur="1.10s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="445.0" y="373" width="10" height="15" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="373;375;373" dur="1.33s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="15;13;15" dur="1.33s" repeatCount="indefinite"/>
+        </rect>
+        <rect x="459.5" y="377" width="10" height="11" rx="2" fill="#0ea5e9" fill-opacity="0.88">
+          <animate attributeName="y" values="377;376;377" dur="1.56s" repeatCount="indefinite"/>
+          <animate attributeName="height" values="11;12;11" dur="1.56s" repeatCount="indefinite"/>
+        </rect>
+      <rect x="68.0" y="371" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="82.5" y="368" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="97.0" y="365" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="111.5" y="355" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="126.0" y="325" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="140.5" y="293" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="155.0" y="329" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="169.5" y="361" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="184.0" y="366" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="198.5" y="345" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="213.0" y="309" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="227.5" y="343" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="242.0" y="364" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="256.5" y="367" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="271.0" y="351" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="285.5" y="325" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="300.0" y="353" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="314.5" y="368" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="329.0" y="369" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="343.5" y="358" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="358.0" y="341" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="372.5" y="361" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="387.0" y="369" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="401.5" y="371" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="416.0" y="365" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="430.5" y="357" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="445.0" y="368" width="10" height="2.4" rx="1" fill="#fde68a"/><rect x="459.5" y="372" width="10" height="2.4" rx="1" fill="#fde68a"/>
+
+      <!-- Harmonic Peak Callouts -->
+      <text x="145" y="287" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8" font-weight="700">f0 660Hz (-3.2dB)</text>
+      <text x="224" y="303" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.5">2f0 1.32kHz</text>
+      <text x="298" y="319" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.5">3f0 1.98kHz</text>
+
+      <!-- Lower Waterfall Heatmap -->
+      <rect x="46" y="414" width="444" height="196" rx="7" fill="#050911" stroke="#1b2e4b" stroke-width="1.1"/>
+      <text x="58" y="428" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.2" font-weight="700">WATERFALL SPECTROGRAM (shader: waterfall_p6)</text>
+      <text x="478" y="428" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">0.0 kHz -&gt; 4.0 kHz</text>
+      <rect x="68.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="82.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="97.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="111.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="126.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="184.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="198.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="213.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="242.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="256.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="271.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="285.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="314.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="329.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="343.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="358.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="372.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="387.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="401.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="416.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="430.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="445.0" y="434.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="459.5" y="434.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="68.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="82.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="97.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="111.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="126.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="184.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="198.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="213.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="242.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="256.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="271.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="285.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="314.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="329.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="343.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="358.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="372.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="387.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="401.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="416.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="430.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="445.0" y="448.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="459.5" y="448.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="68.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="82.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="97.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="111.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="126.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="184.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="198.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="213.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="227.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="242.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="256.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="271.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="285.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="314.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="329.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="343.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="358.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="372.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="387.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="401.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="416.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="430.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="445.0" y="463.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="459.5" y="463.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="68.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="82.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="97.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="111.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="126.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="184.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="198.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="213.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="242.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="256.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="271.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="285.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="314.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="329.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="343.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="358.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="372.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="387.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="401.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="416.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="430.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="445.0" y="477.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="459.5" y="477.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="68.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="82.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="97.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="111.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="126.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="184.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="198.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="213.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="242.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="256.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="271.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="285.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="314.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="329.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="343.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="358.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="372.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="387.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="401.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="416.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="430.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="445.0" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="459.5" y="492.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="68.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="82.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="97.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="111.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="126.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="184.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="198.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="213.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="242.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="256.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="271.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="285.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="314.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="329.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="343.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="358.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="372.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="387.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="401.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="416.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="430.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="445.0" y="506.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="459.5" y="506.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="68.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="82.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="97.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="111.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="126.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="184.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="198.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="213.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="242.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="256.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="271.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="285.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="314.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="329.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="343.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="358.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="372.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="387.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="401.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="416.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="430.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="445.0" y="521.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="459.5" y="521.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="68.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="82.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="97.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="111.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="126.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="184.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="198.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="213.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="242.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="256.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="271.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="285.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="314.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="329.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="343.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="358.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="372.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="387.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="401.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="416.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="430.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="445.0" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="459.5" y="535.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="68.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="82.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="97.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="111.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="126.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="184.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="198.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="213.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="242.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="256.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="271.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="285.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="314.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="329.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="343.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="358.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="372.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="387.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="401.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="416.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="430.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="445.0" y="550.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="459.5" y="550.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="68.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="82.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="97.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="111.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="126.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="184.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="198.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="213.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="242.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="256.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="271.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="285.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="314.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="329.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="343.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="358.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="372.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="387.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="401.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="416.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="430.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="445.0" y="564.5" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="459.5" y="564.5" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="68.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="82.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="97.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="111.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="126.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="140.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="155.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="169.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="184.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="198.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="213.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#fbbf24" fill-opacity="0.90"/><rect x="227.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="242.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="256.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="271.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="285.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="300.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="314.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="329.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="343.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="358.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#f97316" fill-opacity="0.78"/><rect x="372.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="387.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#0f1e36" fill-opacity="0.55"/><rect x="401.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="416.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#38bdf8" fill-opacity="0.58"/><rect x="430.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="445.0" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/><rect x="459.5" y="579.0" width="12.5" height="12" rx="1.5" fill="#1d4ed8" fill-opacity="0.45"/>
+
+      <!-- Right Instrument Sidebar: Oscilloscope + Telemetry -->
+      <rect x="500" y="274" width="214" height="120" rx="7" fill="#050a12" stroke="#1b2e4b" stroke-width="1.1"/>
+      <text x="510" y="289" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.0" font-weight="700">TIME WAVEFORM (ema_lp)</text>
+      <line x1="510" y1="334" x2="704" y2="334" stroke="#132238" stroke-width="1"/>
+      <polyline points="516.0,334.0 520.2,323.3 524.4,314.0 528.6,307.1 532.8,303.5 537.0,303.4 541.2,307.0 545.4,313.5 549.6,322.1 553.8,331.7 558.0,341.1 562.2,349.1 566.4,355.0 570.6,358.1 574.8,358.2 579.0,355.6 583.2,350.8 587.4,344.4 591.6,337.4 595.8,330.5 600.0,324.5 604.2,319.9 608.4,317.2 612.6,316.6 616.8,317.8 621.0,320.7 625.2,325.0 629.4,330.1 633.6,335.5 637.8,340.7 642.0,345.3 646.2,348.6 650.4,350.5 654.6,350.5 658.8,348.7 663.0,345.1 667.2,339.9 671.4,333.7 675.6,327.1 679.8,320.8 684.0,315.5 688.2,312.0 692.4,311.0 696.6,312.6 700.8,317.0" fill="none" stroke="#34d399" stroke-width="2.0"/>
+
+      <!-- Telemetry Cards -->
+      <g transform="translate(500,404)">
+        <rect width="102" height="54" rx="7" fill="#0b1526" stroke="#1e3250"/>
+        <text x="10" y="18" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">SNR (PEAK)</text>
+        <text x="10" y="40" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="16" font-weight="700">42.8 dB</text>
+      </g>
+      <g transform="translate(612,404)">
+        <rect width="102" height="54" rx="7" fill="#0b1526" stroke="#1e3250"/>
+        <text x="10" y="18" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">THD + NOISE</text>
+        <text x="10" y="40" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="16" font-weight="700">0.14 %</text>
+      </g>
+      <g transform="translate(500,468)">
+        <rect width="214" height="66" rx="7" fill="#0b1526" stroke="#1e3250"/>
+        <text x="12" y="19" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.0" font-weight="700">HARMONIC LOCK</text>
+        <text x="12" y="38" fill="#e2e8f0" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">f0 = 660.0 Hz · -86.4 dBFS</text>
+        <rect x="12" y="47" width="190" height="8" rx="4" fill="#132238"/>
+        <rect x="12" y="47" width="156" height="8" rx="4" fill="#38bdf8"/>
+      </g>
+      <g transform="translate(500,544)">
+        <rect width="214" height="66" rx="7" fill="#0c1c17" stroke="#1f4d3d"/>
+        <text x="12" y="20" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" font-weight="700">VERIFIED PIPELINE READY</text>
+        <text x="12" y="38" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">7 WASIp2 blocks · 200/200 laws</text>
+        <text x="12" y="54" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">-&gt; packing scope_desk.ask</text>
+      </g>
+    </g>
+    
+  
+    <!-- ACT 2 WIREFRAME SCAFFOLD (11.6s - 13.9s) -->
+    <g style="animation: act2Scaffold 30s linear infinite;">
+      <rect x="38" y="240" width="684" height="378" rx="10" fill="#070b16" stroke="#38bdf8" stroke-dasharray="5 5"/>
+      <text x="58" y="268" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">reusing ema_lp + plot_svg + hud_frame + svg_render · forging grav_well + rk4_solve ...</text>
+      <circle cx="248" cy="444" r="46" fill="none" stroke="#fbbf24" stroke-dasharray="4 4"/>
+      <circle cx="248" cy="444" r="92" fill="none" stroke="#1e3a5f" stroke-dasharray="3 6"/>
+      <path d="M 74 562 C 118 545, 152 520, 174 468 C 194 420, 198 372, 248 364 C 304 355, 368 340, 466 304" fill="none" stroke="#38bdf8" stroke-width="2" stroke-dasharray="5 5"/>
+      <rect x="432" y="528" width="272" height="46" rx="8" fill="#1e1033" stroke="#c084fc" stroke-width="1.3"/>
+      <text x="446" y="547" fill="#e9d5ff" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0" font-weight="700">cow_rewind pruned crash branch #1</text>
+      <text x="446" y="563" fill="#c084fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">periapsis 1,840 km -&gt; gate intercept locked</text>
+    </g>
+
+    <!-- ACT 2 FULL PRODUCT: Jovian Gravity Slingshot Game (13.6s - 19.3s) -->
+    <g style="animation: act2App 30s linear infinite;">
+      <rect x="34" y="236" width="692" height="386" rx="10" fill="#060913" stroke="#2a3f66" stroke-width="1.4"/>
+      <!-- Arcade Top Bar -->
+      <rect x="34" y="236" width="692" height="30" rx="10" fill="#0d1528"/>
+      <text x="52" y="255" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.2" font-weight="700">JOVIAN SLINGSHOT · RK4 VECTOR GAME</text>
+      <text x="342" y="255" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">RK4 SYMPLECTIC · 4 REUSED WASM</text>
+      <text x="710" y="255" text-anchor="end" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.2" font-weight="700">SCORE 18,450</text>
+
+      <!-- Space Viewport -->
+      <rect x="46" y="274" width="456" height="336" rx="8" fill="#040710" stroke="#1c2d4a" stroke-width="1.1"/>
+      <circle cx="75" cy="295" r="1.0" fill="#e2e8f0" fill-opacity="0.35"/><circle cx="142" cy="338" r="1.6" fill="#e2e8f0" fill-opacity="0.51"/><circle cx="209" cy="381" r="2.1" fill="#e2e8f0" fill-opacity="0.67"/><circle cx="276" cy="424" r="1.0" fill="#e2e8f0" fill-opacity="0.83"/><circle cx="343" cy="467" r="1.6" fill="#e2e8f0" fill-opacity="0.35"/><circle cx="410" cy="510" r="2.1" fill="#e2e8f0" fill-opacity="0.51"/><circle cx="477" cy="553" r="1.0" fill="#e2e8f0" fill-opacity="0.67"/><circle cx="104" cy="284" r="1.6" fill="#e2e8f0" fill-opacity="0.83"/><circle cx="171" cy="327" r="2.1" fill="#e2e8f0" fill-opacity="0.35"/><circle cx="238" cy="370" r="1.0" fill="#e2e8f0" fill-opacity="0.51"/><circle cx="305" cy="413" r="1.6" fill="#e2e8f0" fill-opacity="0.67"/><circle cx="372" cy="456" r="2.1" fill="#e2e8f0" fill-opacity="0.83"/><circle cx="439" cy="499" r="1.0" fill="#e2e8f0" fill-opacity="0.35"/><circle cx="66" cy="542" r="1.6" fill="#e2e8f0" fill-opacity="0.51"/><circle cx="133" cy="585" r="2.1" fill="#e2e8f0" fill-opacity="0.67"/><circle cx="200" cy="316" r="1.0" fill="#e2e8f0" fill-opacity="0.83"/><circle cx="267" cy="359" r="1.6" fill="#e2e8f0" fill-opacity="0.35"/><circle cx="334" cy="402" r="2.1" fill="#e2e8f0" fill-opacity="0.51"/><circle cx="401" cy="445" r="1.0" fill="#e2e8f0" fill-opacity="0.67"/><circle cx="468" cy="488" r="1.6" fill="#e2e8f0" fill-opacity="0.83"/><circle cx="95" cy="531" r="2.1" fill="#e2e8f0" fill-opacity="0.35"/><circle cx="162" cy="574" r="1.0" fill="#e2e8f0" fill-opacity="0.51"/><circle cx="229" cy="305" r="1.6" fill="#e2e8f0" fill-opacity="0.67"/><circle cx="296" cy="348" r="2.1" fill="#e2e8f0" fill-opacity="0.83"/><circle cx="363" cy="391" r="1.0" fill="#e2e8f0" fill-opacity="0.35"/><circle cx="430" cy="434" r="1.6" fill="#e2e8f0" fill-opacity="0.51"/><circle cx="57" cy="477" r="2.1" fill="#e2e8f0" fill-opacity="0.67"/><circle cx="124" cy="520" r="1.0" fill="#e2e8f0" fill-opacity="0.83"/><circle cx="191" cy="563" r="1.6" fill="#e2e8f0" fill-opacity="0.35"/><circle cx="258" cy="294" r="2.1" fill="#e2e8f0" fill-opacity="0.51"/><circle cx="325" cy="337" r="1.0" fill="#e2e8f0" fill-opacity="0.67"/><circle cx="392" cy="380" r="1.6" fill="#e2e8f0" fill-opacity="0.83"/><circle cx="459" cy="423" r="2.1" fill="#e2e8f0" fill-opacity="0.35"/><circle cx="86" cy="466" r="1.0" fill="#e2e8f0" fill-opacity="0.51"/>
+
+      <!-- Gravity Well Iso-Potential Contours -->
+      <circle cx="248" cy="444" r="138" fill="none" stroke="#132644" stroke-width="1" stroke-dasharray="3 5"/>
+      <circle cx="248" cy="444" r="102" fill="none" stroke="#19355e" stroke-width="1.1" stroke-dasharray="4 5"/>
+      <circle cx="248" cy="444" r="72" fill="none" stroke="#254c82" stroke-width="1.2"/>
+
+      <!-- Banded Gas Giant (Jupiter) -->
+      <circle cx="248" cy="444" r="46" fill="url(#jupiterGrad)" stroke="#f59e0b" stroke-width="1.4"/>
+      <ellipse cx="248" cy="444" rx="64" ry="13" fill="none" stroke="#fbbf24" stroke-opacity="0.38" stroke-width="2"/>
+      <circle cx="262" cy="454" r="7" fill="#ea580c" fill-opacity="0.75"/>
+
+      <!-- Orbiting Moon Europa -->
+      <circle cx="358" cy="474" r="9" fill="#93c5fd" stroke="#e0f2fe" stroke-width="1"/>
+      <text x="358" y="495" text-anchor="middle" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.6">EUROPA</text>
+
+      <!-- Pruned CoW Crash Trajectory (discarded branch!) -->
+      <path d="M 74 562 C 130 544, 178 518, 214 474" fill="none" stroke="#f43f5e" stroke-width="1.6" stroke-dasharray="4 4" stroke-opacity="0.75"/>
+      <text x="128" y="576" fill="#fb7185" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">✕ branch #a rewound (0.2ms CoW)</text>
+
+      <!-- Target Jump Gate (upper right) -->
+      <g transform="translate(466,304)">
+        <circle r="17" fill="#062e22" fill-opacity="0.5" stroke="#34d399" stroke-width="2" stroke-dasharray="5 3"/>
+        <circle r="7" fill="#34d399" fill-opacity="0.85"/>
+        <text x="-6" y="-23" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.0" font-weight="700">EXIT GATE</text>
+      </g>
+
+      <!-- Winning Gravity-Assist Trajectory + Flying Spacecraft -->
+      <path id="slingshotPath" d="M 74 562 C 118 545, 152 520, 174 468 C 194 420, 198 372, 248 364 C 304 355, 368 340, 466 304" fill="none" stroke="url(#orbitGrad)" stroke-width="2.8"/>
+      <circle cx="225" cy="368" r="3.8" fill="#fde68a"/>
+      <text x="214" y="355" text-anchor="end" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">PERIAPSIS +3.4 km/s</text>
+
+      <!-- Animated Ship riding slingshotPath -->
+      <g>
+        <polygon points="-13,-4 -22,0 -13,4" fill="#fbbf24">
+          <animate attributeName="opacity" values="0.95;0.35;0.95" dur="0.28s" repeatCount="indefinite"/>
+        </polygon>
+        <polygon points="11,0 -8,-6 -4,0 -8,6" fill="#f8fafc" stroke="#38bdf8" stroke-width="1.2"/>
+        <animateMotion dur="2.8s" repeatCount="indefinite" rotate="auto">
+          <mpath href="#slingshotPath"/>
+        </animateMotion>
+      </g>
+
+      <!-- Right Tactical Flight HUD -->
+      <g transform="translate(512,274)">
+        <rect width="202" height="106" rx="7" fill="#0a1222" stroke="#1e3250"/>
+        <text x="12" y="19" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.0" font-weight="700">ATTITUDE &amp; DELTA-V</text>
+        <circle cx="48" cy="62" r="28" fill="#060c18" stroke="#38bdf8" stroke-width="1.3"/>
+        <line x1="20" y1="62" x2="76" y2="62" stroke="#1e3a5f" stroke-width="1"/>
+        <line x1="48" y1="34" x2="48" y2="90" stroke="#1e3a5f" stroke-width="1"/>
+        <line x1="48" y1="62" x2="68" y2="46" stroke="#fbbf24" stroke-width="2.4"/>
+        <text x="90" y="48" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">FUEL REM</text>
+        <text x="90" y="67" fill="#38bdf8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15" font-weight="700">1,420 m/s</text>
+        <rect x="90" y="77" width="98" height="8" rx="4" fill="#132238"/>
+        <rect x="90" y="77" width="73" height="8" rx="4" fill="#34d399"/>
+      </g>
+
+      <g transform="translate(512,390)">
+        <rect width="202" height="128" rx="7" fill="#0a1222" stroke="#1e3250"/>
+        <text x="12" y="20" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.0" font-weight="700">ORBIT TELEMETRY</text>
+        <text x="12" y="42" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">Periapsis:  1,840 km</text>
+        <text x="12" y="62" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">V_escape:   11.84 km/s</text>
+        <text x="12" y="82" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">Peak Load:  3.42 g</text>
+        <text x="12" y="106" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.6">[SPACE] Burn  [R] Rewind</text>
+      </g>
+
+      <g transform="translate(512,528)">
+        <rect width="202" height="82" rx="7" fill="#1b1608" stroke="#fbbf24" stroke-opacity="0.7"/>
+        <text x="12" y="20" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" font-weight="700">TOPOLOGY REUSE: 4/8</text>
+        <text x="12" y="39" fill="#e2e8f0" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">ema_lp, plot_svg, hud_frame,</text>
+        <text x="12" y="54" fill="#e2e8f0" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">svg_render wired directly</text>
+        <text x="12" y="70" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">-&gt; packing slingshot.ask</text>
+      </g>
+    </g>
+    
+  
+    <!-- ACT 3 WIREFRAME SCAFFOLD (21.6s - 23.9s) -->
+    <g style="animation: act3Scaffold 30s linear infinite;">
+      <rect x="38" y="240" width="684" height="378" rx="10" fill="#070d16" stroke="#34d399" stroke-dasharray="5 5"/>
+      <text x="58" y="268" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">reusing 6 blocks · binding askel:hw/bus (usb_hid 0483:5740) -&gt; fem_truss_2d ...</text>
+      <line x1="84" y1="348" x2="158" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="84" y1="438" x2="158" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="158" y1="348" x2="232" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="158" y1="438" x2="232" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="232" y1="348" x2="306" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="232" y1="438" x2="306" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="306" y1="348" x2="380" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="306" y1="438" x2="380" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="380" y1="348" x2="454" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="380" y1="438" x2="454" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/>
+      <rect x="424" y="528" width="280" height="46" rx="8" fill="#1e1033" stroke="#c084fc" stroke-width="1.3"/>
+      <text x="438" y="547" fill="#e9d5ff" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0" font-weight="700">QuickCheck symmetry + equilibrium pass</text>
+      <text x="438" y="563" fill="#c084fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">K*u = F residual 1.4e-7 · 1,000 Hz USB poll</text>
+    </g>
+
+    <!-- ACT 3 FULL PRODUCT: Live Cantilever FEM + USB Load-Cell Studio (23.6s - 29.3s) -->
+    <g style="animation: act3App 30s linear infinite;">
+      <rect x="34" y="236" width="692" height="386" rx="10" fill="#070c16" stroke="#264653" stroke-width="1.4"/>
+      <!-- Studio Top Bar -->
+      <rect x="34" y="236" width="692" height="30" rx="10" fill="#0c1926"/>
+      <circle cx="52" cy="251" r="4.5" fill="#fbbf24" style="animation: pulseGlow 0.9s ease-in-out infinite;"/>
+      <text x="64" y="255" fill="#f8fafc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.2" font-weight="700">CANTILEVER FEM + LIVE USB LOAD-CELL STUDIO</text>
+      <text x="404" y="255" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">askel:hw/bus 0483:5740 · 1 kHz</text>
+      <rect x="616" y="242" width="98" height="18" rx="4" fill="#062e22" stroke="#34d399" stroke-width="0.9"/>
+      <text x="665" y="254" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" font-weight="700">SF 1.93x OK</text>
+
+      <!-- Main Structural FEM Viewport -->
+      <rect x="46" y="274" width="456" height="336" rx="8" fill="#050912" stroke="#1b2e4b" stroke-width="1.1"/>
+      <!-- Rigid Wall Anchor -->
+      <rect x="64" y="318" width="20" height="156" rx="3" fill="#1e293b" stroke="#475569" stroke-width="1.2"/>
+      <line x1="66" y1="334" x2="82" y2="320" stroke="#64748b" stroke-width="1.2"/>
+      <line x1="66" y1="364" x2="82" y2="350" stroke="#64748b" stroke-width="1.2"/>
+      <line x1="66" y1="394" x2="82" y2="380" stroke="#64748b" stroke-width="1.2"/>
+      <line x1="66" y1="424" x2="82" y2="410" stroke="#64748b" stroke-width="1.2"/>
+      <line x1="66" y1="454" x2="82" y2="440" stroke="#64748b" stroke-width="1.2"/>
+
+      <!-- Neutral Undeformed Ghost Mesh -->
+      <line x1="84" y1="348" x2="158" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="84" y1="438" x2="158" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="158" y1="348" x2="232" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="158" y1="438" x2="232" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="232" y1="348" x2="306" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="232" y1="438" x2="306" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="306" y1="348" x2="380" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="306" y1="438" x2="380" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="380" y1="348" x2="454" y2="348" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/><line x1="380" y1="438" x2="454" y2="438" stroke="#1e293b" stroke-width="1.3" stroke-dasharray="3 4"/>
+
+      <!-- Breathing Stressed FEM Mesh -->
+      <g>
+        <line x1="84.0" y1="348.0" x2="158.0" y2="349.3" stroke="#fb7185" stroke-width="4.2" stroke-linecap="round"/><line x1="84.0" y1="438.0" x2="158.0" y2="439.3" stroke="#f43f5e" stroke-width="4.2" stroke-linecap="round"/><line x1="158.0" y1="349.3" x2="158.0" y2="439.3" stroke="#fbbf24" stroke-width="2.8"/><line x1="84.0" y1="348.0" x2="158.0" y2="439.3" stroke="#fbbf24" stroke-width="2.8"/><line x1="158.0" y1="349.3" x2="232.0" y2="353.0" stroke="#f97316" stroke-width="4.2" stroke-linecap="round"/><line x1="158.0" y1="439.3" x2="232.0" y2="443.0" stroke="#fb923c" stroke-width="4.2" stroke-linecap="round"/><line x1="232.0" y1="353.0" x2="232.0" y2="443.0" stroke="#34d399" stroke-width="2.8"/><line x1="158.0" y1="349.3" x2="232.0" y2="443.0" stroke="#34d399" stroke-width="2.8"/><line x1="232.0" y1="353.0" x2="306.0" y2="359.1" stroke="#fbbf24" stroke-width="4.2" stroke-linecap="round"/><line x1="232.0" y1="443.0" x2="306.0" y2="449.1" stroke="#facc15" stroke-width="4.2" stroke-linecap="round"/><line x1="306.0" y1="359.1" x2="306.0" y2="449.1" stroke="#38bdf8" stroke-width="2.8"/><line x1="232.0" y1="353.0" x2="306.0" y2="449.1" stroke="#38bdf8" stroke-width="2.8"/><line x1="306.0" y1="359.1" x2="380.0" y2="367.4" stroke="#34d399" stroke-width="4.2" stroke-linecap="round"/><line x1="306.0" y1="449.1" x2="380.0" y2="457.4" stroke="#2dd4bf" stroke-width="4.2" stroke-linecap="round"/><line x1="380.0" y1="367.4" x2="380.0" y2="457.4" stroke="#38bdf8" stroke-width="2.8"/><line x1="306.0" y1="359.1" x2="380.0" y2="457.4" stroke="#38bdf8" stroke-width="2.8"/><line x1="380.0" y1="367.4" x2="454.0" y2="378.0" stroke="#38bdf8" stroke-width="4.2" stroke-linecap="round"/><line x1="380.0" y1="457.4" x2="454.0" y2="468.0" stroke="#0ea5e9" stroke-width="4.2" stroke-linecap="round"/><line x1="454.0" y1="378.0" x2="454.0" y2="468.0" stroke="#60a5fa" stroke-width="2.8"/><line x1="380.0" y1="367.4" x2="454.0" y2="468.0" stroke="#60a5fa" stroke-width="2.8"/>
+        <circle cx="84.0" cy="348.0" r="4.6" fill="#0f172a" stroke="#fb7185" stroke-width="2.2"/><circle cx="84.0" cy="438.0" r="4.6" fill="#0f172a" stroke="#fb7185" stroke-width="2.2"/><circle cx="158.0" cy="349.3" r="4.6" fill="#0f172a" stroke="#fbbf24" stroke-width="2.2"/><circle cx="158.0" cy="439.3" r="4.6" fill="#0f172a" stroke="#fbbf24" stroke-width="2.2"/><circle cx="232.0" cy="353.0" r="4.6" fill="#0f172a" stroke="#fbbf24" stroke-width="2.2"/><circle cx="232.0" cy="443.0" r="4.6" fill="#0f172a" stroke="#fbbf24" stroke-width="2.2"/><circle cx="306.0" cy="359.1" r="4.6" fill="#0f172a" stroke="#38bdf8" stroke-width="2.2"/><circle cx="306.0" cy="449.1" r="4.6" fill="#0f172a" stroke="#38bdf8" stroke-width="2.2"/><circle cx="380.0" cy="367.4" r="4.6" fill="#0f172a" stroke="#38bdf8" stroke-width="2.2"/><circle cx="380.0" cy="457.4" r="4.6" fill="#0f172a" stroke="#38bdf8" stroke-width="2.2"/><circle cx="454.0" cy="378.0" r="4.6" fill="#0f172a" stroke="#38bdf8" stroke-width="2.2"/><circle cx="454.0" cy="468.0" r="4.6" fill="#0f172a" stroke="#38bdf8" stroke-width="2.2"/>
+        <!-- Live USB Tip Force Vector Arrow -->
+        <line x1="454.0" y1="332.0" x2="454.0" y2="369.0" stroke="#fb7185" stroke-width="3.2"/>
+        <polygon points="454.0,372.0 448.0,361.0 460.0,361.0" fill="#fb7185"/>
+        <text x="446.0" y="326.0" text-anchor="end" fill="#fda4af" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8" font-weight="700">F = -1,240 N (USB)</text>
+        <animateTransform attributeName="transform" type="translate" values="0,0; 0,2.5; 0,0" dur="1.6s" repeatCount="indefinite"/>
+      </g>
+
+      <!-- Peak Root Stress Callout -->
+      <rect x="96" y="290" width="196" height="24" rx="5" fill="#2a1019" stroke="#fb7185" stroke-width="1"/>
+      <text x="106" y="306" fill="#fecdd3" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.6" font-weight="700">sigma_max = 168.4 MPa @ Node 0</text>
+
+      <!-- Von Mises Colorbar Legend -->
+      <text x="64" y="556" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.0" font-weight="700">VON MISES STRESS (6061-T6 Al · Yield 325 MPa)</text>
+      <rect x="64" y="566" width="380" height="12" rx="4" fill="url(#stressGrad)"/>
+      <text x="64" y="593" fill="#38bdf8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">0 MPa</text>
+      <text x="190" y="593" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">80 MPa</text>
+      <text x="312" y="593" fill="#fbbf24" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">140 MPa</text>
+      <text x="444" y="593" text-anchor="end" fill="#fb7185" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.8">200 MPa</text>
+
+      <!-- Right Hardware + Engineering Panel -->
+      <g transform="translate(512,274)">
+        <rect width="202" height="106" rx="7" fill="#0a1222" stroke="#1e3250"/>
+        <text x="12" y="19" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.0" font-weight="700">USB LOAD CELL (ema_lp)</text>
+        <polyline points="14,76 36,74 58,62 80,48 102,44 124,47 146,42 168,43 190,41" fill="none" stroke="#fbbf24" stroke-width="2.2"/>
+        <text x="12" y="96" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">1,240.4 N · CRC16 0 err</text>
+      </g>
+
+      <g transform="translate(512,390)">
+        <rect width="202" height="128" rx="7" fill="#0a1222" stroke="#1e3250"/>
+        <text x="12" y="20" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.0" font-weight="700">SOLVER READOUT</text>
+        <text x="12" y="42" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">Tip Deflect: -4.18 mm</text>
+        <text x="12" y="62" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">Stiffness:   296.6 N/mm</text>
+        <text x="12" y="82" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2" font-weight="700">Safety Fac:  1.93x PASS</text>
+        <text x="12" y="106" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">20 bars · 20 free DOF</text>
+      </g>
+
+      <g transform="translate(512,528)">
+        <rect width="202" height="82" rx="7" fill="#09221c" stroke="#34d399" stroke-opacity="0.8"/>
+        <text x="12" y="20" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" font-weight="700">TOPOLOGY REUSE: 6/9</text>
+        <text x="12" y="39" fill="#e2e8f0" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.4">signal + solver + UI blocks</text>
+        <text x="12" y="54" fill="#e2e8f0" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.4">composed with raw USB bus</text>
+        <text x="12" y="70" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">-&gt; packing truss_rig.ask</text>
+      </g>
+    </g>
+    
+
+  
+    <!-- RIGHT COLUMN: Persistent WASIp2 Functional Topology DAG -->
+    <g id="right-topology-panel">
+      <rect x="754" y="68" width="508" height="572" rx="12" fill="#080d17" stroke="#1e2d45" stroke-width="1.4"/>
+      <rect x="754" y="68" width="508" height="56" rx="12" fill="#0c1424"/>
+      <line x1="754" y1="124" x2="1262" y2="124" stroke="#1e2d45" stroke-width="1.2"/>
+
+      <text x="772" y="90" fill="#f1f5f9" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" font-weight="700">topology :: pure WASIp2 functions</text>
+      <text x="1246" y="90" text-anchor="end" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.0">0 net/FS · W^X · QuickCheck</text>
+
+      <!-- Legend + Live Act Connectivity Summary -->
+      <circle cx="777" cy="110" r="4" fill="#38bdf8"/>
+      <text x="786" y="114" fill="#94a3b8" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="10.2">Forged</text>
+      <circle cx="835" cy="110" r="4" fill="#fbbf24"/>
+      <text x="844" y="114" fill="#fde68a" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="10.2" font-weight="600">Reused across apps</text>
+      <circle cx="962" cy="110" r="4" fill="#3b5275"/>
+      <text x="971" y="114" fill="#64748b" font-family="system-ui,-apple-system,Segoe UI,sans-serif" font-size="10.2">Resident</text>
+
+      <g style="animation: dagStat1 30s linear infinite;">
+        <rect x="1044" y="99" width="202" height="19" rx="5" fill="#0c243c" stroke="#38bdf8" stroke-width="0.9"/>
+        <text x="1145" y="112" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8" font-weight="700">7 wasm · 8 edges · seed tree</text>
+      </g>
+      <g style="animation: dagStat2 30s linear infinite;">
+        <rect x="1044" y="99" width="202" height="19" rx="5" fill="#291f09" stroke="#fbbf24" stroke-width="1.0"/>
+        <text x="1145" y="112" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8" font-weight="700">11 wasm · 4 REUSED (+57%)</text>
+      </g>
+      <g style="animation: dagStat3 30s linear infinite;">
+        <rect x="1044" y="99" width="202" height="19" rx="5" fill="#0a2920" stroke="#34d399" stroke-width="1.0"/>
+        <text x="1145" y="112" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8" font-weight="700">15 wasm · 6 REUSED (full DAG)</text>
+      </g>
+
+      <!-- DAG Edges -->
+      <path d="M 842.0 182.0 C 842.0 199.0, 842.0 199.0, 842.0 216.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 842.0 182.0 C 842.0 199.0, 842.0 199.0, 842.0 216.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_0 30s linear infinite;"/><g style="animation: ecyn_0 30s linear infinite;"><path d="M 842.0 182.0 C 842.0 199.0, 842.0 199.0, 842.0 216.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 842.0 182.0 C 842.0 199.0, 842.0 199.0, 842.0 216.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 912.0 239.0 C 925.0 229.0, 925.0 229.0, 938.0 239.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 912.0 239.0 C 925.0 229.0, 925.0 229.0, 938.0 239.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_1 30s linear infinite;"/><g style="animation: ecyn_1 30s linear infinite;"><path d="M 912.0 239.0 C 925.0 229.0, 925.0 229.0, 938.0 239.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 912.0 239.0 C 925.0 229.0, 925.0 229.0, 938.0 239.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 1008.0 262.0 C 1008.0 279.0, 842.0 279.0, 842.0 296.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 1008.0 262.0 C 1008.0 279.0, 842.0 279.0, 842.0 296.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_2 30s linear infinite;"/><g style="animation: ecyn_2 30s linear infinite;"><path d="M 1008.0 262.0 C 1008.0 279.0, 842.0 279.0, 842.0 296.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 1008.0 262.0 C 1008.0 279.0, 842.0 279.0, 842.0 296.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><g style="animation: egld_2 30s linear infinite;"><path d="M 1008.0 262.0 C 1008.0 279.0, 842.0 279.0, 842.0 296.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 1008.0 262.0 C 1008.0 279.0, 842.0 279.0, 842.0 296.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 842.0 342.0 C 842.0 359.0, 842.0 359.0, 842.0 376.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 842.0 342.0 C 842.0 359.0, 842.0 359.0, 842.0 376.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_3 30s linear infinite;"/><g style="animation: ecyn_3 30s linear infinite;"><path d="M 842.0 342.0 C 842.0 359.0, 842.0 359.0, 842.0 376.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 842.0 342.0 C 842.0 359.0, 842.0 359.0, 842.0 376.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 842.0 342.0 C 842.0 399.0, 842.0 399.0, 842.0 456.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 842.0 342.0 C 842.0 399.0, 842.0 399.0, 842.0 456.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_4 30s linear infinite;"/><g style="animation: ecyn_4 30s linear infinite;"><path d="M 842.0 342.0 C 842.0 399.0, 842.0 399.0, 842.0 456.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 842.0 342.0 C 842.0 399.0, 842.0 399.0, 842.0 456.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><g style="animation: egld_4 30s linear infinite;"><path d="M 842.0 342.0 C 842.0 399.0, 842.0 399.0, 842.0 456.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 842.0 342.0 C 842.0 399.0, 842.0 399.0, 842.0 456.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 842.0 422.0 C 842.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 842.0 422.0 C 842.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_5 30s linear infinite;"/><g style="animation: ecyn_5 30s linear infinite;"><path d="M 842.0 422.0 C 842.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 842.0 422.0 C 842.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 912.0 479.0 C 925.0 469.0, 925.0 469.0, 938.0 479.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: ecyn_6 30s linear infinite;"><path d="M 912.0 479.0 C 925.0 469.0, 925.0 469.0, 938.0 479.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 912.0 479.0 C 925.0 469.0, 925.0 469.0, 938.0 479.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><g style="animation: egld_6 30s linear infinite;"><path d="M 912.0 479.0 C 925.0 469.0, 925.0 469.0, 938.0 479.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 912.0 479.0 C 925.0 469.0, 925.0 469.0, 938.0 479.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 1078.0 479.0 C 1091.0 469.0, 1091.0 469.0, 1104.0 479.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: ecyn_7 30s linear infinite;"><path d="M 1078.0 479.0 C 1091.0 469.0, 1091.0 469.0, 1104.0 479.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 1078.0 479.0 C 1091.0 469.0, 1091.0 469.0, 1104.0 479.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><g style="animation: egld_7 30s linear infinite;"><path d="M 1078.0 479.0 C 1091.0 469.0, 1091.0 469.0, 1104.0 479.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 1078.0 479.0 C 1091.0 469.0, 1091.0 469.0, 1104.0 479.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 1008.0 182.0 C 1008.0 199.0, 1008.0 199.0, 1008.0 216.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 1008.0 182.0 C 1008.0 199.0, 1008.0 199.0, 1008.0 216.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_8 30s linear infinite;"/><g style="animation: egld_8 30s linear infinite;"><path d="M 1008.0 182.0 C 1008.0 199.0, 1008.0 199.0, 1008.0 216.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 1008.0 182.0 C 1008.0 199.0, 1008.0 199.0, 1008.0 216.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 1008.0 262.0 C 1008.0 279.0, 1174.0 279.0, 1174.0 296.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: egld_9 30s linear infinite;"><path d="M 1008.0 262.0 C 1008.0 279.0, 1174.0 279.0, 1174.0 296.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 1008.0 262.0 C 1008.0 279.0, 1174.0 279.0, 1174.0 296.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 1078.0 319.0 C 1091.0 309.0, 1091.0 309.0, 1104.0 319.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 1078.0 319.0 C 1091.0 309.0, 1091.0 309.0, 1104.0 319.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_10 30s linear infinite;"/><g style="animation: ecyn_10 30s linear infinite;"><path d="M 1078.0 319.0 C 1091.0 309.0, 1091.0 309.0, 1104.0 319.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 1078.0 319.0 C 1091.0 309.0, 1091.0 309.0, 1104.0 319.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 1174.0 342.0 C 1174.0 399.0, 842.0 399.0, 842.0 456.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: egld_11 30s linear infinite;"><path d="M 1174.0 342.0 C 1174.0 399.0, 842.0 399.0, 842.0 456.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 1174.0 342.0 C 1174.0 399.0, 842.0 399.0, 842.0 456.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 1174.0 342.0 C 1174.0 359.0, 1008.0 359.0, 1008.0 376.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 1174.0 342.0 C 1174.0 359.0, 1008.0 359.0, 1008.0 376.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_12 30s linear infinite;"/><g style="animation: ecyn_12 30s linear infinite;"><path d="M 1174.0 342.0 C 1174.0 359.0, 1008.0 359.0, 1008.0 376.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 1174.0 342.0 C 1174.0 359.0, 1008.0 359.0, 1008.0 376.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 1008.0 422.0 C 1008.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#182438" stroke-width="1.2"/><path d="M 1008.0 422.0 C 1008.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#3b5275" stroke-width="1.4" style="animation: edim_13 30s linear infinite;"/><g style="animation: ecyn_13 30s linear infinite;"><path d="M 1008.0 422.0 C 1008.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 1008.0 422.0 C 1008.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 1174.0 182.0 C 1174.0 199.0, 1174.0 199.0, 1174.0 216.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: ecyn_14 30s linear infinite;"><path d="M 1174.0 182.0 C 1174.0 199.0, 1174.0 199.0, 1174.0 216.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 1174.0 182.0 C 1174.0 199.0, 1174.0 199.0, 1174.0 216.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 1104.0 239.0 C 1091.0 229.0, 1091.0 229.0, 1078.0 239.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: egld_15 30s linear infinite;"><path d="M 1104.0 239.0 C 1091.0 229.0, 1091.0 229.0, 1078.0 239.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 1104.0 239.0 C 1091.0 229.0, 1091.0 229.0, 1078.0 239.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 1174.0 262.0 C 1174.0 319.0, 1174.0 319.0, 1174.0 376.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: ecyn_16 30s linear infinite;"><path d="M 1174.0 262.0 C 1174.0 319.0, 1174.0 319.0, 1174.0 376.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 1174.0 262.0 C 1174.0 319.0, 1174.0 319.0, 1174.0 376.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 1174.0 342.0 C 1174.0 359.0, 1174.0 359.0, 1174.0 376.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: egld_17 30s linear infinite;"><path d="M 1174.0 342.0 C 1174.0 359.0, 1174.0 359.0, 1174.0 376.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 1174.0 342.0 C 1174.0 359.0, 1174.0 359.0, 1174.0 376.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 1174.0 422.0 C 1174.0 439.0, 842.0 439.0, 842.0 456.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: egld_18 30s linear infinite;"><path d="M 1174.0 422.0 C 1174.0 439.0, 842.0 439.0, 842.0 456.0" fill="none" stroke="#fbbf24" stroke-width="2.3" stroke-opacity="0.82"/><path d="M 1174.0 422.0 C 1174.0 439.0, 842.0 439.0, 842.0 456.0" fill="none" stroke="#fef08a" stroke-width="2.4" stroke-dasharray="6 12" style="animation: dashFlow 0.75s linear infinite;"/></g><path d="M 1174.0 422.0 C 1174.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#182438" stroke-width="1.2"/><g style="animation: ecyn_19 30s linear infinite;"><path d="M 1174.0 422.0 C 1174.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#38bdf8" stroke-width="2.0" stroke-opacity="0.75"/><path d="M 1174.0 422.0 C 1174.0 439.0, 1008.0 439.0, 1008.0 456.0" fill="none" stroke="#bae6fd" stroke-width="2.2" stroke-dasharray="5 13" style="animation: dashFlow 0.9s linear infinite;"/></g><path d="M 1146.0 502.0 C 1146.0 528, 886 520, 886 544" fill="none" stroke="#c084fc" stroke-width="1.8" stroke-dasharray="4 8" style="animation: dashFlow 1.1s linear infinite;"/><path d="M 1202.0 502.0 C 1202.0 526, 1130 526, 1130 544" fill="none" stroke="#34d399" stroke-width="2.0" stroke-dasharray="5 9" style="animation: dashFlow 0.9s linear infinite;"/>
+
+      <!-- DAG Nodes -->
+      
+        <g transform="translate(772,136)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">tone_iq</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">cfg -> pcm</text>
+        </g>
+            <g transform="translate(772,136)" style="animation: ndim_0 30s linear infinite;">
+              <rect width="140" height="46" rx="8" fill="#0d1729" stroke="#38bdf8" stroke-width="1.2"/>
+              <text x="10" y="19" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">tone_iq</text>
+              <text x="10" y="35" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">cfg -> pcm</text>
+              <circle cx="128" cy="14" r="3.2" fill="#34d399"/>
+            </g>
+            <g transform="translate(772,136)" style="animation: ncyn_0 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">tone_iq</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">cfg -> pcm</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+        <g transform="translate(938,136)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">joy_ctl</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">key -> thrust</text>
+        </g>
+            <g transform="translate(938,136)" style="animation: ndim_1 30s linear infinite;">
+              <rect width="140" height="46" rx="8" fill="#0d1729" stroke="#38bdf8" stroke-width="1.2"/>
+              <text x="10" y="19" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">joy_ctl</text>
+              <text x="10" y="35" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">key -> thrust</text>
+              <circle cx="128" cy="14" r="3.2" fill="#34d399"/>
+            </g>
+            <g transform="translate(938,136)" style="animation: ncyn_1 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">joy_ctl</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">key -> thrust</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+        <g transform="translate(1104,136)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">usb_hid</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">hw/bus -> pkt</text>
+        </g>
+            <g transform="translate(1104,136)" style="animation: ncyn_2 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">usb_hid</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">hw/bus -> pkt</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+        <g transform="translate(772,216)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">pcm_f32</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">pcm -> csv</text>
+        </g>
+            <g transform="translate(772,216)" style="animation: ndim_3 30s linear infinite;">
+              <rect width="140" height="46" rx="8" fill="#0d1729" stroke="#38bdf8" stroke-width="1.2"/>
+              <text x="10" y="19" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">pcm_f32</text>
+              <text x="10" y="35" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">pcm -> csv</text>
+              <circle cx="128" cy="14" r="3.2" fill="#34d399"/>
+            </g>
+            <g transform="translate(772,216)" style="animation: ncyn_3 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">pcm_f32</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">pcm -> csv</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+        <g transform="translate(938,216)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">ema_lp</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">csv -> csv</text>
+        </g>
+            <g transform="translate(938,216)" style="animation: ncyn_4 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">ema_lp</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">csv -> csv</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+            <g transform="translate(938,216)" style="animation: ngld_4 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#211a0b" stroke="#fbbf24" stroke-width="1.7"/>
+              <text x="10" y="19" fill="#fef3c7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">ema_lp</text>
+              <text x="10" y="35" fill="#fcd34d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">csv -> csv</text>
+              <rect x="92" y="6" width="41" height="14" rx="3" fill="#f59e0b" fill-opacity="0.22" stroke="#fbbf24" stroke-width="0.8"/>
+              <text x="112.5" y="16" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">reuse</text>
+            </g>
+        <g transform="translate(1104,216)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">crc16_pkt</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">pkt -> force</text>
+        </g>
+            <g transform="translate(1104,216)" style="animation: ncyn_5 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">crc16_pkt</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">pkt -> force</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+        <g transform="translate(772,296)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">fft_peaks</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">csv -> bins</text>
+        </g>
+            <g transform="translate(772,296)" style="animation: ndim_6 30s linear infinite;">
+              <rect width="140" height="46" rx="8" fill="#0d1729" stroke="#38bdf8" stroke-width="1.2"/>
+              <text x="10" y="19" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">fft_peaks</text>
+              <text x="10" y="35" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">csv -> bins</text>
+              <circle cx="128" cy="14" r="3.2" fill="#34d399"/>
+            </g>
+            <g transform="translate(772,296)" style="animation: ncyn_6 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">fft_peaks</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">csv -> bins</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+            <g transform="translate(772,296)" style="animation: ngld_6 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#211a0b" stroke="#fbbf24" stroke-width="1.7"/>
+              <text x="10" y="19" fill="#fef3c7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">fft_peaks</text>
+              <text x="10" y="35" fill="#fcd34d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">csv -> bins</text>
+              <rect x="92" y="6" width="41" height="14" rx="3" fill="#f59e0b" fill-opacity="0.22" stroke="#fbbf24" stroke-width="0.8"/>
+              <text x="112.5" y="16" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">reuse</text>
+            </g>
+        <g transform="translate(938,296)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">grav_well</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">pos -> accel</text>
+        </g>
+            <g transform="translate(938,296)" style="animation: ndim_7 30s linear infinite;">
+              <rect width="140" height="46" rx="8" fill="#0d1729" stroke="#38bdf8" stroke-width="1.2"/>
+              <text x="10" y="19" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">grav_well</text>
+              <text x="10" y="35" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">pos -> accel</text>
+              <circle cx="128" cy="14" r="3.2" fill="#34d399"/>
+            </g>
+            <g transform="translate(938,296)" style="animation: ncyn_7 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">grav_well</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">pos -> accel</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+        <g transform="translate(1104,296)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">rk4_solve</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">ode -> state</text>
+        </g>
+            <g transform="translate(1104,296)" style="animation: ncyn_8 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">rk4_solve</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">ode -> state</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+            <g transform="translate(1104,296)" style="animation: ngld_8 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#211a0b" stroke="#fbbf24" stroke-width="1.7"/>
+              <text x="10" y="19" fill="#fef3c7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">rk4_solve</text>
+              <text x="10" y="35" fill="#fcd34d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">ode -> state</text>
+              <rect x="92" y="6" width="41" height="14" rx="3" fill="#f59e0b" fill-opacity="0.22" stroke="#fbbf24" stroke-width="0.8"/>
+              <text x="112.5" y="16" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">reuse</text>
+            </g>
+        <g transform="translate(772,376)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">waterfall_p6</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">bins -> p6</text>
+        </g>
+            <g transform="translate(772,376)" style="animation: ndim_9 30s linear infinite;">
+              <rect width="140" height="46" rx="8" fill="#0d1729" stroke="#38bdf8" stroke-width="1.2"/>
+              <text x="10" y="19" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">waterfall_p6</text>
+              <text x="10" y="35" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">bins -> p6</text>
+              <circle cx="128" cy="14" r="3.2" fill="#34d399"/>
+            </g>
+            <g transform="translate(772,376)" style="animation: ncyn_9 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">waterfall_p6</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">bins -> p6</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+        <g transform="translate(938,376)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">starfield_p6</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">cam -> p6</text>
+        </g>
+            <g transform="translate(938,376)" style="animation: ndim_10 30s linear infinite;">
+              <rect width="140" height="46" rx="8" fill="#0d1729" stroke="#38bdf8" stroke-width="1.2"/>
+              <text x="10" y="19" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">starfield_p6</text>
+              <text x="10" y="35" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">cam -> p6</text>
+              <circle cx="128" cy="14" r="3.2" fill="#34d399"/>
+            </g>
+            <g transform="translate(938,376)" style="animation: ncyn_10 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">starfield_p6</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">cam -> p6</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+        <g transform="translate(1104,376)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">fem_truss_2d</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">force -> mesh</text>
+        </g>
+            <g transform="translate(1104,376)" style="animation: ncyn_11 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">fem_truss_2d</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">force -> mesh</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+        <g transform="translate(772,456)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">plot_svg</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">data -> svg</text>
+        </g>
+            <g transform="translate(772,456)" style="animation: ncyn_12 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">plot_svg</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">data -> svg</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+            <g transform="translate(772,456)" style="animation: ngld_12 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#211a0b" stroke="#fbbf24" stroke-width="1.7"/>
+              <text x="10" y="19" fill="#fef3c7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">plot_svg</text>
+              <text x="10" y="35" fill="#fcd34d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">data -> svg</text>
+              <rect x="92" y="6" width="41" height="14" rx="3" fill="#f59e0b" fill-opacity="0.22" stroke="#fbbf24" stroke-width="0.8"/>
+              <text x="112.5" y="16" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">reuse</text>
+            </g>
+        <g transform="translate(938,456)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">hud_frame</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">svg+p6 -> svg</text>
+        </g>
+            <g transform="translate(938,456)" style="animation: ncyn_13 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">hud_frame</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">svg+p6 -> svg</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+            <g transform="translate(938,456)" style="animation: ngld_13 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#211a0b" stroke="#fbbf24" stroke-width="1.7"/>
+              <text x="10" y="19" fill="#fef3c7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">hud_frame</text>
+              <text x="10" y="35" fill="#fcd34d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">svg+p6 -> svg</text>
+              <rect x="92" y="6" width="41" height="14" rx="3" fill="#f59e0b" fill-opacity="0.22" stroke="#fbbf24" stroke-width="0.8"/>
+              <text x="112.5" y="16" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">reuse</text>
+            </g>
+        <g transform="translate(1104,456)">
+          <rect width="140" height="46" rx="8" fill="#0a101d" stroke="#1b2840" stroke-width="1.2"/>
+          <text x="10" y="19" fill="#334663" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">svg_render</text>
+          <text x="10" y="35" fill="#25354d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">svg -> p6</text>
+        </g>
+            <g transform="translate(1104,456)" style="animation: ncyn_14 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#0c2138" stroke="#38bdf8" stroke-width="1.6"/>
+              <text x="10" y="19" fill="#e0f2fe" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">svg_render</text>
+              <text x="10" y="35" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">svg -> p6</text>
+              <rect x="102" y="6" width="31" height="14" rx="3" fill="#0ea5e9" fill-opacity="0.20" stroke="#38bdf8" stroke-width="0.8"/>
+              <text x="117.5" y="16" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">new</text>
+            </g>
+            <g transform="translate(1104,456)" style="animation: ngld_14 30s linear infinite;">
+              <rect width="140" height="46" rx="6" fill="#211a0b" stroke="#fbbf24" stroke-width="1.7"/>
+              <text x="10" y="19" fill="#fef3c7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">svg_render</text>
+              <text x="10" y="35" fill="#fcd34d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">svg -> p6</text>
+              <rect x="92" y="6" width="41" height="14" rx="3" fill="#f59e0b" fill-opacity="0.22" stroke="#fbbf24" stroke-width="0.8"/>
+              <text x="112.5" y="16" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="8.0" font-weight="700">reuse</text>
+            </g>
+
+      <!-- Bottom Sinks inside Topology Pane -->
+      <g transform="translate(772,544)">
+        <rect width="224" height="62" rx="6" fill="#140e24" stroke="#a855f7" stroke-width="1.2"/>
+        <text x="12" y="21" fill="#e9d5ff" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.0" font-weight="700">mmproj ViT self-check</text>
+        <text x="12" y="38" fill="#c084fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">P6 pixels -&gt; 400 ViT tok</text>
+        <text x="12" y="52" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.2">0 MiB extra VRAM · auto-inspect</text>
+      </g>
+
+      <g transform="translate(1020,544)">
+        <rect width="224" height="62" rx="6" fill="#091f1a" stroke="#34d399" stroke-width="1.2"/>
+        <text x="12" y="21" fill="#d1fae5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.0" font-weight="700">pack signed .ask</text>
+        <text x="12" y="38" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">ML-DSA-65 + HMAC .cwasm</text>
+        <text x="12" y="52" fill="#94a3b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.2">transitive closure · 0 rustc</text>
+      </g>
+    </g>
+    
+
+  <!-- BOTTOM DOCK: SHIPPED STANDALONE .ASK CARTRIDGES DROPPING OUT -->
+  <rect x="18" y="650" width="1244" height="76" rx="8" fill="#080e1a" stroke="#1e2d45" stroke-width="1.2"/>
+  <text x="36" y="676" fill="#f1f5f9" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">cartridges :: .ask</text>
+  <text x="36" y="694" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.8">standalone · 0 MiB VRAM</text>
+  <text x="36" y="710" fill="#64748b" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.4">ML-DSA-65 signed · 0 rustc</text>
+
+  <!-- Empty Cartridge Tray Slots -->
+  <rect x="276" y="660" width="312" height="56" rx="9" fill="#050912" stroke="#172336" stroke-dasharray="4 4"/>
+  <text x="432" y="692" text-anchor="middle" fill="#28374e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">slot 01 · awaiting project drop-out</text>
+
+  <rect x="602" y="660" width="312" height="56" rx="9" fill="#050912" stroke="#172336" stroke-dasharray="4 4"/>
+  <text x="758" y="692" text-anchor="middle" fill="#28374e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">slot 02 · awaiting project drop-out</text>
+
+  <rect x="928" y="660" width="316" height="56" rx="9" fill="#050912" stroke="#172336" stroke-dasharray="4 4"/>
+  <text x="1086" y="692" text-anchor="middle" fill="#28374e" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.2">slot 03 · awaiting project drop-out</text>
+
+  <!-- Drop-Out Flow Arcs from Pack Signed .ask (1132,606) into Cartridge Slots -->
+  <g style="animation: dropArc1 30s linear infinite;">
+    <path d="M 1132 606 C 1132 642, 432 624, 432 660" fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-dasharray="6 10" style="animation: dashFlow 0.55s linear infinite;"/>
+  </g>
+  <g style="animation: dropArc2 30s linear infinite;">
+    <path d="M 1132 606 C 1132 638, 758 626, 758 660" fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="6 10" style="animation: dashFlow 0.55s linear infinite;"/>
+  </g>
+  <g style="animation: dropArc3 30s linear infinite;">
+    <path d="M 1132 606 C 1132 634, 1086 632, 1086 660" fill="none" stroke="#34d399" stroke-width="2.5" stroke-dasharray="6 10" style="animation: dashFlow 0.55s linear infinite;"/>
+  </g>
+
+  <!-- Dropped-Out Cartridge 1: scope_desk.ask -->
+  <g transform="translate(276,660)">
+    <g style="animation: cartDrop1 30s ease-out infinite;">
+      <rect width="312" height="56" rx="9" fill="#0b2136" stroke="#38bdf8" stroke-width="1.6"/>
+      <rect x="12" y="12" width="32" height="32" rx="7" fill="#0ea5e9" fill-opacity="0.22" stroke="#38bdf8"/>
+      <text x="28" y="33" text-anchor="middle" fill="#7dd3fc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700">01</text>
+      <text x="54" y="24" fill="#f8fafc" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">scope_desk.ask</text>
+      <text x="298" y="24" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.6" font-weight="700">368 KB ✓</text>
+      <text x="54" y="42" fill="#93c5fd" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.6">pcm -&gt; p6 · 7 wasm · 4.8 ms AOT</text>
+    </g>
+  </g>
+
+  <!-- Dropped-Out Cartridge 2: slingshot.ask -->
+  <g transform="translate(602,660)">
+    <g style="animation: cartDrop2 30s ease-out infinite;">
+      <rect width="312" height="56" rx="9" fill="#241b08" stroke="#fbbf24" stroke-width="1.6"/>
+      <rect x="12" y="12" width="32" height="32" rx="7" fill="#f59e0b" fill-opacity="0.22" stroke="#fbbf24"/>
+      <text x="28" y="33" text-anchor="middle" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700">02</text>
+      <text x="54" y="24" fill="#fef3c7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">slingshot.ask</text>
+      <text x="298" y="24" text-anchor="end" fill="#fde68a" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.6" font-weight="700">412 KB ✓</text>
+      <text x="54" y="42" fill="#fcd34d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.6">key -&gt; p6 · 8 wasm (4 REUSED)</text>
+    </g>
+  </g>
+
+  <!-- Dropped-Out Cartridge 3: truss_rig.ask -->
+  <g transform="translate(928,660)">
+    <g style="animation: cartDrop3 30s ease-out infinite;">
+      <rect width="316" height="56" rx="9" fill="#08261d" stroke="#34d399" stroke-width="1.7"/>
+      <rect x="12" y="12" width="32" height="32" rx="7" fill="#10b981" fill-opacity="0.24" stroke="#34d399"/>
+      <text x="28" y="33" text-anchor="middle" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700">03</text>
+      <text x="54" y="24" fill="#d1fae5" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">truss_rig.ask</text>
+      <text x="302" y="24" text-anchor="end" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.6" font-weight="700">486 KB ✓</text>
+      <text x="54" y="42" fill="#6ee7b7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.6">hw/usb -&gt; p6 · 9 wasm (6 REUSED)</text>
+    </g>
+  </g>
+</svg>

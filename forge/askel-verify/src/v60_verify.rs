@@ -38,7 +38,14 @@ fn audit_docs_and_links() -> Result<(), String> {
             }
         }
     }
-    for req_link in ["VISION.md", "SECURITY.md", "AGENTS.md", "forge/verification", "LICENSE"] {
+    for req_link in [
+        "assets/askel-hero.svg",
+        "VISION.md",
+        "SECURITY.md",
+        "AGENTS.md",
+        "forge/verification",
+        "LICENSE",
+    ] {
         if !Path::new(req_link).exists() {
             return Err(format!("DocAuditFail: broken README target '{req_link}'"));
         }
