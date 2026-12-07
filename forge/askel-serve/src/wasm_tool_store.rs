@@ -1179,6 +1179,14 @@ impl WasmToolStore {
             Some(spec) => Some(QuickCheckLaw::parse(spec)?),
             None => None,
         };
+        let map = self.read_index_map()?;
+        let prev_entry = if let Some(prev) = map.get(name) {
+            self.verify_entry_signature(prev)?;
+            let _ = self.verify_and_read_blob(name, &prev.sha256)?;
+            Some(prev.clone())
+        } else {
+            None
+        };
         let effective_desc = if crate::wasm_prelude_forge::is_zero_rustc_kernel_source(rust_source)
         {
             crate::wasm_prelude_forge::validate_and_describe_zero_rustc_kernel(
@@ -1189,22 +1197,15 @@ impl WasmToolStore {
         } else {
             let d = description.trim();
             if d.is_empty() {
-                return Err("forge_wasm_tool requires non-empty description".into());
+                prev_entry
+                    .as_ref()
+                    .map(|p| p.description.clone())
+                    .ok_or_else(|| "forge_wasm_tool requires non-empty description".to_string())?
+            } else {
+                d.to_string()
             }
-            d.to_string()
         };
         let desc = effective_desc.as_str();
-
-        let map = self.read_index_map()?;
-        let prev_entry = if let Some(prev) = map.get(name) {
-            // Fail-closed: verify existing entry signature + blob BEFORE trusting its test_cases
-            // so tampering with `index.json` cannot strip prior regression tests!
-            self.verify_entry_signature(prev)?;
-            let _ = self.verify_and_read_blob(name, &prev.sha256)?;
-            Some(prev.clone())
-        } else {
-            None
-        };
 
         let prior_cases: Vec<WasmToolTestCase> = prev_entry
             .as_ref()

@@ -317,11 +317,21 @@ pub fn run_tool_cli_subcommand(
             print!("{report}");
             Ok(())
         }
+        "history" | "versions" => {
+            let name = args.get(1).ok_or_else(|| "usage: askel tool history <name>".to_string())?;
+            print!("{}", crate::wasm_guest_shims::format_tool_history(store, name)?);
+            Ok(())
+        }
         "rollback" => {
             let name = args
                 .get(1)
-                .ok_or_else(|| "usage: askel tool rollback <name>".to_string())?;
-            let restored = store.rollback_tool(name)?;
+                .ok_or_else(|| "usage: askel tool rollback <name> [--to <sha256_prefix>]".to_string())?;
+            let target_pfx = if args.get(2).map(String::as_str) == Some("--to") {
+                Some(args.get(3).ok_or_else(|| "usage: askel tool rollback <name> --to <sha256_prefix>".to_string())?.as_str())
+            } else {
+                args.get(2).map(String::as_str)
+            };
+            let restored = crate::wasm_guest_shims::rollback_tool_to_prefix(store, name, target_pfx)?;
             let short = &restored.sha256[..restored.sha256.len().min(12)];
             println!(
                 "rolled back {} -> v{} ({short}, {} B)",
@@ -619,7 +629,7 @@ pub fn run_tool_cli_subcommand(
         "unpack" | "import-cartridge" => run_unpack_cli(store, &args[1..]),
         "inspect-cartridge" | "cartridge" => run_cartridge_cli(store, &args[1..]),
         other => Err(format!(
-            "unknown `askel tool` subcommand '{other}' (expected: list, find, forge, sdk, pipe, inspect, verify, pack, unpack, import, run, rollback, rm, blob-put, blobs)"
+            "unknown `askel tool` subcommand '{other}' (expected: list, find, forge, sdk, pipe, inspect, history, verify, pack, unpack, import, run, rollback, rm, blob-put, blobs)"
         )),
     }
 }
@@ -768,8 +778,9 @@ pub fn run_unpack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
     let (path, policy) = crate::wasm_guest_shims::parse_unpack_cli_args(args)?;
     let receipt = import_cartridge_file(store, &path, &policy)?;
     let pk12 = &receipt.author_pubkey_hex[..12.min(receipt.author_pubkey_hex.len())];
+    let store_total = store.list_tool_names().len();
     println!(
-        "unpacked {} -> entry={}, tools={:?}, cas_blobs={}, tests_passed={}, author={pk12} (0 ambient hw grants)",
+        "unpacked {} -> entry={}, tools={:?}, cas_blobs={}, tests_passed={}, author={pk12} (0 ambient hw grants; store_total={store_total} incl. 9 Starter Orchestra)",
         path.display(),
         receipt.entry_tool,
         receipt.tools_imported,

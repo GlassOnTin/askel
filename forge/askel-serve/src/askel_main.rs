@@ -2876,6 +2876,12 @@ pub(crate) fn run() -> Result<(), String> {
                         "unknown command '{dir_str}' (for CAS blobs use `askel tool blob-put [-q] <path>` or `askel tool blobs`)"
                     ));
                 }
+                if dir_str == "inspect" {
+                    return Err(
+                        "unknown command 'inspect' (did you mean `askel tool inspect <name>` or `askel cartridge inspect <file.ask>`?)"
+                            .into(),
+                    );
+                }
                 return Err(format!(
                     "unknown command or missing directory '{dir_str}' (run `askel --help`, `askel tool --help`, or `askel tour`)"
                 ));

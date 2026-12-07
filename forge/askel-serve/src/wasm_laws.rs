@@ -402,7 +402,23 @@ pub fn run_quickcheck_on_loaded(
     let mut max_fuel = 0u64;
     let mut total_exec_us = 0.0f64;
 
-    let eval_once = |inp: &[u8]| -> Result<(bool, Vec<u8>, Option<String>, u64, f64), String> {
+    let summarize_trap = |trap: Option<String>, stderr: &str| -> String {
+        let raw = trap.unwrap_or_else(|| "unknown".into());
+        let concise = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let err_t = stderr.trim();
+        if err_t.is_empty() {
+            format!("trapped ({concise})")
+        } else {
+            let clip: String = err_t.chars().take(200).collect();
+            format!("trapped ({concise}; guest_stderr={clip:?})")
+        }
+    };
+
+    let eval_once = |inp: &[u8]| -> Result<(bool, Vec<u8>, Option<String>, String, u64, f64), String> {
         let r = sandbox.run_tool_with_all_caps(
             sandbox_key,
             &[],
@@ -417,15 +433,15 @@ pub fn run_quickcheck_on_loaded(
             r.ok,
             r.stdout_bytes,
             r.trap,
+            r.stderr,
             r.fuel_used,
             r.instantiate_us + r.run_us,
         ))
     };
 
-    let check_violation = |inp: &[u8]| -> Result<Option<String>, String> {
-        let (ok, out, trap, _, _) = eval_once(inp)?;
+    let check_eval = |ok: bool, out: Vec<u8>, trap: Option<String>, stderr: String, inp: &[u8]| -> Result<Option<String>, String> {
         if !ok {
-            return Ok(Some(format!("trapped ({trap:?})")));
+            return Ok(Some(summarize_trap(trap, &stderr)));
         }
         match law {
             QuickCheckLaw::NoTrap => Ok(None),
@@ -445,9 +461,9 @@ pub fn run_quickcheck_on_loaded(
                 }
             }
             QuickCheckLaw::Idempotent => {
-                let (ok2, out2, trap2, _, _) = eval_once(&out)?;
+                let (ok2, out2, trap2, err2, _, _) = eval_once(&out)?;
                 if !ok2 {
-                    Ok(Some(format!("second pass trapped ({trap2:?})")))
+                    Ok(Some(format!("second pass {}", summarize_trap(trap2, &err2))))
                 } else if out != out2 {
                     Ok(Some(format!(
                         "f(f(x)) != f(x): {} != {}",
@@ -462,8 +478,8 @@ pub fn run_quickcheck_on_loaded(
                 let dec = store.invoke_tool(inv, &out)?;
                 if !dec.ok {
                     Ok(Some(format!(
-                        "inverse '{inv}' trapped ({:?}) on encoded {}",
-                        dec.trap,
+                        "inverse '{inv}' {} on encoded {}",
+                        summarize_trap(dec.trap, &dec.stderr),
                         format_counterexample(&out)
                     )))
                 } else if dec.stdout_bytes != inp {
@@ -481,22 +497,18 @@ pub fn run_quickcheck_on_loaded(
     };
 
     for (seed_idx, sample) in corpus.iter().enumerate() {
-        let (ok, _, _, fuel, us) = eval_once(sample)?;
+        let (ok, out, trap, stderr, fuel, us) = eval_once(sample)?;
         max_fuel = max_fuel.max(fuel);
         total_exec_us += us;
-        let failed = if !ok {
-            check_violation(sample)?
-        } else {
-            check_violation(sample)?
-        };
-        if let Some(_initial_err) = failed {
+        if let Some(_initial_err) = check_eval(ok, out, trap, stderr, sample)? {
             let orig_len = sample.len();
             let preserve_utf8 = !law.uses_arbitrary_bytes();
             let (shrunk, shrunk_reason) = shrink_counterexample(sample, |cand| {
                 if preserve_utf8 && std::str::from_utf8(cand).is_err() {
                     return None;
                 }
-                check_violation(cand).ok().flatten()
+                let (cok, cout, ctrap, cerr, _, _) = eval_once(cand).ok()?;
+                check_eval(cok, cout, ctrap, cerr, cand).ok().flatten()
             });
             return Err(format!(
                 "QuickCheckFailed: law={} failed at seed #{seed_idx} (shrunk {orig_len} B -> {} B, counterexample={}): {shrunk_reason}",

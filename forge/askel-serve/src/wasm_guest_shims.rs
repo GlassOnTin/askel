@@ -705,9 +705,11 @@ fn main() {
     let mut stdin_bytes = Vec::new();
     io::stdin().read_to_end(&mut stdin_bytes).unwrap();
     let input = String::from_utf8_lossy(&stdin_bytes);
-    println!(\"{{{{\\\"cal_bytes\\\":{},\\\"input_len\\\":{}}}}}\", cal_txt.len(), input.trim().len());
+    println!(\"{{\\\"cal_bytes\\\":{},\\\"input_len\\\":{}}}\", cal_txt.len(), input.trim().len());
 }
 ```
+Note on `--quickcheck json`: QuickCheck feeds arbitrary strings (including `\"NaN\"`, `\"inf\"`, and non-numeric text);
+Rust `f64::parse(\"NaN\")` succeeds, so guard parsed numbers with `.is_finite()` before emitting JSON!
 "
 }
 
@@ -726,8 +728,9 @@ Usage:
   askel tool run <name> [flags]             execute a tool standalone at 0 MiB VRAM (--input, --input-file, -o, --hw)
   askel tool pipe <t1> <t2> [t3...] [flags] statically type-check and run a multi-stage WASIp2 pipeline
   askel tool inspect <name|file.ask>        inspect ML-DSA-65 signature, WASI audit, tests, laws, and source
+  askel tool history <name>                 display content-addressed version lineage (vN -> ... -> v1)
   askel tool verify [name|--all|file.ask]   re-verify ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox test/law replay
-  askel tool rollback <name>                atomically revert a tool to its previous content-addressed version
+  askel tool rollback <name> [--to <sha>]   atomically revert a tool by 1 step or to a specific historical hash
   askel tool rm <name> [--force]            remove a user-forged tool from the active store index
   askel tool import <name> <file.wasm>      audit, test, sign, and register a precompiled wasm32-wasip2 component
   askel tool blob-put [-q] <path>           store a file in the Content-Addressed Store (CAS) and print its SHA-256
@@ -741,33 +744,39 @@ Run `askel tool <subcmd> --help` (for example `askel tool forge --help`) for det
         "forge" => Some(
             "\
 usage: askel tool forge <name> <source_or_@file.rs> [options]
+  Tool names: 1..=48 chars matching `[a-z0-9][a-z0-9_-]*` (leading lowercase letter or digit).
 
 Options:
-  --desc, -d <text>             human description (required for Rust tools; auto-generated if omitted on DSL kernels)
+  --desc, -d <text>             human description (required on first Rust v1 forge; inherited on v2+ upgrades if omitted)
   --sig <in -> out>             explicit port signature (e.g. --sig \"csv -> json\"; overrides heuristic inference)
-  --test-in <stdin_text>        deterministic regression stdin (repeatable with paired --test-expect)
-  --test-expect <substr|json>   expected stdout substring (or JSON object subset when both parse as `{...}`)
-  --quickcheck, --law <law>     property check (64 inputs + binary-chop shrinking):
+  --test-in <stdin_text>        deterministic regression stdin (repeatable; optional for `unit -> *` tools)
+  --test-expect <substr|json>   expected stdout substring (or JSON object key-subset when stdout & expect parse as `{...}`)
+  --quickcheck, --law <law>     property check (64 generated inputs + binary-chop shrinking):
                                   no_trap | utf8 | json | p6 | idempotent | roundtrip:<inv> | bytes_roundtrip:<inv>
 
-Tier A - Zero-rustc in-process WASIp2 kernels (~1 ms compile, 0 host compiler):
+Tier A - Zero-rustc in-process WASIp2 kernels (~1 ms compile, ~5-8 KiB .wasm, 0 host compiler):
   1. `stream: in=<csv|pcm|tone> out=<csv|json|svg|pcm> [cas=<64hex>:<f32_count>] => <expr>`
-     - Variables: `x`, `i`, `n`, `prev`, `prev2`, `y_prev`, `y_prev2`, `freq`, `amp` (constants: `pi`, `tau`, `e`)
+     - Variables: `x` (current input), `i` (0-based index), `n` (sample count),
+                  `prev`, `prev2` (input `x[i-1]`, `x[i-2]`, init `0.0`),
+                  `y_prev`, `y_prev2` (output `y[i-1]`, `y[i-2]`, init `0.0`), `freq`, `amp` (constants: `pi`, `tau`, `e`)
      - Functions: `sin(x)`, `cos(x)`, `sqrt(x)`, `abs(x)`, `floor(x)`, `ceil(x)`, `round(x)`,
                   `min(a,b)`, `max(a,b)`, `clamp(x,lo,hi)`, `if(cond,t,f)`, `cas(idx)`, `fir()`
-     - Notes: `out=csv` formats samples to 4 decimals (`0.0000`); `out=json` emits fixed summary stats
-       `{count,min,max,mean,rms,peak}`; `cas=` reads raw 4-byte little-endian `f32` binary arrays
-       (for UTF-8/CSV text blobs or custom JSON schemas, use Tier B Rust `@file.rs` + `askel tool sdk`).
+     - Numeric/framing notes: stream arithmetic evaluates in `f32`; `out=csv` emits comma-separated `0.0000`
+       (4 decimals, no trailing newline, so `csv -> csv` pipes quantize intermediate values to 4 decimals);
+       `out=json` emits fixed summary stats `{count,min,max,mean,rms,peak}`; `cas=` reads raw 4-byte little-endian
+       `f32` binary arrays (for UTF-8/CSV text blobs or custom JSON schemas, use Tier B Rust `@file.rs` + `askel tool sdk`).
   2. `pipe: stage1 |> stage2 [|> stage3...]`
      - Statically type-checks adjacent `in -> out` ports and fuses calls via `askel:tools/compose@0.1.0`.
-  3. `shader: <W>x<H> r=<expr>; g=<expr>; b=<expr>`
+  3. `shader: <W>x<H> r=<expr>; g=<expr>; b=<expr>`  (infers signature `unit -> p6`)
      - Variables: `x`, `y`, `w`, `h` (pixels), `u`, `v` (normalized `0.0..1.0`), `t` (seconds from optional JSON stdin `{\"state\":{\"t\":...}}`).
+     - Output: Netpbm `P6\\n# state: {\"t\":0.0000}\\n<W> <H>\\n255\\n<RGB bytes>` (use a comment-aware P6 parser).
      - IMPORTANT: `r`, `g`, `b` evaluate directly to `0..255` byte channels (use `r=255.0*u`, NOT `r=u`).
 
-Tier B - Custom Rust WASIp2 (`@path/to/tool.rs`, compiled offline in `bwrap` via `rustc --target=wasm32-wasip2`):
+Tier B - Custom Rust WASIp2 (`@path/to/tool.rs`, ~50-150 KiB .wasm compiled offline in `bwrap` via `rustc --target=wasm32-wasip2`):
   - Run `askel tool sdk` to see auto-injected `askel_blobs`, `askel_tools`, and `askel_hw` guest APIs.
+  - Note: `--quickcheck json` feeds arbitrary strings including `\"NaN\"`; check `.is_finite()` on parsed floats.
   - Regression ratchet: prior test cases replay cumulatively on upgrades. Substring expectations match via
-    `contains`; JSON object expectations (`{...}`) also pass additive schema upgrades via JSON key-subset check.
+    `contains`; when both tool stdout and `--test-expect` parse as JSON `{...}` objects, key-subset matching allows additive v2+ fields.
 ",
         ),
         "sdk" | "wit" => Some(
@@ -845,8 +854,12 @@ usage: askel unpack <file.ask> [--trust-pubkey <64hex_or_full_pk> | --trust-auth
         ),
         "cartridge" | "inspect-cartridge" | "crb" => Some(
             "\
-usage: askel cartridge <inspect <file.ask> | pack <tool...> [-o out.ask] | unpack <file.ask> [trust_flags]>
-  Inspect, export, or import ML-DSA-65-signed `.ask` (`ASKELCB1`) stack cartridges without modifying host state on inspect.
+usage: askel cartridge <inspect <file.ask> | pack <tool...> [-o out.ask] [--blob <sha256>] | unpack <file.ask> [--trust-pubkey <64hex> | --trust-author]>
+  Inspect, export, or import ML-DSA-65-signed `.ask` (`ASKELCB1`) stack cartridges.
+  Trust flags on unpack:
+    (default)                 reject external author keys (`UntrustedAuthor`) with zero disk side effects
+    --trust-pubkey <64hex>    trust a specific author SHA-256 fingerprint (shown by `askel cartridge inspect`)
+    --trust-author            trust any valid ML-DSA-65-signed cartridge after WASI purity + test replay
 ",
         ),
         "import" => Some(
@@ -855,10 +868,17 @@ usage: askel tool import <name> <file.wasm> [--desc <text>] [--sig <in->out>] [-
   Audit (`0` net / `0` FS imports), self-test, ML-DSA-65-sign, and register a precompiled `wasm32-wasip2` component.
 ",
         ),
+        "history" | "versions" => Some(
+            "\
+usage: askel tool history <name>
+  Walk `<name>`'s content-addressed `prev_sha256` lineage and list reachable versions, hashes, test counts, and laws.
+",
+        ),
         "rollback" => Some(
             "\
-usage: askel tool rollback <name>
-  Atomically revert `<name>` to its previous content-addressed `prev_sha256` version and test suite.
+usage: askel tool rollback <name> [--to <sha256_prefix>]
+  Atomically revert `<name>` by one step (`prev_sha256`), or jump back to a specific historical hash prefix
+  listed by `askel tool history <name>`.
 ",
         ),
         "rm" | "delete" | "remove" => Some(
@@ -1042,6 +1062,98 @@ pub fn parse_unpack_cli_args(
     Ok((path, policy))
 }
 
+/// Format the content-addressed version lineage (`vN (active) -> ... -> v1`) of `name` (`askel tool history <name>`).
+pub fn format_tool_history(
+    store: &crate::wasm_tool_store::WasmToolStore,
+    name: &str,
+) -> Result<String, String> {
+    let cur = store.inspect_tool(name)?.entry;
+    let mut out = format!("version history for '{}' (store {}):\n", cur.name, store.root_dir().display());
+    out.push_str(&format!(
+        "  * v{:<2} {}  {:>7} B  tests={:<2}  laws={:?}  (active)\n",
+        cur.version,
+        &cur.sha256[..12.min(cur.sha256.len())],
+        cur.byte_len,
+        cur.test_cases.len(),
+        cur.quickcheck_laws,
+    ));
+    let mut cursor = cur.prev_sha256;
+    let mut depth = 0usize;
+    while let Some(sha) = cursor {
+        if depth >= 32 {
+            break;
+        }
+        depth += 1;
+        let blob_p = store.root_dir().join("blobs").join(format!("{sha}.wasm"));
+        let meta_p = store.root_dir().join("meta").join(format!("{sha}.json"));
+        let blen = fs::metadata(&blob_p).map(|m| m.len()).unwrap_or(0);
+        if let Ok(raw) = fs::read_to_string(&meta_p) {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let ver = doc.get("version").and_then(serde_json::Value::as_u64).unwrap_or(1);
+                let tcnt = doc.get("test_cases").and_then(serde_json::Value::as_array).map(Vec::len).unwrap_or(0);
+                let laws: Vec<String> = doc
+                    .get("quickcheck_laws")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| a.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "    v{:<2} {}  {:>7} B  tests={:<2}  laws={:?}  (rollback --to {})\n",
+                    ver,
+                    &sha[..12.min(sha.len())],
+                    blen,
+                    tcnt,
+                    laws,
+                    &sha[..12.min(sha.len())],
+                ));
+                cursor = doc
+                    .get("prev_sha256")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                continue;
+            }
+        }
+        out.push_str(&format!("    v?  {}  {:>7} B\n", &sha[..12.min(sha.len())], blen));
+        break;
+    }
+    Ok(out)
+}
+
+/// Roll `<name>` back by 1 step (`target_prefix == None`) or atomically step back to a historical
+/// `sha256` prefix (`--to <sha_prefix>`), restoring the original store pins on mismatch.
+pub fn rollback_tool_to_prefix(
+    store: &crate::wasm_tool_store::WasmToolStore,
+    name: &str,
+    target_prefix: Option<&str>,
+) -> Result<crate::wasm_tool_store::WasmToolEntry, String> {
+    let Some(raw_pfx) = target_prefix.map(str::trim).filter(|s| !s.is_empty()) else {
+        return store.rollback_tool(name);
+    };
+    let pfx = raw_pfx.to_ascii_lowercase();
+    if pfx.len() < 6 || !pfx.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("InvalidHashPrefix: expected >= 6 hex chars for `--to`, got '{raw_pfx}'"));
+    }
+    let cur = store.inspect_tool(name)?.entry;
+    if cur.sha256.starts_with(&pfx) {
+        return Ok(cur);
+    }
+    let snap = store.snapshot_tool_pins()?;
+    for _ in 0..32 {
+        match store.rollback_tool(name) {
+            Ok(entry) if entry.sha256.starts_with(&pfx) => return Ok(entry),
+            Ok(_) => continue,
+            Err(_) => {
+                let _ = store.restore_tool_pins(&snap);
+                return Err(format!(
+                    "RollbackTargetNotFound: hash prefix '{pfx}' not found in '{name}' lineage (run `askel tool history {name}`)"
+                ));
+            }
+        }
+    }
+    let _ = store.restore_tool_pins(&snap);
+    Err(format!("RollbackTargetNotFound: hash prefix '{pfx}' exceeded 32-step lineage cap"))
+}
+
 #[cfg(test)]
 mod ux_feedback_tests {
     use super::*;
@@ -1210,6 +1322,60 @@ mod ux_feedback_tests {
         let b_insp = store_b.inspect_tool("judge_evol").unwrap();
         assert_eq!(b_insp.entry.version, 2, "unpacked v2 tool must preserve version=2");
         assert_eq!(b_insp.entry.quickcheck_laws, vec!["json".to_string()]);
+
+        // 9. Compile & run the VERBATIM fenced Rust example from `askel tool sdk` (`--quickcheck json`)!
+        let fence_start = sdk.find("```rust\n").expect("sdk rust fence") + "```rust\n".len();
+        let fence_end = sdk[fence_start..].find("\n```").expect("sdk rust fence close") + fence_start;
+        let sdk_example_rs = sdk[fence_start..fence_end]
+            .replace("<64-hex-sha256-from-askel-tool-blob-put>", &txt_blob.sha256);
+        let sdk_forged = store_a
+            .forge_tool_with_cases_and_law(
+                "sdk-doc-example",
+                "Verbatim SDK example test",
+                &sdk_example_rs,
+                "1.0,2.0",
+                r#"{"cal_bytes":32,"input_len":7}"#,
+                &[],
+                Some("json"),
+            )
+            .expect("verbatim `askel tool sdk` example must compile and emit valid single-brace JSON");
+        assert_eq!(sdk_forged.entry.version, 1);
+
+        // 10. QuickCheck trap diagnostic includes `guest_stderr`
+        let stderr_trap_rs = r#"
+            use std::io::{self, Read};
+            fn main() {
+                let mut s = String::new();
+                let _ = io::stdin().read_to_string(&mut s);
+                if s.contains('a') {
+                    eprintln!("invalid CSV sample 'a'");
+                    std::process::exit(1);
+                }
+                println!("{{}}");
+            }
+        "#;
+        let qc_err = store_a
+            .forge_tool_with_cases_and_law("qc_stderr_probe", "stderr probe", stderr_trap_rs, "", "{}", &[], Some("json"))
+            .unwrap_err();
+        assert!(qc_err.contains("guest_stderr=") && qc_err.contains("invalid CSV sample"), "qc_err={qc_err}");
+
+        // 11. Upgrading an existing Rust tool with empty `--desc` inherits prior `[csv -> json]` description,
+        //     `format_tool_history` shows v3 -> v2 -> v1, and `rollback_tool_to_prefix` jumps v3 -> v1!
+        let v3_valid = r#"
+            fn main() {
+                println!("{{\"sample_count\":3,\"iso_zone\":\"NOMINAL\",\"margin_mm_s\":5.7062,\"rev\":3}}");
+            }
+        "#;
+        let j3 = store_a
+            .forge_tool("judge_evol", "", v3_valid, "0.1,0.2,0.1", r#""rev":3"#)
+            .expect("upgrade without --desc must inherit v2 description");
+        assert_eq!(j3.entry.version, 3);
+        assert_eq!(ArrowSig::infer_for_entry(&j3.entry, None).to_string(), "csv -> json");
+        let hist = format_tool_history(&store_a, "judge_evol").unwrap();
+        assert!(hist.contains("v3") && hist.contains("v2") && hist.contains("v1"), "hist={hist}");
+        let jumped = rollback_tool_to_prefix(&store_a, "judge_evol", Some(&j1.entry.sha256[..8])).unwrap();
+        assert_eq!(jumped.version, 1);
+        assert_eq!(jumped.sha256, j1.entry.sha256);
 
         let _ = fs::remove_dir_all(&base);
     }
