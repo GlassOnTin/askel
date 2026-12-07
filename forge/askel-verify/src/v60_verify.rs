@@ -39,7 +39,7 @@ fn audit_docs_and_links() -> Result<(), String> {
         }
     }
     for req_link in [
-        "assets/askel-hero.svg",
+        "assets/askel-hero.webp",
         "VISION.md",
         "SECURITY.md",
         "AGENTS.md",

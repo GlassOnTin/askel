@@ -1233,10 +1233,13 @@ impl WasmToolStore {
         quickcheck_law: Option<&str>,
     ) -> Result<ForgeOutcome, String> {
         validate_tool_name(name)?;
-        let parsed_law = match quickcheck_law.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(spec) => Some(QuickCheckLaw::parse(spec)?),
-            None => None,
-        };
+        let parsed_laws: Vec<QuickCheckLaw> = quickcheck_law
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(QuickCheckLaw::parse)
+            .collect::<Result<Vec<_>, _>>()?;
         let map = self.read_index_map()?;
         let prev_entry = if let Some(prev) = map.get(name) {
             self.verify_entry_signature(prev)?;
@@ -1358,7 +1361,7 @@ impl WasmToolStore {
             .as_ref()
             .map(|p| p.quickcheck_laws.clone())
             .unwrap_or_default();
-        if let Some(ref law) = parsed_law {
+        for law in &parsed_laws {
             let lbl = law.label();
             if !cumulative_laws.contains(&lbl) {
                 cumulative_laws.push(lbl);

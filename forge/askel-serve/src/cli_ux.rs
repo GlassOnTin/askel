@@ -904,6 +904,7 @@ pub enum ToolsSubcommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiSubcommand {
     Index,
+    Root { tool: String },
     Open { tool: String, path: Option<String> },
     Stop,
 }
@@ -1125,6 +1126,9 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
         "/ui" => match rest.as_slice() {
             [] => Some(SlashCommand::Ui(UiSubcommand::Index)),
             ["stop"] => Some(SlashCommand::Ui(UiSubcommand::Stop)),
+            ["--root", tool] => Some(SlashCommand::Ui(UiSubcommand::Root {
+                tool: (*tool).to_string(),
+            })),
             ["--tty", tool] => Some(SlashCommand::Gfx {
                 tool: (*tool).to_string(),
                 protocol: None,
@@ -1144,7 +1148,7 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
                 path: Some((*path).to_string()),
             })),
             _ => Some(SlashCommand::Unknown(
-                "usage: /ui [tool [workspace_path] | --tty <tool> [path] | stop]".into(),
+                "usage: /ui [--root <tool> | tool [workspace_path] | --tty <tool> [path] | stop]".into(),
             )),
         },
         "/gfx" => match rest.as_slice() {

@@ -129,6 +129,7 @@ fn print_main_help() {
          \x20 askel verify [tool|ask]     re-verify ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
          \x20 askel hw                    passive /sys hardware capability scan (0 /dev opens)\n\
          \x20 askel trace <img.png|ppm>   trace raster image into editable SVG at 0 MiB VRAM (Unlimited-SVG)\n\
+         \x20 askel ui [--root <tool>]    serve self-hosted WASIp2 web interface on 127.0.0.1 (0 host HTML chrome)\n\
          \x20 askel gfx <tool> [args]     run a shared WASIp2 graphical app in terminal (0 MiB VRAM)\n\
          \x20 askel demo [--auto]         guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)\n\
          \x20 askel test [dir]            run contained bwrap `cargo test --offline` (no model needed)\n\
@@ -342,21 +343,33 @@ fn handle_ui_subcommand(
                 println!("loopback UI server is not running");
             }
         }
-        UiSubcommand::Index | UiSubcommand::Open { .. } => {
+        UiSubcommand::Index | UiSubcommand::Root { .. } | UiSubcommand::Open { .. } => {
             let Some(store) = store_arc else {
                 eprintln!("shared WASIp2 tool store unavailable");
                 return;
             };
-            if let UiSubcommand::Open { tool, .. } = sub {
-                if !store.has_tool(tool) {
-                    eprintln!(
-                        "WASIp2 tool '{tool}' not registered (use /tools to list or ask the model to forge it)"
-                    );
-                    return;
+            match sub {
+                UiSubcommand::Root { tool } | UiSubcommand::Open { tool, .. } => {
+                    if !store.has_tool(tool) {
+                        eprintln!(
+                            "WASIp2 tool '{tool}' not registered (use /tools to list or ask the model to forge it)"
+                        );
+                        return;
+                    }
                 }
+                _ => {}
             }
+            let init_root = match sub {
+                UiSubcommand::Root { tool } => Some(tool.clone()),
+                _ => None,
+            };
             if ui_srv.is_none() {
-                match WasmUiServer::start(Arc::clone(store), active_ws_root.clone(), DEFAULT_UI_BIND) {
+                match WasmUiServer::start_with_root(
+                    Arc::clone(store),
+                    active_ws_root.clone(),
+                    DEFAULT_UI_BIND,
+                    init_root.clone(),
+                ) {
                     Ok(srv) => *ui_srv = Some(srv),
                     Err(e) => {
                         eprintln!("failed to start loopback UI server: {e}");
@@ -366,10 +379,18 @@ fn handle_ui_subcommand(
             }
             if let Some(ref srv) = ui_srv {
                 srv.set_workspace_root(active_ws_root);
+                if let Some(rt) = init_root {
+                    srv.set_root_tool(Some(rt));
+                }
                 let base = srv.base_url();
                 match sub {
                     UiSubcommand::Index => {
                         println!("wasm ui ready · {base}/ (127.0.0.1 loopback, 0 net/FS WASI imports)");
+                    }
+                    UiSubcommand::Root { tool } => {
+                        println!(
+                            "wasm root ui ready · {base}/ -> {tool}.wasm (0 host HTML chrome · topology: {base}/api/tools)"
+                        );
                     }
                     UiSubcommand::Open { tool, path } => {
                         let qs = match path.as_deref() {
@@ -2860,6 +2881,7 @@ pub(crate) fn run() -> Result<(), String> {
                             | "tour"
                             | "trace"
                             | "hw"
+                            | "ui"
                             | "gfx"
                             | "help"
                     )
@@ -2883,6 +2905,10 @@ pub(crate) fn run() -> Result<(), String> {
     match pos.first().map(String::as_str) {
         Some("help") => {
             if let Some(topic) = pos.get(1).map(String::as_str) {
+                if topic == "ui" {
+                    print_ui_cli_help();
+                    return Ok(());
+                }
                 if let Some(txt) = askel_serve::wasm_guest_shims::format_tool_cli_help(
                     if topic == "tool" || topic == "tools" {
                         pos.get(2).map(String::as_str)
@@ -3023,6 +3049,7 @@ pub(crate) fn run() -> Result<(), String> {
             }
             run_trace_command(&pos[1..], cfg.threads)
         }
+        Some("ui") => run_ui_cli_command(&pos[1..], sub_has_help),
         Some("gfx") => {
             if sub_has_help {
                 println!("usage: askel gfx <tool> [kitty|iterm2|sixel|blocks] [path_or_hw:cdrom]");
@@ -3176,6 +3203,194 @@ fn run_trace_command(args: &[String], threads: usize) -> Result<(), String> {
         println!("{}", tr.svg);
     }
     Ok(())
+}
+
+fn print_ui_cli_help() {
+    println!(
+        "askel ui - serve self-hosted W^X WASIp2 web interfaces on 127.0.0.1 (0 host HTML chrome)\n\
+         \n\
+         Usage:\n\
+         \x20 askel ui --root <tool> --check                verify self-hosted root WASIp2 UI + /api/tools over loopback\n\
+         \x20 askel ui --root <tool> [--port <port>]        serve <tool>.wasm raw at GET / on 127.0.0.1 (default :18791)\n\
+         \x20 askel ui [--bind 127.0.0.1:<port>]            serve loopback WASIp2 tool index & endpoints\n\
+         \n\
+         Options:\n\
+         \x20 --root <tool>           mount <tool>.wasm directly at GET / (0 lines of host Rust HTML/CSS chrome)\n\
+         \x20 --bind <127.0.0.1:port> loopback address (default: 127.0.0.1:18791; use :0 for ephemeral port)\n\
+         \x20 --port <port>           shorthand for --bind 127.0.0.1:<port>\n\
+         \x20 --check                 perform live loopback GET / and GET /api/tools self-check and exit 0\n\
+         \x20 --duration-secs <secs>  stop server cleanly after <secs> seconds (useful for automated tests/captures)\n\
+         \n\
+         Loopback Contract & Machine Endpoints (strict 127.0.0.1 + CSP `default-src 'none'; connect-src 'self'`):\n\
+         \x20 - Root UI stdin on GET /: JSON {{\"request\":{{\"method\":\"GET\",\"path\":\"/\",\"query\":{{...}}}},\"topology\":{{...}}}}\n\
+         \x20 - Root UI stdout: raw `<!doctype html>...` (or `<svg...` / `P6`) served verbatim. Use inline `<style>`,\n\
+         \x20   `<script>`, and `<svg>` only (external CDNs/fonts are blocked by CSP).\n\
+         \x20 - GET  /api/tools         JSON topology DAG: {{ root_tool, tool_count, starter_count, custom_count,\n\
+         \x20                           edge_count, tools: [{{ name, version, sha256, byte_len, max_fuel, tests,\n\
+         \x20                           quickcheck_laws, in_type, out_type, sig, starter, is_root_ui, capabilities,\n\
+         \x20                           callees, pipeline_stages, description }}], edges: [{{ from, to, callee,\n\
+         \x20                           caller, kind, port }}] }}\n\
+         \x20 - GET  /api/session       JSON session summary {{ version, root_tool, zero_host_html_chrome, ... }}\n\
+         \x20 - GET  /api/run/<tool>?input=<str>  or  POST /api/run/<tool> (raw body -> stdin):\n\
+         \x20                           executes <tool>.wasm and auto-serves Netpbm P6 as `image/png` (usable\n\
+         \x20                           directly in `<img src=\"/api/run/<tool>?input=...\">`), `<svg` as\n\
+         \x20                           `image/svg+xml`, JSON as `application/json`, or text as `text/plain`.\n\
+         \x20 - POST /api/step/<tool>   stateful `{{state, event}}` JSON UI protocol\n\
+         \x20 - GET  /stream/<tool>?fps=20  live `multipart/x-mixed-replace` PNG stream for P6 tools"
+    );
+}
+
+fn loopback_get(addr: std::net::SocketAddr, path: &str) -> Result<(u16, String, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).map_err(|e| format!("write {path}: {e}"))?;
+    s.flush().map_err(|e| format!("flush {path}: {e}"))?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).map_err(|e| format!("read {path}: {e}"))?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response from {path}"))?;
+    let hdr = String::from_utf8_lossy(&raw[..sep]).into_owned();
+    let status = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, hdr, raw[sep + 4..].to_vec()))
+}
+
+fn run_ui_cli_command(args: &[String], has_help: bool) -> Result<(), String> {
+    if has_help {
+        print_ui_cli_help();
+        return Ok(());
+    }
+    let mut root_tool: Option<String> = None;
+    let mut bind_addr = DEFAULT_UI_BIND.to_string();
+    let mut check_only = false;
+    let mut duration_secs: Option<u64> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" if i + 1 < args.len() => {
+                root_tool = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--bind" if i + 1 < args.len() => {
+                bind_addr = args[i + 1].clone();
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                let p = args[i + 1]
+                    .parse::<u16>()
+                    .map_err(|e| format!("invalid --port '{}': {e}", args[i + 1]))?;
+                bind_addr = format!("127.0.0.1:{p}");
+                i += 2;
+            }
+            "--check" => {
+                check_only = true;
+                i += 1;
+            }
+            "--duration-secs" if i + 1 < args.len() => {
+                let s = args[i + 1]
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --duration-secs '{}': {e}", args[i + 1]))?;
+                duration_secs = Some(s);
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown `askel ui` flag '{other}' (run `askel ui --help`)"
+                ));
+            }
+            positional if root_tool.is_none() => {
+                root_tool = Some(positional.to_string());
+                i += 1;
+            }
+            extra => {
+                return Err(format!(
+                    "unexpected argument '{extra}' to `askel ui` (run `askel ui --help`)"
+                ));
+            }
+        }
+    }
+
+    let store = Arc::new(WasmToolStore::open_default()?);
+    let cwd = env::current_dir().ok();
+
+    if check_only {
+        let mut srv =
+            WasmUiServer::start_with_root(Arc::clone(&store), cwd, "127.0.0.1:0", root_tool.clone())?;
+        let addr = srv.local_addr();
+        let (st_root, hdr_root, body_root) = loopback_get(addr, "/")?;
+        let (st_topo, _hdr_topo, body_topo) = loopback_get(addr, "/api/tools")?;
+        srv.shutdown();
+        if st_root != 200 {
+            return Err(format!(
+                "ui check failed: GET / returned HTTP {st_root}: {}",
+                String::from_utf8_lossy(&body_root)
+            ));
+        }
+        if body_root.is_empty() {
+            return Err("ui check failed: GET / returned 0 bytes".into());
+        }
+        if st_topo != 200 {
+            return Err(format!("ui check failed: GET /api/tools returned HTTP {st_topo}"));
+        }
+        let topo: serde_json::Value = serde_json::from_slice(&body_topo)
+            .map_err(|e| format!("ui check failed: /api/tools invalid JSON: {e}"))?;
+        let header_val = |key: &str| -> String {
+            let prefix = format!("{}:", key.to_ascii_lowercase());
+            hdr_root
+                .lines()
+                .find_map(|l| {
+                    if l.to_ascii_lowercase().starts_with(&prefix) {
+                        l.split_once(':').map(|(_, v)| v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let ctype = header_val("content-type");
+        let sha = header_val("x-wasm-sha256");
+        let sha12 = &sha[..sha.len().min(12)];
+        let ver = header_val("x-wasm-version");
+        let us = header_val("x-wasm-exec-us");
+        let fuel = header_val("x-wasm-fuel");
+        let root_lbl = root_tool.as_deref().unwrap_or("<index>");
+        println!(
+            "ui check ok · root={root_lbl} v{ver} ({sha12}) · {} B ({ctype}) · {us} µs · fuel={fuel} · topology={} tools ({} custom, {} edges) · 0 host HTML chrome",
+            body_root.len(),
+            topo["tool_count"].as_u64().unwrap_or(0),
+            topo["custom_count"].as_u64().unwrap_or(0),
+            topo["edge_count"].as_u64().unwrap_or(0),
+        );
+        return Ok(());
+    }
+
+    let mut srv = WasmUiServer::start_with_root(Arc::clone(&store), cwd, &bind_addr, root_tool.clone())?;
+    let base = srv.base_url();
+    match root_tool.as_deref() {
+        Some(rt) => println!(
+            "askel ui listening on {base}/ -> {rt}.wasm (0 host HTML chrome · topology: {base}/api/tools)"
+        ),
+        None => println!("askel ui listening on {base}/ (127.0.0.1 loopback)"),
+    }
+    let _ = io::stdout().flush();
+
+    if let Some(secs) = duration_secs {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        srv.shutdown();
+        return Ok(());
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
 }
 
 fn main() {

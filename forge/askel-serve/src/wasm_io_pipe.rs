@@ -592,7 +592,22 @@ pub fn run_forge_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Strin
         print!("{}", crate::wasm_guest_shims::format_tool_cli_help(Some("forge")).unwrap_or(""));
         return Ok(());
     }
-    let p = crate::wasm_guest_shims::parse_forge_cli_args(args)?;
+    let mut p = crate::wasm_guest_shims::parse_forge_cli_args(args)?;
+    // If `--sig` was supplied without `--desc` on a v2+ upgrade (`p.desc == "[in -> out]"`),
+    // preserve the existing prose description after the updated signature prefix.
+    if p.desc.starts_with('[') && p.desc.ends_with(']') {
+        if let Ok(prev) = store.inspect_tool(&p.name) {
+            let old = prev.entry.description.trim();
+            let prose = if let Some(rb) = old.find(']').filter(|_| old.starts_with('[')) {
+                old[rb + 1..].trim()
+            } else {
+                old
+            };
+            if !prose.is_empty() {
+                p.desc = format!("{} {prose}", p.desc);
+            }
+        }
+    }
     let (first_in, first_exp, extra) = match p.cases.split_first() {
         Some((first, rest)) => (first.input.as_str(), first.expected_output_substr.as_str(), rest),
         None => ("", "", &[][..]),

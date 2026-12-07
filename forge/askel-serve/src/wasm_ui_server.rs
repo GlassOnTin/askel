@@ -15,7 +15,7 @@
 //!      a `window.crucible.step(...)` `postMessage` bridge for custom Canvas2D / WebGPU / WebAudio
 //!      experiences.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -29,6 +29,8 @@ use serde_json::{json, Value};
 
 use crate::hw_bus::{is_hw_bus_spec, open_linux_hw_bus};
 use crate::sandbox_exec::read_workspace_file_nofollow;
+use crate::wasm_cartridge::discover_composed_callees;
+use crate::wasm_laws::ArrowSig;
 use crate::wasm_tool_store::{validate_tool_name, WasmToolStore};
 
 pub const DEFAULT_UI_BIND: &str = "127.0.0.1:18791";
@@ -221,6 +223,7 @@ pub struct WasmUiServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     workspace_root: Arc<Mutex<Option<PathBuf>>>,
+    root_tool: Arc<Mutex<Option<String>>>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -238,6 +241,23 @@ impl WasmUiServer {
         initial_workspace: Option<PathBuf>,
         preferred_bind: &str,
     ) -> Result<Self, String> {
+        Self::start_with_root(store, initial_workspace, preferred_bind, None)
+    }
+
+    /// Start the loopback UI server with an optional self-hosted `WASIp2` `root_tool` mounted
+    /// directly at `GET /` (`0` host Rust HTML wrapper chrome).
+    pub fn start_with_root(
+        store: Arc<WasmToolStore>,
+        initial_workspace: Option<PathBuf>,
+        preferred_bind: &str,
+        initial_root_tool: Option<String>,
+    ) -> Result<Self, String> {
+        if let Some(ref rt) = initial_root_tool {
+            validate_tool_name(rt)?;
+            if !store.has_tool(rt) {
+                return Err(format!("ToolNotFound: root WASIp2 UI tool '{rt}' is not registered"));
+            }
+        }
         let parsed: SocketAddr = preferred_bind
             .parse()
             .map_err(|e| format!("invalid UI bind address '{preferred_bind}': {e}"))?;
@@ -267,6 +287,8 @@ impl WasmUiServer {
         let stop_bg = Arc::clone(&stop);
         let ws_root = Arc::new(Mutex::new(initial_workspace));
         let ws_bg = Arc::clone(&ws_root);
+        let root_tool = Arc::new(Mutex::new(initial_root_tool));
+        let root_bg = Arc::clone(&root_tool);
         let active_conns = Arc::new(AtomicUsize::new(0));
 
         let accept_thread = thread::Builder::new()
@@ -288,10 +310,17 @@ impl WasmUiServer {
                             active_conns.fetch_add(1, Ordering::Relaxed);
                             let st_clone = Arc::clone(&store);
                             let ws_clone = Arc::clone(&ws_bg);
+                            let rt_clone = Arc::clone(&root_bg);
                             let stop_conn = Arc::clone(&stop_bg);
                             let cnt_clone = Arc::clone(&active_conns);
                             let _ = thread::spawn(move || {
-                                handle_connection(stream, &st_clone, &ws_clone, &stop_conn);
+                                handle_connection(
+                                    stream,
+                                    &st_clone,
+                                    &ws_clone,
+                                    &rt_clone,
+                                    &stop_conn,
+                                );
                                 cnt_clone.fetch_sub(1, Ordering::Relaxed);
                             });
                         }
@@ -310,6 +339,7 @@ impl WasmUiServer {
             addr,
             stop,
             workspace_root: ws_root,
+            root_tool,
             accept_thread: Some(accept_thread),
         })
     }
@@ -326,6 +356,16 @@ impl WasmUiServer {
         if let Ok(mut g) = self.workspace_root.lock() {
             *g = root;
         }
+    }
+
+    pub fn set_root_tool(&self, root: Option<String>) {
+        if let Ok(mut g) = self.root_tool.lock() {
+            *g = root;
+        }
+    }
+
+    pub fn root_tool(&self) -> Option<String> {
+        self.root_tool.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn shutdown(&mut self) {
@@ -376,10 +416,11 @@ fn handle_connection(
     stream: TcpStream,
     store: &WasmToolStore,
     ws_root: &Mutex<Option<PathBuf>>,
+    root_tool_mtx: &Mutex<Option<String>>,
     stop: &AtomicBool,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
@@ -399,6 +440,7 @@ fn handle_connection(
 
     let mut host_hdr = String::new();
     let mut origin_hdr: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
     let mut content_len: usize = 0;
 
     loop {
@@ -416,6 +458,7 @@ fn handle_connection(
             match kl.as_str() {
                 "host" => host_hdr = vv.to_string(),
                 "origin" => origin_hdr = Some(vv.to_string()),
+                "sec-fetch-site" => sec_fetch_site = Some(vv.to_ascii_lowercase()),
                 "content-length" => content_len = vv.parse::<usize>().unwrap_or(0),
                 _ => {}
             }
@@ -429,6 +472,16 @@ fn handle_connection(
             "text/plain; charset=utf-8",
             &[],
             b"Forbidden Host header",
+        );
+        return;
+    }
+    if sec_fetch_site.as_deref() == Some("cross-site") {
+        let _ = write_http_response(
+            stream,
+            403,
+            "text/plain; charset=utf-8",
+            &[],
+            b"Forbidden cross-site Sec-Fetch-Site",
         );
         return;
     }
@@ -471,17 +524,72 @@ fn handle_connection(
     };
     let query = parse_query_map(query_str);
     let active_ws = ws_root.lock().ok().and_then(|g| g.clone());
+    let active_root = root_tool_mtx.lock().ok().and_then(|g| g.clone());
 
     match (method, clean_path) {
         ("GET", "/") => {
-            let html = render_index_html(store);
+            if let Some(ref root_name) = active_root {
+                handle_raw_root_get(stream, store, root_name, &query, active_ws.as_deref());
+            } else {
+                let html = render_index_html(store);
+                let _ = write_http_response(
+                    stream,
+                    200,
+                    "text/html; charset=utf-8",
+                    &[],
+                    html.as_bytes(),
+                );
+            }
+        }
+        ("GET", "/api/tools") | ("GET", "/api/topology") => {
+            let snap = build_topology_snapshot_json(store, active_root.as_deref());
             let _ = write_http_response(
                 stream,
                 200,
-                "text/html; charset=utf-8",
+                "application/json",
                 &[],
-                html.as_bytes(),
+                snap.to_string().as_bytes(),
             );
+        }
+        ("GET", "/api/session") => {
+            let snap = build_topology_snapshot_json(store, active_root.as_deref());
+            let sess = json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "root_tool": active_root,
+                "zero_host_html_chrome": active_root.is_some(),
+                "workspace": active_ws.as_ref().map(|p| p.display().to_string()),
+                "tool_count": snap["tool_count"],
+                "starter_count": snap["starter_count"],
+                "custom_count": snap["custom_count"],
+                "edge_count": snap["edge_count"],
+            });
+            let _ = write_http_response(
+                stream,
+                200,
+                "application/json",
+                &[],
+                sess.to_string().as_bytes(),
+            );
+        }
+        ("GET", p) if p.starts_with("/raw/") => {
+            let tool = p.trim_start_matches("/raw/").trim();
+            let input_bytes = query
+                .get("input")
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default();
+            handle_raw_tool_invoke(stream, store, tool, &query, active_ws.as_deref(), &input_bytes);
+        }
+        ("GET", p) if p.starts_with("/api/run/") => {
+            let tool = p.trim_start_matches("/api/run/").trim();
+            let input_bytes = query
+                .get("input")
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_default();
+            handle_raw_tool_invoke(stream, store, tool, &query, active_ws.as_deref(), &input_bytes);
+        }
+        ("POST", p) if p.starts_with("/api/run/") => {
+            let tool = p.trim_start_matches("/api/run/").trim();
+            handle_raw_tool_invoke(stream, store, tool, &query, active_ws.as_deref(), &body);
         }
         ("GET", p) if p.starts_with("/ui/") => {
             let tool = p.trim_start_matches("/ui/").trim();
@@ -649,7 +757,13 @@ fn handle_step_post(
         .map(String::as_str)
         .filter(|s| is_hw_bus_spec(s))
         .map(open_linux_hw_bus);
-    let out = match store.invoke_tool_with_hw_bus(tool, &stdin_bytes, hw_bus) {
+    let out = match store.invoke_tool_with_options(
+        tool,
+        &[],
+        &stdin_bytes,
+        askel_runtime::sandbox::WasmResourceLimits::compute(),
+        hw_bus,
+    ) {
         Ok(o) => o,
         Err(e) => {
             let _ = write_http_response(
@@ -858,7 +972,13 @@ fn handle_mjpeg_png_stream(
         let Ok(stdin_bytes) = prepare_stdin_payload(req_json.to_string().as_bytes(), query, active_ws) else {
             break;
         };
-        let Ok(out) = store.invoke_tool_with_hw_bus(tool, &stdin_bytes, hw_bus.clone()) else {
+        let Ok(out) = store.invoke_tool_with_options(
+            tool,
+            &[],
+            &stdin_bytes,
+            askel_runtime::sandbox::WasmResourceLimits::compute(),
+            hw_bus.clone(),
+        ) else {
             break;
         };
         if !out.ok {
@@ -901,6 +1021,325 @@ fn handle_mjpeg_png_stream(
             thread::sleep(frame_interval - elapsed);
         }
     }
+}
+
+fn is_starter_tool_name(name: &str) -> bool {
+    matches!(name, "code_outline" | "svg_render" | "statement-parse")
+        || crate::wasm_prelude_forge::prelude_seed_specs()
+            .iter()
+            .any(|(n, ..)| *n == name)
+}
+
+fn extract_pipe_stages(src: &str, known: &BTreeSet<String>) -> Vec<String> {
+    for line in src.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("pipe:") {
+            let mut stages = Vec::new();
+            for raw_stage in rest.split("|>") {
+                let stage = raw_stage
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c: char| matches!(c, ';' | ',' | ')'));
+                let base = stage.split('@').next().unwrap_or(stage);
+                if known.contains(base) {
+                    stages.push(base.to_string());
+                }
+            }
+            return stages;
+        }
+        break;
+    }
+    Vec::new()
+}
+
+/// Build a structured JSON snapshot of the `WasmToolStore` functional topology DAG (`tools` + `edges`)
+/// for self-hosted `WASIp2` web interfaces (`GET /api/tools`, `GET /api/topology`, and `GET /` `stdin`).
+pub fn build_topology_snapshot_json(store: &WasmToolStore, root_tool: Option<&str>) -> Value {
+    let entries = store.list_tools().unwrap_or_default();
+    let known: BTreeSet<String> = entries.iter().map(|e| e.name.clone()).collect();
+    let mut out_types: BTreeMap<String, String> = BTreeMap::new();
+    let mut tool_docs = Vec::with_capacity(entries.len());
+    let mut raw_edges: Vec<(String, String, String)> = Vec::new();
+    let mut starter_count = 0usize;
+    let mut custom_count = 0usize;
+
+    // First pass: infer arrow signatures so edge port labels resolve accurately.
+    let mut sigs: BTreeMap<String, ArrowSig> = BTreeMap::new();
+    for e in &entries {
+        let sig = ArrowSig::infer_for_entry(e, None);
+        out_types.insert(e.name.clone(), sig.output.clone());
+        sigs.insert(e.name.clone(), sig);
+    }
+
+    for e in &entries {
+        let starter = is_starter_tool_name(&e.name);
+        if starter {
+            starter_count += 1;
+        } else {
+            custom_count += 1;
+        }
+        let sig = sigs
+            .get(&e.name)
+            .cloned()
+            .unwrap_or_else(|| ArrowSig::infer_for_entry(e, None));
+
+        let mut caps: Vec<&'static str> = Vec::new();
+        let mut callees: Vec<String> = Vec::new();
+        let mut pipe_stages: Vec<String> = Vec::new();
+
+        let rust_source = e
+            .source_sha256
+            .as_ref()
+            .and_then(|_| std::fs::read_to_string(store.root_dir().join("sources").join(format!("{}.rs", e.sha256))).ok());
+        if let Ok((_verified_entry, wasm_bytes)) = store.read_verified_entry_and_blob(&e.name) {
+            let has_subslice = |needle: &[u8]| wasm_bytes.windows(needle.len()).any(|w| w == needle);
+            let has_compose = has_subslice(b"askel:tools/");
+            if has_compose {
+                caps.push("compose");
+            }
+            if has_subslice(b"askel:blobs/") {
+                caps.push("blobs/cas");
+            }
+            if has_subslice(b"askel:hw/") {
+                caps.push("hw/bus");
+            }
+            if let Some(ref src) = rust_source {
+                pipe_stages = extract_pipe_stages(src, &known);
+            }
+            let mut dep_set: BTreeSet<String> = discover_composed_callees(
+                &e.name,
+                has_compose || !pipe_stages.is_empty(),
+                &wasm_bytes,
+                rust_source.as_deref(),
+                &known,
+            )
+            .into_iter()
+            .collect();
+            for st in &pipe_stages {
+                if st != &e.name {
+                    dep_set.insert(st.clone());
+                }
+            }
+            callees = dep_set.into_iter().collect();
+        }
+        if caps.is_empty() {
+            caps.push("pure");
+        }
+
+        for c in &callees {
+            raw_edges.push((c.clone(), e.name.clone(), "compose".to_string()));
+        }
+        for pair in pipe_stages.windows(2) {
+            if pair[0] != pair[1] {
+                raw_edges.push((pair[0].clone(), pair[1].clone(), "pipe_flow".to_string()));
+            }
+        }
+
+        tool_docs.push(json!({
+            "name": e.name,
+            "version": e.version,
+            "sha256": e.sha256,
+            "byte_len": e.byte_len,
+            "max_fuel": e.max_selftest_fuel,
+            "tests": e.test_cases.len(),
+            "quickcheck_laws": e.quickcheck_laws,
+            "in_type": sig.input,
+            "out_type": sig.output,
+            "sig": format!("{} -> {}", sig.input, sig.output),
+            "starter": starter,
+            "is_root_ui": root_tool == Some(e.name.as_str()),
+            "capabilities": caps,
+            "callees": callees,
+            "pipeline_stages": pipe_stages,
+            "description": e.description,
+        }));
+    }
+
+    // Deduplicate edges cleanly
+    let mut seen_edges = BTreeSet::new();
+    let mut edge_docs = Vec::new();
+    for (from_tool, to_tool, kind) in raw_edges {
+        if seen_edges.insert((from_tool.clone(), to_tool.clone(), kind.clone())) {
+            let port = out_types
+                .get(&from_tool)
+                .cloned()
+                .unwrap_or_else(|| "bytes".to_string());
+            edge_docs.push(json!({
+                "from": from_tool,
+                "to": to_tool,
+                "callee": from_tool,
+                "caller": to_tool,
+                "kind": kind,
+                "port": port,
+            }));
+        }
+    }
+
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "root_tool": root_tool,
+        "tool_count": tool_docs.len(),
+        "starter_count": starter_count,
+        "custom_count": custom_count,
+        "edge_count": edge_docs.len(),
+        "tools": tool_docs,
+        "edges": edge_docs,
+    })
+}
+
+fn handle_raw_root_get(
+    stream: TcpStream,
+    store: &WasmToolStore,
+    root_tool: &str,
+    query: &BTreeMap<String, String>,
+    active_ws: Option<&Path>,
+) {
+    let stdin_payload = if let Some(inp) = query.get("input") {
+        inp.as_bytes().to_vec()
+    } else {
+        json!({
+            "request": {
+                "method": "GET",
+                "path": "/",
+                "query": query,
+            },
+            "topology": build_topology_snapshot_json(store, Some(root_tool)),
+        })
+        .to_string()
+        .into_bytes()
+    };
+    handle_raw_tool_invoke(stream, store, root_tool, query, active_ws, &stdin_payload);
+}
+
+fn handle_raw_tool_invoke(
+    stream: TcpStream,
+    store: &WasmToolStore,
+    tool: &str,
+    query: &BTreeMap<String, String>,
+    _active_ws: Option<&Path>,
+    stdin_bytes: &[u8],
+) {
+    if let Err(e) = validate_tool_name(tool) {
+        let _ = write_http_response(
+            stream,
+            400,
+            "application/json",
+            &[],
+            json!({ "error": e }).to_string().as_bytes(),
+        );
+        return;
+    }
+    let version = match store.inspect_tool(tool) {
+        Ok(i) => i.entry.version,
+        Err(e) => {
+            let _ = write_http_response(
+                stream,
+                404,
+                "application/json",
+                &[],
+                json!({ "error": e }).to_string().as_bytes(),
+            );
+            return;
+        }
+    };
+    let hw_bus = query
+        .get("hw")
+        .or_else(|| query.get("path"))
+        .map(String::as_str)
+        .filter(|s| is_hw_bus_spec(s))
+        .map(open_linux_hw_bus);
+
+    let out = match store.invoke_tool_with_options(
+        tool,
+        &[],
+        stdin_bytes,
+        askel_runtime::sandbox::WasmResourceLimits::compute(),
+        hw_bus,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = write_http_response(
+                stream,
+                500,
+                "application/json",
+                &[],
+                json!({ "error": e }).to_string().as_bytes(),
+            );
+            return;
+        }
+    };
+    if !out.ok {
+        let _ = write_http_response(
+            stream,
+            500,
+            "application/json",
+            &[],
+            json!({
+                "error": format!("WASIp2 trap={:?} stderr={}", out.trap, out.stderr.trim()),
+                "sha256": out.sha256,
+                "version": version,
+                "exec_us": out.exec_us,
+                "fuel_used": out.fuel_used,
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        return;
+    }
+
+    let mut headers = vec![
+        ("X-Wasm-Tool", tool.to_string()),
+        ("X-Wasm-Version", version.to_string()),
+        ("X-Wasm-Sha256", out.sha256.clone()),
+        ("X-Wasm-Exec-Us", format!("{:.1}", out.exec_us)),
+        ("X-Wasm-Fuel", out.fuel_used.to_string()),
+    ];
+
+    // 1. Netpbm P6 -> PNG (or raw P6 when `?raw=1`)
+    if let Some(ppm) = parse_ppm_p6(&out.stdout_bytes) {
+        headers.push(("X-Frame-Width", ppm.width.to_string()));
+        headers.push(("X-Frame-Height", ppm.height.to_string()));
+        if query.get("raw").map(String::as_str) == Some("1") {
+            let _ = write_http_response(
+                stream,
+                200,
+                "image/x-portable-pixmap",
+                &headers,
+                &out.stdout_bytes,
+            );
+        } else if let Ok(png) = encode_rgb_png(ppm.width, ppm.height, ppm.rgb) {
+            let _ = write_http_response(stream, 200, "image/png", &headers, &png);
+        } else {
+            let _ = write_http_response(
+                stream,
+                500,
+                "application/json",
+                &headers,
+                b"{\"error\":\"failed to encode P6 to PNG\"}",
+            );
+        }
+        return;
+    }
+
+    let trimmed = out.stdout.trim_start();
+    let lower_head: String = trimmed.chars().take(32).collect::<String>().to_ascii_lowercase();
+    let content_type = if lower_head.starts_with("<!doctype html") || lower_head.starts_with("<html") {
+        "text/html; charset=utf-8"
+    } else if lower_head.starts_with("<svg") {
+        "image/svg+xml; charset=utf-8"
+    } else if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(out.stdout.trim()).is_ok()
+    {
+        "application/json"
+    } else {
+        "text/plain; charset=utf-8"
+    };
+
+    let _ = write_http_response(stream, 200, content_type, &headers, &out.stdout_bytes);
 }
 
 fn render_index_html(store: &WasmToolStore) -> String {
@@ -1293,7 +1732,7 @@ mod tests {
 
     fn http_raw_request(addr: SocketAddr, req: &str) -> Vec<u8> {
         let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         s.write_all(req.as_bytes()).unwrap();
         s.flush().unwrap();
         let mut out = Vec::new();
@@ -1397,6 +1836,94 @@ fn main() {
         let stream_txt = String::from_utf8_lossy(&stream_resp);
         assert!(stream_txt.contains("multipart/x-mixed-replace; boundary=askelframe"));
         assert!(stream_txt.contains("X-Frame-Index: 2"));
+
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_root_wasip2_ui_serves_zero_rust_chrome_and_exposes_topology_dag() {
+        let dir = temp_dir("raw-root-dag");
+        let store = Arc::new(WasmToolStore::open(dir.join("tools")).unwrap());
+
+        let (lp_wasm, _) =
+            crate::wasm_prelude_forge::compile_zero_rustc_wasip2("stream: in=csv out=csv => 0.5*x + 0.5*y_prev")
+                .unwrap();
+        store
+            .import_wasm_bytes_with_source(
+                "lp_half",
+                "[csv -> csv] Simple lowpass",
+                &lp_wasm,
+                Some("stream: in=csv out=csv => 0.5*x + 0.5*y_prev"),
+                &[],
+            )
+            .unwrap();
+
+        let (pipe_wasm, _) = crate::wasm_prelude_forge::compile_zero_rustc_wasip2(
+            "pipe: tone_pcm |> pcm_samples |> lp_half |> plot_svg |> svg_render",
+        )
+        .unwrap();
+        store
+            .import_wasm_bytes_with_source(
+                "scope_p6",
+                "[utf8 -> p6] Composed tone oscilloscope",
+                &pipe_wasm,
+                Some("pipe: tone_pcm |> pcm_samples |> lp_half |> plot_svg |> svg_render"),
+                &[],
+            )
+            .unwrap();
+
+        let ui_src = r#"
+fn main() {
+    print!("<!doctype html><html><body><h1>PURE_WASM_ROOT_UI</h1><img src=\"/api/run/scope_p6?input=440,8,0.8\"></body></html>");
+}
+"#;
+        store
+            .forge_tool(
+                "self_ui",
+                "[json -> html] Self-forged WASIp2 UI",
+                ui_src,
+                "{}",
+                "PURE_WASM_ROOT_UI",
+            )
+            .unwrap();
+
+        let mut srv =
+            WasmUiServer::start_with_root(Arc::clone(&store), None, "127.0.0.1:0", Some("self_ui".into()))
+                .unwrap();
+        let addr = srv.local_addr();
+
+        // 1. GET / serves the exact bytes of `self_ui.wasm` with ZERO Rust wrapper HTML!
+        let root_resp = http_raw_request(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let sep = root_resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let root_hdr = String::from_utf8_lossy(&root_resp[..sep]);
+        let root_body = String::from_utf8_lossy(&root_resp[sep + 4..]);
+        assert!(root_hdr.contains("HTTP/1.1 200 OK"));
+        assert!(root_hdr.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(root_hdr.contains("X-Wasm-Tool: self_ui"));
+        assert_eq!(
+            root_body,
+            "<!doctype html><html><body><h1>PURE_WASM_ROOT_UI</h1><img src=\"/api/run/scope_p6?input=440,8,0.8\"></body></html>"
+        );
+
+        // 2. GET /api/tools exposes the full topology graph including `lp_half` and `scope_p6` edges!
+        let topo_resp = http_raw_request(addr, "GET /api/tools HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let tsep = topo_resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let topo_json: Value = serde_json::from_slice(&topo_resp[tsep + 4..]).unwrap();
+        assert_eq!(topo_json["root_tool"], "self_ui");
+        assert!(topo_json["custom_count"].as_u64().unwrap() >= 3);
+        assert!(topo_json["edge_count"].as_u64().unwrap() >= 5);
+
+        // 3. GET /api/run/scope_p6?input=440,8,0.8 executes the 5-stage WASIp2 pipeline and returns PNG!
+        let run_resp = http_raw_request(
+            addr,
+            "GET /api/run/scope_p6?input=440,8,0.8 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        let rsep = run_resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let run_hdr = String::from_utf8_lossy(&run_resp[..rsep]);
+        let run_body = &run_resp[rsep + 4..];
+        assert!(run_hdr.contains("Content-Type: image/png"));
+        assert_eq!(&run_body[..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
 
         srv.shutdown();
         let _ = fs::remove_dir_all(&dir);

@@ -2,7 +2,7 @@
 
 Like Haskell, for functional LLMs. Minimal runtime for hardware-resident language models. AGPL-3.0-or-later.
 
-![Askel: a blank session forging and composing reusable WASIp2 functions into an RF spectrum desk, an orbital slingshot game, and a live USB finite-element studio while active context stays flat](assets/askel-hero.svg)
+![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](assets/askel-hero.webp)
 
 *Askel* comes from Old Norse *Áskell* (the root of *Haskell*, meaning cauldron or crucible) and Finnish *askel* (a step).
 

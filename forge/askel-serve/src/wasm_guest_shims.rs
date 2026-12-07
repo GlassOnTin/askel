@@ -717,6 +717,17 @@ fn main() {
 ```
 Note on `--quickcheck json`: QuickCheck feeds arbitrary strings (including `\"NaN\"`, `\"inf\"`, and non-numeric text);
 Rust `f64::parse(\"NaN\")` succeeds, so guard parsed numbers with `.is_finite()` before emitting JSON!
+
+4. Self-Hosted `WASIp2` Web Front-Ends (`askel ui --root <tool>` · `0` host Rust HTML chrome):
+   - Any pure `0`-net/`0`-FS `WASIp2` tool (`--sig \"json -> html\"`) writing `<!doctype html>...` to `stdout`
+     can mount directly at `GET /` on `127.0.0.1` (`askel ui --root <tool> [--bind 127.0.0.1:PORT] [--check]`).
+   - On `GET /`, your root `.wasm` receives `{\"request\":{...},\"topology\":{...}}` on `stdin` and its `stdout`
+     is served raw with strict loopback CSP (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'` — use inline CSS/JS/SVG only, `0` external CDNs/fonts).
+   - Same-origin loopback machine endpoints callable from your `.wasm`-emitted HTML/JS (`fetch` or `<img src>`):
+     * `GET /api/tools` (or `/api/topology`): JSON `{ root_tool, tool_count, starter_count, custom_count, edge_count, tools: [{ name, version, sha256, byte_len, max_fuel, tests, quickcheck_laws, in_type, out_type, sig, starter, is_root_ui, capabilities, callees, pipeline_stages, description }], edges: [{ from, to, callee, caller, kind, port }] }`
+     * `GET /api/session`: JSON `{ version, root_tool, zero_host_html_chrome, workspace, tool_count, custom_count, edge_count }`
+     * `POST /api/run/<tool>` (raw body -> `stdin`) or `GET /api/run/<tool>?input=<str>`: runs `<tool>.wasm` and auto-serves Netpbm `P6` as `image/png` (usable directly in `<img src=\"/api/run/<p6_tool>?input=...\">`), `<svg` as `image/svg+xml`, JSON as `application/json`, or text as `text/plain` (with `X-Wasm-Sha256`, `X-Wasm-Fuel`, `X-Wasm-Exec-Us` headers).
+     * `POST /api/step/<tool>` (`{state, event}` JSON protocol) and `GET /stream/<tool>?fps=20` (live `multipart/x-mixed-replace` PNG video).
 "
 }
 
@@ -1872,8 +1883,17 @@ pub fn parse_forge_cli_args(args: &[String]) -> Result<ParsedForgeCliArgs, Strin
                 i += 2;
             }
             "--quickcheck" | "--law" if i + 1 < args.len() => {
-                quickcheck = Some(args[i + 1].clone());
+                let next = args[i + 1].trim();
+                if !next.is_empty() {
+                    quickcheck = Some(match quickcheck.take() {
+                        Some(prev) => format!("{prev},{next}"),
+                        None => next.to_string(),
+                    });
+                }
                 i += 2;
+            }
+            "--compute" => {
+                i += 1;
             }
             other => return Err(format!("unknown flag '{other}'; {usage}")),
         }
