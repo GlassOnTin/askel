@@ -1,4 +1,4 @@
-//! `crucible-agent` — Crucible's Native In-Process Resident `125B` Engineering Agent (`V21`).
+//! `askel-agent`: Askel's Native In-Process Resident `125B` Engineering Agent (`V21`).
 //!
 //! Runs directly in-process over `forge/askel-engine` (`DualQwen4V17Engine` on `01:00.0` + `19:00.0`,
 //! leaving `0000:49:00.0` untouched at `0 MiB`) with ZERO external harness (`claude-code`, Node.js, HTTP).
@@ -100,8 +100,8 @@ fn parse_cli() -> Result<AgentCli, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "crucible-agent — Native in-process resident 125B Qwen3.8-Flash-Next coding agent\n\n\
-                     USAGE:\n  crucible-agent --workspace <DIR> --task <PROMPT> [--gpus 0,1] [--max-turns 8] [--max-tokens 512] [--max-ctx 262144] [--model <GGUF>] [--cubin target/qwen4_sm120.cubin]"
+                    "askel-agent: Native in-process resident 125B Qwen3.8-Flash-Next coding agent\n\n\
+                     USAGE:\n  askel-agent --workspace <DIR> --task <PROMPT> [--gpus 0,1] [--max-turns 8] [--max-tokens 512] [--max-ctx 262144] [--model <GGUF>] [--cubin target/qwen4_sm120.cubin]"
                 );
                 std::process::exit(0);
             }
@@ -112,7 +112,7 @@ fn parse_cli() -> Result<AgentCli, String> {
 
     if model_path.trim().is_empty() {
         return Err(
-            "missing GGUF model path: pass --model <GGUF> or set CRUCIBLE_MODEL=<GGUF>".into(),
+            "missing GGUF model path: pass --model <GGUF> or set ASKEL_MODEL=<GGUF>".into(),
         );
     }
     Ok(AgentCli {
@@ -232,7 +232,7 @@ fn main() -> Result<(), String> {
     prefix_cache.clear(&mut pools);
     let leaked = pools.live_slabs_all();
     println!(
-        "crucible-agent finished ({}): solved={} turns={} wall={:.1}ms mtp={}/{} leaked_slabs={:?}",
+        "askel-agent finished ({}): solved={} turns={} wall={:.1}ms mtp={}/{} leaked_slabs={:?}",
         topo.label(),
         outcome.solved,
         outcome.turns.len(),

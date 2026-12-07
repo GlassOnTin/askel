@@ -1,4 +1,4 @@
-//! Resident `125B` `Qwen3.8-Flash-Next` `sm_120` SASS HTTP Server (`crucible-serve`, V18 Deliverable 2).
+//! Resident `125B` `Qwen3.8-Flash-Next` `sm_120` SASS HTTP Server (`askel-serve`, V18 Deliverable 2).
 //!
 //! Serves drop-in:
 //! - `GET  /health`
@@ -167,8 +167,8 @@ fn parse_args_from(args: &[String]) -> Result<ServerConfig, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "crucible-serve — Resident 125B Qwen3.8-Flash-Next sm_120 SASS server\n\n\
-                     USAGE:\n  crucible-serve [--bind 127.0.0.1:18790] [--allow-non-loopback] [--auth-token <TOKEN>] [--gpus 0,1] [--max-ctx 262144] [--model <GGUF>] [--cubin target/qwen4_sm120.cubin]"
+                    "askel-serve: Resident 125B Qwen3.8-Flash-Next sm_120 SASS server\n\n\
+                     USAGE:\n  askel-serve [--bind 127.0.0.1:18790] [--allow-non-loopback] [--auth-token <TOKEN>] [--gpus 0,1] [--max-ctx 262144] [--model <GGUF>] [--cubin target/qwen4_sm120.cubin]"
                 );
                 std::process::exit(0);
             }
@@ -461,7 +461,7 @@ where
         };
     let delta_prefill_tokens = prompt_tokens.saturating_sub(prefix_hit_tokens);
     eprintln!(
-        "[crucible-serve] prefill start: prompt={} cow_hit={} delta={} fork={:.1}us",
+        "[askel-serve] prefill start: prompt={} cow_hit={} delta={} fork={:.1}us",
         prompt_tokens, prefix_hit_tokens, delta_prefill_tokens, cow_fork_us
     );
 
@@ -666,18 +666,18 @@ fn main() -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     if gpu_ids.is_empty() || gpu_ids.len() > 3 {
         return Err(format!(
-            "crucible-serve supports 1, 2, or 3 GPUs (e.g. --gpus 0, --gpus 0,1, or --gpus 0,1,2), got {:?}",
+            "askel-serve supports 1, 2, or 3 GPUs (e.g. --gpus 0, --gpus 0,1, or --gpus 0,1,2), got {:?}",
             gpu_ids
         ));
     }
 
     if cfg.model_path.trim().is_empty() {
         return Err(
-            "missing GGUF model path: pass --model <PATH> or set CRUCIBLE_MODEL=<PATH>".into(),
+            "missing GGUF model path: pass --model <PATH> or set ASKEL_MODEL=<PATH>".into(),
         );
     }
     eprintln!(
-        "[crucible-serve] loading {} + {} on gpus={} (max_ctx={})...",
+        "[askel-serve] loading {} + {} on gpus={} (max_ctx={})...",
         cfg.model_path, cfg.cubin_path, cfg.gpus, cfg.max_ctx
     );
     let cubin = fs::read(&cfg.cubin_path)
@@ -764,7 +764,7 @@ fn main() -> Result<(), String> {
 
     let mut prefix_cache = CowPrefixCache::new(MAX_CACHED_PREFIXES);
     let mut studio = StudioEngine::new(
-        format!("crucible-serve 125B Qwen3.8-Flash-Next sm_120 (gpus={})", cfg.gpus),
+        format!("askel-serve 125B Qwen3.8-Flash-Next sm_120 (gpus={})", cfg.gpus),
         None,
     )?;
     let mut requests_served: u64 = 0;
@@ -781,7 +781,7 @@ fn main() -> Result<(), String> {
 
     let vram = engine.vram_mib()?;
     eprintln!(
-        "[crucible-serve] READY on http://{} | gpus={:?} | vram={:?} | hot_slots={} | max_ctx={}",
+        "[askel-serve] READY on http://{} | gpus={:?} | vram={:?} | hot_slots={} | max_ctx={}",
         cfg.bind,
         engine.gpu_names(),
         vram,
@@ -797,7 +797,7 @@ fn main() -> Result<(), String> {
                 continue;
             }
             Err(e) => {
-                eprintln!("[crucible-serve] accept error: {e}");
+                eprintln!("[askel-serve] accept error: {e}");
                 continue;
             }
         };
@@ -994,7 +994,7 @@ fn main() -> Result<(), String> {
                 };
                 let tool_names: Vec<String> = parsed.tool_calls.iter().map(|t| t.name.clone()).collect();
                 eprintln!(
-                    "[crucible-serve] #{} /v1/messages stream={} prompt={} (cow_hit={} delta={} fork={:.1}us) out={} ttft={:.1}ms dec={:.2}tok/s stop={} tools={:?}",
+                    "[askel-serve] #{} /v1/messages stream={} prompt={} (cow_hit={} delta={} fork={:.1}us) out={} ttft={:.1}ms dec={:.2}tok/s stop={} tools={:?}",
                     requests_served,
                     fp.stream,
                     outcome.prompt_tokens,
@@ -1159,7 +1159,7 @@ fn main() -> Result<(), String> {
                     let _ = stream.write_all(tail.as_bytes());
                     let _ = stream.flush();
                     eprintln!(
-                        "[crucible-serve] #{} /v1/chat/completions stream=true prompt={} (cow_hit={} delta={} fork={:.1}us) out={} ttft={:.1}ms dec={:.2}tok/s",
+                        "[askel-serve] #{} /v1/chat/completions stream=true prompt={} (cow_hit={} delta={} fork={:.1}us) out={} ttft={:.1}ms dec={:.2}tok/s",
                         requests_served,
                         outcome.prompt_tokens,
                         outcome.prefix_hit_tokens,
@@ -1260,7 +1260,7 @@ fn main() -> Result<(), String> {
     prefix_cache.clear(&mut pools);
     let (l0, l1) = pools.live_slabs();
     eprintln!(
-        "[crucible-serve] shutting down cleanly (requests_served={requests_served}, leaked_slabs=({l0},{l1}))"
+        "[askel-serve] shutting down cleanly (requests_served={requests_served}, leaked_slabs=({l0},{l1}))"
     );
     drop(engine);
     drop(pools);

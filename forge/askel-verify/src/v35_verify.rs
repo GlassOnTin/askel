@@ -294,9 +294,9 @@ fn build_rust_bench_prompt(tok: &QwenBpeTokenizer) -> Result<(String, Vec<u32>),
 
 fn run_gate1() -> Result<(), String> {
     println!("=== V35 GATE 1: Sub-50ms NVML crucible doctor + GSP-RM PERF_BOOST ABI/RPC ===");
-    let crucible_bin = Path::new("target/release/crucible");
+    let crucible_bin = Path::new("target/release/askel");
     if !crucible_bin.is_file() {
-        return Err("target/release/crucible not found; run cargo build --release --workspace".into());
+        return Err("target/release/askel not found; run cargo build --release --workspace".into());
     }
 
     let mut doc_ms = Vec::new();

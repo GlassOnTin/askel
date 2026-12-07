@@ -441,11 +441,11 @@ pub fn discover_model_in_dirs(
         let pb = PathBuf::from(env_p);
         return resolve_model_spec(
             &pb,
-            "CRUCIBLE_MODEL",
+            "ASKEL_MODEL",
             prefer_gpu,
             dirs,
-            "CRUCIBLE_MODEL not found",
-            &format!("CRUCIBLE_MODEL ({})", pb.display()),
+            "ASKEL_MODEL not found",
+            &format!("ASKEL_MODEL ({})", pb.display()),
         );
     }
 
@@ -478,7 +478,7 @@ pub fn discover_all_models_in_dirs(
     let mut seen: Vec<PathBuf> = Vec::new();
     if let Some(env_p) = env_model.map(str::trim).filter(|s| !s.is_empty()) {
         let pb = PathBuf::from(env_p);
-        if let Some(m) = peek_gguf_model(&pb, "CRUCIBLE_MODEL") {
+        if let Some(m) = peek_gguf_model(&pb, "ASKEL_MODEL") {
             seen.push(m.path.clone());
             out.push(m);
         }
@@ -620,7 +620,7 @@ pub fn resolve_any_model_spec_in_dirs(
     ))
 }
 
-/// Resolve `--model <spec>` or `CRUCIBLE_MODEL` across both CPU and GPU backends.
+/// Resolve `--model <spec>` or `ASKEL_MODEL` (`CRUCIBLE_MODEL` fallback) across both CPU and GPU backends.
 pub fn discover_any_model(
     prefer_gpu: bool,
     explicit: Option<&Path>,
@@ -633,7 +633,7 @@ pub fn discover_any_model(
     if let Some(env_p) = env_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return resolve_any_model_spec_in_dirs(
             Path::new(env_p),
-            "CRUCIBLE_MODEL",
+            "ASKEL_MODEL",
             prefer_gpu,
             env_model.as_deref(),
             &dirs,
@@ -714,10 +714,10 @@ pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
 /// Locate Crucible's compiled CUDA kernel module, preferring the multi-arch `sm_80..sm_120` + PTX
 /// `qwen4_cuda.fatbin` (`target/` or `artifacts/`) and falling back to `target/qwen4_sm120.cubin`.
 pub fn discover_cuda_module() -> Option<PathBuf> {
-    discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_cuda.fatbin")
-        .or_else(|| discover_artifact("CRUCIBLE_CUBIN", "artifacts/qwen4_cuda.fatbin"))
-        .or_else(|| discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin"))
-        .or_else(|| discover_artifact("CRUCIBLE_CUBIN", "artifacts/qwen4_sm120.cubin"))
+    discover_artifact("ASKEL_CUBIN", "target/qwen4_cuda.fatbin")
+        .or_else(|| discover_artifact("ASKEL_CUBIN", "artifacts/qwen4_cuda.fatbin"))
+        .or_else(|| discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin"))
+        .or_else(|| discover_artifact("ASKEL_CUBIN", "artifacts/qwen4_sm120.cubin"))
 }
 
 /// Locate the Crucible repository root (`rust-toolchain.toml` + `Cargo.toml`) from CWD or `current_exe()`.
@@ -788,7 +788,7 @@ pub fn workspace_name_from_dir(ws_dir: &Path) -> String {
 /// Concise plain-text system prompt for interactive `crucible` workspaces (does not advertise
 /// `<tools>` XML; autonomous tool execution lives inside `/fix`).
 pub const INTERACTIVE_CHAT_SYSTEM_PROMPT: &str =
-    "<|im_start|>system\nYou are Crucible, a concise local engineering assistant. Answer directly in plain text using the workspace context provided. Do not emit <tool_call> XML.<|im_end|>\n";
+    "<|im_start|>system\nYou are Askel, a concise local engineering assistant. Answer directly in plain text using the workspace context provided. Do not emit <tool_call> XML.<|im_end|>\n";
 
 /// Build a bounded repository and passive hardware setting summary for zero-config workspace open.
 pub fn build_compact_repo_context(ws_dir: &Path) -> String {
@@ -826,7 +826,7 @@ pub fn build_compact_repo_context_with_store(
     }
     if !has_visible_files {
         out.push_str(
-            "Files: (empty bare directory; no code repository needed - forge, test, and compose WASIp2 tools directly via forge_wasm_tool and crucible_tools::call)\n",
+            "Files: (empty bare directory; no code repository needed - forge, test, and compose WASIp2 tools directly via forge_wasm_tool and askel_tools::call)\n",
         );
     }
 
@@ -1479,7 +1479,7 @@ mod tests {
 
         // 2. CRUCIBLE_MODEL wins over XDG cache & data
         let m2 = discover_model_in_dirs(false, None, env_p.to_str(), &dirs).unwrap();
-        assert_eq!(m2.source, "CRUCIBLE_MODEL");
+        assert_eq!(m2.source, "ASKEL_MODEL");
         assert_eq!(m2.path, env_p);
 
         // 3. XDG cache wins over XDG data
@@ -1815,7 +1815,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m_q8_exact.path, q8_s1);
-        assert_eq!(m_q8_exact.source, "CRUCIBLE_MODEL");
+        assert_eq!(m_q8_exact.source, "ASKEL_MODEL");
 
         // Passing a directory resolves its primary shard-1 GGUF
         let m_dir = discover_model_in_dirs(true, Some(&q8_dir), None, &dirs).unwrap();

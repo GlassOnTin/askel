@@ -18,7 +18,7 @@ const SYSTEM_PROMPT: &str = "\
 <|im_start|>system
 # Tools
 
-You are Crucible's native resident Rust engineering agent. You have access to these workspace-scoped tools:
+You are Askel's native resident Rust engineering agent. You have access to these workspace-scoped tools:
 
 <tools>
 {\"type\":\"function\",\"function\":{\"name\":\"run_cargo_test\",\"description\":\"Run cargo test in the workspace under bwrap + MemoryMax=16G (optional package crate name and test name filter)\",\"parameters\":{\"type\":\"object\",\"properties\":{\"package\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"}},\"required\":[]}}}
@@ -631,7 +631,7 @@ const ASSISTANT_TURN_HDR: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n
 fn handle_init_interactive(root: &JsonVal) {
     let mut prompt = String::from(
         "<|im_start|>system\n\
-You are Askel (Crucible), a local workspace assistant running on a live CoW KV+SSM branch.\n\
+You are Askel, a local workspace assistant running on a live CoW KV+SSM branch.\n\
 \n\
 Native workspace tools:\n\
 - read_file(path, start_line?, end_line?): read lines of a workspace file (1-indexed, max 200 lines)\n\

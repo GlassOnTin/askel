@@ -346,7 +346,7 @@ fn run_cpu_gate1() -> Result<(), String> {
     }
 
     // Live CLI test of `crucible-mux --backend cpu --auto-save` under CUDA_VISIBLE_DEVICES=""!
-    let mux_bin = Path::new("./target/release/crucible-mux");
+    let mux_bin = Path::new("./target/release/askel-mux");
     let auto_dir = base.join("cli_autosave");
     let script1 = base.join("cpu_s1.mux");
     let script2 = base.join("cpu_s2.mux");
@@ -552,7 +552,7 @@ fn main() -> Result<(), String> {
     fs::write(&s2, "list\nswitch ws/clean@exp\ndiff\npromote ws/clean@exp\nquit\n")
         .map_err(|e| e.to_string())?;
 
-    let mux_bin = Path::new("./target/release/crucible-mux");
+    let mux_bin = Path::new("./target/release/askel-mux");
     let g2_s1 = Command::new(mux_bin)
         .env_remove("CUDA_VISIBLE_DEVICES")
         .args([

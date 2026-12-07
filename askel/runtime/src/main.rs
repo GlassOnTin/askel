@@ -41,19 +41,19 @@ use askel_trajectories::{
 
 fn usage() {
     eprintln!(
-        "crucible-runtime — Horizon 3 resident tensor substrate (CoW Hybrid KV+SSM State Trees, AVX-512 PDA grammar masker, in-loop W^X WASIp2, native Streamable HTTP MCP)
+        "askel-runtime: Horizon 3 resident tensor substrate (CoW Hybrid KV+SSM State Trees, AVX-512 PDA grammar masker, in-loop W^X WASIp2, native Streamable HTTP MCP)
 
 USAGE:
-  crucible-runtime serve [--bind 127.0.0.1:18790] [--allow-non-loopback] [--auth-token <TOKEN>] [--model <GGUF>] [--upstream-url http://...] [--upstream-format openai|anthropic] [--upstream-model <NAME>] [--upstream-api-key-env <ENV>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--bridge-extra id=url] [--slab-dir .cache/runtime-slabs] [--grant-policy id:action:target:max_calls] [--issue-tier4 action:target]
-  crucible-runtime verify-v8 [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v8-slabs] [--trajectory-out forge/trajectories/horizon3-v8.jsonl]
-  crucible-runtime verify-v9 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--slab-dir .cache/v9-cold-slabs] [--trajectory-out forge/trajectories/horizon3-v9.jsonl]
-  crucible-runtime verify-v10 [--model-05b <GGUF>] [--model-106g <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v10-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v10.jsonl]
-  crucible-runtime verify-v11 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--slab-dir .cache/v11-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v11.jsonl]
-  crucible-runtime verify-v18 [--wasm artifacts/statement-parse.wasm]
-  crucible-runtime verify-v19 [--wasm artifacts/statement-parse.wasm]
-  crucible-runtime verify-v20 [--wasm artifacts/statement-parse.wasm]
-  crucible-runtime cold-compile --model <GGUF> --slab-dir <DIR> [--app app/bench]
-  crucible-runtime cold-wake --model <GGUF> --slab-dir <DIR> [--app app/bench]"
+  askel-runtime serve [--bind 127.0.0.1:18790] [--allow-non-loopback] [--auth-token <TOKEN>] [--model <GGUF>] [--upstream-url http://...] [--upstream-format openai|anthropic] [--upstream-model <NAME>] [--upstream-api-key-env <ENV>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--bridge-extra id=url] [--slab-dir .cache/runtime-slabs] [--grant-policy id:action:target:max_calls] [--issue-tier4 action:target]
+  askel-runtime verify-v8 [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v8-slabs] [--trajectory-out forge/trajectories/horizon3-v8.jsonl]
+  askel-runtime verify-v9 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--slab-dir .cache/v9-cold-slabs] [--trajectory-out forge/trajectories/horizon3-v9.jsonl]
+  askel-runtime verify-v10 [--model-05b <GGUF>] [--model-106g <GGUF>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--slab-dir .cache/v10-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v10.jsonl]
+  askel-runtime verify-v11 [--model-05b <GGUF>] [--model-15b <GGUF>] [--model-106g <GGUF>] [--llama-bin-dir <DIR>] [--wasm artifacts/kv-stats.wasm] [--bridge-fieldsmith http://127.0.0.1:18789/mcp] [--bridge-haven http://127.0.0.1:8788/mcp] [--slab-dir .cache/v11-serve-slabs] [--trajectory-out forge/trajectories/horizon3-v11.jsonl]
+  askel-runtime verify-v18 [--wasm artifacts/statement-parse.wasm]
+  askel-runtime verify-v19 [--wasm artifacts/statement-parse.wasm]
+  askel-runtime verify-v20 [--wasm artifacts/statement-parse.wasm]
+  askel-runtime cold-compile --model <GGUF> --slab-dir <DIR> [--app app/bench]
+  askel-runtime cold-wake --model <GGUF> --slab-dir <DIR> [--app app/bench]"
     );
 }
 
@@ -269,7 +269,7 @@ fn cmd_serve(
         None => "neural=off".to_string(),
     };
     println!(
-        "crucible-runtime listening on {} (healthz={}) | {} | wasm={} B -> {} B AOT ({:.2} ms) | bridge fieldsmith-mcp='{}' ({} tools) | maps clean={} (rwxp={}, libcuda={}, libpython={})",
+        "askel-runtime listening on {} (healthz={}) | {} | wasm={} B -> {} B AOT ({:.2} ms) | bridge fieldsmith-mcp='{}' ({} tools) | maps clean={} (rwxp={}, libcuda={}, libpython={})",
         handle.endpoint_url(),
         handle.healthz_url(),
         neural_desc,
@@ -1081,7 +1081,7 @@ fn main() {
 
     let mut bind_addr = "127.0.0.1:18790".to_string();
     let mut allow_non_loopback = false;
-    let mut auth_token_opt: Option<String> = env::var("CRUCIBLE_AUTH_TOKEN")
+    let mut auth_token_opt: Option<String> = askel_runtime::askel_env("AUTH_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty());
     let mut wasm_path = PathBuf::from("artifacts/kv-stats.wasm");

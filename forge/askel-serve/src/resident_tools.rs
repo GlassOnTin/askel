@@ -1860,8 +1860,8 @@ mod tests {
         fs::write(root.join("panel.ppm"), &p6).unwrap();
 
         // Keep unit test fast & deterministic without loading 6.2 GiB weights
-        let prev = env::var_os("CRUCIBLE_UNLIMITED_SVG");
-        env::set_var("CRUCIBLE_UNLIMITED_SVG", "none");
+        let prev = env::var_os("ASKEL_UNLIMITED_SVG");
+        env::set_var("ASKEL_UNLIMITED_SVG", "none");
 
         let imm = crate::sandbox_exec::interactive_immutable_rel_paths();
         let ok_out = execute_resident_tool_call(
@@ -1895,9 +1895,9 @@ mod tests {
         assert!(bad_out.visual_p6.is_none());
 
         if let Some(v) = prev {
-            env::set_var("CRUCIBLE_UNLIMITED_SVG", v);
+            env::set_var("ASKEL_UNLIMITED_SVG", v);
         } else {
-            env::remove_var("CRUCIBLE_UNLIMITED_SVG");
+            env::remove_var("ASKEL_UNLIMITED_SVG");
         }
         let _ = fs::remove_dir_all(&root);
     }

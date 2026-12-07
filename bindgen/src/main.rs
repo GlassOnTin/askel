@@ -10,13 +10,13 @@ use askel_bindgen::{
 
 fn usage() {
     eprintln!(
-        "crucible-bindgen — Version-pinned GB202 595.99.02 firmware & binding toolchain
+        "askel-bindgen: Version-pinned GB202 595.99.02 firmware & binding toolchain
 
 USAGE:
-  crucible-bindgen verify-pin [--open-gpu-src <DIR>]
-  crucible-bindgen extract --open-gpu-src <DIR> --out <FILE>
-  crucible-bindgen pack-fw --open-gpu-src <DIR> [--gsp-bin <FILE>] [--qwen4-cubin <CUBIN>] --out <BUNDLE>
-  crucible-bindgen verify-layout --open-gpu-src <DIR>"
+  askel-bindgen verify-pin [--open-gpu-src <DIR>]
+  askel-bindgen extract --open-gpu-src <DIR> --out <FILE>
+  askel-bindgen pack-fw --open-gpu-src <DIR> [--gsp-bin <FILE>] [--qwen4-cubin <CUBIN>] --out <BUNDLE>
+  askel-bindgen verify-layout --open-gpu-src <DIR>"
     );
 }
 
@@ -42,7 +42,7 @@ fn main() {
         "verify-pin" => {
             let open_gpu_src = parse_flag(&args[2..], "--open-gpu-src");
             let v = verify_local_pin(open_gpu_src.as_deref());
-            println!("=== Crucible Bindgen Pin Verification ===");
+            println!("=== Askel Bindgen Pin Verification ===");
             println!("Target driver:   {PINNED_DRIVER_VERSION}");
             println!("Target GPU:      {PINNED_CHIP_FAMILY} [{PINNED_PCI_DEVICE_ID}]");
             println!(

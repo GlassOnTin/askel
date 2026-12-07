@@ -890,6 +890,7 @@ pub fn select_default_cpu_model_tiered(
 ) -> Option<DiscoveredModel> {
     for tier in [
         "explicit",
+        "ASKEL_MODEL",
         "CRUCIBLE_MODEL",
         "models-env",
         "xdg-cache",

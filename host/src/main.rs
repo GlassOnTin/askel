@@ -32,21 +32,21 @@ use sysfs::{
 
 fn usage() {
     eprintln!(
-        "crucible-host — Horizon 0/1 supervisor CLI (audit, ReBAR planner, vfio-pci/FLR gate, KVM Crucible runner)
+        "askel-host: Horizon 0/1 supervisor CLI (audit, ReBAR planner, vfio-pci/FLR gate, KVM Askel runner)
 
 USAGE:
-  crucible-host audit [--json]
-  crucible-host rebar-plan [--bdf <BDF>] [--target-gib <32>] [--json]
-  crucible-host crucible-bind [--bdf <0000:49:00.0>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
-  crucible-host crucible-release [--bdf <0000:49:00.0>] [--dry-run] [--json]
-  crucible-host flr-gate [--bdf <0000:49:00.0>] [--cycles <20>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
-  crucible-host kvm-run [--kernel <ELF>] [--initrd <BUNDLE>] [--mem-mb <MB>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--require-gsp] [--require-v6] [--require-v7] [--require-v31] [--json]
-  crucible-host boot-status [--root-dir <DIR>] [--json]
-  crucible-host boot-install --user <USER> --bin <PATH> [--workdir <DIR>] [--model <PATH>] [--gpu] [--extra-kargs <STR>] [--root-dir <DIR>] [--dry-run] [--json]
-  crucible-host boot-uninstall [--root-dir <DIR>] [--dry-run] [--json]
+  askel-host audit [--json]
+  askel-host rebar-plan [--bdf <BDF>] [--target-gib <32>] [--json]
+  askel-host askel-bind [--bdf <0000:49:00.0>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
+  askel-host askel-release [--bdf <0000:49:00.0>] [--dry-run] [--json]
+  askel-host flr-gate [--bdf <0000:49:00.0>] [--cycles <20>] [--rebar-gib <32>] [--dry-run] [--simulate-idle] [--json]
+  askel-host kvm-run [--kernel <ELF>] [--initrd <BUNDLE>] [--mem-mb <MB>] [--machine <q35|microvm>] [--vfio-bdf <0000:49:00.0>] [--require-gpu] [--require-gsp] [--require-v6] [--require-v7] [--require-v31] [--json]
+  askel-host boot-status [--root-dir <DIR>] [--json]
+  askel-host boot-install --user <USER> --bin <PATH> [--workdir <DIR>] [--model <PATH>] [--gpu] [--extra-kargs <STR>] [--root-dir <DIR>] [--dry-run] [--json]
+  askel-host boot-uninstall [--root-dir <DIR>] [--dry-run] [--json]
 
 SAFETY:
-  crucible-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
+  askel-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
   whenever active compute apps, /dev/nvidia* holders, or connected displays occupy the target GPU.
   --simulate-idle is only valid together with --dry-run."
     );
@@ -768,7 +768,7 @@ fn run() -> Result<i32, String> {
     match subcmd {
         "audit" => cmd_audit(as_json),
         "rebar-plan" => cmd_rebar_plan(bdf, target_gib, as_json),
-        "crucible-bind" => {
+        "askel-bind" | "crucible-bind" => {
             let report = run_crucible_bind(&BindOptions {
                 bdf: bdf.unwrap_or_else(|| "0000:49:00.0".to_string()),
                 rebar_gib,
@@ -778,7 +778,7 @@ fn run() -> Result<i32, String> {
             print_op_report(&report, as_json);
             Ok(report.exit_code)
         }
-        "crucible-release" => {
+        "askel-release" | "crucible-release" => {
             let report = run_crucible_release(&ReleaseOptions {
                 bdf: bdf.unwrap_or_else(|| "0000:49:00.0".to_string()),
                 dry_run,
@@ -824,7 +824,7 @@ fn run() -> Result<i32, String> {
                 "missing required --user <USER> (must be a non-root username)".to_string()
             })?;
             let bin = boot_bin.ok_or_else(|| {
-                "missing required --bin <PATH> (path to compiled crucible binary)".to_string()
+                "missing required --bin <PATH> (path to compiled askel binary)".to_string()
             })?;
             let report = run_boot_install(&BootInstallOptions {
                 user,

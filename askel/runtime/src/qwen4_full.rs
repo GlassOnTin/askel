@@ -15,7 +15,6 @@
 //! - O(1) Copy-on-Write Hybrid `36×SSM + 12×KV` State Tree stored in `SlabStore` (`0` extra slabs
 //!   copied at `fork()`, `0.0` bit-exact diff across all `248,320` LM-head logits).
 
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -502,7 +501,7 @@ fn discover_ple_gguf(
     if let Some(p) = explicit_ple {
         return Ok(Some(Arc::new(GgufFile::open(p)?)));
     }
-    if let Ok(env_p) = env::var("CRUCIBLE_PLE") {
+    if let Ok(env_p) = crate::askel_env("PLE") {
         let t = env_p.trim();
         if !t.is_empty() {
             return Ok(Some(Arc::new(GgufFile::open(Path::new(t))?)));
@@ -745,7 +744,7 @@ impl Qwen4FullModel {
                 let head_offsets = get_arr("ple.head_offsets")?;
                 let head_vocab_sizes = get_arr("ple.head_vocab_sizes")?;
                 let table_gguf = discover_ple_gguf(&gguf, explicit_ple)?.ok_or_else(|| {
-                    "missing per_layer_token_embd.weight in GGUF and no sibling shard-2 or CRUCIBLE_PLE found".to_string()
+                    "missing per_layer_token_embd.weight in GGUF and no sibling shard-2 or ASKEL_PLE found".to_string()
                 })?;
                 let table = view_of(&table_gguf, "per_layer_token_embd.weight")?;
                 let row_bytes = row_byte_stride(table.ggml_type, head_dim_ple)?;

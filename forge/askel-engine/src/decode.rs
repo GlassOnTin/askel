@@ -2491,7 +2491,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         let n_layers = self.layers.len();
         let ple_layer_idx = self.ple.as_ref().map(|p| p.layer_idx);
         let mut peak_rss = current_vm_rss_mib();
-        let prof = std::env::var_os("CRUCIBLE_PROFILE").is_some();
+        let prof = askel_runtime::askel_env_os("PROFILE").is_some();
         let (mut t_ssm, mut t_attn, mut t_moe) = (0.0f64, 0.0f64, 0.0f64);
 
         for il in 0..n_layers {

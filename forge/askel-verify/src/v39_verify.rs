@@ -719,13 +719,13 @@ fn run_gate3(
 
     let crucible_bin = env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("crucible")))
+        .and_then(|p| p.parent().map(|d| d.join("askel")))
         .filter(|p| p.is_file())
         .or_else(|| {
-            let p = PathBuf::from("target/release/crucible");
+            let p = PathBuf::from("target/release/askel");
             p.is_file().then_some(p)
         })
-        .ok_or("crucible binary not found (build release workspace first)")?;
+        .ok_or("askel binary not found (build release workspace first)")?;
 
     let ws_dir = tmp_root.join("ws-ctx");
     let state_dir = tmp_root.join("state-ctx");

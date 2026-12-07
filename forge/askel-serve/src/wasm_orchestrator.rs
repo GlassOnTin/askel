@@ -148,7 +148,7 @@ impl WasmTurnOrchestrator {
             Self::load_default()
                 .and_then(|o| o.init_session("", "").map(|(s, _)| s.system_prompt))
                 .unwrap_or_else(|_| {
-                    "<|im_start|>system\nYou are Crucible's resident Rust engineering agent.<|im_end|>\n"
+                    "<|im_start|>system\nYou are Askel's resident Rust engineering agent.<|im_end|>\n"
                         .to_string()
                 })
         })

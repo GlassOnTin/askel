@@ -611,13 +611,13 @@ fn run_gate3(tmp_root: &Path) -> Result<(), String> {
     // --- Part 3A: Live Linux PTY Ctrl-C (SIGINT) mid-turn cancellation ---
     let crucible_bin = env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("crucible")))
+        .and_then(|p| p.parent().map(|d| d.join("askel")))
         .filter(|p| p.is_file())
         .or_else(|| {
-            let p = PathBuf::from("target/release/crucible");
+            let p = PathBuf::from("target/release/askel");
             p.is_file().then_some(p)
         })
-        .ok_or("crucible binary not found next to crucible-v38-verify (build release workspace first)")?;
+        .ok_or("askel binary not found next to askel-v38-verify (build release workspace first)")?;
 
     let pty_ws = tmp_root.join("ws-pty");
     let pty_state = tmp_root.join("state-pty");

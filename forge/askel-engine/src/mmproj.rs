@@ -5,7 +5,6 @@
 //! directly from zero-copy `mmap`ped GGUF weights over wide-SIMD host threads (`0 MiB` GPU VRAM).
 //! Enables automatic closed-loop visual self-attention on rendered `PPM P6` tool frames.
 
-use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -472,10 +471,10 @@ fn apply_vision_rope_2d(
 
 impl Qwen3VlVisionEncoder {
     /// Discover a compatible `mmproj*.gguf` (`clip.projector_type == "qwen3vl_merger"` and
-    /// `clip.vision.projection_dim == expected_proj_dim`) via `CRUCIBLE_MMPROJ` or sibling/parent
-    /// directories of `model_path`. Set `CRUCIBLE_MMPROJ=none` (or `0`/`off`) to disable.
+    /// `clip.vision.projection_dim == expected_proj_dim`) via `ASKEL_MMPROJ` (`CRUCIBLE_MMPROJ` fallback) or sibling/parent
+    /// directories of `model_path`. Set `ASKEL_MMPROJ=none` (or `0`/`off`) to disable.
     pub fn resolve_for_model(model_path: &Path, expected_proj_dim: usize) -> Option<PathBuf> {
-        if let Ok(raw) = env::var("CRUCIBLE_MMPROJ") {
+        if let Ok(raw) = askel_runtime::askel_env("MMPROJ") {
             let trimmed = raw.trim();
             if trimmed.eq_ignore_ascii_case("none")
                 || trimmed.eq_ignore_ascii_case("off")
@@ -1215,7 +1214,7 @@ mod tests {
 
     #[test]
     fn mmproj_golden_parity_when_env_set() {
-        let Ok(mm_path) = env::var("CRUCIBLE_MMPROJ_GOLDEN_PATH") else {
+        let Ok(mm_path) = askel_runtime::askel_env("MMPROJ_GOLDEN_PATH") else {
             return;
         };
         let enc = Qwen3VlVisionEncoder::open(Path::new(&mm_path)).unwrap();

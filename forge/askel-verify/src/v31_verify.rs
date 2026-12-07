@@ -34,7 +34,7 @@ const TARGET_VFIO_BDF: &str = "0000:49:00.0";
 const KERNEL_ELF: &str = "askel/kernel/target/x86_64-unknown-none/release/askel-kernel";
 const CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
 const FW_BUNDLE_PATH: &str = ".cache/gb202-fw-bundle.bin";
-const HOST_BIN: &str = "target/release/crucible-host";
+const HOST_BIN: &str = "target/release/askel-host";
 
 fn read_sysfs_driver(bdf: &str) -> String {
     let link = format!("/sys/bus/pci/devices/{bdf}/driver");

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# cclaude: Repo-local Claude Code CLI launcher pointed at resident crucible-serve (125B Qwen3.8-Flash-Next)
+# cclaude: Repo-local Claude Code CLI launcher pointed at resident askel-serve (125B Qwen3.8-Flash-Next)
 export ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://127.0.0.1:18790}"
-export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-crucible-local}"
-export ANTHROPIC_AUTH_TOKEN="${ANTHROPIC_AUTH_TOKEN:-crucible-local}"
+export ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-askel-local}"
+export ANTHROPIC_AUTH_TOKEN="${ANTHROPIC_AUTH_TOKEN:-askel-local}"
 export ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-qwen3.8-flash-next}"
 export ANTHROPIC_SMALL_FAST_MODEL="${ANTHROPIC_SMALL_FAST_MODEL:-qwen3.8-flash-next}"
 export ANTHROPIC_DEFAULT_OPUS_MODEL="${ANTHROPIC_DEFAULT_OPUS_MODEL:-qwen3.8-flash-next}"

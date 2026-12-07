@@ -7,7 +7,6 @@
 //!   fused `hc_{attn,ffn}_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`, `F16` `ple_conv1d`,
 //!   `IQ4_NL`/`Q8_0` `token_embd`, and multi-type `per_layer_token_embd.weight`).
 
-use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -274,7 +273,7 @@ pub fn split_shard2_candidate(main_path: &Path) -> Option<PathBuf> {
 }
 
 /// Discover and open the companion GGUF holding `per_layer_token_embd.weight`:
-/// 1. Explicit `explicit_ple` path or `CRUCIBLE_PLE` env var takes precedence (allows custom Engram swaps).
+/// 1. Explicit `explicit_ple` path or `ASKEL_PLE` (`CRUCIBLE_PLE` fallback) env var takes precedence (allows custom Engram swaps).
 /// 2. If `main_gguf` already contains `per_layer_token_embd.weight`, return `Some(Arc::clone(main_gguf))`.
 /// 3. If `main_gguf.path` matches `*-00001-of-<N>.gguf` and sibling `*-00002-of-<N>.gguf` exists,
 ///    open it via read-only `mmap` (`0 MiB` VRAM).
@@ -285,7 +284,7 @@ pub fn discover_ple_companion_gguf(
     if let Some(p) = explicit_ple {
         return Ok(Some(Arc::new(GgufFile::open(p)?)));
     }
-    if let Ok(env_p) = env::var("CRUCIBLE_PLE") {
+    if let Ok(env_p) = askel_runtime::askel_env("PLE") {
         let t = env_p.trim();
         if !t.is_empty() {
             return Ok(Some(Arc::new(GgufFile::open(Path::new(t))?)));

@@ -335,7 +335,7 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
                     &mut pools.p1,
                     &mut branch.b1,
                 )?;
-                if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
+                if askel_runtime::askel_env_os("PROFILE").is_some() {
                     eprintln!(
                         "[prof:prefill] chunk={} len={} s0_tot={:.1}ms(cpu={:.1}ms sync={:.1}ms occ={}) s1_tot={:.1}ms(cpu={:.1}ms sync={:.1}ms occ={}) handoff={:.1}ms",
                         chunks, chunk_len, st0.total_ms, st0.cpu_miss_ms, st0.sync_wait_ms, self.stage0.hot_cache.occupied(),
@@ -586,7 +586,7 @@ impl<'c0, 'c1> DualQwen4V17Engine<'c0, 'c1> {
             )?
         };
         let s1_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
-        if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
+        if askel_runtime::askel_env_os("PROFILE").is_some() {
             eprintln!(
                 "[prof:k2] s0={:.1}ms(miss={}) s1={:.1}ms(miss={}) ho={:.0}us tot={:.1}ms",
                 s0_ms, self.stage0.last_k2_misses, s1_ms, self.stage1.last_k2_misses, handoff_us,

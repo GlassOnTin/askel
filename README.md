@@ -22,7 +22,7 @@ Once verified, a tool's internals leave active context. The model remembers the 
 
 Competing designs run on copy-on-write state branches. Dead branches discard both their state and the model's memory of them cleanly; surviving branches carry their proofs forward.
 
-Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output. Finished tools also import, run standalone at `0 MiB` VRAM without the model loaded, pack into signed single-file `.ask` cartridges (carrying transitive `compose` callees, `CAS` blobs, and regression proofs with `0` `rustc` required on target hosts), or attach as live input and output pipes such as voice and ears.
+Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output, and `askel trace` (plus raster `read_file`) traces bitmaps back into compact editable `<svg>` paths on CPU when optional `Unlimited-SVG` weights are present. Finished tools also import, run standalone at `0 MiB` VRAM without the model loaded, pack into signed single-file `.ask` cartridges (carrying transitive `compose` callees, `CAS` blobs, and regression proofs with `0` `rustc` required on target hosts), or attach as live input and output pipes such as voice and ears.
 
 This is how a plain-language request grows into a device driver, a physics simulation, a signal chain, or a full instrument stack. Small proofs, composed.
 

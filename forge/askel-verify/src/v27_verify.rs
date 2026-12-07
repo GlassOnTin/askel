@@ -457,9 +457,9 @@ fn run_gate2(orch: &WasmTurnOrchestrator, git_rev: &str) -> Result<String, Strin
     ];
     let cargo_args: &[&str] = &[
         "-p",
-        "crucible-runtime",
+        "askel-runtime",
         "-p",
-        "crucible-serve",
+        "askel-serve",
         "--test",
         "v27_selfhost_heldout",
         "--no-fail-fast",

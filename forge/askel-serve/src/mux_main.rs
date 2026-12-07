@@ -1,4 +1,4 @@
-//! `crucible-mux` - Resident Multi-Project Context Switcher CLI (`V26`).
+//! `askel-mux` - Resident Multi-Project Context Switcher CLI (`V26`).
 //!
 //! Automatically routes `qwen2` / `qwen3` GGUFs (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`) to zero-GPU
 //! pure-Rust `AVX-512 VNNI` CPU mode (`0 MiB` VRAM, zero `libcuda.so` calls) and routes
@@ -40,18 +40,18 @@ enum BackendMode {
 
 fn print_help() {
     println!(
-        "crucible-mux (V28) - Resident Multi-Project Context Switcher\n\
+        "askel-mux (V28) - Resident Multi-Project Context Switcher\n\
          \n\
          Usage:\n\
-           crucible-mux --model <GGUF> [OPTIONS] [COMMAND ...]\n\
+           askel-mux --model <GGUF> [OPTIONS] [COMMAND ...]\n\
          \n\
          Options:\n\
            --backend <auto|cpu|gpu>  Execution backend (default: auto; peeks GGUF architecture:\n\
                                      qwen2/qwen3 -> cpu at 0 MiB VRAM; qwen4exp -> gpu when available)\n\
-           --model <PATH>            GGUF model path (or set CRUCIBLE_MODEL env var)\n\
-           --cubin <PATH>            Compiled sm_120 cubin for GPU mode (or CRUCIBLE_CUBIN; default: {DEFAULT_CUBIN_PATH})\n\
+           --model <PATH>            GGUF model path (or set ASKEL_MODEL env var)\n\
+           --cubin <PATH>            Compiled sm_120 cubin for GPU mode (or ASKEL_CUBIN; default: {DEFAULT_CUBIN_PATH})\n\
            --threads <N>             CPU threads for CPU mode (default: physical cores / 2, max 16)\n\
-           --state-dir <DIR>         Directory for Canonical Replay Ledgers (default: /tmp/crucible-mux-state)\n\
+           --state-dir <DIR>         Directory for Canonical Replay Ledgers (default: /tmp/askel-mux-state)\n\
            --auto-save <DIR>         Auto-load saved workspaces on startup and auto-save all on quit\n\
            --wasm <PATH>             WASIp2 turn orchestrator (default: artifacts/agent-orchestrator.wasm)\n\
            --script <FILE>           Execute newline-separated mux commands from FILE then exit\n\
@@ -666,7 +666,7 @@ fn main() -> Result<(), String> {
     );
     let mut cpu_threads = default_moe_threads().min(16);
     let mut explicit_gpus: Option<String> = None;
-    let mut state_dir = PathBuf::from("/tmp/crucible-mux-state");
+    let mut state_dir = PathBuf::from("/tmp/askel-mux-state");
     let mut auto_save_dir: Option<PathBuf> = None;
     let mut wasm_path = WasmTurnOrchestrator::default_wasm_path();
     let mut script_path: Option<PathBuf> = None;
@@ -732,7 +732,7 @@ fn main() -> Result<(), String> {
 
     if model_path.trim().is_empty() {
         return Err(
-            "missing GGUF model path: pass --model <PATH> or set CRUCIBLE_MODEL=<PATH> (run `crucible-mux --help`)".into(),
+            "missing GGUF model path: pass --model <PATH> or set ASKEL_MODEL=<PATH> (run `askel-mux --help`)".into(),
         );
     }
 
@@ -782,7 +782,7 @@ fn main() -> Result<(), String> {
                 if is_tty {
                     print!("{}", format_tty_prompt_cpu(&mgr));
                 } else {
-                    print!("crucible-mux[cpu]> ");
+                    print!("askel-mux[cpu]> ");
                 }
                 let _ = stdout.flush();
                 let mut line = String::new();
@@ -919,7 +919,7 @@ fn main() -> Result<(), String> {
             if is_tty {
                 print!("{}", format_tty_prompt_gpu(&mgr));
             } else {
-                print!("crucible-mux[gpu]> ");
+                print!("askel-mux[gpu]> ");
             }
             let _ = stdout.flush();
             let mut line = String::new();

@@ -654,7 +654,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
                         logits = st.logits;
                     }
                 }
-                if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
+                if askel_runtime::askel_env_os("PROFILE").is_some() {
                     eprintln!(
                         "[prof:tri-prefill-pipe] wave={w}/{n_chunks} s0={s0_ms:.1}ms s1={s1_ms:.1}ms s2={s2_ms:.1}ms"
                     );
@@ -730,7 +730,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
                     &mut branch.b2,
                 )?;
 
-                if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
+                if askel_runtime::askel_env_os("PROFILE").is_some() {
                     eprintln!(
                         "[prof:tri-prefill] chunk={} len={} s0={:.1}ms(cpu={:.1}ms sync={:.1}ms) s1={:.1}ms(cpu={:.1}ms sync={:.1}ms) s2={:.1}ms(cpu={:.1}ms sync={:.1}ms)",
                         chunks,
@@ -921,7 +921,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         };
         self.last_k1_misses[2] = self.stage2.hot_cache.misses - m2_before;
 
-        if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
+        if askel_runtime::askel_env_os("PROFILE").is_some() {
             eprintln!(
                 "[prof:tri-k1] s0={:.1}ms(m={} g={}) s1={:.1}ms(m={} g={}) s2={:.1}ms(m={} g={}) ho={:.0}us tot={:.1}ms",
                 st0.total_ms,
@@ -1047,7 +1047,7 @@ impl<'c0, 'c1, 'c2> TriQwen4Engine<'c0, 'c1, 'c2> {
         };
         let s2_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
 
-        if std::env::var_os("CRUCIBLE_PROFILE").is_some() {
+        if askel_runtime::askel_env_os("PROFILE").is_some() {
             eprintln!(
                 "[prof:tri-k2] s0={:.1}ms(m={} g={}) s1={:.1}ms(m={} g={}) s2={:.1}ms(m={} g={}) ho={:.0}us tot={:.1}ms",
                 s0_ms,

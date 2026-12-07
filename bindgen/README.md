@@ -1,6 +1,6 @@
-# `bindgen/` — Version-Pinned `GB202` GSP-RM Extraction Boundary
+# `bindgen/`: Version-Pinned `GB202` GSP-RM Extraction Boundary
 
-This crate isolates NVIDIA GSP-RM ABI churn behind a single version-locked pin (`VISION.md` §4 Horizon 2). Rather than hand-maintaining C/Rust RPC headers that drift across driver releases, `crucible/` consumes bindings generated strictly against one locked `open-gpu-kernel-modules` tag paired with its matching signed GSP firmware digest.
+This crate isolates NVIDIA GSP-RM ABI churn behind a single version-locked pin (`VISION.md` §4 Horizon 2). Rather than hand-maintaining C/Rust RPC headers that drift across driver releases, `askel/` consumes bindings generated strictly against one locked `open-gpu-kernel-modules` tag paired with its matching signed GSP firmware digest.
 
 ## Locked Target Pin (Observed on `msi-z790`)
 
@@ -19,7 +19,7 @@ Companion file present on disk (not used by `GB202`):
 ## Local Disk Inventory vs. Horizon 2 Requirement
 
 * **Already present on `msi-z790`:**
-  - Signed `595.99.02` `GB202` GSP ELF firmware at `/lib/firmware/nvidia/595.99.02/gsp_ga10x.bin` (verified by `crucible-bindgen verify-pin`).
+  - Signed `595.99.02` `GB202` GSP ELF firmware at `/lib/firmware/nvidia/595.99.02/gsp_ga10x.bin` (verified by `askel-bindgen verify-pin`).
   - Ubuntu DKMS wrapper headers under `/usr/src/nvidia-595.99.02/` (`common/inc/nv-firmware.h`, `common/inc/nv-ioctl.h`, `nvidia-uvm/hwref/blackwell/gb100/dev_fault.h`).
   - `clang` (`/usr/bin/clang`) available for future `libclang`-based header parsing.
 * **Not present in the Ubuntu DKMS package (required in Horizon 2):**
@@ -33,5 +33,5 @@ Companion file present on disk (not used by `GB202`):
 ## Usage (Horizon 0 Read-Only Pin Check)
 
 ```bash
-cargo run --release -p crucible-bindgen -- verify-pin
+cargo run --release -p askel-bindgen -- verify-pin
 ```

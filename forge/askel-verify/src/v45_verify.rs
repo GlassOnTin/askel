@@ -410,7 +410,7 @@ fn run_gate1() -> Result<(), String> {
 fn find_crucible_bin() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let cand = dir.join("crucible");
+            let cand = dir.join("askel");
             if cand.is_file() {
                 return Some(cand);
             }

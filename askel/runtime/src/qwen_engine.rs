@@ -565,7 +565,7 @@ pub fn cpu_repack_enabled() -> bool {
     if !has_avx512_vnni() {
         return false;
     }
-    std::env::var("CRUCIBLE_CPU_REPACK")
+    crate::askel_env("CPU_REPACK")
         .map(|v| v.trim() != "0")
         .unwrap_or(true)
 }

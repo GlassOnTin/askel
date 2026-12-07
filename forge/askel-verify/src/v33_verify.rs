@@ -1,7 +1,7 @@
 //! Crucible V33 Canonical Verification Harness (`crucible-v33-verify`).
 //!
 //! Verifies Route A (`BAREMETAL_GATES.md` Stage 0) reversible GRUB + systemd
-//! `crucible.target` appliance tooling with ZERO `sudo`, ZERO real `/etc` writes,
+//! `askel.target` appliance tooling with ZERO `sudo`, ZERO real `/etc` writes,
 //! and ZERO GPU usage (`CUDA_VISIBLE_DEVICES=""`):
 //! - Gate 1: Live `boot-install --dry-run` passes `systemd-analyze verify` (`0` errors,
 //!   `0` ordering cycles) and `grub-script-check` (`0` errors) without writing to `/etc`.
@@ -18,8 +18,8 @@ use std::process::{self, Command};
 
 use serde_json::Value;
 
-const HOST_BIN: &str = "target/release/crucible-host";
-const CRUCIBLE_BIN: &str = "target/release/crucible";
+const HOST_BIN: &str = "target/release/askel-host";
+const CRUCIBLE_BIN: &str = "target/release/askel";
 
 fn run_host(args: &[&str]) -> Result<(i32, String, String), String> {
     let out = Command::new(HOST_BIN)
@@ -136,19 +136,19 @@ fn run() -> Result<(), String> {
         }
 
         // Verify staged file permissions, untouched 40_custom, direct systemd-analyze + grub-script-check
-        let t_path = stage_root.join("etc/systemd/system/crucible.target");
-        let s_path = stage_root.join("etc/systemd/system/crucible-tty1.service");
-        let g_path = stage_root.join("etc/grub.d/42_crucible");
+        let t_path = stage_root.join("etc/systemd/system/askel.target");
+        let s_path = stage_root.join("etc/systemd/system/askel-tty1.service");
+        let g_path = stage_root.join("etc/grub.d/42_askel");
         if stage_root.join("etc/grub.d/40_custom").exists() {
             return Err("Gate 2 unexpectedly touched 40_custom".into());
         }
         let g_mode = fs::metadata(&g_path)
-            .map_err(|e| format!("stat 42_crucible: {e}"))?
+            .map_err(|e| format!("stat 42_askel: {e}"))?
             .permissions()
             .mode()
             & 0o777;
         if g_mode != 0o755 {
-            return Err(format!("Gate 2 expected 42_crucible mode 0755, got {:o}", g_mode));
+            return Err(format!("Gate 2 expected 42_askel mode 0755, got {:o}", g_mode));
         }
 
         if Path::new("/usr/bin/systemd-analyze").is_file() {
@@ -169,9 +169,9 @@ fn run() -> Result<(), String> {
             let emitted = Command::new("/bin/sh")
                 .arg(&g_path)
                 .output()
-                .map_err(|e| format!("exec staged 42_crucible: {e}"))?;
+                .map_err(|e| format!("exec staged 42_askel: {e}"))?;
             if !emitted.status.success() {
-                return Err("Gate 2 staged 42_crucible execution failed".into());
+                return Err("Gate 2 staged 42_askel execution failed".into());
             }
             let stanza_tmp = stage_root.join("emitted_stanza.cfg");
             fs::write(&stanza_tmp, &emitted.stdout)

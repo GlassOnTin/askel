@@ -449,7 +449,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     let head_vocab_sizes = get_u64_arr("ple.head_vocab_sizes")?;
                     let table_gguf = discover_ple_companion_gguf(&gguf, None)?
                         .ok_or_else(|| {
-                            "missing per_layer_token_embd.weight in GGUF and no sibling shard-2 or CRUCIBLE_PLE found".to_string()
+                            "missing per_layer_token_embd.weight in GGUF and no sibling shard-2 or ASKEL_PLE found".to_string()
                         })?;
                     let (t_info, t_sl) = table_gguf.tensor_bytes("per_layer_token_embd.weight")?;
                     let table_off =
@@ -977,10 +977,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             kv_pages_spilled_to_ddr5: 0,
             kv_pages_hydrated_from_ddr5: 0,
             kv_access_clock: 1,
-            use_mmvq: std::env::var_os("CRUCIBLE_DISABLE_MMVQ").is_none(),
-            use_mmq: std::env::var_os("CRUCIBLE_DISABLE_MMQ").is_none(),
-            use_split_kv: std::env::var_os("CRUCIBLE_DISABLE_SPLIT_KV").is_none(),
-            use_flash_attn: std::env::var_os("CRUCIBLE_DISABLE_FLASH_ATTN").is_none(),
+            use_mmvq: askel_runtime::askel_env_os("DISABLE_MMVQ").is_none(),
+            use_mmq: askel_runtime::askel_env_os("DISABLE_MMQ").is_none(),
+            use_split_kv: askel_runtime::askel_env_os("DISABLE_SPLIT_KV").is_none(),
+            use_flash_attn: askel_runtime::askel_env_os("DISABLE_FLASH_ATTN").is_none(),
         })
     }
 

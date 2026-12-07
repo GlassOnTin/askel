@@ -1,11 +1,11 @@
-//! `crucible` - Minimalist Single-Entry Zero-Config CLI (`V32`).
+//! `askel` - Minimalist Single-Entry Zero-Config CLI (`V32`).
 //!
 //! Entry modes:
-//! - `crucible [dir]`             Zero-config interactive workspace REPL (0 MiB VRAM CPU default; `--gpu` for dual-GPU)
-//! - `crucible demo [--auto]`     One-command disposable guided tour
-//! - `crucible test [dir]`        Contained `bwrap` `cargo test --offline` (no model required)
-//! - `crucible ask <prompt...>`   Single-shot streamed question against `.` (with auto-save/wake)
-//! - `crucible doctor`            1-second zero-GPU readiness report
+//! - `askel [dir]`             Zero-config interactive workspace REPL (0 MiB VRAM CPU default; `--gpu` for GPU)
+//! - `askel demo [--auto]`     One-command disposable guided tour
+//! - `askel test [dir]`        Contained `bwrap` `cargo test --offline` (no model required)
+//! - `askel ask <prompt...>`   Single-shot streamed question against `.` (with auto-save/wake)
+//! - `askel doctor`            1-second zero-GPU readiness report
 
 use std::env;
 use std::fs;
@@ -444,7 +444,7 @@ fn resolve_wasm(cfg: &CliConfig) -> Option<PathBuf> {
     if let Some(ref p) = cfg.explicit_wasm {
         return p.is_file().then(|| p.clone());
     }
-    discover_artifact("CRUCIBLE_WASM", "artifacts/agent-orchestrator.wasm")
+    discover_artifact("ASKEL_WASM", "artifacts/agent-orchestrator.wasm")
 }
 
 // ---------------------------------------------------------------------------
@@ -593,6 +593,7 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
             return discover_model(prefer_gpu, Some(p)).ok();
         }
         for tier in [
+            "ASKEL_MODEL",
             "CRUCIBLE_MODEL",
             "xdg-cache",
             "xdg-data",
@@ -1518,16 +1519,17 @@ fn run_gpu_session(
     transfer_dir: Option<&Path>,
 ) -> Result<SessionOutcome, String> {
     let cubin_path = resolve_cubin(cfg).ok_or_else(|| {
-        "missing target/qwen4_sm120.cubin (set CRUCIBLE_CUBIN or build cubin)".to_string()
+        "missing target/qwen4_sm120.cubin (set ASKEL_CUBIN or build cubin)".to_string()
     })?;
     let wasm_path = resolve_wasm(cfg).ok_or_else(|| {
-        "missing artifacts/agent-orchestrator.wasm (set CRUCIBLE_WASM)".to_string()
+        "missing artifacts/agent-orchestrator.wasm (set ASKEL_WASM)".to_string()
     })?;
     let orch = WasmTurnOrchestrator::load(&wasm_path)?;
     let tool_store = Arc::new(WasmToolStore::open_default()?);
     let mut ui_server: Option<WasmUiServer> = None;
 
     if let Some(ref ple_p) = cfg.explicit_ple {
+        env::set_var("ASKEL_PLE", ple_p);
         env::set_var("CRUCIBLE_PLE", ple_p);
     }
     let hw = HardwareProfile::detect(true);
@@ -2246,9 +2248,9 @@ fn run_git_clean(dir: &Path, args: &[&str]) -> Result<String, String> {
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "user.name=Crucible Demo",
+            "user.name=Askel Demo",
             "-c",
-            "user.email=demo@crucible.local",
+            "user.email=demo@askel.local",
             "-C",
         ])
         .arg(dir)

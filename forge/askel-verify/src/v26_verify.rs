@@ -736,7 +736,7 @@ fn run_gate2() -> Result<String, String> {
     }
 
     // 5. Live scripted `crucible-mux --backend auto --auto-save` CLI round-trip (NO --backend cpu flag!)
-    let mux_bin = Path::new("./target/release/crucible-mux");
+    let mux_bin = Path::new("./target/release/askel-mux");
     let auto_dir = base.join("auto_save");
     let script1 = base.join("session1.mux");
     fs::write(

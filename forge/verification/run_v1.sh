@@ -5,8 +5,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-HOST_BIN="$REPO_ROOT/target/release/crucible-host"
-BINDGEN_BIN="$REPO_ROOT/target/release/crucible-bindgen"
+HOST_BIN="$REPO_ROOT/target/release/askel-host"
+BINDGEN_BIN="$REPO_ROOT/target/release/askel-bindgen"
 
 echo "=== [V1.0] Workspace unit tests & release build (MemoryMax=16G) ==="
 systemd-run --user --scope -p MemoryMax=16G bash -c "
@@ -69,10 +69,10 @@ PY
 echo
 echo "=== [V1.3] Refusal safety test (live 0000:49:00.0 must refuse with exit 2) ==="
 set +e
-BIND_JSON="$("$HOST_BIN" crucible-bind --bdf 0000:49:00.0 --rebar-gib 32 --json)"
+BIND_JSON="$("$HOST_BIN" askel-bind --bdf 0000:49:00.0 --rebar-gib 32 --json)"
 BIND_RC=$?
 set -e
-echo "crucible-bind exit code: $BIND_RC"
+echo "askel-bind exit code: $BIND_RC"
 python3 - <<'PY' "$BIND_JSON" "$BIND_RC"
 import json, sys
 doc = json.loads(sys.argv[1])
@@ -86,8 +86,8 @@ PY
 
 echo
 echo "=== [V1.4] Dry-run sequence verification (bind, release, 20-cycle flr-gate) ==="
-"$HOST_BIN" crucible-bind --bdf 0000:49:00.0 --rebar-gib 32 --dry-run --simulate-idle > /dev/null
-"$HOST_BIN" crucible-release --bdf 0000:49:00.0 --dry-run > /dev/null
+"$HOST_BIN" askel-bind --bdf 0000:49:00.0 --rebar-gib 32 --dry-run --simulate-idle > /dev/null
+"$HOST_BIN" askel-release --bdf 0000:49:00.0 --dry-run > /dev/null
 "$HOST_BIN" flr-gate --bdf 0000:49:00.0 --rebar-gib 32 --cycles 20 --dry-run --simulate-idle > /dev/null
 echo "V1.4 dry-run commands: PASS"
 

@@ -868,7 +868,7 @@ pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
     if let Some(ref initrd) = opts.initrd {
         if !initrd.is_file() {
             return Err(format!(
-                "initrd firmware bundle not found at '{}'; build with `crucible-bindgen pack-fw`",
+                "initrd firmware bundle not found at '{}'; build with `askel-bindgen pack-fw`",
                 initrd.display()
             ));
         }

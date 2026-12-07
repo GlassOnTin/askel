@@ -678,7 +678,7 @@ fn render_declarative_tui_frame(
         .and_then(Value::as_str)
         .unwrap_or(tool);
     out.push_str(&format!(
-        "\x1b[1;36mcrucible · /gfx {tool}\x1b[0m ({proto_label} · {exec_us:.1} us · fuel {fuel_used} · Up/Down select · Left/Right/Enter act · q quit)\r\n"
+        "\x1b[1;36maskel · /gfx {tool}\x1b[0m ({proto_label} · {exec_us:.1} us · fuel {fuel_used} · Up/Down select · Left/Right/Enter act · q quit)\r\n"
     ));
     out.push_str(&format!("\x1b[1m{title}\x1b[0m\r\n\r\n"));
     if let Some(items) = doc.get("ui").and_then(Value::as_array) {
@@ -977,7 +977,7 @@ where
                 } else {
                     target_fps = 0;
                     let raw_screen = format!(
-                        "\x1b[H\x1b[2J\x1b[1;36mcrucible · /gfx {tool}\x1b[0m ({:.1} us · q to exit)\r\n\r\n{}",
+                        "\x1b[H\x1b[2J\x1b[1;36maskel · /gfx {tool}\x1b[0m ({:.1} us · q to exit)\r\n\r\n{}",
                         exec.exec_us,
                         exec.stdout.replace('\n', "\r\n")
                     );

@@ -16,7 +16,7 @@ import math
 import struct
 import sys
 
-# Fixed Stage C dimensions (must match crucible/gb202/src/stage_c.rs)
+# Fixed Stage C dimensions (must match askel/gb202/src/stage_c.rs)
 MAT_M = 16
 MAT_N = 64
 MAT_K = 128

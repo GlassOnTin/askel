@@ -95,8 +95,8 @@ fn run_cmd_env(bin: &Path, cwd: &Path, args: &[&str]) -> Result<(String, String,
 }
 
 fn run() -> Result<(), String> {
-    let bin = fs::canonicalize("target/release/crucible")
-        .map_err(|e| format!("target/release/crucible missing (build release first): {e}"))?;
+    let bin = fs::canonicalize("target/release/askel")
+        .map_err(|e| format!("target/release/askel missing (build release first): {e}"))?;
     let tmp_root = env::temp_dir().join(format!("crucible-v32-verify-{}", process::id()));
     let temp_crate = tmp_root.join("v32_smoke");
     let state_dir = tmp_root.join("sessions");

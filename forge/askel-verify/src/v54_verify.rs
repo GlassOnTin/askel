@@ -75,13 +75,13 @@ fn build_modulated_speech_fixture_wav(message: &[u8]) -> Vec<u8> {
 fn find_crucible_bin() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let cand = dir.join("crucible");
+            let cand = dir.join("askel");
             if cand.is_file() {
                 return Some(cand);
             }
         }
     }
-    let rel = PathBuf::from("target/release/crucible");
+    let rel = PathBuf::from("target/release/askel");
     rel.is_file().then_some(rel)
 }
 

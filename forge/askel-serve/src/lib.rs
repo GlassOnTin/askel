@@ -1,5 +1,5 @@
-//! Library exports for `crucible-serve` (shared cleanly with `crucible-agent` and external
-//! verification crate `crucible-verify`).
+//! Library exports for `askel-serve` (shared cleanly with `askel-agent` and external
+//! verification crate `askel-verify`).
 
 #[allow(dead_code)]
 pub mod agent_loop;
@@ -37,17 +37,4 @@ pub mod wasm_tool_store;
 pub mod wasm_ui_server;
 pub mod workspace_mux;
 
-/// Read `ASKEL_<suffix>` first, falling back to `CRUCIBLE_<suffix>` during transition.
-pub fn askel_env(suffix: &str) -> Result<String, std::env::VarError> {
-    let primary = format!("ASKEL_{suffix}");
-    match std::env::var(&primary) {
-        Ok(v) => Ok(v),
-        Err(_) => std::env::var(format!("CRUCIBLE_{suffix}")),
-    }
-}
-
-/// Read `ASKEL_<suffix>` (`OsString`) first, falling back to `CRUCIBLE_<suffix>`.
-pub fn askel_env_os(suffix: &str) -> Option<std::ffi::OsString> {
-    std::env::var_os(format!("ASKEL_{suffix}"))
-        .or_else(|| std::env::var_os(format!("CRUCIBLE_{suffix}")))
-}
+pub use askel_runtime::{askel_env, askel_env_os};

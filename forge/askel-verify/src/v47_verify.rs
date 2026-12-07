@@ -100,7 +100,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or("missing forge dir")?
-        .join("crucible-serve/src");
+        .join("askel-serve/src");
     if src_dir.join("cdrom_hw.rs").exists() {
         return Err("Gate 1 FAIL: device-specific cdrom_hw.rs still exists in native floor".into());
     }

@@ -5,7 +5,7 @@
 // (`BLACKWELL_COMPUTE_B` `0xCEC0`, `QMDV05_00`).
 //
 // Compile:
-//   /usr/local/cuda/bin/nvcc -arch=sm_120 -O3 -cubin crucible/gb202/kernels/qwen4_sm120.cu -o target/qwen4_sm120.cubin
+//   /usr/local/cuda/bin/nvcc -arch=sm_120 -O3 -cubin askel/gb202/kernels/qwen4_sm120.cu -o target/qwen4_sm120.cubin
 
 #include <cuda_fp16.h>
 #include <stdint.h>

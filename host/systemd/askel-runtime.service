@@ -1,16 +1,16 @@
 [Unit]
-Description=Crucible Resident Tensor Runtime (Streamable HTTP MCP)
+Description=Askel Resident Tensor Runtime (Streamable HTTP MCP)
 After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/ian/Code/crucible
+WorkingDirectory=%h/Code/askel
 Environment="CUDA_VISIBLE_DEVICES="
 MemoryMax=16G
-ExecStart=/home/ian/Code/askel/target/release/askel-runtime serve \
+ExecStart=%h/Code/askel/target/release/askel-runtime serve \
   --bind 127.0.0.1:18790 \
-  --model /home/ian/models/e2e-share/qwen2.5-0.5b-instruct-q8_0.gguf \
-  --wasm /home/ian/Code/askel/artifacts/kv-stats.wasm \
+  --model %h/models/e2e-share/qwen2.5-0.5b-instruct-q8_0.gguf \
+  --wasm %h/Code/askel/artifacts/kv-stats.wasm \
   --bridge-fieldsmith http://127.0.0.1:18789/mcp \
   --bridge-haven http://127.0.0.1:8788/mcp \
   --slab-dir %h/.cache/askel-runtime-slabs

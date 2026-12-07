@@ -21,9 +21,9 @@ use askel_runtime::quant_k::{
 const SPIN_ITERS_BEFORE_PARK: u32 = 8_000;
 
 /// Empirically tuned default MoE worker thread count (physical cores on Zen 5, overridable via
-/// `CRUCIBLE_MOE_THREADS`).
+/// `ASKEL_MOE_THREADS`, with `CRUCIBLE_MOE_THREADS` fallback).
 pub fn default_moe_threads() -> usize {
-    if let Ok(val) = std::env::var("CRUCIBLE_MOE_THREADS") {
+    if let Ok(val) = askel_runtime::askel_env("MOE_THREADS") {
         if let Ok(n) = val.trim().parse::<usize>() {
             if n >= 1 {
                 return n.min(64);
@@ -179,7 +179,7 @@ pub struct MoeThreadPool {
 impl MoeThreadPool {
     pub fn new(n_threads: usize, max_top_k: usize, n_ff: usize) -> Self {
         let n_workers = n_threads.max(1);
-        let vnni_enabled = std::env::var("CRUCIBLE_DISABLE_VNNI")
+        let vnni_enabled = askel_runtime::askel_env("DISABLE_VNNI")
             .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
             .unwrap_or(true);
         let state = Arc::new(SharedState {
