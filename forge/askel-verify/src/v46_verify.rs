@@ -179,7 +179,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
 
 fn run_gate2_live_qwen4_cd_player(tmp: &Path, install_shared: bool) -> Result<Value, String> {
     let disc = discover_model(true, None)?;
-    let cubin_path = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+    let cubin_path = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
         .ok_or("target/qwen4_sm120.cubin not found")?;
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read cubin: {e}"))?;
     let gguf = Arc::new(GgufFile::open(&disc.path)?);
@@ -464,7 +464,7 @@ Using the `hw:cdrom` JSON fields now in context, use `forge_wasm_tool` to create
 }
 
 fn main() -> Result<(), String> {
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let install_shared = env::args().any(|a| a == "--install-shared");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));

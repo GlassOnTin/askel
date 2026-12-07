@@ -9,7 +9,7 @@
 //!   `/compact` + `/clear` (`reset_workspace_context`) preserving the `/fork` git worktree,
 //!   `crucible/feat-ctx` branch, uncommitted file edit, and live `WASIp2` tools with `0` leaked
 //!   CPU slabs (`rwxp = 0`, `libcuda = 0`).
-//! - Gate 3: Live Linux PTY `/status`, `CRUCIBLE_AUTO_COMPACT_TOKENS=2200` automatic pre-turn
+//! - Gate 3: Live Linux PTY `/status`, `ASKEL_AUTO_COMPACT_TOKENS=2200` automatic pre-turn
 //!   compaction before `Ask`, manual `/compact`, manual `/clear`, and clean `/quit`.
 
 use std::env;
@@ -787,9 +787,9 @@ fn run_gate3(
         ],
         &[
             ("CUDA_VISIBLE_DEVICES", String::new()),
-            ("CRUCIBLE_AUTO_COMPACT_TOKENS", "2200".into()),
+            ("ASKEL_AUTO_COMPACT_TOKENS", "2200".into()),
             (
-                "CRUCIBLE_TOOLS_DIR",
+                "ASKEL_TOOLS_DIR",
                 tools_dir.to_string_lossy().into_owned(),
             ),
             ("TERM", "xterm-256color".into()),

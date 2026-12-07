@@ -200,7 +200,7 @@ impl BoundedPcmAudio {
             if w.is_none() {
                 let st_bg = Arc::clone(&self.tx);
                 *w = thread::Builder::new()
-                    .name("crucible-hw-pcm-tx".into())
+                    .name("askel-hw-pcm-tx".into())
                     .spawn(move || pcm_drain_loop(st_bg))
                     .ok();
             }
@@ -233,7 +233,7 @@ impl BoundedPcmAudio {
         }
         let st_bg = Arc::clone(&self.rx);
         let handle = thread::Builder::new()
-            .name("crucible-hw-pcm-rx".into())
+            .name("askel-hw-pcm-rx".into())
             .spawn(move || pcm_capture_loop(st_bg))
             .map_err(|e| format!("spawn pcm capture worker: {e}"))?;
         *w = Some(handle);
@@ -435,7 +435,7 @@ fn spawn_pcm_tx_child(fmt: PcmFormat) -> Option<Child> {
                 &format!("--rate={}", fmt.rate),
                 "--format=s16le",
                 &format!("--channels={}", fmt.channels),
-                "--client-name=crucible-hw-pcm",
+                "--client-name=askel-hw-pcm",
                 "--latency-msec=50",
             ])
             .stdin(Stdio::piped())
@@ -480,7 +480,7 @@ fn spawn_pcm_rx_child(fmt: PcmFormat) -> Option<Child> {
                 &format!("--rate={}", fmt.rate),
                 "--format=s16le",
                 &format!("--channels={}", fmt.channels),
-                "--client-name=crucible-hw-mic",
+                "--client-name=askel-hw-mic",
                 "--latency-msec=40",
             ])
             .stdin(Stdio::null())

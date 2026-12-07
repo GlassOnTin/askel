@@ -1,6 +1,6 @@
 // Crucible Horizon 2 Stage B (V6) — Real Blackwell sm_120 compute kernels.
 // Assembled on host by `/usr/local/cuda/bin/ptxas -arch=sm_120` and packed as
-// raw SASS code into `CRUCIBLE_FW_BUNDLE_V2` (zero libcuda.so inside guest).
+// raw SASS code into `ASKEL_FW_BUNDLE_V2` (zero libcuda.so inside guest).
 
 .version 8.7
 .target sm_120
@@ -9,7 +9,7 @@
 // ---------------------------------------------------------------------------
 // 1. Vector-AXPY: y[i] = alpha * x[i] + y[i]  (strict IEEE-754 mul.rn + add.rn)
 // ---------------------------------------------------------------------------
-.visible .entry crucible_axpy(
+.visible .entry askel_axpy(
     .param .u64 param_x,
     .param .u64 param_y,
     .param .f32 param_alpha,
@@ -52,7 +52,7 @@ DONE:
 // 2. Tiled 16x16 shared-memory FP32 GEMM: C = A * B (N x N, N multiple of 16)
 //    Exercises Blackwell shared memory window + bar.sync + CTA 2D raster.
 // ---------------------------------------------------------------------------
-.visible .entry crucible_gemm_tiled(
+.visible .entry askel_gemm_tiled(
     .param .u64 param_a,
     .param .u64 param_b,
     .param .u64 param_c,
@@ -159,7 +159,7 @@ TILE_DONE:
 // ---------------------------------------------------------------------------
 // 3. Deliberate GMMU page-fault trigger (writes to unmapped GPU VA)
 // ---------------------------------------------------------------------------
-.visible .entry crucible_fault_trigger(
+.visible .entry askel_fault_trigger(
     .param .u64 param_bad_va,
     .param .u32 param_pattern
 )

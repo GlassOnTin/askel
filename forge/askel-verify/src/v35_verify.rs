@@ -130,7 +130,7 @@ fn parse_cli() -> Result<Cli, String> {
 fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf), String> {
     let model = if let Some(ref p) = cli.model {
         p.clone()
-    } else if let Ok(env_p) = env::var("CRUCIBLE_MODEL") {
+    } else if let Ok(env_p) = env::var("ASKEL_MODEL") {
         PathBuf::from(env_p)
     } else {
         discover_model(true, None)?.path
@@ -138,7 +138,7 @@ fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf), String> {
     let cubin = cli
         .cubin
         .clone()
-        .or_else(|| env::var("CRUCIBLE_CUBIN").ok().map(PathBuf::from))
+        .or_else(|| env::var("ASKEL_CUBIN").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("target/qwen4_sm120.cubin"));
     if !model.is_file() {
         return Err(format!("model not found: {}", model.display()));
@@ -155,7 +155,7 @@ fn resolve_llama_bin(cli: &Cli) -> Option<PathBuf> {
             return Some(p.clone());
         }
     }
-    if let Ok(p) = env::var("CRUCIBLE_LLAMA_BIN") {
+    if let Ok(p) = env::var("ASKEL_LLAMA_BIN") {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);
@@ -1055,7 +1055,7 @@ fn parse_llama_perf(stderr: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
 
 fn run_llama_bench_once(cli: &Cli, model_path: &Path, prompt_file: &Path) -> Result<(), String> {
     let llama_bin = resolve_llama_bin(cli)
-        .ok_or_else(|| "llama-completion binary not found (set --llama-bin or CRUCIBLE_LLAMA_BIN)".to_string())?;
+        .ok_or_else(|| "llama-completion binary not found (set --llama-bin or ASKEL_LLAMA_BIN)".to_string())?;
     let t0 = Instant::now();
     let out = Command::new(&llama_bin)
         .env("CUDA_VISIBLE_DEVICES", "0,1,2")

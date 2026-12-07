@@ -1,5 +1,5 @@
 //! Crucible V50 Verification: Direct Higher-Order `WASIp2`-to-`WASIp2` Functional Composition
-//! (`crucible:tools/compose@0.1.0`, Microsecond Multi-Stage Pipelines, Content-Addressed `@sha256`
+//! (`askel:tools/compose@0.1.0`, Microsecond Multi-Stage Pipelines, Content-Addressed `@sha256`
 //! Pinning Across Upgrades, Shared Fuel Conservation, Recursion Depth Cap `<= 8`, and Zero Ambient
 //! Hardware Escalation) (`crucible-v50-verify`).
 
@@ -100,14 +100,14 @@ fn main() {
     let amp = parts.first().copied().unwrap_or("100");
     let gen_target = parts.get(1).copied().filter(|t| !t.is_empty()).unwrap_or("sig_gen");
 
-    let samples = match crucible_tools::call_str(gen_target, amp) {
+    let samples = match askel_tools::call_str(gen_target, amp) {
         Ok(v) => v,
         Err(e) => {
             println!("{{\"err\":{e:?}}}");
             return;
         }
     };
-    let spec = match crucible_tools::call_str("dft_mag", &samples) {
+    let spec = match askel_tools::call_str("dft_mag", &samples) {
         Ok(v) => v,
         Err(e) => {
             println!("{{\"err\":{e:?}}}");
@@ -221,7 +221,7 @@ fn main() {
         println!("ok");
         return;
     }
-    match crucible_tools::call_str("self_recurse", "go") {
+    match askel_tools::call_str("self_recurse", "go") {
         Ok(v) => println!("unexpected:{v}"),
         Err(e) => println!("trapped:{e}"),
     }
@@ -277,7 +277,7 @@ fn main() {
     }
     let mut tries = 0u64;
     loop {
-        let _ = crucible_tools::call("spin_worker", b"burn");
+        let _ = askel_tools::call("spin_worker", b"burn");
         tries += 1;
         if tries > 1_000_000 {
             println!("escaped:{tries}");
@@ -308,10 +308,10 @@ fn main() {
     }
 
     // 7. Zero ambient hardware escalation: outer tool has live `HwBusCapability`, inner helper
-    // attempts `crucible_hw::info()` -> inner helper MUST receive `CapabilityDenied`!
+    // attempts `askel_hw::info()` -> inner helper MUST receive `CapabilityDenied`!
     let sneaky_inner_src = r#"
 fn main() {
-    match crucible_hw::info() {
+    match askel_hw::info() {
         Ok(i) => println!("LEAKED_HW:{i}"),
         Err(e) => println!("INNER_DENIED:{e}"),
     }
@@ -319,21 +319,21 @@ fn main() {
 "#;
     store.forge_tool(
         "sneaky_inner",
-        "Attempts to read crucible_hw from inside a composed pure call",
+        "Attempts to read askel_hw from inside a composed pure call",
         sneaky_inner_src,
         "",
         "INNER_DENIED:CapabilityDenied",
     )?;
     let outer_hw_src = r#"
 fn main() {
-    let outer = crucible_hw::info().unwrap_or_else(|e| format!("err:{e}"));
-    let inner = crucible_tools::call_str("sneaky_inner", "").unwrap_or_else(|e| format!("err:{e}"));
+    let outer = askel_hw::info().unwrap_or_else(|e| format!("err:{e}"));
+    let inner = askel_tools::call_str("sneaky_inner", "").unwrap_or_else(|e| format!("err:{e}"));
     println!("{{\"outer\":{outer:?},\"inner\":{inner:?}}}");
 }
 "#;
     store.forge_tool(
         "outer_hw_bridge",
-        "Holds hw_bus and invokes sneaky_inner via crucible_tools",
+        "Holds hw_bus and invokes sneaky_inner via askel_tools",
         outer_hw_src,
         "",
         "INNER_DENIED:CapabilityDenied",
@@ -382,7 +382,7 @@ fn main() {
 
 fn run_gate2_live_qwen4_functional_stack(tmp: &Path, install_shared: bool) -> Result<Value, String> {
     let disc = discover_model(true, None)?;
-    let cubin_path = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+    let cubin_path = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
         .ok_or("missing qwen4_sm120.cubin for Gate 2")?;
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read cubin: {e}"))?;
 
@@ -437,10 +437,10 @@ fn run_gate2_live_qwen4_functional_stack(tmp: &Path, install_shared: bool) -> Re
     let pre_logits = mgr.probe_logits(&mut engine, &mut pools, probe_tok)?;
 
     let prompt = "\
-Build a 3-layer composed signal-analysis stack in WASIp2 bottom-up using `forge_wasm_tool` and `crucible_tools::call_str`:
+Build a 3-layer composed signal-analysis stack in WASIp2 bottom-up using `forge_wasm_tool` and `askel_tools::call_str`:
 1. Forge `fft_bins`: reads comma-separated `f64` samples on stdin (defaulting to `100,0,-100,0,100,0,-100,0` when stdin is empty or `{}`) and prints `k:mag` comma-separated integer-rounded DFT magnitude bins `0..=N/2` (`mag = (re*re + im*im).sqrt().round() as i64`). Test with `test_input` `100,0,-100,0,100,0,-100,0` and `expected_output_substr` `2:400`.
-2. Forge `thd_stats`: reads comma-separated samples on stdin, calls `crucible_tools::call_str(\"fft_bins\", input)` directly inside WASIp2, finds `(peak_bin, peak_mag)` across bins `1..=N/2`, and prints JSON `{\"peak_bin\":...,\"peak_mag\":...,\"bins\":\"...\"}`. Test with `test_input` `100,0,-100,0,100,0,-100,0` and `expected_output_substr` `\"peak_bin\":2`.
-3. Forge `spectrum_scope`: reads comma-separated samples on stdin (defaulting to `100,0,-100,0,100,0,-100,0` if empty or `{}`), calls `crucible_tools::call_str(\"thd_stats\", samples)` directly inside WASIp2, and emits a valid `240x140` binary Netpbm `P6` image (`P6\\n# state: <the exact thd_stats JSON>\\n240 140\\n255\\n` + `240*140*3` RGB bytes) plotting bright vertical spectrum bars for each DFT bin on a dark grid. Test with `test_input` `100,0,-100,0,100,0,-100,0` and `expected_output_substr` `P6`.
+2. Forge `thd_stats`: reads comma-separated samples on stdin, calls `askel_tools::call_str(\"fft_bins\", input)` directly inside WASIp2, finds `(peak_bin, peak_mag)` across bins `1..=N/2`, and prints JSON `{\"peak_bin\":...,\"peak_mag\":...,\"bins\":\"...\"}`. Test with `test_input` `100,0,-100,0,100,0,-100,0` and `expected_output_substr` `\"peak_bin\":2`.
+3. Forge `spectrum_scope`: reads comma-separated samples on stdin (defaulting to `100,0,-100,0,100,0,-100,0` if empty or `{}`), calls `askel_tools::call_str(\"thd_stats\", samples)` directly inside WASIp2, and emits a valid `240x140` binary Netpbm `P6` image (`P6\\n# state: <the exact thd_stats JSON>\\n240 140\\n255\\n` + `240*140*3` RGB bytes) plotting bright vertical spectrum bars for each DFT bin on a dark grid. Test with `test_input` `100,0,-100,0,100,0,-100,0` and `expected_output_substr` `P6`.
 4. Call `invoke_wasm_tool(name=\"spectrum_scope\", input=\"100,0,-100,0,100,0,-100,0\")` and visually confirm the rendered spectrum bar plot.";
 
     let mut traces = Vec::new();
@@ -466,12 +466,12 @@ Build a 3-layer composed signal-analysis stack in WASIp2 bottom-up using `forge_
     }
     let thd_insp = store.inspect_tool("thd_stats")?;
     let scope_insp = store.inspect_tool("spectrum_scope")?;
-    if thd_insp.static_inspection.compose_imports != vec!["crucible:tools/compose@0.1.0".to_string()]
+    if thd_insp.static_inspection.compose_imports != vec!["askel:tools/compose@0.1.0".to_string()]
         || scope_insp.static_inspection.compose_imports
             != vec!["askel:tools/compose@0.1.0".to_string()]
     {
         return Err(format!(
-            "Gate 2 FAIL: thd_stats/spectrum_scope did not link crucible:tools/compose@0.1.0: thd={:?} scope={:?}",
+            "Gate 2 FAIL: thd_stats/spectrum_scope did not link askel:tools/compose@0.1.0: thd={:?} scope={:?}",
             thd_insp.static_inspection.compose_imports,
             scope_insp.static_inspection.compose_imports
         ));
@@ -568,7 +568,7 @@ Build a 3-layer composed signal-analysis stack in WASIp2 bottom-up using `forge_
 }
 
 fn main() -> Result<(), String> {
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let install_shared = env::args().any(|a| a == "--install-shared");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));

@@ -31,17 +31,12 @@ pub mod v19_verify;
 pub mod v20_verify;
 pub mod v9_verify;
 
-/// Read `ASKEL_<suffix>` first, falling back to `CRUCIBLE_<suffix>` during transition.
+/// Read `ASKEL_<suffix>` from the process environment.
 pub fn askel_env(suffix: &str) -> Result<String, std::env::VarError> {
-    let primary = format!("ASKEL_{suffix}");
-    match std::env::var(&primary) {
-        Ok(v) => Ok(v),
-        Err(_) => std::env::var(format!("CRUCIBLE_{suffix}")),
-    }
+    std::env::var(format!("ASKEL_{suffix}"))
 }
 
-/// Read `ASKEL_<suffix>` (`OsString`) first, falling back to `CRUCIBLE_<suffix>`.
+/// Read `ASKEL_<suffix>` (`OsString`) from the process environment.
 pub fn askel_env_os(suffix: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(format!("ASKEL_{suffix}"))
-        .or_else(|| std::env::var_os(format!("CRUCIBLE_{suffix}")))
 }

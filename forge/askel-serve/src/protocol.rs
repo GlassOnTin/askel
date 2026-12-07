@@ -490,7 +490,7 @@ fn parse_single_tool_call_body(body: &str, call_idx: usize) -> Option<ParsedTool
             rest = next_rest;
         }
         return Some(ParsedToolCall {
-            id: format!("toolu_crucible_{call_idx:04}"),
+            id: format!("toolu_askel_{call_idx:04}"),
             name,
             input: Value::Object(params),
         });
@@ -505,7 +505,7 @@ fn parse_single_tool_call_body(body: &str, call_idx: usize) -> Option<ParsedTool
             None => json!({}),
         };
         return Some(ParsedToolCall {
-            id: format!("toolu_crucible_{call_idx:04}"),
+            id: format!("toolu_askel_{call_idx:04}"),
             name,
             input,
         });

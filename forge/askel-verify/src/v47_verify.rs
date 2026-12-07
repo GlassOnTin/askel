@@ -1,4 +1,4 @@
-//! Crucible V47 Verification: Axiomatic Minimal-Floor Hardware Bus (`crucible:hw/bus@0.1.0`) &
+//! Crucible V47 Verification: Axiomatic Minimal-Floor Hardware Bus (`askel:hw/bus@0.1.0`) &
 //! `WASIp2`-Resident SCSI/MMC Device Drivers (`0` Host Device Drivers; Raw `0x12` `INQUIRY`,
 //! `0x43` `READ TOC`, `0xBE` `READ CD`, LBA Seek, VU/Waveform DSP, and Kitty UI All Inside Wasm)
 //! (`crucible-v47-verify`).
@@ -178,10 +178,10 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    // 3. Forge a real SCSI MMC `0x12`/`0x43`/`0xBE` driver inside WASIp2 using auto-linked `crucible_hw`!
+    // 3. Forge a real SCSI MMC `0x12`/`0x43`/`0xBE` driver inside WASIp2 using auto-linked `askel_hw`!
     let wasm_scsi_driver_src = r#"
 fn main() {
-    let inq = match crucible_hw::xfer(&[0x12, 0, 0, 0, 36, 0], 36) {
+    let inq = match askel_hw::xfer(&[0x12, 0, 0, 0, 36, 0], 36) {
         Ok(b) if b.len() >= 32 => {
             let v = String::from_utf8_lossy(&b[8..16]).trim().to_string();
             let m = String::from_utf8_lossy(&b[16..32]).trim().to_string();
@@ -193,7 +193,7 @@ fn main() {
         }
         _ => "short".to_string(),
     };
-    let toc = crucible_hw::xfer(&[0x43, 0, 0, 0, 0, 0, 0, 3, 0x24, 0], 804).unwrap_or_default();
+    let toc = askel_hw::xfer(&[0x43, 0, 0, 0, 0, 0, 0, 3, 0x24, 0], 804).unwrap_or_default();
     let mut tracks = 0usize;
     let mut leadout = 0u32;
     if toc.len() >= 4 {
@@ -211,15 +211,15 @@ fn main() {
             p += 8;
         }
     }
-    let pcm = crucible_hw::xfer(&[0xBE, 0x04, 0, 0, 1, 0x2C, 0, 0, 2, 0x10, 0, 0], 4704).unwrap_or_default();
-    let q_ms = crucible_hw::pcm_write(&pcm).unwrap_or(0);
-    let _ = crucible_hw::pcm_flush();
+    let pcm = askel_hw::xfer(&[0xBE, 0x04, 0, 0, 1, 0x2C, 0, 0, 2, 0x10, 0, 0], 4704).unwrap_or_default();
+    let q_ms = askel_hw::pcm_write(&pcm).unwrap_or(0);
+    let _ = askel_hw::pcm_flush();
     println!("{{\"drive\":{inq:?},\"tracks\":{tracks},\"leadout\":{leadout},\"pcm_bytes\":{},\"q_ms\":{q_ms}}}", pcm.len());
 }
 "#;
     store.forge_tool(
         "scsi_probe",
-        "Pure-Wasm SCSI MMC 0x12/0x43/0xBE driver over crucible:hw/bus@0.1.0",
+        "Pure-Wasm SCSI MMC 0x12/0x43/0xBE driver over askel:hw/bus@0.1.0",
         wasm_scsi_driver_src,
         "{}",
         "CapabilityDenied",
@@ -303,7 +303,7 @@ fn main() {
 
 fn run_gate2_live_qwen4_wasm_driver(tmp: &Path, install_shared: bool) -> Result<Value, String> {
     let disc = discover_model(true, None)?;
-    let cubin_path = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+    let cubin_path = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
         .ok_or("target/qwen4_sm120.cubin not found")?;
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read cubin: {e}"))?;
     let gguf = Arc::new(GgufFile::open(&disc.path)?);
@@ -375,17 +375,17 @@ fn run_gate2_live_qwen4_wasm_driver(tmp: &Path, install_shared: bool) -> Result<
 
     // Turn 2: Forge the complete SCSI MMC `0x12`/`0x43`/`0xBE` driver + 240x160 P6 Kitty CD player in WASIp2!
     let prompt_forge = "\
-Now forge a self-contained WASIp2 optical CD hardware driver + 240x160 Netpbm P6 Kitty player named `cd_deck` (description: \"WASIp2 SCSI MMC 0x12/0x43/0xBE CD driver and 240x160 P6 Kitty player over crucible_hw\", zero external crates, plain `fn` helpers taking `&mut [u8]`):
-- Use the auto-linked `crucible_hw` module (`crucible_hw::xfer(cdb, rx_len)`, `crucible_hw::pcm_write(bytes)`, `crucible_hw::pcm_flush()`). Remember `crucible_hw::xfer` returns `Err` during `{}` selftest when no bus handle is attached, so fall back to synthetic 5-track + leadout defaults (`vec![0, 19679, 32738, 50475, 95640, 115007]`) whenever `xfer` returns `Err`.
-- Query SCSI `0x43` READ TOC (`crucible_hw::xfer(&[0x43, 0, 0, 0, 0, 0, 0, 3, 0x24, 0], 804)`): compute `end = (2 + u16::from_be_bytes([toc[0], toc[1]]) as usize).min(toc.len())`, loop `pos = 4; while pos + 8 <= end`, and push BOTH audio tracks (`1..=99`) AND the `0xAA` leadout LBA into `starts` so `n_tracks = starts.len() - 1` always has `starts[track]` as that track's end LBA (also query `0x12` INQUIRY `&[0x12, 0, 0, 0, 36, 0]` to display the drive name in the top bar when available).
+Now forge a self-contained WASIp2 optical CD hardware driver + 240x160 Netpbm P6 Kitty player named `cd_deck` (description: \"WASIp2 SCSI MMC 0x12/0x43/0xBE CD driver and 240x160 P6 Kitty player over askel_hw\", zero external crates, plain `fn` helpers taking `&mut [u8]`):
+- Use the auto-linked `askel_hw` module (`askel_hw::xfer(cdb, rx_len)`, `askel_hw::pcm_write(bytes)`, `askel_hw::pcm_flush()`). Remember `askel_hw::xfer` returns `Err` during `{}` selftest when no bus handle is attached, so fall back to synthetic 5-track + leadout defaults (`vec![0, 19679, 32738, 50475, 95640, 115007]`) whenever `xfer` returns `Err`.
+- Query SCSI `0x43` READ TOC (`askel_hw::xfer(&[0x43, 0, 0, 0, 0, 0, 0, 3, 0x24, 0], 804)`): compute `end = (2 + u16::from_be_bytes([toc[0], toc[1]]) as usize).min(toc.len())`, loop `pos = 4; while pos + 8 <= end`, and push BOTH audio tracks (`1..=99`) AND the `0xAA` leadout LBA into `starts` so `n_tracks = starts.len() - 1` always has `starts[track]` as that track's end LBA (also query `0x12` INQUIRY `&[0x12, 0, 0, 0, 36, 0]` to display the drive name in the top bar when available).
 - Extract brace-balanced slices for `\"state\":` and `\"event\":` from stdin JSON (parse string fields via `format!(\"\\\"{}\\\":\\\"\", key)`). Maintain `playing` (bool), `track` (1..=N, default 1), `lba` (u32), `vu_l` (0..=100), and `vu_r` (0..=100) in `# state: {\"playing\":...,\"track\":...,\"lba\":...,\"vu_l\":...,\"vu_r\":...}`.
 - Handle `event` `\"pointerdown\"` at `(x,y)` (or `key`) FIRST, and recompute `trk_start = starts[(track - 1) as usize]` and `trk_end = starts[track as usize]` AFTER updating `track`:
-  * PLAY/PAUSE (`x` in `84..=156, y` in `122..=156`, or Space/Enter): toggle `playing = !playing`; if `!playing`, call `let _ = crucible_hw::pcm_flush();` and zero `vu_l`/`vu_r`.
-  * PREV (`x` in `12..=78, y` in `122..=156`): prev track, set `lba = starts[(track - 1) as usize]`, `playing = true`, `let _ = crucible_hw::pcm_flush();`.
-  * NEXT (`x` in `162..=228, y` in `122..=156`): `track = (track % n_tracks) + 1`, set `lba = starts[(track - 1) as usize]`, `playing = true`, `let _ = crucible_hw::pcm_flush();`.
-  * Track badges (`y` in `26..=46, x` in `104..=229`, `25px` each): select badge track, set `lba = starts[(track - 1) as usize]`, `playing = true`, `let _ = crucible_hw::pcm_flush();`.
-  * Seek bar (`y` in `102..=118, x` in `16..=224`): `pct = ((x - 16) * 100 / 208).clamp(0, 99)`, set `lba = trk_start + (trk_end - trk_start) * pct / 100`, `let _ = crucible_hw::pcm_flush();`.
-- Recompute `trk_start = starts[(track - 1) as usize]` and `trk_end = starts[track as usize]` now. When `playing` is true: check `let q_ms = crucible_hw::pcm_write(&[]).unwrap_or(999);` and if `q_ms < 240`, read `n = 10` Red Book sectors via SCSI MMC `0xBE` READ CD (`[0xBE, 0x04, (lba>>24) as u8, (lba>>16) as u8, (lba>>8) as u8, lba as u8, 0, 0, n as u8, 0x10, 0, 0]`, `rx_len = n * 2352`), compute `vu_l`/`vu_r` (`0..=100`) + `16` waveform bars from `i16::from_le_bytes` stereo samples, call `let _ = crucible_hw::pcm_write(&pcm);`, and advance `lba += n` (if `lba >= trk_end`, advance `track = (track % n_tracks) + 1` and `lba = starts[(track - 1) as usize]`). Elapsed track seconds is `elapsed_s = lba.saturating_sub(trk_start) / 75`.
+  * PLAY/PAUSE (`x` in `84..=156, y` in `122..=156`, or Space/Enter): toggle `playing = !playing`; if `!playing`, call `let _ = askel_hw::pcm_flush();` and zero `vu_l`/`vu_r`.
+  * PREV (`x` in `12..=78, y` in `122..=156`): prev track, set `lba = starts[(track - 1) as usize]`, `playing = true`, `let _ = askel_hw::pcm_flush();`.
+  * NEXT (`x` in `162..=228, y` in `122..=156`): `track = (track % n_tracks) + 1`, set `lba = starts[(track - 1) as usize]`, `playing = true`, `let _ = askel_hw::pcm_flush();`.
+  * Track badges (`y` in `26..=46, x` in `104..=229`, `25px` each): select badge track, set `lba = starts[(track - 1) as usize]`, `playing = true`, `let _ = askel_hw::pcm_flush();`.
+  * Seek bar (`y` in `102..=118, x` in `16..=224`): `pct = ((x - 16) * 100 / 208).clamp(0, 99)`, set `lba = trk_start + (trk_end - trk_start) * pct / 100`, `let _ = askel_hw::pcm_flush();`.
+- Recompute `trk_start = starts[(track - 1) as usize]` and `trk_end = starts[track as usize]` now. When `playing` is true: check `let q_ms = askel_hw::pcm_write(&[]).unwrap_or(999);` and if `q_ms < 240`, read `n = 10` Red Book sectors via SCSI MMC `0xBE` READ CD (`[0xBE, 0x04, (lba>>24) as u8, (lba>>16) as u8, (lba>>8) as u8, lba as u8, 0, 0, n as u8, 0x10, 0, 0]`, `rx_len = n * 2352`), compute `vu_l`/`vu_r` (`0..=100`) + `16` waveform bars from `i16::from_le_bytes` stereo samples, call `let _ = askel_hw::pcm_write(&pcm);`, and advance `lba += n` (if `lba >= trk_end`, advance `track = (track % n_tracks) + 1` and `lba = starts[(track - 1) as usize]`). Elapsed track seconds is `elapsed_s = lba.saturating_sub(trk_start) / 75`.
 - Emit valid Netpbm `P6` (`P6\\n# state: {...}\\n# fps: <10 if playing else 0>\\n240 160\\n255\\n` + `240*160*3` RGB bytes) rendering the status bar (`01/05` + `MM:SS`), rotating cyan/violet CD disc (`(52,64), r=32`), track badges, `VUL`/`VUR` LED meters, waveform bars, seek bar (`y:104..116`), and `[ |<< ]` / `[ >PLAY | ||PAUSE ]` / `[ >>| ]` buttons (`y:124..154`).
 - Test with `test_input` `{}` and `expected_output_substr` `P6`, then call `invoke_wasm_tool(name=\"cd_deck\", path=\"hw:cdrom\")` and confirm.";
 
@@ -439,7 +439,7 @@ Now forge a self-contained WASIp2 optical CD hardware driver + 240x160 Netpbm P6
         ));
     }
 
-    // Audit WASI/HW imports on Qwen4-forged `cd_deck` (`0` net, `0` FS, `crucible:hw/bus@0.1.0` present!)
+    // Audit WASI/HW imports on Qwen4-forged `cd_deck` (`0` net, `0` FS, `askel:hw/bus@0.1.0` present!)
     let inspect = store.inspect_tool("cd_deck")?;
     if !inspect.static_inspection.network_imports.is_empty()
         || !inspect.static_inspection.filesystem_imports.is_empty()
@@ -573,7 +573,7 @@ Now forge a self-contained WASIp2 optical CD hardware driver + 240x160 Netpbm P6
 }
 
 fn main() -> Result<(), String> {
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let install_shared = env::args().any(|a| a == "--install-shared");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));

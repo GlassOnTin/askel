@@ -847,7 +847,7 @@ fn execute_rm_and_gpu<M: MmioBus>(
     let mut root_p = Nv0000AllocParameters::zeroed();
     root_p.hClient = H_CLIENT;
     root_p.processID = 1;
-    root_p.processName[..8].copy_from_slice(b"crucible");
+    root_p.processName[..5].copy_from_slice(b"askel");
     rm.rm_alloc(bus, H_CLIENT, H_CLIENT, H_CLIENT, NV01_ROOT_CLIENT, Some(&mut root_p))?;
 
     let mut dev_p = Nv0080AllocParameters::zeroed();

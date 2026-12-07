@@ -823,7 +823,7 @@ pub fn parse_kernel_events(
     (idt_loaded, traps, gb202, gsp_boot, stage_b, stage_c, stage_d, status)
 }
 
-pub fn run_kvm_crucible(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
+pub fn run_kvm_askel(opts: &KvmRunOptions) -> Result<KvmRunReport, String> {
     if !Path::new(&opts.kernel).is_file() {
         return Err(format!(
             "kernel ELF not found at '{}'; build with `cargo build --release --manifest-path askel/kernel/Cargo.toml`",

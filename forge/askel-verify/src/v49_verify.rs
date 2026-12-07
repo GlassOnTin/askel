@@ -1,4 +1,4 @@
-//! Crucible V49 Verification: Multi-Transport Raw Hardware Bus (`crucible:hw/bus@0.1.0` over
+//! Crucible V49 Verification: Multi-Transport Raw Hardware Bus (`askel:hw/bus@0.1.0` over
 //! Linux `SG_IO`, `usbfs` Control/Bulk, `termios` `8N1` `!HUPCL` Serial, `gpiochip` v2, and
 //! `hidraw`) + Live `WASIp2` Peripheral Synthesis (`crucible-v49-verify`).
 
@@ -54,7 +54,7 @@ fn main() {
     let mut _stdin = String::new();
     let _ = std::io::stdin().read_to_string(&mut _stdin);
 
-    let info = match crucible_hw::info() {
+    let info = match askel_hw::info() {
         Ok(s) => s,
         Err(e) => {
             println!("{{\"mode\":\"no_bus\",\"err\":{e:?}}}");
@@ -63,7 +63,7 @@ fn main() {
     };
 
     if info.contains("\"bus\":\"usb\"") {
-        let desc = match crucible_hw::usb_descriptors(256) {
+        let desc = match askel_hw::usb_descriptors(256) {
             Ok(d) => d,
             Err(e) => {
                 println!("{{\"bus\":\"usb\",\"err\":{e:?}}}");
@@ -79,7 +79,7 @@ fn main() {
         let i_prod = desc[15];
         let mut prod = String::new();
         if i_prod > 0 {
-            if let Ok(sb) = crucible_hw::usb_control_in(0x80, 0x06, (0x03u16 << 8) | (i_prod as u16), 0x0409, 128) {
+            if let Ok(sb) = askel_hw::usb_control_in(0x80, 0x06, (0x03u16 << 8) | (i_prod as u16), 0x0409, 128) {
                 if sb.len() >= 2 && sb[1] == 0x03 {
                     let slen = (sb[0] as usize).min(sb.len());
                     if slen > 2 {
@@ -90,7 +90,7 @@ fn main() {
         }
         println!("{{\"bus\":\"usb\",\"vid\":\"{vid:04x}\",\"pid\":\"{pid:04x}\",\"product\":{prod:?},\"desc_len\":{}}}", desc.len());
     } else if info.contains("\"bus\":\"serial\"") {
-        match crucible_hw::xfer(b"$PING,49*\n", 128) {
+        match askel_hw::xfer(b"$PING,49*\n", 128) {
             Ok(rx) => {
                 let text = String::from_utf8_lossy(&rx).trim().to_string();
                 println!("{{\"bus\":\"serial\",\"reply\":{text:?},\"bytes\":{}}}", rx.len());
@@ -98,12 +98,12 @@ fn main() {
             Err(e) => println!("{{\"bus\":\"serial\",\"err\":{e:?}}}"),
         }
     } else if info.contains("\"bus\":\"gpio\"") {
-        match crucible_hw::gpio_chip_info() {
+        match askel_hw::gpio_chip_info() {
             Ok(ci) if ci.len() >= 68 => {
                 let name = cstr_trim(&ci[0..32]);
                 let label = cstr_trim(&ci[32..64]);
                 let lines = u32::from_le_bytes([ci[64], ci[65], ci[66], ci[67]]);
-                let line0_flags = match crucible_hw::gpio_line_info(0) {
+                let line0_flags = match askel_hw::gpio_line_info(0) {
                     Ok(li) if li.len() >= 80 => u64::from_le_bytes([
                         li[72], li[73], li[74], li[75], li[76], li[77], li[78], li[79],
                     ]),
@@ -115,7 +115,7 @@ fn main() {
             Err(e) => println!("{{\"bus\":\"gpio\",\"err\":{e:?}}}"),
         }
     } else if info.contains("\"bus\":\"hidraw\"") {
-        match crucible_hw::hid_report_descriptor(512) {
+        match askel_hw::hid_report_descriptor(512) {
             Ok(rd) => {
                 let usage_page = if rd.len() >= 3 && rd[0] == 0x06 {
                     u16::from_le_bytes([rd[1], rd[2]])
@@ -304,10 +304,10 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         }
     }
 
-    // 3. Forge pure-Wasm multi-bus decoder (`0` net/FS imports, `crucible:hw/bus@0.1.0` only)
+    // 3. Forge pure-Wasm multi-bus decoder (`0` net/FS imports, `askel:hw/bus@0.1.0` only)
     store.forge_tool(
         "multi_bus_probe",
-        "Pure-WASIp2 USB/serial/GPIO/HID protocol decoder over crucible:hw/bus@0.1.0",
+        "Pure-WASIp2 USB/serial/GPIO/HID protocol decoder over askel:hw/bus@0.1.0",
         MULTI_BUS_WASM_PROBE_RS,
         "{}",
         "CapabilityDenied",
@@ -480,7 +480,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
 
 fn run_gate2_live_qwen4_multi_bus(tmp: &Path, install_shared: bool) -> Result<Value, String> {
     let disc = discover_model(true, None)?;
-    let cubin_path = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+    let cubin_path = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
         .ok_or("missing qwen4_sm120.cubin for Gate 2")?;
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read cubin: {e}"))?;
 
@@ -536,10 +536,10 @@ fn run_gate2_live_qwen4_multi_bus(tmp: &Path, install_shared: bool) -> Result<Va
 
     let prompt = "\
 Inspect the attached USB and GPIO hardware buses by calling `read_file(path=\"hw:usb:0483:f123\")` and `read_file(path=\"hw:gpio:0\")`.
-Then call `forge_wasm_tool` to create a zero-dependency Rust WASIp2 graphical hardware monitor named `hw_bench` (`240x140` binary Netpbm `P6` frame) that uses `crucible_hw::`:
-1. Call `crucible_hw::info()`. When `Err` (such as during `{}` selftest), render a clean dark `240x140` `P6` frame with `# state: {\"bus\":\"offline\",\"vid\":\"0000\",\"pid\":\"0000\",\"product\":\"NONE\",\"chip\":\"none\",\"label\":\"none\",\"lines\":0}`.
-2. When `info` contains `\"bus\":\"usb\"`, call `crucible_hw::usb_descriptors(256)` to parse the 18-byte USB Device Descriptor (`vid = u16::from_le_bytes([d[8], d[9]])`, `pid = u16::from_le_bytes([d[10], d[11]])`, `i_prod = d[15]`), and if `i_prod > 0` call `crucible_hw::usb_control_in(0x80, 0x06, (0x03u16 << 8) | (i_prod as u16), 0x0409, 128)` to decode the UTF-16LE product string (`sb[2..sb[0].min(sb.len())]`). Emit `P6\\n# state: {\"bus\":\"usb\",\"vid\":\"...\",\"pid\":\"...\",\"product\":\"...\"}\\n240 140\\n255\\n` followed by `240*140*3` RGB bytes drawing a legible status card.
-3. When `info` contains `\"bus\":\"gpio\"`, call `crucible_hw::gpio_chip_info()` (`68` bytes: C-string `name` at `0..32`, C-string `label` at `32..64`, `lines = u32::from_le_bytes([c[64], c[65], c[66], c[67]])`). Emit `P6\\n# state: {\"bus\":\"gpio\",\"chip\":\"...\",\"label\":\"...\",\"lines\":...}\\n240 140\\n255\\n` followed by `240*140*3` RGB bytes.
+Then call `forge_wasm_tool` to create a zero-dependency Rust WASIp2 graphical hardware monitor named `hw_bench` (`240x140` binary Netpbm `P6` frame) that uses `askel_hw::`:
+1. Call `askel_hw::info()`. When `Err` (such as during `{}` selftest), render a clean dark `240x140` `P6` frame with `# state: {\"bus\":\"offline\",\"vid\":\"0000\",\"pid\":\"0000\",\"product\":\"NONE\",\"chip\":\"none\",\"label\":\"none\",\"lines\":0}`.
+2. When `info` contains `\"bus\":\"usb\"`, call `askel_hw::usb_descriptors(256)` to parse the 18-byte USB Device Descriptor (`vid = u16::from_le_bytes([d[8], d[9]])`, `pid = u16::from_le_bytes([d[10], d[11]])`, `i_prod = d[15]`), and if `i_prod > 0` call `askel_hw::usb_control_in(0x80, 0x06, (0x03u16 << 8) | (i_prod as u16), 0x0409, 128)` to decode the UTF-16LE product string (`sb[2..sb[0].min(sb.len())]`). Emit `P6\\n# state: {\"bus\":\"usb\",\"vid\":\"...\",\"pid\":\"...\",\"product\":\"...\"}\\n240 140\\n255\\n` followed by `240*140*3` RGB bytes drawing a legible status card.
+3. When `info` contains `\"bus\":\"gpio\"`, call `askel_hw::gpio_chip_info()` (`68` bytes: C-string `name` at `0..32`, C-string `label` at `32..64`, `lines = u32::from_le_bytes([c[64], c[65], c[66], c[67]])`). Emit `P6\\n# state: {\"bus\":\"gpio\",\"chip\":\"...\",\"label\":\"...\",\"lines\":...}\\n240 140\\n255\\n` followed by `240*140*3` RGB bytes.
 4. Test `forge_wasm_tool` with `test_input` `{}` and `expected_output_substr` `P6`.
 5. Finally call `invoke_wasm_tool(name=\"hw_bench\", path=\"hw:usb:0483:f123\")` AND `invoke_wasm_tool(name=\"hw_bench\", path=\"hw:gpio:0\")` to verify live hardware readout and visually inspect both rendered frames.";
 
@@ -682,7 +682,7 @@ Then call `forge_wasm_tool` to create a zero-dependency Rust WASIp2 graphical ha
 }
 
 fn main() -> Result<(), String> {
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let install_shared = env::args().any(|a| a == "--install-shared");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));

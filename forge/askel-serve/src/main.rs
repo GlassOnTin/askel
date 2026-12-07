@@ -915,7 +915,7 @@ fn main() -> Result<(), String> {
                         "id": MODEL_ID,
                         "object": "model",
                         "created": now_epoch_s(),
-                        "owned_by": "crucible-local",
+                        "owned_by": "askel-local",
                         "context_window": cfg.max_ctx
                     }]
                 });
@@ -962,7 +962,7 @@ fn main() -> Result<(), String> {
                 };
 
                 requests_served += 1;
-                let msg_id = format!("msg_crucible_{:06}", requests_served);
+                let msg_id = format!("msg_askel_{:06}", requests_served);
                 let outcome = match run_generation(
                     &mut engine,
                     &mut pools,
@@ -1022,10 +1022,10 @@ fn main() -> Result<(), String> {
                 });
 
                 let hdrs = vec![
-                    ("X-Crucible-Prefix-Hit-Tokens", outcome.prefix_hit_tokens.to_string()),
-                    ("X-Crucible-Delta-Prefill-Tokens", outcome.delta_prefill_tokens.to_string()),
-                    ("X-Crucible-CoW-Fork-Us", format!("{:.2}", outcome.cow_fork_us)),
-                    ("X-Crucible-Decode-Tps", format!("{:.2}", outcome.decode_tps)),
+                    ("X-Askel-Prefix-Hit-Tokens", outcome.prefix_hit_tokens.to_string()),
+                    ("X-Askel-Delta-Prefill-Tokens", outcome.delta_prefill_tokens.to_string()),
+                    ("X-Askel-CoW-Fork-Us", format!("{:.2}", outcome.cow_fork_us)),
+                    ("X-Askel-Decode-Tps", format!("{:.2}", outcome.decode_tps)),
                 ];
 
                 if fp.stream {
@@ -1079,7 +1079,7 @@ fn main() -> Result<(), String> {
                 };
 
                 requests_served += 1;
-                let chat_id = format!("chatcmpl-crucible-{:06}", requests_served);
+                let chat_id = format!("chatcmpl-askel-{:06}", requests_served);
                 let created = now_epoch_s();
 
                 if fp.stream {
@@ -1100,9 +1100,9 @@ fn main() -> Result<(), String> {
                         |piece, _pt, hit, delta, fork_us| {
                             if !headers_sent {
                                 let hdrs = vec![
-                                    ("X-Crucible-Prefix-Hit-Tokens", hit.to_string()),
-                                    ("X-Crucible-Delta-Prefill-Tokens", delta.to_string()),
-                                    ("X-Crucible-CoW-Fork-Us", format!("{fork_us:.2}")),
+                                    ("X-Askel-Prefix-Hit-Tokens", hit.to_string()),
+                                    ("X-Askel-Delta-Prefill-Tokens", delta.to_string()),
+                                    ("X-Askel-CoW-Fork-Us", format!("{fork_us:.2}")),
                                 ];
                                 write_sse_headers(&mut stream, &hdrs)?;
                                 let role_chunk = json!({
@@ -1214,10 +1214,10 @@ fn main() -> Result<(), String> {
                         outcome.hit_max_tokens,
                     );
                     let hdrs = vec![
-                        ("X-Crucible-Prefix-Hit-Tokens", outcome.prefix_hit_tokens.to_string()),
-                        ("X-Crucible-Delta-Prefill-Tokens", outcome.delta_prefill_tokens.to_string()),
-                        ("X-Crucible-CoW-Fork-Us", format!("{:.2}", outcome.cow_fork_us)),
-                        ("X-Crucible-Decode-Tps", format!("{:.2}", outcome.decode_tps)),
+                        ("X-Askel-Prefix-Hit-Tokens", outcome.prefix_hit_tokens.to_string()),
+                        ("X-Askel-Delta-Prefill-Tokens", outcome.delta_prefill_tokens.to_string()),
+                        ("X-Askel-CoW-Fork-Us", format!("{:.2}", outcome.cow_fork_us)),
+                        ("X-Askel-Decode-Tps", format!("{:.2}", outcome.decode_tps)),
                     ];
                     let _ = write_http_response(
                         &mut stream,

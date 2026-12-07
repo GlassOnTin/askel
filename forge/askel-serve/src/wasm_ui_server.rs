@@ -270,7 +270,7 @@ impl WasmUiServer {
         let active_conns = Arc::new(AtomicUsize::new(0));
 
         let accept_thread = thread::Builder::new()
-            .name("crucible-wasm-ui".into())
+            .name("askel-wasm-ui".into())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
@@ -304,7 +304,7 @@ impl WasmUiServer {
                     }
                 }
             })
-            .map_err(|e| format!("spawn crucible-wasm-ui thread: {e}"))?;
+            .map_err(|e| format!("spawn askel-wasm-ui thread: {e}"))?;
 
         Ok(Self {
             addr,
@@ -830,7 +830,7 @@ fn handle_mjpeg_png_stream(
     let frame_interval = Duration::from_micros(1_000_000 / (fps as u64));
     let dt = 1.0f64 / (fps as f64);
 
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=crucibleframe\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=askelframe\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
     if stream.write_all(hdr.as_bytes()).is_err() {
         return;
     }
@@ -877,7 +877,7 @@ fn handle_mjpeg_png_stream(
         };
 
         let part_hdr = format!(
-            "--crucibleframe\r\nContent-Type: image/png\r\nContent-Length: {}\r\nX-Frame-Index: {frame_idx}\r\nX-Wasm-Fuel: {}\r\n\r\n",
+            "--askelframe\r\nContent-Type: image/png\r\nContent-Length: {}\r\nX-Frame-Index: {frame_idx}\r\nX-Wasm-Fuel: {}\r\n\r\n",
             png_bytes.len(),
             out.fuel_used
         );
@@ -891,7 +891,7 @@ fn handle_mjpeg_png_stream(
 
         frame_idx += 1;
         if max_frames > 0 && frame_idx >= max_frames {
-            let _ = stream.write_all(b"--crucibleframe--\r\n");
+            let _ = stream.write_all(b"--askelframe--\r\n");
             let _ = stream.flush();
             break;
         }
@@ -918,12 +918,12 @@ fn render_index_html(store: &WasmToolStore) -> String {
         ));
     }
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>crucible · wasm ui</title>\
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>askel · wasm ui</title>\
 <style>body{{margin:24px;background:#0b0e11;color:#d8dee9;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}\
 a{{color:#88c0d0;text-decoration:none}}a:hover{{text-decoration:underline}}\
 table{{border-collapse:collapse;width:100%;margin-top:14px}}th,td{{border-bottom:1px solid #1e242c;padding:7px 10px;text-align:left}}\
 th{{color:#81a1c1;font-weight:600}}code{{color:#a3be8c}}</style></head><body>\
-<div><b>crucible · WASIp2 loopback surfaces</b> <span style=\"color:#6c7686\">(0 network / 0 filesystem WASI imports · W^X AOT)</span></div>\
+<div><b>askel · WASIp2 loopback surfaces</b> <span style=\"color:#6c7686\">(0 network / 0 filesystem WASI imports · W^X AOT)</span></div>\
 <table><thead><tr><th>Tool</th><th>Ver</th><th>SHA-256</th><th>Size</th><th>Tests</th><th>Description</th><th>Surface</th></tr></thead>\
 <tbody>{rows}</tbody></table></body></html>"
     )
@@ -939,7 +939,7 @@ fn render_shell_html(tool: &str, rel_path: &str) -> String {
 <html>
 <head>
 <meta charset="utf-8">
-<title>crucible · {title_e}</title>
+<title>askel · {title_e}</title>
 <style>
   :root {{
     --bg: #0b0e11; --panel: #12171d; --border: #222a35;
@@ -1198,7 +1198,7 @@ function renderJsonSurface(data) {{
     const key = (data.sha256 || '') + ':' + data.html.length;
     if (activeHtmlSha !== key) {{
       activeHtmlSha = key;
-      const bridge = `<script>window.askel={{step:(event,tool)=>new Promise((res,rej)=>{{const id=Math.random().toString(36).slice(2);const h=(e)=>{{if(e.data&&e.data.__crucibleReply===id){{window.removeEventListener('message',h);e.data.error?rej(new Error(e.data.error)):res(e.data.payload);}}}};window.addEventListener('message',h);parent.postMessage({{__crucibleStep:id,tool,event}},'*');}})}};window.crucible=window.askel;<\/script>`;
+      const bridge = `<script>window.askel={{step:(event,tool)=>new Promise((res,rej)=>{{const id=Math.random().toString(36).slice(2);const h=(e)=>{{if(e.data&&e.data.__askelReply===id){{window.removeEventListener('message',h);e.data.error?rej(new Error(e.data.error)):res(e.data.payload);}}}};window.addEventListener('message',h);parent.postMessage({{__askelStep:id,tool,event}},'*');}})}};<\/script>`;
       surf.innerHTML = '<iframe id="custom" sandbox="allow-scripts"></iframe>';
       document.getElementById('custom').srcdoc = bridge + data.html;
     }}
@@ -1237,7 +1237,7 @@ function renderJsonSurface(data) {{
 
 window.addEventListener('message', async (ev) => {{
   const d = ev.data;
-  if (!d || !d.__crucibleStep) return;
+  if (!d || !d.__askelStep) return;
   const targetTool = d.tool || TOOL;
   try {{
     const r = await fetch('/api/step/' + encodeURIComponent(targetTool) + QS, {{
@@ -1246,9 +1246,9 @@ window.addEventListener('message', async (ev) => {{
     }});
     const payload = await r.json();
     if (payload && payload.state !== undefined && targetTool === TOOL) curState = payload.state;
-    ev.source.postMessage({{ __crucibleReply: d.__crucibleStep, payload }}, '*');
+    ev.source.postMessage({{ __askelReply: d.__askelStep, payload }}, '*');
   }} catch (err) {{
-    ev.source.postMessage({{ __crucibleReply: d.__crucibleStep, error: String(err) }}, '*');
+    ev.source.postMessage({{ __askelReply: d.__askelStep, error: String(err) }}, '*');
   }}
 }});
 
@@ -1395,7 +1395,7 @@ fn main() {
         let png_count = stream_resp.windows(8).filter(|w| *w == png_sig).count();
         assert_eq!(png_count, 3, "expected 3 PNG frames in multipart stream");
         let stream_txt = String::from_utf8_lossy(&stream_resp);
-        assert!(stream_txt.contains("multipart/x-mixed-replace; boundary=crucibleframe"));
+        assert!(stream_txt.contains("multipart/x-mixed-replace; boundary=askelframe"));
         assert!(stream_txt.contains("X-Frame-Index: 2"));
 
         srv.shutdown();

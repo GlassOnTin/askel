@@ -82,12 +82,12 @@ impl StudioEngine {
     pub fn new(backend_label: impl Into<String>, statement_wasm_path: Option<&Path>) -> Result<Self, String> {
         let slabs = Arc::new(SlabStore::new(16 * 1024 * 1024, None)?);
         let mut tree = HybridStateTree::new(Arc::clone(&slabs));
-        let model_sha = digest_to_hex(&sha256_bytes(b"crucible-studio-v20"));
+        let model_sha = digest_to_hex(&sha256_bytes(b"askel-studio-v20"));
         tree.create_app(
             "app/studio",
             HybridModelProfile::qwen3_8_flash_next(),
             &model_sha,
-            "Disposable Micro-App Studio: zero-network W^X WASIp2 execution and Ed25519 Living Sigils.",
+            "Disposable Micro-App Studio: zero-network W^X WASIp2 execution and ML-DSA-65 Living Sigils.",
         )?;
 
         let author_key = AuthorKeypair::generate_ephemeral()?;
@@ -143,7 +143,7 @@ impl StudioEngine {
 
     pub fn get_shared_html(&self, sha256: &str) -> Option<String> {
         let cap = self.shared_capsules.get(sha256)?;
-        let footer = "<div style=\"position:fixed;bottom:8px;right:12px;font:12px/1.4 system-ui,sans-serif;background:rgba(15,23,42,0.88);color:#e2e8f0;padding:6px 11px;border-radius:999px;box-shadow:0 2px 10px rgba(0,0,0,0.18)\">Built with Crucible: drag the Living Sigil into Crucible to fork and tweak offline</div>";
+        let footer = "<div style=\"position:fixed;bottom:8px;right:12px;font:12px/1.4 system-ui,sans-serif;background:rgba(15,23,42,0.88);color:#e2e8f0;padding:6px 11px;border-radius:999px;box-shadow:0 2px 10px rgba(0,0,0,0.18)\">Built with Askel: drag the Living Sigil into Askel to fork and tweak offline</div>";
         if let Some(pos) = cap.html_app.rfind("</body>") {
             let mut s = String::with_capacity(cap.html_app.len() + footer.len());
             s.push_str(&cap.html_app[..pos]);
@@ -518,8 +518,8 @@ impl StudioEngine {
         }
     }
 
-    /// Pre-wake static inspection endpoint: inspects PNG chunks, bounded `crCb` decompression,
-    /// Ed25519 signature, explicit `TrustedKeyStore` author membership, compute envelope, actual
+    /// Pre-wake static inspection endpoint: inspects PNG chunks, bounded `aSKl` decompression,
+    /// ML-DSA-65 signature, explicit `TrustedKeyStore` author membership, compute envelope, actual
     /// Wasm binary imports/exports (via Wasmtime), Canonical Replay Ledger, and strict HTML CSP
     /// with ZERO executed instructions!
     fn api_inspect_sigil(&self, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
@@ -815,7 +815,7 @@ pub const STUDIO_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Crucible Studio — Private Disposable Micro-Apps</title>
+<title>Askel Studio: Private Disposable Micro-Apps</title>
 <style>
 :root{--bg:#f4f6f9;--card:#ffffff;--ink:#0f172a;--muted:#475569;--line:#e2e8f0;--teal:#0d9488;--teal-d:#0f766e;--amber:#d97706}
 *{box-sizing:border-box}
@@ -864,7 +864,7 @@ details.hood summary{cursor:pointer;font-weight:600;color:var(--ink)}
     <div class="brand">
       <div class="logo">C</div>
       <div>
-        <h1>Crucible Studio</h1>
+        <h1>Askel Studio</h1>
         <p class="sub">Describe a small tool you want right now. It runs privately on your machine.</p>
       </div>
     </div>
@@ -934,17 +934,17 @@ details.hood summary{cursor:pointer;font-weight:600;color:var(--ink)}
       <div>
         <img id="sigil-img" class="sigil-img" alt="Living Sigil PNG">
         <div style="margin-top:8px;display:flex;gap:6px">
-          <a id="sigil-dl" download="crucible-living-sigil.png" class="btn-primary" style="text-decoration:none;display:inline-block;padding:7px 11px;border-radius:8px;font-size:12px">Download .png</a>
+          <a id="sigil-dl" download="askel-living-sigil.png" class="btn-primary" style="text-decoration:none;display:inline-block;padding:7px 11px;border-radius:8px;font-size:12px">Download .png</a>
           <button id="btn-wake-this" class="btn-soft" style="font-size:12px;padding:7px 10px">Inspect &amp; Wake</button>
         </div>
       </div>
       <div>
-        <div style="font-size:12.5px;color:#334155"><strong>Offline Capability Capsule</strong> embedded inside PNG <code>crCb</code> chunk + <code>RS(48,32)</code> visual ECC ring.</div>
+        <div style="font-size:12.5px;color:#334155"><strong>Offline Capability Capsule</strong> embedded inside PNG <code>aSKl</code> chunk + <code>RS(48,32)</code> visual ECC ring.</div>
         <div id="sigil-manifest" class="mono" style="margin-top:6px;padding:6px 8px;background:#f8fafc;border-radius:7px;border:1px solid #e2e8f0"></div>
         <div class="qr-box">
           <div id="sigil-qr"></div>
           <div>
-            <div style="font-size:12px;font-weight:700">No Crucible? Share Link &amp; QR</div>
+            <div style="font-size:12px;font-weight:700">No Askel? Share Link &amp; QR</div>
             <div style="font-size:11px;color:#64748b;margin:2px 0 4px">Opens the standalone zero-network HTML app in any browser.</div>
             <a id="sigil-link" target="_blank" class="mono"></a>
           </div>
@@ -1076,7 +1076,7 @@ async function inspectSigilBase64(b64){
   const m = j.capability_manifest;
   const env = m.compute_envelope;
   tree.appendChild(treeNode(
-    '1. Structured Verification Checks & Ed25519 Author Trust',
+    '1. Structured Verification Checks & ML-DSA-65 Author Trust',
     `allowed=${j.allowed_to_wake} | sig=${j.checks.signature_valid} | trusted=${j.checks.author_trusted}`,
     { checks: j.checks, signature: j.signature }, true, !j.allowed_to_wake
   ));
@@ -1136,7 +1136,7 @@ document.getElementById('btn-confirm-wake').onclick = () => { if(PENDING_WAKE_B6
 document.getElementById('btn-save-html').onclick = () => {
   if(!CURRENT.html_app) return;
   const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([CURRENT.html_app],{type:'text/html'}));
-  a.download='crucible-microapp.html'; a.click();
+  a.download='askel-microapp.html'; a.click();
 };
 const dropZone = document.getElementById('sigil-drop-zone');
 const sigInput = document.getElementById('sigil-file-input');

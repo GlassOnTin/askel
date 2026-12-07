@@ -143,7 +143,7 @@ pub struct BpeTokenizer {
 impl BpeTokenizer {
     /// Construct a deterministic byte-level BPE tokenizer preloaded with common JSON, MCP,
     /// and engineering vocabulary merges.
-    pub fn default_crucible() -> Self {
+    pub fn default_askel() -> Self {
         let mut vocab: Vec<Vec<u8>> = (0u16..256).map(|b| vec![b as u8]).collect();
         let mut merges = Vec::new();
         let mut merge_rank = HashMap::new();
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn bpe_roundtrip_typed_spans_and_capability_router() {
-        let tok = BpeTokenizer::default_crucible();
+        let tok = BpeTokenizer::default_askel();
         let text = br#"{"tool":"evaluate_hertz_contact","force_n":250.0,"brinells":true}"#;
         let ids = tok.encode(text);
         assert!(ids.len() < text.len(), "BPE merges should compress JSON/engineering text");

@@ -641,7 +641,7 @@ fn run_gate3(tmp_root: &Path) -> Result<(), String> {
         &[
             ("CUDA_VISIBLE_DEVICES", String::new()),
             (
-                "CRUCIBLE_TOOLS_DIR",
+                "ASKEL_TOOLS_DIR",
                 pty_tools.to_string_lossy().into_owned(),
             ),
             ("TERM", "xterm-256color".into()),

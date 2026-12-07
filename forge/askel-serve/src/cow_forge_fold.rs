@@ -510,14 +510,14 @@ pub fn build_folded_forge_exchange(
                 caps.join("+")
             };
             format!(
-                "VERIFIED & REGISTERED WASIp2 tool '{name}' v{} (sha256={sha12}, {} B, caps={cap_str}, {} test(s) passed; source & retry internals folded from active context; call via <function={name}> or crucible_tools::call(\"{name}\", ...))",
+                "VERIFIED & REGISTERED WASIp2 tool '{name}' v{} (sha256={sha12}, {} B, caps={cap_str}, {} test(s) passed; source & retry internals folded from active context; call via <function={name}> or askel_tools::call(\"{name}\", ...))",
                 insp.entry.version,
                 insp.entry.byte_len,
                 insp.entry.test_cases.len()
             )
         } else {
             format!(
-                "VERIFIED & REGISTERED WASIp2 tool '{name}' (internals folded from active context; call via <function={name}> or crucible_tools::call(\"{name}\", ...))"
+                "VERIFIED & REGISTERED WASIp2 tool '{name}' (internals folded from active context; call via <function={name}> or askel_tools::call(\"{name}\", ...))"
             )
         };
 

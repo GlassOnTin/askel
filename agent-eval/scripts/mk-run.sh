@@ -7,7 +7,7 @@ set -euo pipefail
 
 AGENT=${1:?usage: mk-run.sh <agent-name> [baseline-rev] [origin-url]}
 REV=${2:-ff61c28}
-ORIGIN=${3:-https://github.com/GlassOnTin/crucible.git}
+ORIGIN=${3:-https://github.com/GlassOnTin/askel.git}
 RUNS_ROOT=${RUNS_ROOT:-$HOME/agent-eval-runs}
 TS=$(date +%Y%m%d-%H%M)
 RUN="$RUNS_ROOT/$TS-$AGENT"

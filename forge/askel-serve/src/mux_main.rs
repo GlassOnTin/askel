@@ -62,7 +62,7 @@ fn print_help() {
            status                            Show backend, model, active workspace, tokens, taint, and live slabs\n\
            open <name> <workspace_dir> [--taint clean|untrusted|financial] [--context <text>]\n\
            switch <name>                     Park outgoing workspace to DDR5 & wake <name>\n\
-           fork <parent> <branch_label>      O(1) CoW sub-branch (real git worktree crucible/<branch_label> for git repos)\n\
+           fork <parent> <branch_label>      O(1) CoW sub-branch (real git worktree askel/<branch_label> for git repos)\n\
            drop <name>                       Release workspace state and prune forked git worktree cleanly\n\
            list                              Aligned table: WORKSPACE | STATE | TOKENS | MEM | TAINT | DIRTY | PATH\n\
            diff [name]                       Real git diff (or baseline snapshot diff for non-git dirs)\n\

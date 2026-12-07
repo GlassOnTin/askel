@@ -224,7 +224,7 @@ fn resolve_wasm_path(cli: &Cli) -> Result<PathBuf, String> {
     if let Some(ref p) = cli.wasm {
         return Ok(p.clone());
     }
-    discover_artifact("CRUCIBLE_WASM", "artifacts/agent-orchestrator.wasm")
+    discover_artifact("ASKEL_WASM", "artifacts/agent-orchestrator.wasm")
         .ok_or_else(|| "missing artifacts/agent-orchestrator.wasm".to_string())
 }
 
@@ -637,7 +637,7 @@ fn run_gate2(cli: &Cli) -> Result<(), String> {
     };
     let cubin_path = match cli.cubin {
         Some(ref p) => p.clone(),
-        None => discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+        None => discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
             .ok_or_else(|| "missing target/qwen4_sm120.cubin".to_string())?,
     };
     let wasm_path = resolve_wasm_path(cli)?;

@@ -78,7 +78,7 @@ fn current_exe_sha256() -> String {
         .ok()
         .and_then(|p| fs::read(p).ok())
         .map(|b| digest_to_hex(&sha256_bytes(&b)))
-        .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"crucible-runtime")))
+        .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"askel-runtime")))
 }
 
 fn default_threads() -> usize {

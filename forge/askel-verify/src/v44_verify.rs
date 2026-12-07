@@ -357,7 +357,7 @@ fn main() {
 
 fn run_gate2_live_qwen4_gfx(tmp: &Path) -> Result<Value, String> {
     let disc = discover_model(true, None)?;
-    let cubin_path = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+    let cubin_path = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
         .ok_or("target/qwen4_sm120.cubin not found")?;
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read cubin: {e}"))?;
     let gguf = Arc::new(GgufFile::open(&disc.path)?);
@@ -553,7 +553,7 @@ fn run_gate2_live_qwen4_gfx(tmp: &Path) -> Result<Value, String> {
 
 fn main() -> Result<(), String> {
     // Suppress raw APC stdout emission on CI/harness PTYs while keeping encoders tested directly
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));
     let mode_label = if cpu_ci {

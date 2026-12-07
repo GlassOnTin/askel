@@ -664,7 +664,7 @@ impl LinuxRawPacketBus {
                 }
                 let mut req = [0u8; 592];
                 req[0..count * 4].copy_from_slice(&tx[2..2 + count * 4]);
-                req[256..268].copy_from_slice(b"crucible-hw\0");
+                req[256..265].copy_from_slice(b"askel-hw\0");
                 req[288..296].copy_from_slice(&GPIO_V2_LINE_FLAG_INPUT.to_le_bytes());
                 req[560..564].copy_from_slice(&(count as u32).to_le_bytes());
                 let rc = unsafe { ioctl(fd, GPIO_V2_GET_LINE_IOCTL, req.as_mut_ptr()) };
@@ -708,7 +708,7 @@ impl LinuxRawPacketBus {
                 }
                 let mut req = [0u8; 592];
                 req[0..count * 4].copy_from_slice(&tx[18..18 + count * 4]);
-                req[256..268].copy_from_slice(b"crucible-hw\0");
+                req[256..265].copy_from_slice(b"askel-hw\0");
                 req[288..296].copy_from_slice(&GPIO_V2_LINE_FLAG_OUTPUT.to_le_bytes());
                 req[560..564].copy_from_slice(&(count as u32).to_le_bytes());
                 let rc = unsafe { ioctl(fd, GPIO_V2_GET_LINE_IOCTL, req.as_mut_ptr()) };

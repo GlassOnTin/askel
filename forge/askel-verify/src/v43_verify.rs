@@ -271,7 +271,7 @@ fn main() {
     let (st_vid, hdr_vid, vid_bytes) = http_get(addr, "/stream/plasma_p6?frames=4&fps=60")?;
     let png_frames = count_png_signatures(&vid_bytes);
     if st_vid != 200
-        || !hdr_vid.contains("multipart/x-mixed-replace; boundary=crucibleframe")
+        || !hdr_vid.contains("multipart/x-mixed-replace; boundary=askelframe")
         || png_frames != 4
     {
         return Err(format!(
@@ -312,7 +312,7 @@ fn main() {
 
 fn run_gate2_live_qwen4_ui(tmp: &Path) -> Result<Value, String> {
     let disc = discover_model(true, None)?;
-    let cubin_path = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+    let cubin_path = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
         .ok_or("target/qwen4_sm120.cubin not found")?;
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read cubin: {e}"))?;
     let gguf = Arc::new(GgufFile::open(&disc.path)?);
@@ -453,7 +453,7 @@ After forging both tools, summarize briefly.";
     let (st_mjpeg, hdr_mjpeg, vid_mjpeg) = http_get(addr, "/stream/wave_stream?frames=4&fps=60")?;
     let vid_pngs = count_png_signatures(&vid_mjpeg);
     if st_mjpeg != 200
-        || !hdr_mjpeg.contains("multipart/x-mixed-replace; boundary=crucibleframe")
+        || !hdr_mjpeg.contains("multipart/x-mixed-replace; boundary=askelframe")
         || vid_pngs != 4
     {
         return Err(format!(

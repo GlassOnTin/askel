@@ -4,7 +4,7 @@
 //! 1. Host module line-count caps audit (`workspace_mux.rs`, `cpu_mux.rs`, `wasm_tool_store.rs`,
 //!    `wasm_cartridge.rs`, `model_catalog.rs`, `hw_bus.rs`, `agent_loop.rs`, `engine.rs`).
 //! 2. `crucible hw` CLI subprocess (`0` `/dev/*` opens, `< 200 ms`, capability table).
-//! 3. Full 3-tool composed + `CAS`-backed + `crucible:hw/bus`-importing stack (`fir_kernel` ->
+//! 3. Full 3-tool composed + `CAS`-backed + `askel:hw/bus`-importing stack (`fir_kernel` ->
 //!    `hw_probe_sensor` -> `instrument_panel`) packed into `instrument.crb`, inspected, tamper-tested
 //!    (`PayloadTampered` on 1-byte flip), trust-gated (`UntrustedAuthor` on foreign store without
 //!    explicit trust), unpacked & audited on a clean isolated store (`0` `rustc`, `0` manual `blob-put`,
@@ -14,7 +14,7 @@
 //! 5. Gate 2 (live `1×` RTX 5090 `Qwen4-35B-A3B` + `mmproj`): in an empty bare directory with a seeded
 //!    `CAS` harmonic weight blob, `Qwen4-35B-A3B` forges & composes `harmonic_synth -> harmonic_scope`,
 //!    inspects the `200×100` `P6` frame via `mmproj`, exports `harmonic_scope.crb` via `export_cartridge`,
-//!    and a separate standalone Host B subprocess (`CUDA_VISIBLE_DEVICES=""`, `CRUCIBLE_WASM_RUSTC=/nonexistent`)
+//!    and a separate standalone Host B subprocess (`CUDA_VISIBLE_DEVICES=""`, `ASKEL_WASM_RUSTC=/nonexistent`)
 //!    unpacks, verifies, and runs `harmonic_scope` at `0 MiB` VRAM and `0` `rustc`, followed by `0.000e0`
 //!    CoW rollback on Host A.
 
@@ -86,8 +86,8 @@ fn run_crucible_cmd(
 ) -> Result<(i32, Vec<u8>, String), String> {
     let mut cmd = Command::new(bin);
     cmd.env("CUDA_VISIBLE_DEVICES", "")
-        .env("CRUCIBLE_TERM_GFX", "off")
-        .env("CRUCIBLE_TOOLS_DIR", tools_dir)
+        .env("ASKEL_TERM_GFX", "off")
+        .env("ASKEL_TOOLS_DIR", tools_dir)
         .args(args);
     for &(k, v) in extra_env {
         cmd.env(k, v);
@@ -157,7 +157,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
              let mut s = String::new();\n\
              let _ = io::stdin().read_to_string(&mut s);\n\
              let vals: Vec<f32> = s.trim().split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect();\n\
-             let w = crucible_blobs::read_f32_le(\"{cas_sha}\", 0, 4).unwrap();\n\
+             let w = askel_blobs::read_f32_le(\"{cas_sha}\", 0, 4).unwrap();\n\
              if vals.len() < 4 {{ print!(\"0.000\"); return; }}\n\
              let mut out = Vec::new();\n\
              for i in 0..=(vals.len() - 4) {{\n\
@@ -177,7 +177,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
 
     let probe_src = "\
         fn main() {\n\
-            match crucible_hw::pcm_read(16, 20) {\n\
+            match askel_hw::pcm_read(16, 20) {\n\
                 Ok(raw) if raw.len() >= 8 => {\n\
                     let mut samples = Vec::new();\n\
                     for ch in raw.chunks_exact(2).take(4) {\n\
@@ -185,16 +185,16 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
                         samples.push(format!(\"{v:.1}\"));\n\
                     }\n\
                     let csv = samples.join(\",\");\n\
-                    let f = crucible_tools::call_str(\"fir_kernel\", &csv).unwrap();\n\
+                    let f = askel_tools::call_str(\"fir_kernel\", &csv).unwrap();\n\
                     print!(\"mode=hw_live,filtered={f}\");\n\
                 }\n\
                 Ok(_) => {\n\
-                    let f = crucible_tools::call_str(\"fir_kernel\", \"0,8,8,0\").unwrap();\n\
+                    let f = askel_tools::call_str(\"fir_kernel\", \"0,8,8,0\").unwrap();\n\
                     print!(\"mode=hw_short,filtered={f}\");\n\
                 }\n\
                 Err(e) => {\n\
                     assert!(e.contains(\"CapabilityDenied\"), \"unexpected hw err: {e}\");\n\
-                    let f = crucible_tools::call_str(\"fir_kernel\", \"0,8,8,0\").unwrap();\n\
+                    let f = askel_tools::call_str(\"fir_kernel\", \"0,8,8,0\").unwrap();\n\
                     print!(\"mode=offline_unprivileged,filtered={f}\");\n\
                 }\n\
             }\n\
@@ -210,7 +210,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let panel_src = "\
         use std::io::{self, Write};\n\
         fn main() {\n\
-            let status = crucible_tools::call_str(\"hw_probe_sensor\", \"\").unwrap();\n\
+            let status = askel_tools::call_str(\"hw_probe_sensor\", \"\").unwrap();\n\
             let hdr = format!(\"P6\\n# state: {{\\\"status\\\":\\\"{status}\\\"}}\\n120 60\\n255\\n\");\n\
             let mut out = Vec::with_capacity(hdr.len() + 120 * 60 * 3);\n\
             out.extend_from_slice(hdr.as_bytes());\n\
@@ -260,7 +260,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     )?;
     let insp_out = String::from_utf8_lossy(&insp_out_b);
     if insp_code != 0
-        || !insp_out.contains("Ed25519 signature VERIFIED")
+        || !insp_out.contains("ML-DSA-65 signature VERIFIED")
         || !insp_out.contains("askel:hw/bus@0.1.0")
         || !insp_out.contains("askel:blobs/cas@0.1.0")
         || !insp_out.contains("0 ambient hardware grants")
@@ -292,7 +292,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let (untrust_code, _, untrust_err) = run_crucible_cmd(
         &crucible_bin,
         &host_b_dir,
-        &[("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc")],
+        &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["unpack", crb_s],
     )?;
     if untrust_code == 0 || !untrust_err.contains("UntrustedAuthor") {
@@ -301,12 +301,12 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    // Unpack on clean Host B with `--trust-pubkey <host_a_pk>` and `CRUCIBLE_WASM_RUSTC=/nonexistent/rustc`
+    // Unpack on clean Host B with `--trust-pubkey <host_a_pk>` and `ASKEL_WASM_RUSTC=/nonexistent/rustc`
     let t_unpack = Instant::now();
     let (up_code, up_out_b, up_err) = run_crucible_cmd(
         &crucible_bin,
         &host_b_dir,
-        &[("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc")],
+        &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["unpack", crb_s, "--trust-pubkey", &host_a_pk],
     )?;
     let unpack_ms = t_unpack.elapsed().as_secs_f64() * 1000.0;
@@ -321,7 +321,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let (ver_code, ver_out_b, ver_err) = run_crucible_cmd(
         &crucible_bin,
         &host_b_dir,
-        &[("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc")],
+        &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["verify", "--all"],
     )?;
     let ver_out = String::from_utf8_lossy(&ver_out_b);
@@ -345,8 +345,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         &crucible_bin,
         &host_b_dir,
         &[
-            ("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc"),
-            ("CRUCIBLE_HW_PCM_CAPTURE_FILE", pcm_fix_s),
+            ("ASKEL_WASM_RUSTC", "/nonexistent/rustc"),
+            ("ASKEL_HW_PCM_CAPTURE_FILE", pcm_fix_s),
         ],
         &["tool", "run", "hw_probe_sensor"],
     )?;
@@ -362,8 +362,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         &crucible_bin,
         &host_b_dir,
         &[
-            ("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc"),
-            ("CRUCIBLE_HW_PCM_CAPTURE_FILE", pcm_fix_s),
+            ("ASKEL_WASM_RUSTC", "/nonexistent/rustc"),
+            ("ASKEL_HW_PCM_CAPTURE_FILE", pcm_fix_s),
         ],
         &["tool", "run", "hw_probe_sensor", "--hw", "hw:mic"],
     )?;
@@ -378,7 +378,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let (pan_code, pan_out_b, pan_err) = run_crucible_cmd(
         &crucible_bin,
         &host_b_dir,
-        &[("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc")],
+        &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["tool", "run", "instrument_panel"],
     )?;
     if pan_code != 0 {
@@ -552,8 +552,8 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
 
     let prompt = format!(
         "We are in an empty bare directory. Build, visually inspect, and package a portable CAS-backed composed WASIp2 harmonic oscilloscope cartridge:\n\
-         1. Forge `harmonic_synth` via `forge_wasm_tool`: read all 8 `f32` harmonic amplitudes from CAS SHA-256 `\"{cas_sha}\"` via `crucible_blobs::read_f32_le(\"{cas_sha}\", 0, 8)`, synthesize 64 samples `y[n] = sum_{{k=0..8}} w[k] * (((k + 1) as f32) * 2.0 * std::f32::consts::PI * (n as f32) / 64.0).sin()`, and print the 64 comma-separated `f32` values (`test_input` `\"\"`, `expected_output_substr` `\",\"`).\n\
-         2. Forge `harmonic_scope` via `forge_wasm_tool`: call `crucible_tools::call_str(\"harmonic_synth\", \"\")`, parse the 64 `f32` samples, compute `peak` (max `y.abs()`) and `rms` (`(sum(y*y)/64.0).sqrt()`), and emit a valid `200x100` binary Netpbm `P6` waveform (`P6\\n# state: {{\"samples\":64,\"peak\":<4 decimals>,\"rms\":<4 decimals>}}\\n200 100\\n255\\n` + `200*100*3` RGB bytes) (`test_input` `\"\"`, `expected_output_substr` `\"P6\"`).\n\
+         1. Forge `harmonic_synth` via `forge_wasm_tool`: read all 8 `f32` harmonic amplitudes from CAS SHA-256 `\"{cas_sha}\"` via `askel_blobs::read_f32_le(\"{cas_sha}\", 0, 8)`, synthesize 64 samples `y[n] = sum_{{k=0..8}} w[k] * (((k + 1) as f32) * 2.0 * std::f32::consts::PI * (n as f32) / 64.0).sin()`, and print the 64 comma-separated `f32` values (`test_input` `\"\"`, `expected_output_substr` `\",\"`).\n\
+         2. Forge `harmonic_scope` via `forge_wasm_tool`: call `askel_tools::call_str(\"harmonic_synth\", \"\")`, parse the 64 `f32` samples, compute `peak` (max `y.abs()`) and `rms` (`(sum(y*y)/64.0).sqrt()`), and emit a valid `200x100` binary Netpbm `P6` waveform (`P6\\n# state: {{\"samples\":64,\"peak\":<4 decimals>,\"rms\":<4 decimals>}}\\n200 100\\n255\\n` + `200*100*3` RGB bytes) (`test_input` `\"\"`, `expected_output_substr` `\"P6\"`).\n\
          3. Call `invoke_wasm_tool(name=\"harmonic_scope\")` to visually verify the rendered `200x100` waveform.\n\
          4. Call `export_cartridge(name=\"harmonic_scope\", output_path=\"harmonic_scope.ask\")` to export the signed single-file `.ask` cartridge into the workspace, then report `peak` and `rms`."
     );
@@ -593,14 +593,14 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
         ));
     }
 
-    // Host B: completely separate clean store, CUDA_VISIBLE_DEVICES="", CRUCIBLE_WASM_RUSTC=/nonexistent/rustc!
+    // Host B: completely separate clean store, CUDA_VISIBLE_DEVICES="", ASKEL_WASM_RUSTC=/nonexistent/rustc!
     let host_b_tools = tmp.join("gate2-host-b-tools");
     let crb_s = crb_file.to_str().unwrap();
     let t_b = Instant::now();
     let (up_code, up_out_b, up_err) = run_crucible_cmd(
         &crucible_bin,
         &host_b_tools,
-        &[("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc")],
+        &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["unpack", crb_s, "--trust-pubkey", &host_a_pk],
     )?;
     if up_code != 0 {
@@ -612,7 +612,7 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
     let (ver_code, _, ver_err) = run_crucible_cmd(
         &crucible_bin,
         &host_b_tools,
-        &[("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc")],
+        &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["verify", "harmonic_scope"],
     )?;
     if ver_code != 0 {
@@ -621,7 +621,7 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
     let (run_code, run_out_b, run_err) = run_crucible_cmd(
         &crucible_bin,
         &host_b_tools,
-        &[("CRUCIBLE_WASM_RUSTC", "/nonexistent/rustc")],
+        &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["tool", "run", "harmonic_scope"],
     )?;
     let host_b_total_ms = t_b.elapsed().as_secs_f64() * 1000.0;
@@ -694,7 +694,7 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
 }
 
 fn main() -> Result<(), String> {
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));
     let mode_label = if cpu_ci {

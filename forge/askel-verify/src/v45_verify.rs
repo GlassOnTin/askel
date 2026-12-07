@@ -425,7 +425,7 @@ fn run_gate2() -> Result<(), String> {
         println!("[Gate 2 SKIP] CUDA_VISIBLE_DEVICES={cvd:?} (headless CPU-CI mode)");
         return Ok(());
     }
-    let cubin = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin");
+    let cubin = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin");
     let hw = HardwareProfile::detect(cubin.is_some());
     if !hw.can_run_gpu_engine() {
         println!("[Gate 2 SKIP] no sm_120 GPU + cubin available on this host");

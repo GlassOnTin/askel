@@ -136,7 +136,7 @@ impl RemoteApiLimb {
         let _ = check_origin_allowed(&cfg.url)?;
         if cfg.url.starts_with("https://") {
             return Err(format!(
-                "UnsupportedScheme: '{}' uses https://, which pure-Rust crucible-runtime does not speak natively (0 libssl, 0 curl shell-out); use an http:// loopback/WireGuard endpoint or a local TLS reverse proxy",
+                "UnsupportedScheme: '{}' uses https://, which pure-Rust askel-runtime does not speak natively (0 libssl, 0 curl shell-out); use an http:// loopback/WireGuard endpoint or a local TLS reverse proxy",
                 cfg.url
             ));
         }

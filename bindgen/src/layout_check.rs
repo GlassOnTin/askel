@@ -383,7 +383,7 @@ pub fn verify_c_vs_rust_layout(open_gpu_src: &Path) -> Result<LayoutCheckReport,
         .to_string();
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "crucible-layout-check-{}",
+        "askel-layout-check-{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&tmp_dir);

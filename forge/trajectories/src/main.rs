@@ -7,11 +7,11 @@ use askel_trajectories::{validate_jsonl, TrajectoryRecord};
 
 fn usage() {
     eprintln!(
-        "crucible-traj — Contract #4 verified trajectory validator & scrubber
+        "askel-traj: Contract #4 verified trajectory validator & scrubber
 
 USAGE:
-  crucible-traj validate <FILE.jsonl>
-  crucible-traj scrub <IN.jsonl> <OUT.jsonl>"
+  askel-traj validate <FILE.jsonl>
+  askel-traj scrub <IN.jsonl> <OUT.jsonl>"
     );
 }
 

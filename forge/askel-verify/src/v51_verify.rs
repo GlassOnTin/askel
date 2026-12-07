@@ -572,7 +572,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     }
 
     // 2. End-to-end synthetic 2-shard `qwen4` (`SSM + FullAttn + MoE + PLE`) through `QwenModel`,
-    // CoW `fork()`, `park_cpu_branch` (`0` live slabs), and `CRUCCPU\0 + CRUCHYB1` NVMe cold wake!
+    // CoW `fork()`, `park_cpu_branch` (`0` live slabs), and `ASKLCPU\0 + ASKLHYB1` NVMe cold wake!
     let shard1_path = build_synthetic_2shard_qwen4(tmp)?;
     let gguf = Arc::new(GgufFile::open(&shard1_path)?);
     let model = QwenModel::from_gguf(Arc::clone(&gguf), 4)?;
@@ -609,7 +609,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let wake_diff = max_abs_diff_f32(&ref_logits, &woke_logits);
     if wake_diff != 0.0 {
         return Err(format!(
-            "Gate 1 FAIL: Qwen4 CPU NVMe CRUCHYB1 cold-wake diff {wake_diff:.3e} != 0.0"
+            "Gate 1 FAIL: Qwen4 CPU NVMe ASKLHYB1 cold-wake diff {wake_diff:.3e} != 0.0"
         ));
     }
     let _ = woke_br.release_all()?;
@@ -793,7 +793,7 @@ fn run_gate2_fatbin_gpu_vs_cpu_qwen4_parity(tmp: &Path) -> Result<Value, String>
         ));
     }
 
-    // Verify CoW fork + CRUCHYB1 NVMe roundtrip on real 23 GiB Qwen4-35B-A3B!
+    // Verify CoW fork + ASKLHYB1 NVMe roundtrip on real 23 GiB Qwen4-35B-A3B!
     let mut cpu_fork = cpu_br.fork()?;
     let first_tok = argmax_f32(&cpu_prefill_logits);
     let t_step1 = Instant::now();

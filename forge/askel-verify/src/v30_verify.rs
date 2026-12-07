@@ -14,8 +14,8 @@
 //!      bare-`bwrap` + `prlimit` fallback (`RLIMIT_FSIZE`, bounded `RLIMIT_NPROC`, `64 KiB` output cap),
 //!      and dirty-parent explicit `HEAD`-fork contract.
 //! - Gate 2 (V29 Multi-Prompt Longer-Generation Repack Quality Audit + Standalone Peak RSS):
-//!   1. Standalone child-process `VmHWM` / `VmRSS` for `CRUCIBLE_CPU_REPACK=0` alone vs
-//!      `CRUCIBLE_CPU_REPACK=1` alone on `qwen2.5-1.5b-q4_k_m.gguf` (`0 MiB` VRAM).
+//!   1. Standalone child-process `VmHWM` / `VmRSS` for `ASKEL_CPU_REPACK=0` alone vs
+//!      `ASKEL_CPU_REPACK=1` alone on `qwen2.5-1.5b-q4_k_m.gguf` (`0 MiB` VRAM).
 //!   2. 4 diverse prompts (`code`, `math`, `prose`, `json`) x 64 greedy tokens (`256` steps total):
 //!      teacher-forced `REPACK=1` vs `REPACK=0` top-1 flip rate, top-5 overlap, mean & p99 KL
 //!      divergence, plus independent 64-token greedy parity vs `llama-completion -ngl 0 -t 16`.
@@ -50,13 +50,13 @@ fn home_dir() -> PathBuf {
 }
 
 fn q4k_model_path() -> PathBuf {
-    std::env::var("CRUCIBLE_V30_Q4K_MODEL")
+    std::env::var("ASKEL_V30_Q4K_MODEL")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(QUANT_DIR).join("qwen2.5-1.5b-q4_k_m.gguf"))
 }
 
 fn llama_completion_bin() -> PathBuf {
-    std::env::var("CRUCIBLE_LLAMA_COMPLETION")
+    std::env::var("ASKEL_LLAMA_COMPLETION")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             home_dir().join("models/llama.cpp/build-cuda-master/bin/llama-completion")
@@ -631,7 +631,7 @@ fn run_gate2_quality_and_rss() -> Result<String, String> {
     let mpath = q4k_model_path();
     if !mpath.exists() {
         return Err(format!(
-            "Q4_K_M model missing at {} (run crucible-v29-verify first or set CRUCIBLE_V30_Q4K_MODEL)",
+            "Q4_K_M model missing at {} (run crucible-v29-verify first or set ASKEL_V30_Q4K_MODEL)",
             mpath.display()
         ));
     }

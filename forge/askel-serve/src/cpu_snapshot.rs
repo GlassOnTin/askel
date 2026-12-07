@@ -1,4 +1,4 @@
-//! Tamper-Evident `"CRUCCPU\0"` NVMe & DDR5 Parked KV+Hybrid Snapshot Codec
+//! Tamper-Evident `"ASKLCPU\0"` NVMe & DDR5 Parked KV+Hybrid Snapshot Codec
 //! for [`crate::cpu_mux::CpuWorkspaceManager`] (`0` `libcuda`, `0 MiB` GPU VRAM).
 
 use std::fs;
@@ -10,7 +10,7 @@ use askel_runtime::qwen_engine::NeuralKvBranch;
 use askel_runtime::sha256::{sha256_bytes, Sha256Digest};
 use askel_runtime::slab::{SlabKind, SlabStore};
 
-pub const CPU_SNAPSHOT_MAGIC: [u8; 8] = *b"CRUCCPU\0";
+pub const CPU_SNAPSHOT_MAGIC: [u8; 8] = *b"ASKLCPU\0";
 pub const CPU_SNAPSHOT_VERSION: u32 = 1;
 
 /// Parked CPU KV+Hybrid state in owned host RAM (`0` live slabs retained in `SlabStore`).
@@ -107,7 +107,7 @@ pub fn save_cpu_parked_to_nvme(
         }
     }
     if let Some(ref hb) = parked.hybrid_bytes {
-        payload.extend_from_slice(b"CRUCHYB1");
+        payload.extend_from_slice(b"ASKLHYB1");
         payload.extend_from_slice(&(hb.len() as u64).to_le_bytes());
         payload.extend_from_slice(hb);
     }
@@ -154,7 +154,7 @@ pub fn load_cpu_parked_from_nvme(
     }
     if &raw[0..8] != &CPU_SNAPSHOT_MAGIC {
         return Err(SnapshotError::SnapshotStaleOrCorrupt(
-            "invalid CPU snapshot magic (expected CRUCCPU\\0)".into(),
+            "invalid CPU snapshot magic (expected ASKLCPU\\0)".into(),
         ));
     }
     let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
@@ -231,7 +231,7 @@ pub fn load_cpu_parked_from_nvme(
     }
     let hybrid_bytes = if pos < payload.len() {
         let magic = read_exact(&mut pos, 8)?;
-        if magic != b"CRUCHYB1" {
+        if magic != b"ASKLHYB1" {
             return Err(SnapshotError::SnapshotStaleOrCorrupt(
                 "unexpected trailing trailer in CPU snapshot".into(),
             ));
@@ -240,7 +240,7 @@ pub fn load_cpu_parked_from_nvme(
         let hb = read_exact(&mut pos, hlen)?.to_vec();
         if pos != payload.len() {
             return Err(SnapshotError::SnapshotStaleOrCorrupt(
-                "trailing bytes after CRUCHYB1 trailer".into(),
+                "trailing bytes after ASKLHYB1 trailer".into(),
             ));
         }
         Some(hb)

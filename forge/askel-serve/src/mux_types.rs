@@ -408,7 +408,7 @@ pub struct AutoSaveWorkspaceMeta {
     pub git_worktree: Option<GitWorktreeMeta>,
 }
 
-pub const AUTO_SAVE_SCHEMA_VERSION: &str = "crucible-sessions-v2";
+pub const AUTO_SAVE_SCHEMA_VERSION: &str = "askel-sessions-v2";
 
 pub fn write_auto_save_manifest(
     dir: &Path,

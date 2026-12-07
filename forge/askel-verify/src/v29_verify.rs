@@ -4,10 +4,10 @@
 //! - **Gate 1 (Multi-Quant Repacked Parity vs `llama-completion -ngl 0 -t 16`):**
 //!   - `16/16` greedy token parity on 2 prompts across ALL 4 real `1.5B` GGUFs
 //!     (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`),
-//!   - `CRUCIBLE_CPU_REPACK=1` vs `CRUCIBLE_CPU_REPACK=0` logit `max_abs_diff` & argmax parity,
+//!   - `ASKEL_CPU_REPACK=1` vs `ASKEL_CPU_REPACK=0` logit `max_abs_diff` & argmax parity,
 //!   - Batched (`B=128`) vs sequential prefill (`512` tok) logit `max_abs_diff` & argmax parity.
 //! - **Gate 2 (Controlled `N = 3` Alternating Head-to-Head CPU Benchmark, `Q4_K_M`, `512p+32d`, `16T`):**
-//!   - Alternates: (1) Crucible V29 repacked, (2) Crucible un-repacked (`CRUCIBLE_CPU_REPACK=0`),
+//!   - Alternates: (1) Crucible V29 repacked, (2) Crucible un-repacked (`ASKEL_CPU_REPACK=0`),
 //!     (3) `llama-completion -ngl 0 -t 16 -tb 16 -b 2048 -ub 512` (pinned `llama.cpp` `87a068c00`),
 //!   - Reports median `[min..max]` prefill & decode (`tok/s`), speedup over un-repacked, ratio vs
 //!     `llama-completion`, load-time repack cost (`ms`), and extra RAM (`MiB` / `%` over mmap GGUF),
@@ -352,7 +352,7 @@ fn run_gate1_and_gate2() -> Result<(String, String), String> {
         assert_all_gpus_zero(&format!("gate1-{qname}"))?;
     }
 
-    // Differential check on Q4_K_M: CRUCIBLE_CPU_REPACK=1 vs CRUCIBLE_CPU_REPACK=0 AND B=128 vs sequential
+    // Differential check on Q4_K_M: ASKEL_CPU_REPACK=1 vs ASKEL_CPU_REPACK=0 AND B=128 vs sequential
     let q4k_path = models[0].1.clone();
     let gguf = Arc::new(GgufFile::open(&q4k_path)?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
@@ -431,7 +431,7 @@ fn run_gate1_and_gate2() -> Result<(String, String), String> {
         rep_pf.push(r_pf);
         rep_dc.push(r_dc);
 
-        // 2. Crucible un-repacked baseline (CRUCIBLE_CPU_REPACK=0)
+        // 2. Crucible un-repacked baseline (ASKEL_CPU_REPACK=0)
         let s2 = Arc::new(SlabStore::new(32 * 1024 * 1024, None)?);
         let mut kv2 = NeuralKvBranch::new(s2, m_raw.cfg.n_layer, m_raw.cfg.n_kv_embd);
         let t2 = Instant::now();

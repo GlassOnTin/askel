@@ -612,7 +612,7 @@ impl BridgeRegistry {
             .endpoint
             .clone();
 
-        let payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"crucible-runtime","version":"0.1.0"}}}"#;
+        let payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"askel-runtime","version":"0.1.0"}}}"#;
         let probe_res = http_request(
             "POST",
             &endpoint,
@@ -738,7 +738,7 @@ impl BridgeRegistry {
             .clone();
         let t0 = Instant::now();
         let mut client = StreamableHttpMcpClient::new(&endpoint);
-        let (server_name, sid, _) = client.initialize("crucible-runtime")?;
+        let (server_name, sid, _) = client.initialize("askel-runtime")?;
         if let Some(desc) = self.bridges.get_mut(bridge_id) {
             desc.server_name = Some(server_name);
         }

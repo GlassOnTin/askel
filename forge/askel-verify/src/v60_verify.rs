@@ -321,7 +321,7 @@ fn run_gate1_release_dry_run(tmp: &Path) -> Result<(Value, PathBuf, PathBuf), St
     )?;
     let vf_s = String::from_utf8_lossy(&vf_b);
     if vf_c != 0
-        || !vf_s.contains("Ed25519 signature VERIFIED")
+        || !vf_s.contains("ML-DSA-65 signature VERIFIED")
         || !vf_s.contains("0 ambient hardware grants")
     {
         return Err(format!("Gate 1 FAIL: `askel verify scope.ask` failed: out={vf_s} err={vf_e}"));

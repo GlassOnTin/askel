@@ -1,38 +1,44 @@
 //! SECONDARY EXPERIMENTAL DEMO MODULE (`VISION.md` / V23 Scope Boundary):
-//! Living Sigil PNG Codec, Ed25519-Signed Capability Capsules, GF(2^8) RS(48,32) Visual Hash
-//! Ring, Decompression Bomb Guard & Standard QR SVG.
+//! Living Sigil PNG Codec, FIPS 204 `ML-DSA-65`-Signed Capability Capsules, GF(2^8) RS(48,32)
+//! Visual Hash Ring, Decompression Bomb Guard & Standard QR SVG.
 //!
-//! Retained in `crucible-runtime` as a secondary experimental demo covered by `verify-v20`;
-//! not part of the primary `crucible-engine` / `crucible-agent` CoW hybrid-state coding path.
+//! Retained in `askel-runtime` as a secondary experimental demo covered by `verify-v20`;
+//! not part of the primary `askel-engine` / `askel-agent` CoW hybrid-state coding path.
 //!
 //! Pure Rust, zero external C libraries:
-//! - `AuthorKeypair` & `TrustedKeyStore`: genuine RFC 8032 Ed25519 (`ed25519-dalek`, strict
-//!   verification) with explicit author public-key allowlisting. Zero hardcoded HMAC secrets.
+//! - `AuthorKeypair` & `TrustedKeyStore`: NIST FIPS 204 post-quantum `ML-DSA-65` (`ml-dsa`,
+//!   `#![forbid(unsafe_code)]`) with explicit author public-key allowlisting. Zero hardcoded HMAC secrets.
 //! - `CapabilityCapsule`: self-contained shareable micro-app bundle (`capability_manifest`,
 //!   plain-language `canonical_ledger`, standalone CSP-locked `html_app`, optional `wasm_bytes`,
-//!   `content_sha256`, `author_public_key`, and Ed25519 `signature_hex`).
+//!   `content_sha256`, `author_public_key`, and `ML-DSA-65` `signature_hex`).
 //! - `encode_sigil_png` / `decode_sigil_png`:
 //!   - Renders a deterministic `512 × 512` abstract geometric PNG colored by capability tier.
-//!   - **Layer A (`crCb` PNG ancillary chunk):** embeds the zlib-compressed `CapabilityCapsule`
+//!   - **Layer A (`aSKl` PNG ancillary chunk):** embeds the zlib-compressed `CapabilityCapsule`
 //!     bounded by `MAX_CAPSULE_DECOMPRESSED_BYTES` (`4 MiB`, rejecting decompression bombs with
 //!     `DecompressionLimitExceeded`).
 //!   - **Layer B (Visual GF(2^8) RS(48, 32) ECC Ring):** bakes the `32`-byte `content_sha256` +
 //!     `16`-byte Reed-Solomon parity (`384` bits across 4 concentric 96-tile rings, correcting up
 //!     to 8 corrupted bytes) directly into the artwork pixels. Note: lossy JPEG recompression strips
-//!     the `crCb` capsule payload and preserves only this 32-byte digest pointer.
+//!     the `aSKl` capsule payload and preserves only this 32-byte digest pointer.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ml_dsa::{
+    B32, EncodedSignature, EncodedVerifyingKey, Keypair, MlDsa65, Signature, SigningKey,
+    VerifyingKey,
+};
 use serde_json::{json, Value};
 
-use crate::sha256::{digest_to_hex, Sha256};
+use crate::sha256::{digest_to_hex, sha256_bytes, Sha256};
 
 pub const SIGIL_DIM: usize = 512;
-pub const SIGIL_CHUNK_TYPE: [u8; 4] = *b"crCb";
-pub const CAPSULE_SIG_SCHEME: &str = "ed25519-v1";
+pub const SIGIL_CHUNK_TYPE: [u8; 4] = *b"aSKl";
+pub const CAPSULE_SIG_SCHEME: &str = "ml-dsa-65-v1";
+pub const ML_DSA_65_PUBKEY_BYTES: usize = 1952;
+pub const ML_DSA_65_SIG_BYTES: usize = 3309;
+pub const ASKEL_MLDSA_CONTEXT: &[u8] = b"askel-sig-v1";
 pub const MAX_CAPSULE_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024; // 4 MiB hard cap
 const CRCB_ZLIB_MAGIC: [u8; 4] = *b"ZLIB";
 
@@ -70,77 +76,95 @@ fn hex_nibble(c: u8) -> Result<u8, String> {
     }
 }
 
-/// Real Ed25519 author signing keypair (backed by constant-time `ed25519-dalek`).
+/// Compute the 64-char lowercase hex SHA-256 fingerprint of a raw ML-DSA-65 public key.
+pub fn pubkey_fingerprint_hex(pk_bytes: &[u8]) -> String {
+    digest_to_hex(&sha256_bytes(pk_bytes))
+}
+
+/// NIST FIPS 204 `ML-DSA-65` post-quantum author signing keypair (backed by `#![forbid(unsafe_code)]` `ml-dsa`).
 #[derive(Clone)]
 pub struct AuthorKeypair {
-    signing_key: SigningKey,
+    signing_key: SigningKey<MlDsa65>,
 }
 
 impl AuthorKeypair {
-    /// Generate a fresh ephemeral Ed25519 keypair from OS CSPRNG (`/dev/urandom`).
+    /// Generate a fresh ephemeral ML-DSA-65 keypair from a 32-byte OS CSPRNG (`/dev/urandom`) seed.
     pub fn generate_ephemeral() -> Result<Self, String> {
         let mut seed = [0u8; 32];
         let mut f = File::open("/dev/urandom")
-            .map_err(|e| format!("failed to open /dev/urandom for Ed25519 keygen: {e}"))?;
+            .map_err(|e| format!("failed to open /dev/urandom for ML-DSA-65 keygen: {e}"))?;
         f.read_exact(&mut seed)
             .map_err(|e| format!("failed to read 32 random bytes from /dev/urandom: {e}"))?;
         Ok(Self::from_seed(seed))
     }
 
     pub fn from_seed(seed: [u8; 32]) -> Self {
+        let xi = B32::from(seed);
         Self {
-            signing_key: SigningKey::from_bytes(&seed),
+            signing_key: SigningKey::<MlDsa65>::from_seed(&xi),
         }
     }
 
-    pub fn public_key_bytes(&self) -> [u8; 32] {
-        self.signing_key.verifying_key().to_bytes()
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        self.signing_key.verifying_key().encode().as_slice().to_vec()
     }
 
     pub fn public_key_hex(&self) -> String {
         encode_hex(&self.public_key_bytes())
     }
 
+    pub fn public_key_fingerprint_hex(&self) -> String {
+        pubkey_fingerprint_hex(&self.public_key_bytes())
+    }
+
     pub fn sign_bytes(&self, msg: &[u8]) -> String {
-        let sig: Signature = self.signing_key.sign(msg);
-        encode_hex(&sig.to_bytes())
+        let sig: Signature<MlDsa65> = self
+            .signing_key
+            .expanded_key()
+            .sign_deterministic(msg, ASKEL_MLDSA_CONTEXT)
+            .expect("ASKEL_MLDSA_CONTEXT <= 255 bytes");
+        encode_hex(sig.encode().as_slice())
     }
 }
 
-/// Strictly verify an Ed25519 signature (`signature_hex`, 64 bytes) over `msg` against
-/// `public_key_hex` (32 bytes).
-pub fn verify_ed25519_signature(
+/// Strictly verify a NIST FIPS 204 `ML-DSA-65` signature (`signature_hex`, 3,309 bytes) over `msg`
+/// with context `ASKEL_MLDSA_CONTEXT` against `public_key_hex` (1,952 bytes).
+pub fn verify_mldsa65_signature(
     public_key_hex: &str,
     msg: &[u8],
     signature_hex: &str,
 ) -> Result<(), String> {
     let pk_bytes = decode_hex(public_key_hex.trim())
         .map_err(|e| format!("InvalidSignature: bad public_key hex: {e}"))?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| "InvalidSignature: public_key must be 32 bytes".to_string())?;
-    let vk = VerifyingKey::from_bytes(&pk_arr)
-        .map_err(|e| format!("InvalidSignature: malformed Ed25519 public key: {e}"))?;
+    let pk_enc = EncodedVerifyingKey::<MlDsa65>::try_from(pk_bytes.as_slice()).map_err(|_| {
+        format!("InvalidSignature: ML-DSA-65 public_key must be {ML_DSA_65_PUBKEY_BYTES} bytes")
+    })?;
+    let vk = VerifyingKey::<MlDsa65>::decode(&pk_enc);
     let sig_bytes = decode_hex(signature_hex.trim())
         .map_err(|e| format!("InvalidSignature: bad signature hex: {e}"))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| "InvalidSignature: signature must be 64 bytes".to_string())?;
-    let sig = Signature::from_bytes(&sig_arr);
-    vk.verify_strict(msg, &sig)
-        .map_err(|e| format!("InvalidSignature: Ed25519 verify_strict failed: {e}"))
+    let sig_enc = EncodedSignature::<MlDsa65>::try_from(sig_bytes.as_slice()).map_err(|_| {
+        format!("InvalidSignature: ML-DSA-65 signature must be {ML_DSA_65_SIG_BYTES} bytes")
+    })?;
+    let sig = Signature::<MlDsa65>::decode(&sig_enc)
+        .ok_or_else(|| "InvalidSignature: malformed ML-DSA-65 signature encoding".to_string())?;
+    if !vk.verify_with_context(msg, ASKEL_MLDSA_CONTEXT, &sig) {
+        return Err("InvalidSignature: ML-DSA-65 signature verification failed".into());
+    }
+    Ok(())
 }
 
-/// Explicit allowlist of trusted Ed25519 author public keys. Empty by default (deny-all).
+/// Explicit allowlist of trusted `ML-DSA-65` author public keys. Empty by default (deny-all).
 #[derive(Debug, Clone, Default)]
 pub struct TrustedKeyStore {
-    keys: BTreeMap<String, String>, // lowercase 64-char hex pubkey -> human label
+    keys: BTreeMap<String, String>,         // lowercase 3904-char hex pubkey -> human label
+    fingerprints: BTreeMap<String, String>, // lowercase 64-char SHA-256(pk) -> human label
 }
 
 impl TrustedKeyStore {
     pub fn new() -> Self {
         Self {
             keys: BTreeMap::new(),
+            fingerprints: BTreeMap::new(),
         }
     }
 
@@ -151,23 +175,30 @@ impl TrustedKeyStore {
     ) -> Result<(), String> {
         let pk_hex = public_key_hex.into().trim().to_ascii_lowercase();
         let pk_bytes = decode_hex(&pk_hex)?;
-        let pk_arr: [u8; 32] = pk_bytes
-            .try_into()
-            .map_err(|_| "Ed25519 public key must be exactly 32 bytes (64 hex chars)".to_string())?;
-        let _ = VerifyingKey::from_bytes(&pk_arr)
-            .map_err(|e| format!("invalid Ed25519 public key point: {e}"))?;
-        self.keys.insert(pk_hex, label.into());
+        let pk_enc = EncodedVerifyingKey::<MlDsa65>::try_from(pk_bytes.as_slice()).map_err(|_| {
+            format!(
+                "ML-DSA-65 public key must be exactly {ML_DSA_65_PUBKEY_BYTES} bytes ({} hex chars)",
+                ML_DSA_65_PUBKEY_BYTES * 2
+            )
+        })?;
+        let _ = VerifyingKey::<MlDsa65>::decode(&pk_enc);
+        let fp = pubkey_fingerprint_hex(&pk_bytes);
+        let lbl = label.into();
+        self.fingerprints.insert(fp, lbl.clone());
+        self.keys.insert(pk_hex, lbl);
         Ok(())
     }
 
-    pub fn is_trusted(&self, public_key_hex: &str) -> bool {
-        self.keys
-            .contains_key(&public_key_hex.trim().to_ascii_lowercase())
+    pub fn is_trusted(&self, public_key_or_fp_hex: &str) -> bool {
+        let k = public_key_or_fp_hex.trim().to_ascii_lowercase();
+        self.keys.contains_key(&k) || self.fingerprints.contains_key(&k)
     }
 
-    pub fn label_for(&self, public_key_hex: &str) -> Option<&str> {
+    pub fn label_for(&self, public_key_or_fp_hex: &str) -> Option<&str> {
+        let k = public_key_or_fp_hex.trim().to_ascii_lowercase();
         self.keys
-            .get(&public_key_hex.trim().to_ascii_lowercase())
+            .get(&k)
+            .or_else(|| self.fingerprints.get(&k))
             .map(String::as_str)
     }
 
@@ -296,10 +327,10 @@ fn compute_capsule_content_sha256(
     h.finalize()
 }
 
-fn build_ed25519_signing_message(content_sha256: &str, manifest: &CapabilityManifest) -> Vec<u8> {
+fn build_capsule_signing_message(content_sha256: &str, manifest: &CapabilityManifest) -> Vec<u8> {
     let env = &manifest.compute_envelope;
     format!(
-        "crucible-capsule-ed25519-v1\0{content_sha256}\0{}\0{}\0{}\0{}\0{}:{}:{}:{}",
+        "askel-capsule-mldsa65-v1\0{content_sha256}\0{}\0{}\0{}\0{}\0{}:{}:{}:{}",
         manifest.network,
         manifest.fs,
         manifest.tier,
@@ -337,7 +368,7 @@ impl CapabilityCapsule {
             wasm_bytes.as_deref(),
         );
         let content_sha256 = digest_to_hex(&digest);
-        let sign_msg = build_ed25519_signing_message(&content_sha256, &capability_manifest);
+        let sign_msg = build_capsule_signing_message(&content_sha256, &capability_manifest);
         let author_public_key = author_key.public_key_hex();
         let signature_hex = author_key.sign_bytes(&sign_msg);
         Self {
@@ -383,24 +414,8 @@ impl CapabilityCapsule {
                 self.signature_scheme, CAPSULE_SIG_SCHEME
             ));
         }
-        let pk_bytes = decode_hex(&self.author_public_key)
-            .map_err(|e| format!("InvalidSignature: bad author_public_key hex: {e}"))?;
-        let pk_arr: [u8; 32] = pk_bytes
-            .try_into()
-            .map_err(|_| "InvalidSignature: author_public_key must be 32 bytes".to_string())?;
-        let vk = VerifyingKey::from_bytes(&pk_arr)
-            .map_err(|e| format!("InvalidSignature: malformed Ed25519 public key: {e}"))?;
-
-        let sig_bytes = decode_hex(&self.signature_hex)
-            .map_err(|e| format!("InvalidSignature: bad signature_hex: {e}"))?;
-        let sig_arr: [u8; 64] = sig_bytes
-            .try_into()
-            .map_err(|_| "InvalidSignature: Ed25519 signature must be 64 bytes".to_string())?;
-        let sig = Signature::from_bytes(&sig_arr);
-
-        let sign_msg = build_ed25519_signing_message(&self.content_sha256, &self.capability_manifest);
-        vk.verify_strict(&sign_msg, &sig)
-            .map_err(|e| format!("InvalidSignature: Ed25519 verify_strict failed: {e}"))?;
+        let sign_msg = build_capsule_signing_message(&self.content_sha256, &self.capability_manifest);
+        verify_mldsa65_signature(&self.author_public_key, &sign_msg, &self.signature_hex)?;
         Ok(recomputed)
     }
 
@@ -1213,7 +1228,7 @@ pub fn corrupt_sigil_ring_bytes_rgb(rgb: &mut [u8], dim: usize, byte_indices: &[
 }
 
 // ============================================================================
-// Pure-Rust PNG Encoder & Decoder (CRC32 + Bounded Zlib Deflate/Inflate + `crCb`)
+// Pure-Rust PNG Encoder & Decoder (CRC32 + Bounded Zlib Deflate/Inflate + `aSKl`)
 // ============================================================================
 
 fn crc32(data: &[u8]) -> u32 {
@@ -1534,7 +1549,7 @@ pub fn zlib_decompress_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>
                 }
                 if out.len().saturating_add(len) > max_bytes {
                     return Err(format!(
-                        "DecompressionLimitExceeded: crCb payload exceeds {max_bytes} B cap"
+                        "DecompressionLimitExceeded: aSKl payload exceeds {max_bytes} B cap"
                     ));
                 }
                 for _ in 0..len {
@@ -1607,7 +1622,7 @@ pub fn zlib_decompress_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>
                     if sym < 256 {
                         if out.len() >= max_bytes {
                             return Err(format!(
-                                "DecompressionLimitExceeded: crCb payload exceeds {max_bytes} B cap"
+                                "DecompressionLimitExceeded: aSKl payload exceeds {max_bytes} B cap"
                             ));
                         }
                         out.push(sym as u8);
@@ -1626,7 +1641,7 @@ pub fn zlib_decompress_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>
                         }
                         if out.len().saturating_add(length) > max_bytes {
                             return Err(format!(
-                                "DecompressionLimitExceeded: crCb payload exceeds {max_bytes} B cap"
+                                "DecompressionLimitExceeded: aSKl payload exceeds {max_bytes} B cap"
                             ));
                         }
                         for _ in 0..length {
@@ -1657,7 +1672,7 @@ pub fn zlib_decompress_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>
 fn decode_crcb_chunk_payload(raw_chunk: &[u8]) -> Result<Vec<u8>, String> {
     if raw_chunk.len() > MAX_CAPSULE_DECOMPRESSED_BYTES {
         return Err(format!(
-            "DecompressionLimitExceeded: raw crCb chunk {} B exceeds {} B cap",
+            "DecompressionLimitExceeded: raw aSKl chunk {} B exceeds {} B cap",
             raw_chunk.len(),
             MAX_CAPSULE_DECOMPRESSED_BYTES
         ));
@@ -1680,8 +1695,8 @@ fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&c.to_be_bytes());
 }
 
-/// Build a synthetic valid PNG carrying a custom raw `crCb` chunk payload (used in negative tests
-/// such as PNG `crCb` decompression-bomb verification).
+/// Build a synthetic valid PNG carrying a custom raw `aSKl` chunk payload (used in negative tests
+/// such as PNG `aSKl` decompression-bomb verification).
 pub fn build_png_with_custom_crcb(crcb_data: &[u8]) -> Vec<u8> {
     let mut png = Vec::with_capacity(crcb_data.len() + 128);
     png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
@@ -1741,8 +1756,8 @@ pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, St
     Ok(png)
 }
 
-/// Encode an Ed25519-signed `CapabilityCapsule` into a `512 × 512` Living Sigil `.png` carrying:
-/// - Layer A: zlib-compressed `crCb` ancillary chunk (guarded by `MAX_CAPSULE_DECOMPRESSED_BYTES`),
+/// Encode an ML-DSA-65-signed `CapabilityCapsule` into a `512 × 512` Living Sigil `.png` carrying:
+/// - Layer A: zlib-compressed `aSKl` ancillary chunk (guarded by `MAX_CAPSULE_DECOMPRESSED_BYTES`),
 /// - Layer B: `GF(2^8)` `RS(48, 32)` visual hash ring baked into the geometric artwork.
 pub fn encode_sigil_png(capsule: &CapabilityCapsule) -> Result<Vec<u8>, String> {
     let hash32 = capsule.verify_signature()?;
@@ -1774,7 +1789,7 @@ pub fn encode_sigil_png(capsule: &CapabilityCapsule) -> Result<Vec<u8>, String> 
     ihdr[12] = 0; // non-interlaced
     push_png_chunk(&mut png, *b"IHDR", &ihdr);
 
-    // Layer A: `crCb` ancillary chunk containing `"ZLIB"` + zlib-compressed CapabilityCapsule JSON
+    // Layer A: `aSKl` ancillary chunk containing `"ZLIB"` + zlib-compressed CapabilityCapsule JSON
     let cap_bytes = capsule.to_json_bytes();
     let compressed = zlib_compress(&cap_bytes);
     let mut crcb_payload = Vec::with_capacity(4 + compressed.len());
@@ -1787,9 +1802,9 @@ pub fn encode_sigil_png(capsule: &CapabilityCapsule) -> Result<Vec<u8>, String> 
     Ok(png)
 }
 
-/// Decode and cryptographically verify a Living Sigil `.png`'s embedded `crCb` `CapabilityCapsule`.
+/// Decode and cryptographically verify a Living Sigil `.png`'s embedded `aSKl` `CapabilityCapsule`.
 /// Enforces `MAX_CAPSULE_DECOMPRESSED_BYTES` (`DecompressionLimitExceeded`), PNG CRC32, canonical
-/// SHA-256, and strict Ed25519 signature verification (`InvalidSignature`).
+/// SHA-256, and strict ML-DSA-65 signature verification (`InvalidSignature`).
 pub fn decode_sigil_png(png_bytes: &[u8]) -> Result<CapabilityCapsule, String> {
     if png_bytes.len() < 8 || png_bytes[0..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Err("SigilIntegrityError: invalid PNG signature".into());
@@ -1823,7 +1838,7 @@ pub fn decode_sigil_png(png_bytes: &[u8]) -> Result<CapabilityCapsule, String> {
         }
     }
     let raw_chunk = found_capsule
-        .ok_or_else(|| "SigilIntegrityError: PNG does not contain a crCb capsule chunk".to_string())?;
+        .ok_or_else(|| "SigilIntegrityError: PNG does not contain a aSKl capsule chunk".to_string())?;
     let json_bytes = decode_crcb_chunk_payload(raw_chunk)?;
     CapabilityCapsule::from_json_bytes(&json_bytes)
 }
@@ -2121,7 +2136,7 @@ impl SigilStaticReport {
 }
 
 /// Statically inspect a Living Sigil `.png` BEFORE executing a single Wasm or HTML instruction:
-/// audits PNG chunks & CRC32, bounded `crCb` decompression (`<= 4 MiB`), Ed25519 signature,
+/// audits PNG chunks & CRC32, bounded `aSKl` decompression (`<= 4 MiB`), ML-DSA-65 signature,
 /// explicit `TrustedKeyStore` membership (`author_trusted`), declared `ComputeEnvelope`, actual
 /// embedded WASIp2 binary imports/exports via Wasmtime, Canonical Replay Ledger, and strict HTML
 /// CSP (`default-src 'none'`, `form-action 'none'`, `base-uri 'none'`).
@@ -2169,7 +2184,7 @@ pub fn inspect_sigil_png_static(
         }
     }
     let raw_chunk = found_capsule
-        .ok_or_else(|| "SigilIntegrityError: PNG does not contain a crCb capsule chunk".to_string())?;
+        .ok_or_else(|| "SigilIntegrityError: PNG does not contain a aSKl capsule chunk".to_string())?;
     let json_bytes = decode_crcb_chunk_payload(raw_chunk)?;
     let capsule = CapabilityCapsule::parse_json_unchecked(&json_bytes)?;
 
@@ -2196,7 +2211,7 @@ pub fn inspect_sigil_png_static(
     let author_trusted = trust_store.is_trusted(&capsule.author_public_key);
     if !author_trusted {
         violations.push(format!(
-            "UntrustedAuthor: Ed25519 author key '{}' is not in TrustedKeyStore",
+            "UntrustedAuthor: ML-DSA-65 author key '{}' is not in TrustedKeyStore",
             capsule.author_public_key
         ));
     }
@@ -2560,7 +2575,7 @@ mod tests {
     }
 
     #[test]
-    fn ed25519_sigil_roundtrip_untrusted_author_tamper_decompression_bomb_and_rs_damage() {
+    fn mldsa65_sigil_roundtrip_untrusted_author_tamper_decompression_bomb_and_rs_damage() {
         let trusted_key = AuthorKeypair::from_seed([0x11u8; 32]);
         let attacker_key = AuthorKeypair::from_seed([0x99u8; 32]);
         let mut trust_store = TrustedKeyStore::new();
@@ -2578,11 +2593,11 @@ mod tests {
             None,
             &trusted_key,
         );
-        let png = encode_sigil_png(&cap).expect("encode ed25519 sigil png");
+        let png = encode_sigil_png(&cap).expect("encode mldsa65 sigil png");
         assert!(png.len() > 4096);
 
         // Layer A lossless decode + signature check
-        let decoded = decode_sigil_png(&png).expect("decode ed25519 sigil png");
+        let decoded = decode_sigil_png(&png).expect("decode mldsa65 sigil png");
         assert_eq!(decoded, cap);
 
         // Trusted author static inspection -> allowed_to_wake = true
@@ -2622,7 +2637,7 @@ mod tests {
         let err = decode_sigil_png(&bad_png).unwrap_err();
         assert!(err.contains("InvalidSignature"), "got: {err}");
 
-        // Adversarial 3: PNG crCb decompression bomb (6 MiB zeros compressed into ~7 KiB) -> DecompressionLimitExceeded!
+        // Adversarial 3: PNG aSKl decompression bomb (6 MiB zeros compressed into ~7 KiB) -> DecompressionLimitExceeded!
         let bomb_raw = vec![b'A'; 6 * 1024 * 1024];
         let mut bomb_crcb = CRCB_ZLIB_MAGIC.to_vec();
         bomb_crcb.extend_from_slice(&zlib_compress(&bomb_raw));

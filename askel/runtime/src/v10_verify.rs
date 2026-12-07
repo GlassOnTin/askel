@@ -55,7 +55,7 @@ fn current_exe_sha256() -> String {
         .ok()
         .and_then(|p| fs::read(p).ok())
         .map(|b| digest_to_hex(&sha256_bytes(&b)))
-        .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"crucible-runtime")))
+        .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"askel-runtime")))
 }
 
 fn json_str<'a>(j: &'a Json, key: &str) -> Result<&'a str, String> {
@@ -229,8 +229,8 @@ pub fn cmd_verify_v10(
     }
 
     let mut client1 = StreamableHttpMcpClient::new(&srv1.endpoint);
-    let (srv_name, _sid1, notif_status) = client1.initialize("crucible-v10-verifier")?;
-    if srv_name != "crucible-runtime" || notif_status != 202 {
+    let (srv_name, _sid1, notif_status) = client1.initialize("askel-v10-verifier")?;
+    if srv_name != "askel-runtime" || notif_status != 202 {
         srv1.kill_and_wait();
         return Err(format!("Process 1 MCP initialize mismatch: {srv_name} {notif_status}"));
     }

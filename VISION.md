@@ -32,7 +32,7 @@ Concrete reference hardware bring-up logs live in `forge/verification/` and `hos
 4. **Zero ambient authority.** Synthesized components run in `W^X` `WASIp2` with deterministic fuel/memory caps and zero network or filesystem imports; hardware access requires an explicit `askel:hw/bus` capability on an untainted branch. Host builds and tests run offline inside unprivileged `bwrap` with immutable verifier paths.
 5. **Closed sensory loop.** CPU/GPU/`WASIp2` traps, bus sense bytes, and rendered `P6` frames return directly to the model (projecting pixels through native `mmproj` + 2D M-RoPE into self-attention at `0 MiB` extra GPU VRAM), so it checks its own work against reality.
 6. **Empirical closure.** No layer is retired without a parity test and a controlled benchmark against the reference stack.
-7. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm` (portable across thin Linux and bare-metal `Plane D`), Ed25519-signed single-file `.ask` stack cartridges (`0` `rustc`, `0` ambient hardware grants), GGUF/safetensors, JSONL ledgers, terminal `P6`/Kitty streams, and `MCP`/HTTP interfaces.
+7. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm` (portable across thin Linux and bare-metal `Plane D`), ML-DSA-65-signed single-file `.ask` stack cartridges (`0` `rustc`, `0` ambient hardware grants), GGUF/safetensors, JSONL ledgers, terminal `P6`/Kitty streams, and `MCP`/HTTP interfaces.
 
 ## Non-Goals
 

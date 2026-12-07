@@ -1,15 +1,15 @@
-//! Shared Content-Addressed & Ed25519-Signed `W^X` `WASIp2` Tool Store (`V37`).
+//! Shared Content-Addressed & FIPS 204 `ML-DSA-65`-Signed `W^X` `WASIp2` Tool Store (`V37`).
 //!
-//! Stores pure-Rust `wasm32-wasip2` components shared across all Crucible workspaces:
-//! - Storage root: `CRUCIBLE_TOOLS_DIR` -> `$XDG_DATA_HOME/crucible/tools` -> `~/.local/share/crucible/tools`.
-//! - Local owner Ed25519 seed (`owner.key`, `0600`) + public key (`owner.pub`) loaded into `TrustedKeyStore`.
-//! - Content-addressed immutable blobs (`blobs/<sha256>.wasm`) + atomic `index.json` with Ed25519
-//!   signatures over `"crucible-wasm-tool-v1\n{name}\n{sha256}\n{description}"`.
-//! - Fail-closed verification on every `invoke_wasm_tool`: Ed25519 signature + `TrustedKeyStore` +
+//! Stores pure-Rust `wasm32-wasip2` components shared across all Askel workspaces:
+//! - Storage root: `ASKEL_TOOLS_DIR` -> `$XDG_DATA_HOME/askel/tools` -> `~/.local/share/askel/tools`.
+//! - Local owner ML-DSA-65 seed (`owner.key`, `0600`) + public key (`owner.pub`) loaded into `TrustedKeyStore`.
+//! - Content-addressed immutable blobs (`blobs/<sha256>.wasm`) + atomic `index.json` with ML-DSA-65
+//!   signatures over `"askel-wasm-tool-v2\n..."`.
+//! - Fail-closed verification on every `invoke_wasm_tool`: ML-DSA-65 signature + `TrustedKeyStore` +
 //!   recomputed SHA-256 (`DigestMismatch` on 1-byte tamper) + static `0`-net/`0`-FS WASI import audit
 //!   + resident precompiled `Wasip2Sandbox` execution (`0` `rwxp`, `10M` fuel, `16 MiB`, `500 ms`).
 //! - Contained offline `forge_wasm_tool`: compiles zero-dependency Rust `fn main()` inside unprivileged
-//!   `bwrap --unshare-all`, audits `0` net/FS imports, self-tests under fuel/memory caps, Ed25519-signs,
+//!   `bwrap --unshare-all`, audits `0` net/FS imports, self-tests under fuel/memory caps, ML-DSA-65-signs,
 //!   and registers across all workspaces.
 
 use std::collections::{BTreeMap, HashMap};
@@ -29,14 +29,14 @@ use askel_runtime::sandbox::{
 };
 use askel_runtime::sha256::{digest_to_hex, sha256_bytes};
 use askel_runtime::sigil::{
-    decode_hex, verify_ed25519_signature, AuthorKeypair, TrustedKeyStore,
+    decode_hex, pubkey_fingerprint_hex, verify_mldsa65_signature, AuthorKeypair, TrustedKeyStore,
 };
 use serde_json::{json, Value};
 
 pub use crate::wasm_cas::{normalize_sha256_hex, CasBlobInfo, CasBlobStore};
 pub use crate::wasm_guest_shims::{
     compile_rust_to_wasip2_contained, discover_wasm_rustc, WasmToolchain,
-    GUEST_CRUCIBLE_BLOBS_SHIM, GUEST_CRUCIBLE_HW_SHIM, GUEST_CRUCIBLE_TOOLS_SHIM,
+    GUEST_ASKEL_BLOBS_SHIM, GUEST_ASKEL_HW_SHIM, GUEST_ASKEL_TOOLS_SHIM,
 };
 use crate::wasm_laws::{
     builtin_seed_specs, run_quickcheck_on_loaded, ArrowSig, PureComposeMemo, QuickCheckLaw,
@@ -166,7 +166,7 @@ pub fn validate_tool_name(name: &str) -> Result<(), String> {
 
 /// Canonical `v1` signing payload for legacy binary-only shared `WASIp2` tool entries.
 pub fn canonical_tool_sign_message(name: &str, sha256: &str, description: &str) -> Vec<u8> {
-    format!("crucible-wasm-tool-v1\n{name}\n{sha256}\n{description}").into_bytes()
+    format!("askel-wasm-tool-v1\n{name}\n{sha256}\n{description}").into_bytes()
 }
 
 /// Deterministic SHA-256 hex digest over an ordered slice of `WasmToolTestCase` items.
@@ -184,7 +184,7 @@ pub fn canonical_test_cases_sha256(cases: &[WasmToolTestCase]) -> String {
 }
 
 /// Canonical `v2` signing payload binding `.wasm` digest, `.rs` source digest, rollback lineage,
-/// version counter, and cumulative regression test suite under Ed25519 (`V42`).
+/// version counter, and cumulative regression test suite under ML-DSA-65 (`V42`).
 pub fn canonical_tool_sign_message_v2(
     name: &str,
     sha256: &str,
@@ -196,14 +196,14 @@ pub fn canonical_tool_sign_message_v2(
 ) -> Vec<u8> {
     let tests_sha = canonical_test_cases_sha256(test_cases);
     format!(
-        "crucible-wasm-tool-v2\n{name}\n{sha256}\n{description}\nv={version}\nsrc={}\nprev={}\ntests={tests_sha}",
+        "askel-wasm-tool-v2\n{name}\n{sha256}\n{description}\nv={version}\nsrc={}\nprev={}\ntests={tests_sha}",
         source_sha256.unwrap_or("-"),
         prev_sha256.unwrap_or("-"),
     )
     .into_bytes()
 }
 
-/// Shared content-addressed, Ed25519-signed `W^X` `WASIp2` tool store.
+/// Shared content-addressed, ML-DSA-65-signed `W^X` `WASIp2` tool store.
 #[derive(Clone)]
 pub struct WasmToolStore {
     inner: Arc<WasmToolStoreInner>,
@@ -267,10 +267,8 @@ impl ToolComposer for WasmToolStoreInner {
                     opt_name
                 };
                 let wasm_bytes = store.verify_and_read_blob(label, &sha_lc)?;
-                let cas_flag = wasm_bytes.windows(16).any(|w| w == b"askel:blobs/cas@")
-                    || wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
-                let pure_flag = !wasm_bytes.windows(13).any(|w| w == b"askel:hw/bus@")
-                    && !wasm_bytes.windows(16).any(|w| w == b"crucible:hw/bus@");
+                let cas_flag = wasm_bytes.windows(16).any(|w| w == b"askel:blobs/cas@");
+                let pure_flag = !wasm_bytes.windows(13).any(|w| w == b"askel:hw/bus@");
                 let key = format!("@blob_{sha_lc}");
                 let already = self
                     .loaded_sha
@@ -295,10 +293,8 @@ impl ToolComposer for WasmToolStoreInner {
                 })?;
                 store.verify_entry_signature(entry)?;
                 let wasm_bytes = store.verify_and_read_blob(t, &entry.sha256)?;
-                let cas_flag = wasm_bytes.windows(16).any(|w| w == b"askel:blobs/cas@")
-                    || wasm_bytes.windows(19).any(|w| w == b"crucible:blobs/cas@");
-                let pure_flag = !wasm_bytes.windows(13).any(|w| w == b"askel:hw/bus@")
-                    && !wasm_bytes.windows(16).any(|w| w == b"crucible:hw/bus@");
+                let cas_flag = wasm_bytes.windows(16).any(|w| w == b"askel:blobs/cas@");
+                let pure_flag = !wasm_bytes.windows(13).any(|w| w == b"askel:hw/bus@");
                 let already = self
                     .loaded_sha
                     .lock()
@@ -367,7 +363,7 @@ impl ToolComposer for WasmToolStoreInner {
 }
 
 impl WasmToolStore {
-    /// Open or initialize the shared tool store at `root_dir`, persisting local owner Ed25519
+    /// Open or initialize the shared tool store at `root_dir`, persisting local owner ML-DSA-65
     /// keys (`owner.key` `0600` + `owner.pub`) and seeding built-in artifacts when present.
     pub fn open(root_dir: PathBuf) -> Result<Self, String> {
         let blobs_dir = root_dir.join("blobs");
@@ -407,8 +403,10 @@ impl WasmToolStore {
             kp
         };
 
-        if !pub_path.is_file() {
-            fs::write(&pub_path, keypair.public_key_hex())
+        let expected_pub = keypair.public_key_hex();
+        let existing_pub = fs::read_to_string(&pub_path).ok();
+        if existing_pub.as_deref().map(str::trim) != Some(expected_pub.as_str()) {
+            fs::write(&pub_path, &expected_pub)
                 .map_err(|e| format!("write {}: {e}", pub_path.display()))?;
         }
 
@@ -464,10 +462,17 @@ impl WasmToolStore {
         self.keypair.public_key_hex()
     }
 
-    pub(crate) fn sign_owner_message(&self, msg: &[u8]) -> ([u8; 32], String, String) {
+    pub fn owner_fingerprint_hex(&self) -> String {
+        self.keypair.public_key_fingerprint_hex()
+    }
+
+    pub(crate) fn sign_owner_message(&self, msg: &[u8]) -> (Vec<u8>, String, String, String) {
+        let pk_bytes = self.keypair.public_key_bytes();
+        let fp_hex = pubkey_fingerprint_hex(&pk_bytes);
         (
-            self.keypair.public_key_bytes(),
+            pk_bytes,
             self.keypair.public_key_hex(),
+            fp_hex,
             self.keypair.sign_bytes(msg),
         )
     }
@@ -530,7 +535,7 @@ impl WasmToolStore {
         self.read_index_map()
     }
 
-    /// Atomically restore a previously snapshotted signed tool index, re-verifying every Ed25519
+    /// Atomically restore a previously snapshotted signed tool index, re-verifying every ML-DSA-65
     /// signature and invalidating in-memory `loaded_sha` caches so reverted tools reload cleanly.
     pub fn restore_tool_pins(&self, pins: &BTreeMap<String, WasmToolEntry>) -> Result<(), String> {
         for entry in pins.values() {
@@ -696,7 +701,7 @@ impl WasmToolStore {
             })
             .collect();
         let doc = json!({
-            "schema_version": "crucible.wasm-tools.v2",
+            "schema_version": "askel.wasm-tools.v2",
             "tools": arr,
         });
         let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
@@ -742,7 +747,7 @@ impl WasmToolStore {
                 &entry.test_cases,
             )
         };
-        verify_ed25519_signature(&entry.author_pubkey_hex, &msg, &entry.signature_hex)
+        verify_mldsa65_signature(&entry.author_pubkey_hex, &msg, &entry.signature_hex)
     }
 
     fn verify_and_read_blob(&self, name: &str, sha256: &str) -> Result<Vec<u8>, String> {
@@ -1016,7 +1021,7 @@ impl WasmToolStore {
         })
     }
 
-    /// Fail-closed meta-inspection of a registered `WASIp2` tool: verifies Ed25519 signature,
+    /// Fail-closed meta-inspection of a registered `WASIp2` tool: verifies ML-DSA-65 signature,
     /// `.wasm` SHA-256, `0`-net/`0`-FS WASI imports/exports, and `.rs` source SHA-256 (`V42`).
     pub fn inspect_tool(&self, name: &str) -> Result<WasmToolInspection, String> {
         validate_tool_name(name)?;
@@ -1139,7 +1144,7 @@ impl WasmToolStore {
 
     /// Compile pure-Rust `rust_source` in offline `bwrap`, audit `0` net/FS imports, enforce
     /// monotonic regression ratcheting across all prior `test_cases` plus the new case(s),
-    /// Ed25519-sign `v2`, persist `blobs/<sha>.wasm` + `sources/<sha>.rs` + `meta/<sha>.json`,
+    /// ML-DSA-65-sign `v2`, persist `blobs/<sha>.wasm` + `sources/<sha>.rs` + `meta/<sha>.json`,
     /// and precompile into the resident `W^X` sandbox.
     pub fn forge_tool(
         &self,
@@ -1397,7 +1402,7 @@ impl WasmToolStore {
     /// Import a precompiled external `wasm32-wasip2` `.wasm` binary from disk (for example a
     /// multi-crate STT, TTS, DSP, or solver component), enforcing the exact same `0`-net/`0`-FS
     /// static WASI audit, monotonic regression ratchet across prior + supplied `test_cases`,
-    /// Ed25519 `v2` signing, and `W^X` AOT precompilation (`V54`).
+    /// ML-DSA-65 `v2` signing, and `W^X` AOT precompilation (`V54`).
     pub fn import_wasm_file(
         &self,
         name: &str,
@@ -1411,7 +1416,7 @@ impl WasmToolStore {
     }
 
     /// Import in-memory `wasm32-wasip2` `.wasm` bytes with `0`-net/`0`-FS audit, regression
-    /// testing, Ed25519 signing, and `W^X` AOT precompilation (`V54`).
+    /// testing, ML-DSA-65 signing, and `W^X` AOT precompilation (`V54`).
     pub fn import_wasm_bytes(
         &self,
         name: &str,
@@ -1549,7 +1554,7 @@ impl WasmToolStore {
             prior_test_cases: prior_count,
             total_test_cases,
             upgraded_from,
-            containment: "static-wasi-audit+ed25519".into(),
+            containment: "static-wasi-audit+ml-dsa-65".into(),
         })
     }
 
@@ -1631,7 +1636,7 @@ mod tests {
         assert!(validate_tool_name("BadCaps").is_err());
         assert!(validate_tool_name("-leading-dash").is_err());
         let msg = canonical_tool_sign_message("a", "deadbeef", "desc");
-        assert_eq!(msg, b"crucible-wasm-tool-v1\na\ndeadbeef\ndesc");
+        assert_eq!(msg, b"askel-wasm-tool-v1\na\ndeadbeef\ndesc");
     }
 
     #[test]
@@ -1886,7 +1891,7 @@ fn main() {
     let mut s = String::new();
     let _ = io::stdin().read_to_string(&mut s);
     let svg = "# state: {\"ok\":true}\n<svg viewBox=\"0 0 80 40\"><rect width=\"80\" height=\"40\" fill=\"#0f172a\"/><circle cx=\"40\" cy=\"20\" r=\"12\" fill=\"#3b82f6\"/><text x=\"40\" y=\"24\" font-size=\"10\" text-anchor=\"middle\" fill=\"#ffffff\">OK</text></svg>";
-    let p6 = crucible_tools::call("svg_render", svg.as_bytes()).expect("compose svg_render");
+    let p6 = askel_tools::call("svg_render", svg.as_bytes()).expect("compose svg_render");
     io::stdout().write_all(&p6).unwrap();
 }
 "##;

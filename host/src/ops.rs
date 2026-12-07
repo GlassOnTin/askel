@@ -527,7 +527,7 @@ fn release_function_from_vfio(bdf: &str, executed: &mut Vec<String>) -> Result<(
     Ok(())
 }
 
-pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
+pub fn run_askel_bind(opts: &BindOptions) -> Result<OpReport, String> {
     if opts.simulate_idle && !opts.dry_run {
         return Err("--simulate-idle is only permitted together with --dry-run".to_string());
     }
@@ -588,7 +588,7 @@ pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
             ));
         }
         return Ok(OpReport {
-            action: "crucible-bind".to_string(),
+            action: "askel-bind".to_string(),
             bdf: norm,
             status: "refused_busy".to_string(),
             exit_code: EXIT_REFUSED_BUSY,
@@ -620,7 +620,7 @@ pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
             ));
         }
         return Ok(OpReport {
-            action: "crucible-bind".to_string(),
+            action: "askel-bind".to_string(),
             bdf: norm,
             status: "dry_run_ok".to_string(),
             exit_code: EXIT_OK,
@@ -634,7 +634,7 @@ pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
     }
 
     if !is_effective_root() {
-        return Err("live crucible-bind requires root privileges (euid 0)".to_string());
+        return Err("live askel-bind requires root privileges (euid 0)".to_string());
     }
 
     let rebar_plan = match opts.rebar_gib {
@@ -646,7 +646,7 @@ pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
     let outcome = execute_bind_sequence(&mut ops, &norm, &targets, rebar_plan.as_ref())?;
 
     Ok(OpReport {
-        action: "crucible-bind".to_string(),
+        action: "askel-bind".to_string(),
         bdf: norm,
         status: outcome.status,
         exit_code: EXIT_OK,
@@ -659,7 +659,7 @@ pub fn run_crucible_bind(opts: &BindOptions) -> Result<OpReport, String> {
     })
 }
 
-pub fn run_crucible_release(opts: &ReleaseOptions) -> Result<OpReport, String> {
+pub fn run_askel_release(opts: &ReleaseOptions) -> Result<OpReport, String> {
     let norm = normalize_bdf(&opts.bdf)?;
     let dev = read_device_info(&norm, &BTreeMap::new())?;
 
@@ -678,7 +678,7 @@ pub fn run_crucible_release(opts: &ReleaseOptions) -> Result<OpReport, String> {
 
     if opts.dry_run {
         return Ok(OpReport {
-            action: "crucible-release".to_string(),
+            action: "askel-release".to_string(),
             bdf: norm,
             status: "dry_run_ok".to_string(),
             exit_code: EXIT_OK,
@@ -695,7 +695,7 @@ pub fn run_crucible_release(opts: &ReleaseOptions) -> Result<OpReport, String> {
     }
 
     if !is_effective_root() {
-        return Err("live crucible-release requires root privileges (euid 0)".to_string());
+        return Err("live askel-release requires root privileges (euid 0)".to_string());
     }
 
     let mut executed = Vec::new();
@@ -724,7 +724,7 @@ pub fn run_crucible_release(opts: &ReleaseOptions) -> Result<OpReport, String> {
     ));
 
     Ok(OpReport {
-        action: "crucible-release".to_string(),
+        action: "askel-release".to_string(),
         bdf: norm,
         status: "released_to_host".to_string(),
         exit_code: EXIT_OK,
@@ -754,7 +754,7 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
         format!("Verify reset_method contains 'flr' (observed: {:?})", dev.reset_methods),
         format!("Snapshot Plane C sibling GPUs and active compute PIDs for zero-interruption assertion"),
         format!(
-            "Repeat {} cycle(s): crucible-bind{} -> sysfs FLR (reset=1) -> verify JHL9480 link -> crucible-release -> verify 575 W & Plane C continuity",
+            "Repeat {} cycle(s): askel-bind{} -> sysfs FLR (reset=1) -> verify JHL9480 link -> askel-release -> verify 575 W & Plane C continuity",
             opts.cycles,
             opts.rebar_gib
                 .map(|g| format!(" + ReBAR {g} GiB"))
@@ -847,7 +847,7 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
     let mut rebar_enospc_diag: Option<String> = None;
 
     for cycle in 1..=opts.cycles {
-        let mut bind_rep = run_crucible_bind(&BindOptions {
+        let mut bind_rep = run_askel_bind(&BindOptions {
             bdf: norm.clone(),
             rebar_gib: opts.rebar_gib,
             dry_run: false,
@@ -869,7 +869,7 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
             if !has_compute_app {
                 for _attempt in 0..8 {
                     thread::sleep(Duration::from_millis(250));
-                    bind_rep = run_crucible_bind(&BindOptions {
+                    bind_rep = run_askel_bind(&BindOptions {
                         bdf: norm.clone(),
                         rebar_gib: opts.rebar_gib,
                         dry_run: false,
@@ -888,7 +888,7 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
                 bind_rep.notes.join("; ")
             };
             return Err(format!(
-                "cycle {cycle}: crucible-bind refused or failed ({detail})"
+                "cycle {cycle}: askel-bind refused or failed ({detail})"
             ));
         }
         let cycle_rebar_enospc = bind_rep.status == "bound_vfio_pci_rebar_enospc";
@@ -919,12 +919,12 @@ pub fn run_flr_gate(opts: &FlrGateOptions) -> Result<OpReport, String> {
             .map(|r| format_bytes(r.size()))
             .unwrap_or_else(|| "none".into());
 
-        let rel_rep = run_crucible_release(&ReleaseOptions {
+        let rel_rep = run_askel_release(&ReleaseOptions {
             bdf: norm.clone(),
             dry_run: false,
         })?;
         if rel_rep.exit_code != EXIT_OK {
-            return Err(format!("cycle {cycle}: crucible-release failed"));
+            return Err(format!("cycle {cycle}: askel-release failed"));
         }
 
         // Verify Plane C sibling GPUs and baseline compute PIDs survived uninterrupted
@@ -1311,7 +1311,7 @@ mod tests {
 
     #[test]
     fn simulate_idle_is_rejected_without_dry_run() {
-        let err = run_crucible_bind(&BindOptions {
+        let err = run_askel_bind(&BindOptions {
             bdf: "0000:49:00.0".to_string(),
             rebar_gib: Some(32),
             dry_run: false,

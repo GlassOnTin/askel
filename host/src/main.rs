@@ -15,13 +15,13 @@ use boot::{
     BootStatusReport, BootUninstallOptions, BootUninstallReport,
 };
 use json::JsonValue;
-use kvm::{run_kvm_crucible, KvmRunOptions, KvmRunReport, DEFAULT_KERNEL_ELF};
+use kvm::{run_kvm_askel, KvmRunOptions, KvmRunReport, DEFAULT_KERNEL_ELF};
 use nvidia::{
     merge_tenants, query_compute_apps, query_nvidia_gpus, scan_dev_nvidia_holders, GpuTenant,
     NvidiaGpuStatus,
 };
 use ops::{
-    run_crucible_bind, run_crucible_release, run_flr_gate, BindOptions, FlrGateOptions, OpReport,
+    run_askel_bind, run_askel_release, run_flr_gate, BindOptions, FlrGateOptions, OpReport,
     ReleaseOptions, EXIT_ERROR, EXIT_OK,
 };
 use rebar::{build_live_rebar_plan, RebarPlan};
@@ -195,7 +195,7 @@ fn cmd_audit(as_json: bool) -> Result<i32, String> {
         ]);
         println!("{}", report.to_pretty_string());
     } else {
-        println!("=== Crucible Horizon 0 Host Audit ===");
+        println!("=== Askel Horizon 0 Host Audit ===");
         println!(
             "Kernel: {} | iommu=pt: {} | preempt=full: {} | rcu_nocbs=all: {} | vfio-pci: loaded={} avail={}",
             kernel.uname_release,
@@ -503,7 +503,7 @@ fn print_kvm_report(report: &KvmRunReport, as_json: bool) {
         return;
     }
     println!(
-        "=== Crucible KVM Run [machine={} vfio={}] -> gate_passed={} ===",
+        "=== Askel KVM Run [machine={} vfio={}] -> gate_passed={} ===",
         report.machine,
         report.vfio_bdf.as_deref().unwrap_or("none"),
         report.gate_passed
@@ -567,7 +567,7 @@ fn print_boot_status(r: &BootStatusReport, as_json: bool) {
         return;
     }
     println!(
-        "=== Crucible Route A Boot Status (root={}) ===",
+        "=== Askel Route A Boot Status (root={}) ===",
         r.root_dir
     );
     println!(
@@ -603,7 +603,7 @@ fn print_boot_install(r: &BootInstallReport, as_json: bool) {
     }
     let mode = if r.dry_run { "DRY-RUN" } else { "INSTALLED" };
     println!(
-        "=== Crucible Route A Boot Install [{mode}] (root={}, user={}) ===",
+        "=== Askel Route A Boot Install [{mode}] (root={}, user={}) ===",
         r.root_dir, r.user
     );
     println!(
@@ -634,7 +634,7 @@ fn print_boot_uninstall(r: &BootUninstallReport, as_json: bool) {
     }
     let mode = if r.dry_run { "DRY-RUN" } else { "UNINSTALLED" };
     println!(
-        "=== Crucible Route A Boot Uninstall [{mode}] (root={}) ===",
+        "=== Askel Route A Boot Uninstall [{mode}] (root={}) ===",
         r.root_dir
     );
     println!(
@@ -768,8 +768,8 @@ fn run() -> Result<i32, String> {
     match subcmd {
         "audit" => cmd_audit(as_json),
         "rebar-plan" => cmd_rebar_plan(bdf, target_gib, as_json),
-        "askel-bind" | "crucible-bind" => {
-            let report = run_crucible_bind(&BindOptions {
+        "askel-bind" => {
+            let report = run_askel_bind(&BindOptions {
                 bdf: bdf.unwrap_or_else(|| "0000:49:00.0".to_string()),
                 rebar_gib,
                 dry_run,
@@ -778,8 +778,8 @@ fn run() -> Result<i32, String> {
             print_op_report(&report, as_json);
             Ok(report.exit_code)
         }
-        "askel-release" | "crucible-release" => {
-            let report = run_crucible_release(&ReleaseOptions {
+        "askel-release" => {
+            let report = run_askel_release(&ReleaseOptions {
                 bdf: bdf.unwrap_or_else(|| "0000:49:00.0".to_string()),
                 dry_run,
             })?;
@@ -799,7 +799,7 @@ fn run() -> Result<i32, String> {
         }
         "kvm-run" => {
             let default_mem = if initrd_path.is_some() { 512 } else { 256 };
-            let report = run_kvm_crucible(&KvmRunOptions {
+            let report = run_kvm_askel(&KvmRunOptions {
                 kernel: kernel_path.unwrap_or_else(|| PathBuf::from(DEFAULT_KERNEL_ELF)),
                 initrd: initrd_path,
                 machine,

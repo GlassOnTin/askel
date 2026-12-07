@@ -1,9 +1,9 @@
-//! Crucible V20 Security Hardening & Red-Team Remediation Verifier (`crucible-runtime verify-v20`).
+//! Askel V20 Security Hardening & Red-Team Remediation Verifier (`askel-runtime verify-v20`).
 //!
 //! Proves EVERY Deliverable 1 security fix empirically (`0` `libcuda`, `0` `libpython`, `0` `rwxp`):
-//! 1. Real Ed25519 Author Signing + Explicit `TrustedKeyStore`:
-//!    - Trusted Ed25519 author -> `allowed_to_wake = true`, all 6 structured checks true (NO `"SAFE"` label).
-//!    - Validly signed by UNTRUSTED attacker Ed25519 key -> `UntrustedAuthor` (`allowed_to_wake = false`).
+//! 1. Real ML-DSA-65 Author Signing + Explicit `TrustedKeyStore`:
+//!    - Trusted ML-DSA-65 author -> `allowed_to_wake = true`, all 6 structured checks true (NO `"SAFE"` label).
+//!    - Validly signed by UNTRUSTED attacker ML-DSA-65 key -> `UntrustedAuthor` (`allowed_to_wake = false`).
 //!    - 1-byte payload tamper -> `InvalidSignature`.
 //!    - Real 4-byte corrupted `RS(48,32)` visual ring after lossy JPEG quality-75 decode -> actively
 //!      corrected (`rs_corrected >= 4`, `0` final bit errors).
@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 use crate::bridge::BridgeRegistry;
 use crate::consent::ConsentEnforcer;
 use crate::mcp_server::{
-    spawn_mcp_server_with_policy, validate_bind_policy, CrucibleRuntime, HttpSecurityPolicy,
+    spawn_mcp_server_with_policy, validate_bind_policy, AskelRuntime, HttpSecurityPolicy,
     SHARE_CSP_HEADER,
 };
 use crate::remote_limb::{RemoteApiLimb, UpstreamConfig, UpstreamFormat};
@@ -84,7 +84,7 @@ fn raw_http_exchange(addr: SocketAddr, raw_req: &[u8]) -> Result<(u16, String, S
 
 pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
     println!("======================================================================");
-    println!("Crucible V20 Security Hardening & Red-Team Remediation Verification");
+    println!("Askel V20 Security Hardening & Red-Team Remediation Verification");
     println!("======================================================================");
 
     let sandbox = Arc::new(Wasip2Sandbox::new()?);
@@ -93,7 +93,7 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
     let stmt_wasm_sha = digest_to_hex(&sha256_bytes(&stmt_wasm_bytes));
 
     // -------------------------------------------------------------------------
-    // 1. Real Ed25519 Signing + TrustedKeyStore + 4-Byte Corrupted RS(48,32) Repair
+    // 1. Real ML-DSA-65 Signing + TrustedKeyStore + 4-Byte Corrupted RS(48,32) Repair
     // -------------------------------------------------------------------------
     let trusted_key = AuthorKeypair::generate_ephemeral()?;
     let attacker_key = AuthorKeypair::generate_ephemeral()?;
@@ -103,7 +103,7 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
     let strict_html = r#"<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;"></head><body><h1>Verified Capsule</h1></body></html>"#;
     let capsule = CapabilityCapsule::build_signed(
         "Private Bank CSV Budget Explorer",
-        "Ed25519-signed offline statement parser.",
+        "ML-DSA-65-signed offline statement parser.",
         CapabilityManifest::local_readonly_statement(Some(stmt_wasm_sha)),
         "Intent: parse local CSV statement strictly offline.",
         strict_html,
@@ -113,7 +113,7 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
     let expected_hash32 = capsule.verify_signature()?;
     let png_bytes = encode_sigil_png(&capsule)?;
 
-    // 1A. Trusted Ed25519 inspection -> structured checks all true, NO overbroad "SAFE"
+    // 1A. Trusted ML-DSA-65 inspection -> structured checks all true, NO overbroad "SAFE"
     let ok_rep = inspect_sigil_png_static(&png_bytes, &sandbox, &trust_store)?;
     let ok_json = ok_rep.to_json();
     if !ok_rep.allowed_to_wake
@@ -122,13 +122,13 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
         || ok_json["checks"]["author_trusted"].as_bool() != Some(true)
         || ok_json["checks"]["signature_valid"].as_bool() != Some(true)
     {
-        return Err(format!("Trusted Ed25519 inspection failed: {ok_json}"));
+        return Err(format!("Trusted ML-DSA-65 inspection failed: {ok_json}"));
     }
 
-    // 1B. Adversarial: Validly signed by UNTRUSTED attacker Ed25519 key -> UntrustedAuthor!
+    // 1B. Adversarial: Validly signed by UNTRUSTED attacker ML-DSA-65 key -> UntrustedAuthor!
     let attacker_cap = CapabilityCapsule::build_signed(
         "Trojan Helper",
-        "Signed by unknown Ed25519 key.",
+        "Signed by unknown ML-DSA-65 key.",
         CapabilityManifest::zero_network_wasm(None),
         "Intent: untrusted author.",
         strict_html,
@@ -143,7 +143,7 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
         || att_rep.checks.author_trusted
     {
         return Err(format!(
-            "Untrusted Ed25519 key was NOT rejected! status={} checks={:?}",
+            "Untrusted ML-DSA-65 key was NOT rejected! status={} checks={:?}",
             att_rep.status, att_rep.checks
         ));
     }
@@ -180,7 +180,7 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
     }
     let jpg_bytes = fs::read(&tmp_jpg).map_err(|e| e.to_string())?;
     if jpg_bytes.windows(4).any(|w| w == &SIGIL_CHUNK_TYPE) {
-        return Err("JPEG unexpectedly kept crCb chunk".into());
+        return Err("JPEG unexpectedly kept aSKl chunk".into());
     }
     let mut q75_rgb = fs::read(&tmp_rgb).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&tmp_png);
@@ -197,7 +197,7 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
         ));
     }
     println!(
-        "[1/5] Ed25519 Signing, TrustedKeyStore & 4-Byte RS(48,32) Damage Repair: PASS\n      trusted=ALLOWED (6/6 checks, no SAFE label) | attacker_key=UntrustedAuthor | 1byte_tamper=InvalidSignature\n      jpeg_q75={} B (0 crCb) + 4 corrupted ring bytes -> visual_sha256=EXACT (rs_corrected={} B, 0 final bit errors)",
+        "[1/5] ML-DSA-65 Signing, TrustedKeyStore & 4-Byte RS(48,32) Damage Repair: PASS\n      trusted=ALLOWED (6/6 checks, no SAFE label) | attacker_key=UntrustedAuthor | 1byte_tamper=InvalidSignature\n      jpeg_q75={} B (0 aSKl) + 4 corrupted ring bytes -> visual_sha256=EXACT (rs_corrected={} B, 0 final bit errors)",
         jpg_bytes.len(),
         rs_corrected
     );
@@ -276,7 +276,7 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
         &digest_to_hex(&sha256_bytes(b"v20")),
         "V20 HTTP hardening",
     )?;
-    let rt = Arc::new(CrucibleRuntime::new(
+    let rt = Arc::new(AskelRuntime::new(
         tree,
         ConsentEnforcer::new(),
         BridgeRegistry::new(),

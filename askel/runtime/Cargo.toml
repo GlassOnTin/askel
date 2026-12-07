@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 askel-gb202 = { path = "../gb202" }
 askel-trajectories = { path = "../../forge/trajectories" }
-ed25519-dalek = { version = "2.2.0", default-features = false, features = ["fast"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 serde_json = "1"
 wasmtime = { version = "51.0.0", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "pooling-allocator", "backtrace", "anyhow", "async"] }
 wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p2"] }

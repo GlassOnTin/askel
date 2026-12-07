@@ -157,7 +157,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
             "fir_smooth",
             "Compose wave_gen and apply a 2-tap moving average filter",
             format!(
-                "{padding_comment}fn main() {{\n    let raw = crucible_tools::call_str(\"wave_gen\", \"\").unwrap();\n    let nums: Vec<i32> = raw.trim().split(',').filter_map(|x| x.trim().parse().ok()).collect();\n    let mut out = Vec::with_capacity(nums.len());\n    for i in 0..nums.len() {{\n        let prev = if i == 0 {{ nums[0] }} else {{ nums[i - 1] }};\n        out.push(((prev + nums[i]) / 2).to_string());\n    }}\n    print!(\"{{}}\", out.join(\",\"));\n}}\n"
+                "{padding_comment}fn main() {{\n    let raw = askel_tools::call_str(\"wave_gen\", \"\").unwrap();\n    let nums: Vec<i32> = raw.trim().split(',').filter_map(|x| x.trim().parse().ok()).collect();\n    let mut out = Vec::with_capacity(nums.len());\n    for i in 0..nums.len() {{\n        let prev = if i == 0 {{ nums[0] }} else {{ nums[i - 1] }};\n        out.push(((prev + nums[i]) / 2).to_string());\n    }}\n    print!(\"{{}}\", out.join(\",\"));\n}}\n"
             ),
             "",
             "110",
@@ -167,7 +167,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
             "rms_peak",
             "Compose fir_smooth and compute peak and mean_abs JSON metrics",
             format!(
-                "{padding_comment}fn main() {{\n    let raw = crucible_tools::call_str(\"fir_smooth\", \"\").unwrap();\n    let nums: Vec<i32> = raw.trim().split(',').filter_map(|x| x.trim().parse().ok()).collect();\n    let peak = nums.iter().map(|v| v.abs()).max().unwrap_or(0);\n    let sum_abs: i32 = nums.iter().map(|v| v.abs()).sum();\n    let mean_abs = sum_abs / (nums.len().max(1) as i32);\n    let n = nums.len();\n    print!(\"{{{{\\\"samples\\\":{{n}},\\\"peak\\\":{{peak}},\\\"mean_abs\\\":{{mean_abs}}}}}}\");\n}}\n"
+                "{padding_comment}fn main() {{\n    let raw = askel_tools::call_str(\"fir_smooth\", \"\").unwrap();\n    let nums: Vec<i32> = raw.trim().split(',').filter_map(|x| x.trim().parse().ok()).collect();\n    let peak = nums.iter().map(|v| v.abs()).max().unwrap_or(0);\n    let sum_abs: i32 = nums.iter().map(|v| v.abs()).sum();\n    let mean_abs = sum_abs / (nums.len().max(1) as i32);\n    let n = nums.len();\n    print!(\"{{{{\\\"samples\\\":{{n}},\\\"peak\\\":{{peak}},\\\"mean_abs\\\":{{mean_abs}}}}}}\");\n}}\n"
             ),
             "",
             "\"peak\":110",
@@ -177,7 +177,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
             "meter_p6",
             "Compose rms_peak and render a 64x32 P6 level meter",
             format!(
-                "{padding_comment}fn main() {{\n    let stats = crucible_tools::call_str(\"rms_peak\", \"\").unwrap();\n    let w = 64usize;\n    let h = 32usize;\n    let hdr = format!(\"P6\\n# state: {{stats}}\\n{{w}} {{h}}\\n255\\n\");\n    let mut out = Vec::with_capacity(hdr.len() + w * h * 3);\n    out.extend_from_slice(hdr.as_bytes());\n    for y in 0..h {{\n        for x in 0..w {{\n            let on = x < 44 && (8..24).contains(&y);\n            out.extend_from_slice(&if on {{ [34u8, 197, 94] }} else {{ [15u8, 23, 42] }});\n        }}\n    }}\n    use std::io::Write;\n    std::io::stdout().write_all(&out).unwrap();\n}}\n"
+                "{padding_comment}fn main() {{\n    let stats = askel_tools::call_str(\"rms_peak\", \"\").unwrap();\n    let w = 64usize;\n    let h = 32usize;\n    let hdr = format!(\"P6\\n# state: {{stats}}\\n{{w}} {{h}}\\n255\\n\");\n    let mut out = Vec::with_capacity(hdr.len() + w * h * 3);\n    out.extend_from_slice(hdr.as_bytes());\n    for y in 0..h {{\n        for x in 0..w {{\n            let on = x < 44 && (8..24).contains(&y);\n            out.extend_from_slice(&if on {{ [34u8, 197, 94] }} else {{ [15u8, 23, 42] }});\n        }}\n    }}\n    use std::io::Write;\n    std::io::stdout().write_all(&out).unwrap();\n}}\n"
             ),
             "",
             "P6",
@@ -592,8 +592,8 @@ fn run_gate2_live_qwen4_bare_dir_functional_synthesis(tmp: &Path) -> Result<Valu
     let prompt = "We are in an empty bare directory with no source repository. Build and verify a 3-layer composed WASIp2 step-response analyzer on a CoW design branch:\n\
         1. Call `cow_branch(op=\"fork\", name=\"rc_branch\")` as a standalone tool call.\n\
         2. Forge `rc_sim` via `forge_wasm_tool`: simulate 32 samples of an underdamped 2nd-order step response (`y[n] = 1.0 - (-0.12 * n as f32).exp() * (0.45 * n as f32).cos()`) and print the 32 `f32` values separated by commas (`test_input` `\"\"`, `expected_output_substr` `\",\"`).\n\
-        3. Forge `rc_metrics` via `forge_wasm_tool`: call `crucible_tools::call_str(\"rc_sim\", \"\")`, parse the `f32` samples, compute `peak` (max value) and `overshoot_pct` (`(peak - 1.0).max(0.0) * 100.0`), and print JSON `{\"samples\":32,\"peak\":<4 decimals>,\"overshoot_pct\":<2 decimals>}` (`test_input` `\"\"`, `expected_output_substr` `\"overshoot_pct\"`).\n\
-        4. Forge `rc_scope` via `forge_wasm_tool`: call `crucible_tools::call_str(\"rc_sim\", \"\")` and `crucible_tools::call_str(\"rc_metrics\", \"\")`, and emit a valid `200x100` binary Netpbm `P6` plot (`P6\\n# state: <rc_metrics JSON>\\n200 100\\n255\\n` + `200*100*3` RGB bytes) drawing the unit-step reference line and green response curve (`test_input` `\"\"`, `expected_output_substr` `\"P6\"`).\n\
+        3. Forge `rc_metrics` via `forge_wasm_tool`: call `askel_tools::call_str(\"rc_sim\", \"\")`, parse the `f32` samples, compute `peak` (max value) and `overshoot_pct` (`(peak - 1.0).max(0.0) * 100.0`), and print JSON `{\"samples\":32,\"peak\":<4 decimals>,\"overshoot_pct\":<2 decimals>}` (`test_input` `\"\"`, `expected_output_substr` `\"overshoot_pct\"`).\n\
+        4. Forge `rc_scope` via `forge_wasm_tool`: call `askel_tools::call_str(\"rc_sim\", \"\")` and `askel_tools::call_str(\"rc_metrics\", \"\")`, and emit a valid `200x100` binary Netpbm `P6` plot (`P6\\n# state: <rc_metrics JSON>\\n200 100\\n255\\n` + `200*100*3` RGB bytes) drawing the unit-step reference line and green response curve (`test_input` `\"\"`, `expected_output_substr` `\"P6\"`).\n\
         5. Call `invoke_wasm_tool(name=\"rc_scope\")` to inspect the rendered step-response plot, then call `cow_branch(op=\"select\", name=\"rc_branch\", summary=\"3-layer RC step scope verified\")` as a standalone tool call and report the overshoot percentage.";
 
     let mut traces = Vec::new();
@@ -713,7 +713,7 @@ fn run_gate2_live_qwen4_bare_dir_functional_synthesis(tmp: &Path) -> Result<Valu
 }
 
 fn main() -> Result<(), String> {
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));
     let mode_label = if cpu_ci {

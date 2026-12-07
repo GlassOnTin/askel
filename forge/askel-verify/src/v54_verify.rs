@@ -1,7 +1,7 @@
 //! Crucible V54 Verification (`crucible-v54-verify`):
 //! Minimalist `.wasm` Voice, Ears, and Compute Primitives + Host Module Tidiness:
 //! 1. Modular host source caps (`hw_bus.rs`, `model_catalog.rs`, `wasm_tool_store.rs`, `engine.rs`, `agent_loop.rs`).
-//! 2. Content-addressed read-only weight streaming (`crucible:blobs/cas@0.1.0`) with `0` `wasi:filesystem`.
+//! 2. Content-addressed read-only weight streaming (`askel:blobs/cas@0.1.0`) with `0` `wasi:filesystem`.
 //! 3. Wasm `SIMD128` (`core::arch::wasm32::v128`) + `WasmResourceLimits::compute()` (`> 16 MiB` linear memory)
 //!    while preserving the `16 MiB` default cap.
 //! 4. Symmetric `pcm_read` (`hw:mic`) + `pcm_write` (`hw:pcm`) + generic model-agnostic `ReplIoPipes`
@@ -9,7 +9,7 @@
 //! 5. External `.wasm` CLI workflow (`crucible tool blob-put | import | inspect | run`) and static
 //!    `PolicyDenied` rejection of `wasi:filesystem` imports.
 //! 6. Gate 2 (live `1×` RTX 5090 `Qwen4-35B-A3B`): live forging of a `.wasm` audio + `P6` scope tool
-//!    combining `crucible_blobs::` and `crucible_hw::pcm_read`/`pcm_write` with `mmproj` feedback.
+//!    combining `askel_blobs::` and `askel_hw::pcm_read`/`pcm_write` with `mmproj` feedback.
 
 use std::env;
 use std::fs;
@@ -134,8 +134,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     }
 
     // 3. Forge `ears_dsp.wasm`: uses `core::arch::wasm32` SIMD128 (`v128` `f32x4_mul`/`f32x4_add`),
-    //    streams matched-filter weights from `crucible_blobs::read_f32_le`, reads captured `16 kHz`
-    //    PCM from `crucible_hw::pcm_read`, allocates a `24 MiB` scratch arena when `"alloc24m"` is
+    //    streams matched-filter weights from `askel_blobs::read_f32_le`, reads captured `16 kHz`
+    //    PCM from `askel_hw::pcm_read`, allocates a `24 MiB` scratch arena when `"alloc24m"` is
     //    requested, and demodulates the acoustic message into plain text!
     let ears_src = format!(
         r#"
@@ -164,9 +164,9 @@ fn simd_dot64(samples: &[f32], filt: &[f32]) -> f32 {{
 fn main() {{
     let mut seed = String::new();
     let _ = std::io::stdin().read_to_string(&mut seed);
-    let total_len = crucible_blobs::len(WEIGHTS_SHA).expect("cas len");
+    let total_len = askel_blobs::len(WEIGHTS_SHA).expect("cas len");
     assert_eq!(total_len, 2_097_152);
-    let filt = crucible_blobs::read_f32_le(WEIGHTS_SHA, 0, 64).expect("cas read filter");
+    let filt = askel_blobs::read_f32_le(WEIGHTS_SHA, 0, 64).expect("cas read filter");
 
     if seed.trim() == "selftest" {{
         let mut synth = [0.0f32; 64];
@@ -186,8 +186,8 @@ fn main() {{
         return;
     }}
 
-    let raw_pcm = crucible_hw::pcm_read(65_536, 250).expect("pcm_read");
-    let _ = crucible_hw::pcm_capture_stop();
+    let raw_pcm = askel_hw::pcm_read(65_536, 250).expect("pcm_read");
+    let _ = askel_hw::pcm_capture_stop();
     let samples: Vec<f32> = raw_pcm
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32)
@@ -213,7 +213,7 @@ fn main() {{
 
     let ears_forged = store.forge_tool(
         "ears_dsp",
-        "SIMD128 matched-filter acoustic prompt decoder over crucible:hw/bus + crucible:blobs/cas",
+        "SIMD128 matched-filter acoustic prompt decoder over askel:hw/bus + askel:blobs/cas",
         &ears_src,
         "selftest",
         "ears_selftest_ok:energy=32000",
@@ -266,8 +266,8 @@ fn main() {{
     }
 
     // 4. Forge `voice_synth.wasm`: reads assistant reply text on stdin, streams codebook basis from
-    //    `crucible_blobs::read_f32_le`, synthesizes `s16le` stereo PCM via `wasm32` `v128` SIMD,
-    //    and writes it to `crucible_hw::pcm_write`!
+    //    `askel_blobs::read_f32_le`, synthesizes `s16le` stereo PCM via `wasm32` `v128` SIMD,
+    //    and writes it to `askel_hw::pcm_write`!
     let voice_src = format!(
         r#"
 use core::arch::wasm32::*;
@@ -278,7 +278,7 @@ const WEIGHTS_SHA: &str = "{weights_sha}";
 fn main() {{
     let mut text = String::new();
     let _ = std::io::stdin().read_to_string(&mut text);
-    let basis = crucible_blobs::read_f32_le(WEIGHTS_SHA, 64, 32).expect("cas basis");
+    let basis = askel_blobs::read_f32_le(WEIGHTS_SHA, 64, 32).expect("cas basis");
     let mut pcm = Vec::with_capacity(text.len().max(1) * 256);
     for (ci, ch) in text.bytes().enumerate() {{
         let gain = 4000.0 + ((ch % 32) as f32) * 150.0;
@@ -301,7 +301,7 @@ fn main() {{
         }}
         let _ = ci;
     }}
-    match crucible_hw::pcm_write(&pcm) {{
+    match askel_hw::pcm_write(&pcm) {{
         Ok(q_ms) => println!("voice_ok:bytes={{}}:q_ms={{q_ms}}", pcm.len()),
         Err(_) => println!("voice_offline_ok:bytes={{}}", pcm.len()),
     }}
@@ -311,7 +311,7 @@ fn main() {{
 
     let voice_forged = store.forge_tool(
         "voice_synth",
-        "SIMD128 waveform synthesizer over crucible:blobs/cas + crucible:hw/bus",
+        "SIMD128 waveform synthesizer over askel:blobs/cas + askel:hw/bus",
         &voice_src,
         "Hello",
         "voice_offline_ok:bytes=640",
@@ -326,7 +326,7 @@ fn main() {{
         build_modulated_speech_fixture_wav(expected_msg.as_bytes()),
     )
     .map_err(|e| e.to_string())?;
-    env::set_var("CRUCIBLE_HW_PCM_CAPTURE_FILE", &wav_path);
+    env::set_var("ASKEL_HW_PCM_CAPTURE_FILE", &wav_path);
 
     let mut pipes = ReplIoPipes::from_cli_specs(
         Some("ears_dsp@hw:mic"),
@@ -352,7 +352,7 @@ fn main() {{
             "Gate 1 FAIL: ears_dsp decoded {captured_prompt:?} != expected {expected_msg:?}"
         ));
     }
-    env::remove_var("CRUCIBLE_HW_PCM_CAPTURE_FILE");
+    env::remove_var("ASKEL_HW_PCM_CAPTURE_FILE");
 
     // Verify `voice_synth` writes exact PCM sample bytes to `MockPacketBus`
     let mock_pcm = Arc::new(MockPacketBus::new(r#"{"bus":"pcm"}"#, |_, _| Ok(Vec::new())));
@@ -380,7 +380,7 @@ fn main() {{
         fs::write(&blob_file, &weight_bytes).map_err(|e| e.to_string())?;
 
         let bp = Command::new(&crucible_bin)
-            .env("CRUCIBLE_TOOLS_DIR", &cli_tools_dir)
+            .env("ASKEL_TOOLS_DIR", &cli_tools_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
             .args(["tool", "blob-put", &blob_file.to_string_lossy()])
             .output()
@@ -395,7 +395,7 @@ fn main() {{
             .join("blobs")
             .join(format!("{}.wasm", voice_forged.entry.sha256));
         let imp = Command::new(&crucible_bin)
-            .env("CRUCIBLE_TOOLS_DIR", &cli_tools_dir)
+            .env("ASKEL_TOOLS_DIR", &cli_tools_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
             .args([
                 "tool",
@@ -419,7 +419,7 @@ fn main() {{
         }
 
         let run_out = Command::new(&crucible_bin)
-            .env("CRUCIBLE_TOOLS_DIR", &cli_tools_dir)
+            .env("ASKEL_TOOLS_DIR", &cli_tools_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
             .args([
                 "tool",
@@ -531,7 +531,7 @@ fn run_gate2_live_qwen4_audio_wasm(tmp: &Path) -> Result<Value, String> {
         pcm16.extend_from_slice(&s.to_le_bytes());
     }
     fs::write(&wav_path, &pcm16).map_err(|e| e.to_string())?;
-    env::set_var("CRUCIBLE_HW_PCM_CAPTURE_FILE", &wav_path);
+    env::set_var("ASKEL_HW_PCM_CAPTURE_FILE", &wav_path);
 
     let sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&store));
     let repo_ctx = build_compact_repo_context(&ws_repo);
@@ -554,8 +554,8 @@ fn run_gate2_live_qwen4_audio_wasm(tmp: &Path) -> Result<Value, String> {
 
     let prompt = format!(
         "Forge a WASIp2 audio monitor tool named `audio_scope` using `forge_wasm_tool` that:\n\
-         1. Loads 16 `f32` FIR weights from CAS blob `\"{fir_sha}\"` via `crucible_blobs::read_f32_le(\"{fir_sha}\", 0, 16)`.\n\
-         2. Calls `crucible_hw::pcm_read(800, 100)` to capture `s16le` samples (falling back to 256 synthetic square-wave `i16` samples of `+/-6000` when `pcm_read` returns `Err` during offline selftest), computes peak absolute amplitude `peak_abs`, and calls `let _ = crucible_hw::pcm_write(&raw_bytes);`.\n\
+         1. Loads 16 `f32` FIR weights from CAS blob `\"{fir_sha}\"` via `askel_blobs::read_f32_le(\"{fir_sha}\", 0, 16)`.\n\
+         2. Calls `askel_hw::pcm_read(800, 100)` to capture `s16le` samples (falling back to 256 synthetic square-wave `i16` samples of `+/-6000` when `pcm_read` returns `Err` during offline selftest), computes peak absolute amplitude `peak_abs`, and calls `let _ = askel_hw::pcm_write(&raw_bytes);`.\n\
          3. Emits a valid `200x100` binary Netpbm `P6` oscilloscope image (`P6\\n# state: {{\"fir_len\":16,\"peak\":<peak_abs>}}\\n200 100\\n255\\n` + `200*100*3` RGB bytes) plotting the waveform in bright green on a dark background.\n\
          4. Test with `test_input` `\"\"` and `expected_output_substr` `\"P6\"`, then call `invoke_wasm_tool(name=\"audio_scope\", path=\"hw:mic\")` to inspect the live captured waveform."
     );
@@ -573,7 +573,7 @@ fn run_gate2_live_qwen4_audio_wasm(tmp: &Path) -> Result<Value, String> {
         |_| {},
         |tr| traces.push(tr.to_string()),
     )?;
-    env::remove_var("CRUCIBLE_HW_PCM_CAPTURE_FILE");
+    env::remove_var("ASKEL_HW_PCM_CAPTURE_FILE");
 
     if !store.has_tool("audio_scope") {
         return Err(format!(
@@ -603,10 +603,10 @@ fn run_gate2_live_qwen4_audio_wasm(tmp: &Path) -> Result<Value, String> {
         v.get("peak")?.as_f64()
     };
 
-    env::set_var("CRUCIBLE_HW_PCM_CAPTURE_FILE", &wav_path);
+    env::set_var("ASKEL_HW_PCM_CAPTURE_FILE", &wav_path);
     let bus = askel_serve::hw_bus::open_linux_hw_bus("hw:mic");
     let exec = store.invoke_tool_with_hw_bus("audio_scope", b"", Some(bus))?;
-    env::remove_var("CRUCIBLE_HW_PCM_CAPTURE_FILE");
+    env::remove_var("ASKEL_HW_PCM_CAPTURE_FILE");
     let ppm = parse_ppm_p6(&exec.stdout_bytes)
         .ok_or("Gate 2 FAIL: audio_scope did not output valid P6")?;
     let state_s = ppm.state_json.as_deref().unwrap_or("");
@@ -620,10 +620,10 @@ fn run_gate2_live_qwen4_audio_wasm(tmp: &Path) -> Result<Value, String> {
         pcm16_hi.extend_from_slice(&s.to_le_bytes());
     }
     fs::write(&wav_16k_path, &pcm16_hi).map_err(|e| e.to_string())?;
-    env::set_var("CRUCIBLE_HW_PCM_CAPTURE_FILE", &wav_16k_path);
+    env::set_var("ASKEL_HW_PCM_CAPTURE_FILE", &wav_16k_path);
     let bus_hi = askel_serve::hw_bus::open_linux_hw_bus("hw:mic");
     let exec_hi = store.invoke_tool_with_hw_bus("audio_scope", b"", Some(bus_hi))?;
-    env::remove_var("CRUCIBLE_HW_PCM_CAPTURE_FILE");
+    env::remove_var("ASKEL_HW_PCM_CAPTURE_FILE");
     let ppm_hi = parse_ppm_p6(&exec_hi.stdout_bytes)
         .ok_or("Gate 2 FAIL: audio_scope 16k run did not output valid P6")?;
     let state_hi_s = ppm_hi.state_json.as_deref().unwrap_or("");
@@ -672,7 +672,7 @@ fn run_gate2_live_qwen4_audio_wasm(tmp: &Path) -> Result<Value, String> {
 }
 
 fn main() -> Result<(), String> {
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));
     let mode_label = if cpu_ci {

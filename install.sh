@@ -3,12 +3,12 @@
 # Installs `askel` and verified WASIp2 tools with zero Rust compiler required on the host.
 set -eu
 
-REPO="${ASKEL_RELEASE_REPO:-${CRUCIBLE_RELEASE_REPO:-GlassOnTin/askel}}"
-VERSION="${ASKEL_VERSION:-${CRUCIBLE_VERSION:-latest}}"
-PREFIX="${ASKEL_PREFIX:-${CRUCIBLE_PREFIX:-${HOME}/.local}}"
+REPO="${ASKEL_RELEASE_REPO:-GlassOnTin/askel}"
+VERSION="${ASKEL_VERSION:-latest}"
+PREFIX="${ASKEL_PREFIX:-${HOME}/.local}"
 FROM_TARBALL=""
 SHA256_FILE=""
-ARCH_OVERRIDE="${ASKEL_ARCH_OVERRIDE:-${CRUCIBLE_ARCH_OVERRIDE:-}}"
+ARCH_OVERRIDE="${ASKEL_ARCH_OVERRIDE:-}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in

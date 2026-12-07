@@ -17,8 +17,8 @@ use askel_runtime::sha256::{sha256_bytes, Sha256Digest};
 use crate::cuda_driver::{CUdeviceptr, CUstream, CudaContext, DevBuf};
 use crate::paged_kv::{PagedKvSlot, KV_PAGE_TOKENS, QSA_BLOCKS_PER_PAGE, QSA_POOL_RATIO};
 
-/// Binary NVMe snapshot container magic (`"CRUCV24\0"`).
-pub const NVME_SNAPSHOT_MAGIC: [u8; 8] = *b"CRUCV24\0";
+/// Binary NVMe snapshot container magic (`"ASKLV24\0"`).
+pub const NVME_SNAPSHOT_MAGIC: [u8; 8] = *b"ASKLV24\0";
 /// Binary NVMe snapshot container version.
 pub const NVME_SNAPSHOT_VERSION: u32 = 1;
 
@@ -1357,7 +1357,7 @@ pub fn load_parked_from_nvme(
     }
     if &raw[0..8] != &NVME_SNAPSHOT_MAGIC {
         return Err(SnapshotError::SnapshotStaleOrCorrupt(
-            "invalid snapshot magic (expected CRUCV24\\0)".into(),
+            "invalid snapshot magic (expected ASKLV24\\0)".into(),
         ));
     }
     let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);

@@ -755,7 +755,7 @@ pub fn run_unpack_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Stri
         .required_capabilities
         .iter()
         .map(String::as_str)
-        .filter(|c| c.starts_with("askel:hw/") || c.starts_with("crucible:hw/"))
+        .filter(|c| c.starts_with("askel:hw/"))
         .collect();
     if !hw_caps.is_empty() {
         println!(

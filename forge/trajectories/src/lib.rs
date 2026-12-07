@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use json::{parse_json, Json};
 use scrub::{contains_secret, scrub_secrets, symbolize_tool_output, MAX_TOOL_OUTPUT_BYTES};
 
-pub const SCHEMA_VERSION: &str = "crucible.trajectory.v1";
+pub const SCHEMA_VERSION: &str = "askel.trajectory.v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairKind {
@@ -606,7 +606,7 @@ mod tests {
             messages: vec![
                 Message {
                     role: "system".into(),
-                    content: "Crucible systems engineering agent.".into(),
+                    content: "Askel systems engineering agent.".into(),
                     reasoning: None,
                     tool_calls: vec![],
                     tool_call_id: None,
@@ -625,7 +625,7 @@ mod tests {
                     tool_calls: vec![ToolCall {
                         id: "call_1".into(),
                         name: "run_command".into(),
-                        arguments: "{\"cmd\":\"crucible-host crucible-bind --rebar-gib 32\"}".into(),
+                        arguments: "{\"cmd\":\"askel-host askel-bind --rebar-gib 32\"}".into(),
                     }],
                     tool_call_id: None,
                 },

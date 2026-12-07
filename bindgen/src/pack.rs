@@ -1,5 +1,5 @@
 //! Packs the pinned `595.99.02` GB202 firmware components into a single
-//! 4 KiB-aligned `CRUCIBLE_FW_BUNDLE_V1` image suitable for QEMU `-initrd`.
+//! 4 KiB-aligned `ASKEL_FW_BUNDLE_V1` image suitable for QEMU `-initrd`.
 //!
 //! Sources (all verified against the `595.99.02` pin):
 //! 1. `/lib/firmware/nvidia/595.99.02/gsp_ga10x.bin` (ELF64):
@@ -279,7 +279,7 @@ fn assemble_sm120_ptx(
     save_cubin_path: Option<&Path>,
 ) -> Result<Vec<CompiledSassKernel>, String> {
     let tmp_cubin = std::env::temp_dir().join(format!(
-        "crucible-sm120-{}-{}.cubin",
+        "askel-sm120-{}-{}.cubin",
         std::process::id(),
         fn_names.first().copied().unwrap_or("k")
     ));
@@ -441,7 +441,7 @@ pub fn pack_gb202_firmware_bundle(
     let ptx_b_path = repo_root.join("askel/gb202/kernels/sm120_kernels.ptx");
     let stage_b_compiled = assemble_sm120_ptx(
         &ptx_b_path,
-        &["crucible_axpy", "crucible_gemm_tiled", "crucible_fault_trigger"],
+        &["askel_axpy", "askel_gemm_tiled", "askel_fault_trigger"],
         Some(&repo_root.join(".cache/sm120_kernels.cubin")),
     )?;
     let ptx_c_path = repo_root.join("askel/gb202/kernels/sm120_stage_c.ptx");

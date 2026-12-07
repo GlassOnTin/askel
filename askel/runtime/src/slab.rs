@@ -252,7 +252,7 @@ impl SlabStore {
             let sqe_cnt = Arc::clone(&io_uring_sqes);
             let cqe_cnt = Arc::clone(&io_uring_cqes);
             let handle = thread::Builder::new()
-                .name("crucible-iouring-nvme".into())
+                .name("askel-iouring-nvme".into())
                 .spawn(move || {
                     let mut ring = IoUring::new(64).ok();
                     if ring.is_some() {

@@ -1,5 +1,5 @@
-//! Crucible V19 Front Door & Living Sigils Verifier (`crucible-runtime verify-v19`, updated for
-//! V20 Ed25519 signing, `TrustedKeyStore`, and structured pre-wake checks).
+//! Askel V19 Front Door & Living Sigils Verifier (`askel-runtime verify-v19`, updated for
+//! FIPS 204 ML-DSA-65 signing, `TrustedKeyStore`, and structured pre-wake checks).
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use crate::bridge::{http_request, BridgeRegistry};
 use crate::consent::ConsentEnforcer;
-use crate::mcp_server::{spawn_mcp_server, CrucibleRuntime};
+use crate::mcp_server::{spawn_mcp_server, AskelRuntime};
 use crate::remote_limb::{RemoteApiLimb, UpstreamConfig, UpstreamFormat};
 use crate::sandbox::{inspect_proc_self_maps, Wasip2Sandbox};
 use crate::sha256::{digest_to_hex, sha256_bytes};
@@ -81,7 +81,7 @@ fn b64_encode_simple(data: &[u8]) -> String {
 
 pub fn cmd_verify_v19(statement_wasm_path: &Path) -> Result<(), String> {
     println!("======================================================================");
-    println!("Crucible V19 Front Door & Living Sigils Verification (Ed25519 Hardened)");
+    println!("Askel V19 Front Door & Living Sigils Verification (ML-DSA-65 Hardened)");
     println!("======================================================================");
 
     let sandbox = Arc::new(Wasip2Sandbox::new()?);
@@ -143,7 +143,7 @@ pub fn cmd_verify_v19(statement_wasm_path: &Path) -> Result<(), String> {
     let crcb_pos = tampered
         .windows(4)
         .position(|w| w == &SIGIL_CHUNK_TYPE)
-        .ok_or("crCb chunk not found")?;
+        .ok_or("aSKl chunk not found")?;
     tampered[crcb_pos + 16] ^= 0x01;
     let tamper_err = decode_sigil_png(&tampered).unwrap_err();
     if !tamper_err.contains("InvalidSignature") {
@@ -155,7 +155,7 @@ pub fn cmd_verify_v19(statement_wasm_path: &Path) -> Result<(), String> {
         return Err("invalid QR SVG output".into());
     }
     println!(
-        "[1/5] Living Sigil Ed25519 Codec & RS(48,32) Visual Ring: PASS\n      png={} B | crCb_roundtrip=EXACT | jpeg_q75={} B -> visual_sha256=EXACT (rs_corrected={} B) | 1byte_tamper=InvalidSignature | qr_svg={} B",
+        "[1/5] Living Sigil ML-DSA-65 Codec & RS(48,32) Visual Ring: PASS\n      png={} B | aSKl_roundtrip=EXACT | jpeg_q75={} B -> visual_sha256=EXACT (rs_corrected={} B) | 1byte_tamper=InvalidSignature | qr_svg={} B",
         png_bytes.len(), jpg_bytes.len(), rs_corrected, qr_svg.len()
     );
 
@@ -256,7 +256,7 @@ pub fn cmd_verify_v19(statement_wasm_path: &Path) -> Result<(), String> {
     let slabs = Arc::new(SlabStore::new(16 * 1024 * 1024, None)?);
     let mut tree = HybridStateTree::new(Arc::clone(&slabs));
     tree.create_app("app/studio-test", HybridModelProfile::qwen3_8_flash_next(), &digest_to_hex(&sha256_bytes(b"v19")), "V19 Studio")?;
-    let rt = Arc::new(CrucibleRuntime::new(tree, ConsentEnforcer::new(), BridgeRegistry::new(), Arc::clone(&sandbox)));
+    let rt = Arc::new(AskelRuntime::new(tree, ConsentEnforcer::new(), BridgeRegistry::new(), Arc::clone(&sandbox)));
     let srv = spawn_mcp_server(Arc::clone(&rt), "127.0.0.1:0")?;
     let base = format!("http://{}", srv.addr);
     let r_home = http_request("GET", &format!("{base}/"), &[], None, 5)?;
@@ -276,7 +276,7 @@ pub fn cmd_verify_v19(statement_wasm_path: &Path) -> Result<(), String> {
     if r_home.status != 200 || r_build.status != 200 || r_parse.status != 200 || insp_j["allowed_to_wake"].as_bool() != Some(true) || r_wake.status != 200 || r_evil_wake.status != 400 || r_share.status != 200 {
         return Err("Live Studio HTTP check failed".into());
     }
-    println!("[4/5] Live Studio HTTP Endpoints: PASS (Ed25519 mint/inspect/wake=200, malicious=400, /share=200)");
+    println!("[4/5] Live Studio HTTP Endpoints: PASS (ML-DSA-65 mint/inspect/wake=200, malicious=400, /share=200)");
 
     let maps = inspect_proc_self_maps()?;
     if !maps.is_clean() {

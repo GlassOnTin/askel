@@ -41,7 +41,7 @@ use crate::simd_tok::BpeTokenizer;
 use crate::studio_ui::StudioEngine;
 use crate::state_tree::{DomainCanary, HybridStateTree, LedgerEntry, LedgerEntryKind};
 
-/// Telemetry returned when attaching a real GGUF neural backend to [`CrucibleRuntime`].
+/// Telemetry returned when attaching a real GGUF neural backend to [`AskelRuntime`].
 #[derive(Debug, Clone)]
 pub struct NeuralAttachReport {
     pub model_name: String,
@@ -56,7 +56,7 @@ pub struct NeuralAttachReport {
     pub json_allowed_tokens: usize,
 }
 
-/// Live neural GGUF engine backing `CrucibleRuntime` apps and branches.
+/// Live neural GGUF engine backing `AskelRuntime` apps and branches.
 pub struct NeuralBackend {
     pub model: Arc<QwenModel>,
     pub tokenizer: QwenBpeTokenizer,
@@ -91,7 +91,7 @@ pub struct RuntimeInner {
 }
 
 /// Shared resident runtime state served over native Streamable HTTP `MCP` + Studio UI (`GET /`).
-pub struct CrucibleRuntime {
+pub struct AskelRuntime {
     pub inner: Mutex<RuntimeInner>,
     pub sandbox: Arc<Wasip2Sandbox>,
     pub studio: Mutex<StudioEngine>,
@@ -99,7 +99,7 @@ pub struct CrucibleRuntime {
 
 /// Render an app's active Canonical Replay Ledger deterministically into neural prompt text.
 pub fn render_ledger_text(app_name: &str, entries: &[LedgerEntry]) -> String {
-    let mut s = format!("[Crucible Canonical Replay Ledger: {app_name}]\n");
+    let mut s = format!("[Askel Canonical Replay Ledger: {app_name}]\n");
     for e in entries {
         s.push_str(&format!("- {}: {}\n", e.key, e.content));
     }
@@ -114,21 +114,21 @@ fn logits_sha256_hex(logits: &[f32]) -> String {
     digest_to_hex(&h.finalize())
 }
 
-impl CrucibleRuntime {
+impl AskelRuntime {
     pub fn new(
         tree: HybridStateTree,
         consent: ConsentEnforcer,
         bridges: BridgeRegistry,
         sandbox: Arc<Wasip2Sandbox>,
     ) -> Self {
-        let studio = StudioEngine::new("crucible-runtime (local CPU / W^X WASIp2)", None)
+        let studio = StudioEngine::new("askel-runtime (local CPU / W^X WASIp2)", None)
             .expect("StudioEngine init");
         Self {
             inner: Mutex::new(RuntimeInner {
                 tree,
                 consent,
                 bridges,
-                tokenizer: BpeTokenizer::default_crucible(),
+                tokenizer: BpeTokenizer::default_askel(),
                 neural: None,
                 sessions: BTreeSet::new(),
                 next_session_seq: 1,
@@ -281,8 +281,8 @@ impl CrucibleRuntime {
         let mut g = self.inner.lock().expect("runtime lock");
         let seq = g.next_session_seq;
         g.next_session_seq += 1;
-        let hash = digest_to_hex(&sha256_bytes(format!("crucible-mcp-sid-{seq}").as_bytes()));
-        let sid = format!("crucible-{seq}-{}", &hash[..12]);
+        let hash = digest_to_hex(&sha256_bytes(format!("askel-mcp-sid-{seq}").as_bytes()));
+        let sid = format!("askel-{seq}-{}", &hash[..12]);
         g.sessions.insert(sid.clone());
         sid
     }
@@ -326,7 +326,7 @@ impl CrucibleRuntime {
                 caps.insert("tools".into(), Json::Object(BTreeMap::new()));
                 res.insert("capabilities".into(), Json::Object(caps));
                 let mut info = BTreeMap::new();
-                info.insert("name".into(), Json::Str("crucible-runtime".into()));
+                info.insert("name".into(), Json::Str("askel-runtime".into()));
                 info.insert("version".into(), Json::Str("0.1.0".into()));
                 res.insert("serverInfo".into(), Json::Object(info));
                 (200, Some(sid), Some(jsonrpc_result(&req_id, Json::Object(res))))
@@ -658,7 +658,7 @@ impl CrucibleRuntime {
 
                 let Some(ref mut nb) = g.neural else {
                     return err_json(
-                        "neural GGUF model not attached; start crucible-runtime serve with --model <path.gguf>",
+                        "neural GGUF model not attached; start askel-runtime serve with --model <path.gguf>",
                     );
                 };
                 let Some(base_kv) = nb.branch_kv.get_mut(&resolved_id) else {
@@ -2067,7 +2067,7 @@ impl CrucibleRuntime {
             .ok()
             .and_then(|p| fs::read(p).ok())
             .map(|b| digest_to_hex(&sha256_bytes(&b)))
-            .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"crucible-runtime")));
+            .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"askel-runtime")));
         let pair_id = format!(
             "pair-explore-{}",
             &digest_to_hex(&sha256_bytes(
@@ -2098,7 +2098,7 @@ impl CrucibleRuntime {
             messages: vec![
                 Message {
                     role: "system".into(),
-                    content: format!("Crucible autonomous explore_branches runtime (oracle={oracle}, PDA JSON-Schema AVX-512 constrained decode)."),
+                    content: format!("Askel autonomous explore_branches runtime (oracle={oracle}, PDA JSON-Schema AVX-512 constrained decode)."),
                     reasoning: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -2137,7 +2137,7 @@ impl CrucibleRuntime {
                 },
             ],
             oracle: OracleVerdict {
-                verifier: format!("crucible-runtime explore_branches + {oracle}"),
+                verifier: format!("askel-runtime explore_branches + {oracle}"),
                 passed: worst.oracle_passed,
                 metrics: rej_metrics,
                 git_rev: git_rev.clone(),
@@ -2155,7 +2155,7 @@ impl CrucibleRuntime {
             messages: vec![
                 Message {
                     role: "system".into(),
-                    content: format!("Crucible autonomous explore_branches runtime (oracle={oracle}, PDA JSON-Schema AVX-512 constrained decode)."),
+                    content: format!("Askel autonomous explore_branches runtime (oracle={oracle}, PDA JSON-Schema AVX-512 constrained decode)."),
                     reasoning: None,
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -2194,7 +2194,7 @@ impl CrucibleRuntime {
                 },
             ],
             oracle: OracleVerdict {
-                verifier: format!("crucible-runtime explore_branches + {oracle}"),
+                verifier: format!("askel-runtime explore_branches + {oracle}"),
                 passed: winner.oracle_passed,
                 metrics: acc_metrics,
                 git_rev,
@@ -2462,7 +2462,7 @@ pub fn validate_bind_policy(bind_addr: &str, policy: &HttpSecurityPolicy) -> Res
     }
     if !policy.allow_non_loopback {
         return Err(format!(
-            "BindPolicyDenied: refusing non-loopback bind '{bind_addr}' without --allow-non-loopback AND --auth-token (or CRUCIBLE_AUTH_TOKEN)"
+            "BindPolicyDenied: refusing non-loopback bind '{bind_addr}' without --allow-non-loopback AND --auth-token (or ASKEL_AUTH_TOKEN)"
         ));
     }
     let has_tok = policy
@@ -2472,7 +2472,7 @@ pub fn validate_bind_policy(bind_addr: &str, policy: &HttpSecurityPolicy) -> Res
         .unwrap_or(false);
     if !has_tok {
         return Err(format!(
-            "BindPolicyDenied: refusing non-loopback bind '{bind_addr}' without non-empty --auth-token (or CRUCIBLE_AUTH_TOKEN)"
+            "BindPolicyDenied: refusing non-loopback bind '{bind_addr}' without non-empty --auth-token (or ASKEL_AUTH_TOKEN)"
         ));
     }
     Ok(())
@@ -2570,7 +2570,7 @@ pub fn check_bearer_auth(
 
 /// Spawn the native Streamable HTTP MCP server bound to `bind_addr` (loopback-only default policy).
 pub fn spawn_mcp_server(
-    runtime: Arc<CrucibleRuntime>,
+    runtime: Arc<AskelRuntime>,
     bind_addr: &str,
 ) -> Result<McpServerHandle, String> {
     spawn_mcp_server_with_policy(runtime, bind_addr, HttpSecurityPolicy::default())
@@ -2578,7 +2578,7 @@ pub fn spawn_mcp_server(
 
 /// Spawn the native Streamable HTTP MCP server with an explicit [`HttpSecurityPolicy`].
 pub fn spawn_mcp_server_with_policy(
-    runtime: Arc<CrucibleRuntime>,
+    runtime: Arc<AskelRuntime>,
     bind_addr: &str,
     policy: HttpSecurityPolicy,
 ) -> Result<McpServerHandle, String> {
@@ -2596,7 +2596,7 @@ pub fn spawn_mcp_server_with_policy(
     let policy_arc = Arc::new(policy);
 
     let join = thread::Builder::new()
-        .name("crucible-mcp-http".into())
+        .name("askel-mcp-http".into())
         .spawn(move || {
             for conn in listener.incoming() {
                 if stop_bg.load(Ordering::SeqCst) {
@@ -2657,7 +2657,7 @@ fn read_bounded_line(
 
 fn handle_http_connection(
     mut stream: TcpStream,
-    runtime: &CrucibleRuntime,
+    runtime: &AskelRuntime,
     counter: &AtomicU64,
     bound_addr: SocketAddr,
     policy: &HttpSecurityPolicy,
@@ -3014,7 +3014,7 @@ mod http_hardening_tests {
     use crate::slab::SlabStore;
     use crate::state_tree::HybridModelProfile;
 
-    fn test_runtime() -> Arc<CrucibleRuntime> {
+    fn test_runtime() -> Arc<AskelRuntime> {
         let slabs = Arc::new(SlabStore::new(4 * 1024 * 1024, None).unwrap());
         let mut tree = HybridStateTree::new(Arc::clone(&slabs));
         tree.create_app(
@@ -3025,7 +3025,7 @@ mod http_hardening_tests {
         )
         .unwrap();
         let sb = Arc::new(Wasip2Sandbox::new().unwrap());
-        Arc::new(CrucibleRuntime::new(
+        Arc::new(AskelRuntime::new(
             tree,
             ConsentEnforcer::new(),
             BridgeRegistry::new(),

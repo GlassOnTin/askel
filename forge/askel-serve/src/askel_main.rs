@@ -122,7 +122,7 @@ fn print_main_help() {
          \x20 askel tool <subcmd...>      list, find, forge, pipe, inspect, verify, pack, unpack, import, or run WASIp2 tools\n\
          \x20 askel pack <tool...>        export a signed single-file .ask stack cartridge (with CAS + proofs)\n\
          \x20 askel unpack <file.ask>     verify and import a signed .ask cartridge (0 rustc, 0 MiB VRAM)\n\
-         \x20 askel verify [tool|ask]     re-verify Ed25519 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
+         \x20 askel verify [tool|ask]     re-verify ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
          \x20 askel hw                    passive /sys hardware capability scan (0 /dev opens)\n\
          \x20 askel trace <img.png|ppm>   trace raster image into editable SVG at 0 MiB VRAM (Unlimited-SVG)\n\
          \x20 askel gfx <tool> [args]     run a shared WASIp2 graphical app in terminal (0 MiB VRAM)\n\
@@ -594,7 +594,6 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
         }
         for tier in [
             "ASKEL_MODEL",
-            "CRUCIBLE_MODEL",
             "xdg-cache",
             "xdg-data",
             "home-models",
@@ -1084,7 +1083,7 @@ impl CpuSession {
             SessionOutcome::SwitchToModel { ref target, ref mut transfer_dir } => {
                 let xfer = match self.save_dir.clone() {
                     Some(dir) => dir,
-                    None => env::temp_dir().join(format!("crucible-xfer-{}", process::id())),
+                    None => env::temp_dir().join(format!("askel-xfer-{}", process::id())),
                 };
                 let _ = self.mgr.auto_save_all(&xfer, self.model_sha);
                 self.mgr.close_all_preserving_worktrees();
@@ -1530,7 +1529,6 @@ fn run_gpu_session(
 
     if let Some(ref ple_p) = cfg.explicit_ple {
         env::set_var("ASKEL_PLE", ple_p);
-        env::set_var("CRUCIBLE_PLE", ple_p);
     }
     let hw = HardwareProfile::detect(true);
     let topo = resolve_gpu_topology_for_hardware(
@@ -2157,7 +2155,7 @@ fn run_gpu_session(
     match outcome {
         SessionOutcome::SwitchToModel { ref mut transfer_dir, .. } => {
             let xfer = if cfg.no_save {
-                env::temp_dir().join(format!("crucible-xfer-{}", process::id()))
+                env::temp_dir().join(format!("askel-xfer-{}", process::id()))
             } else {
                 state_dir.clone()
             };
@@ -2312,7 +2310,7 @@ fn create_demo_fixture(root: &Path) -> Result<(PathBuf, PathBuf), String> {
 }
 
 fn run_demo(cfg: &CliConfig, auto: bool) -> Result<(), String> {
-    let demo_root = env::temp_dir().join(format!("crucible-demo-{}", process::id()));
+    let demo_root = env::temp_dir().join(format!("askel-demo-{}", process::id()));
     let state_dir = demo_root.join("state");
     let (demo_dir, inbox_dir) = create_demo_fixture(&demo_root)?;
 

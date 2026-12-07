@@ -1,16 +1,16 @@
 // Crucible Horizon 2 Stage C (V7) — Model-Agnostic Blackwell sm_120 Primitive Suite.
 // Assembled on host by `/usr/local/cuda/bin/ptxas -arch=sm_120` and packed as raw SASS
-// into `CRUCIBLE_FW_BUNDLE_V3` (zero libcuda.so inside the bare-metal guest).
+// into `ASKEL_FW_BUNDLE_V3` (zero libcuda.so inside the bare-metal guest).
 //
 // Kernels:
-//   1. crucible_rmsnorm_rope          — Fused RMSNorm + optional RoPE (cos/sin table)
-//   2. crucible_matmul_bf16_mma_lora  — Hardware Blackwell BF16 Tensor Core MMA (m16n8k16) + LoRA delta
-//   3. crucible_matmul_fp8_e4m3       — Hardware FP8 E4M3 (cvt.rn.f16x2.e4m3x2) block-scaled MatMul
-//   4. crucible_matmul_q4_0_lora      — Block-scaled Q4_0 (block=32) dequant MatMul + LoRA delta
-//   5. crucible_moe_router_topk       — Sparse MoE router logits + deterministic Top-K + softmax
-//   6. crucible_moe_swiglu_combine    — Sparse Grouped MoE SwiGLU FFN (BF16) + LoRA delta + residual
-//   7. crucible_paged_causal_attn     — Explicit VRAM paged KV-cache write + causal attention + residual
-//   8. crucible_ssm_recurrent_step    — Explicit VRAM recurrent SSM state S update + readout + residual
+//   1. askel_rmsnorm_rope          — Fused RMSNorm + optional RoPE (cos/sin table)
+//   2. askel_matmul_bf16_mma_lora  — Hardware Blackwell BF16 Tensor Core MMA (m16n8k16) + LoRA delta
+//   3. askel_matmul_fp8_e4m3       — Hardware FP8 E4M3 (cvt.rn.f16x2.e4m3x2) block-scaled MatMul
+//   4. askel_matmul_q4_0_lora      — Block-scaled Q4_0 (block=32) dequant MatMul + LoRA delta
+//   5. askel_moe_router_topk       — Sparse MoE router logits + deterministic Top-K + softmax
+//   6. askel_moe_swiglu_combine    — Sparse Grouped MoE SwiGLU FFN (BF16) + LoRA delta + residual
+//   7. askel_paged_causal_attn     — Explicit VRAM paged KV-cache write + causal attention + residual
+//   8. askel_ssm_recurrent_step    — Explicit VRAM recurrent SSM state S update + readout + residual
 
 .version 8.7
 .target sm_120
@@ -20,7 +20,7 @@
 // 1. Fused RMSNorm + RoPE (FP32 hidden state, CTA = 128, Grid = (n_tokens, 1, 1))
 //    When param_cos == 0, performs pure RMSNorm (no RoPE rotation).
 // ===========================================================================
-.visible .entry crucible_rmsnorm_rope(
+.visible .entry askel_rmsnorm_rope(
     .param .u64 param_x,
     .param .u64 param_gamma,
     .param .u64 param_cos,
@@ -180,7 +180,7 @@ RMS_EXIT:
 //    Grid: (N / 8, M / 16, 1), CTA: (32, 1, 1) — 1 warp executes 16x8 MMA tile.
 //    M must be multiple of 16, N multiple of 8, K multiple of 16.
 // ===========================================================================
-.visible .entry crucible_matmul_bf16_mma_lora(
+.visible .entry askel_matmul_bf16_mma_lora(
     .param .u64 param_x_bf16,
     .param .u64 param_w_bf16,
     .param .u64 param_lora_a,
@@ -387,7 +387,7 @@ MMA_STORE:
 //    Y[M, N] = X[M, K] @ dequant_fp8(W_fp8[N, K], W_scales[N, K / block_k])^T
 //    Grid: ((N+15)/16, (M+15)/16, 1), CTA: (16, 16, 1). K must be even.
 // ===========================================================================
-.visible .entry crucible_matmul_fp8_e4m3(
+.visible .entry askel_matmul_fp8_e4m3(
     .param .u64 param_x,
     .param .u64 param_w_fp8,
     .param .u64 param_w_scales,
@@ -486,7 +486,7 @@ FP8_EXIT:
 //    dequant = float(nibble - 8) * w_q4_scales[N, K/32].
 //    Grid: ((N+15)/16, (M+15)/16, 1), CTA: (16, 16, 1). K multiple of 32.
 // ===========================================================================
-.visible .entry crucible_matmul_q4_0_lora(
+.visible .entry askel_matmul_q4_0_lora(
     .param .u64 param_x,
     .param .u64 param_w_nibbles,
     .param .u64 param_w_scales,
@@ -643,7 +643,7 @@ Q4_EXIT:
 // 5. Sparse MoE Router + Top-K Selection + Softmax
 //    Grid: (n_tokens, 1, 1), CTA: (32, 1, 1). Supports n_experts <= 32, top_k <= 8.
 // ===========================================================================
-.visible .entry crucible_moe_router_topk(
+.visible .entry askel_moe_router_topk(
     .param .u64 param_x,
     .param .u64 param_w_router,
     .param .u64 param_expert_ids,
@@ -825,7 +825,7 @@ ROUTER_EXIT:
 //    out[t] = residual[t] + acc + lora_scale * ((X[t] @ A^T) @ B^T)
 //    Grid: (n_tokens, 1, 1), CTA: (128, 1, 1) (dim = 128, d_ff <= 128).
 // ===========================================================================
-.visible .entry crucible_moe_swiglu_combine(
+.visible .entry askel_moe_swiglu_combine(
     .param .u64 param_x,
     .param .u64 param_residual,
     .param .u64 param_expert_ids,
@@ -1061,7 +1061,7 @@ MOE_EXIT:
 //    Grid: (1, 1, 1), CTA: (128, 1, 1) (dim = n_heads * head_dim = 128).
 //    Each KV page layout: K[page_tokens, dim] followed by V[page_tokens, dim].
 // ===========================================================================
-.visible .entry crucible_paged_causal_attn(
+.visible .entry askel_paged_causal_attn(
     .param .u64 param_x,
     .param .u64 param_residual,
     .param .u64 param_w_qkv,
@@ -1369,7 +1369,7 @@ ATTN_EXIT:
 //      W_g: [n_heads, dim]
 //    Grid: (1, 1, 1), CTA: (128, 1, 1) (dim = n_heads * head_dim = 128, n_heads*state_dim = 64).
 // ===========================================================================
-.visible .entry crucible_ssm_recurrent_step(
+.visible .entry askel_ssm_recurrent_step(
     .param .u64 param_x,
     .param .u64 param_residual,
     .param .u64 param_w_in,

@@ -110,7 +110,7 @@ impl ConsentEnforcer {
         let now = now_epoch_s();
         let seq = self.next_seq;
         self.next_seq += 1;
-        let preimage = format!("crucible-tier4:{seq}:{now}:{action}:{target}");
+        let preimage = format!("askel-tier4:{seq}:{now}:{action}:{target}");
         let tok = format!("t4-{}", &digest_to_hex(&sha256_bytes(preimage.as_bytes()))[..24]);
         self.approval_tokens.insert(
             tok.clone(),
@@ -138,7 +138,7 @@ impl ConsentEnforcer {
         let seq = self.next_seq;
         self.next_seq += 1;
         let digest = email_send_digest(recipient, subject, body);
-        let preimage = format!("crucible-tier4-email:{seq}:{now}:{digest}");
+        let preimage = format!("askel-tier4-email:{seq}:{now}:{digest}");
         let tok = format!("t4e-{}", &digest_to_hex(&sha256_bytes(preimage.as_bytes()))[..24]);
         self.approval_tokens.insert(
             tok.clone(),
@@ -165,7 +165,7 @@ impl ConsentEnforcer {
         let seq = self.next_seq;
         self.next_seq += 1;
         let digest = remote_egress_digest(endpoint, outbound_body);
-        let preimage = format!("crucible-tier4-egress:{seq}:{now}:{digest}");
+        let preimage = format!("askel-tier4-egress:{seq}:{now}:{digest}");
         let tok = format!("t4r-{}", &digest_to_hex(&sha256_bytes(preimage.as_bytes()))[..24]);
         self.approval_tokens.insert(
             tok.clone(),

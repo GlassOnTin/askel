@@ -1,11 +1,11 @@
-//! Compact page-aligned firmware bundle (`CRUCIBLE_FW_BUNDLE_V1`) passed to
+//! Compact page-aligned firmware bundle (`ASKEL_FW_BUNDLE_V1`) passed to
 //! the bare-metal Crucible guest via QEMU `-initrd` (PVH `modlist`).
 //!
 //! All binary payloads inside this bundle are extracted unmodified from
 //! `/lib/firmware/nvidia/595.99.02/gsp_ga10x.bin` and the pinned `595.99.02`
 //! `open-gpu-kernel-modules` bindata archives by `crucible-bindgen pack-fw`.
 
-pub const FW_BUNDLE_MAGIC: [u8; 8] = *b"CRUCFW01";
+pub const FW_BUNDLE_MAGIC: [u8; 8] = *b"ASKLFW01";
 pub const FW_BUNDLE_VERSION: u32 = 4;
 pub const STAGE_C_KERNEL_COUNT: usize = 8;
 
@@ -25,14 +25,14 @@ pub enum StageCKernel {
 }
 
 pub const STAGE_C_KERNEL_NAMES: [&str; STAGE_C_KERNEL_COUNT] = [
-    "crucible_rmsnorm_rope",
-    "crucible_matmul_bf16_mma_lora",
-    "crucible_matmul_fp8_e4m3",
-    "crucible_matmul_q4_0_lora",
-    "crucible_moe_router_topk",
-    "crucible_moe_swiglu_combine",
-    "crucible_paged_causal_attn",
-    "crucible_ssm_recurrent_step",
+    "askel_rmsnorm_rope",
+    "askel_matmul_bf16_mma_lora",
+    "askel_matmul_fp8_e4m3",
+    "askel_matmul_q4_0_lora",
+    "askel_moe_router_topk",
+    "askel_moe_swiglu_combine",
+    "askel_paged_causal_attn",
+    "askel_ssm_recurrent_step",
 ];
 
 /// Metadata for a host-assembled `sm_120` SASS kernel packed into the guest
@@ -61,7 +61,7 @@ impl SassKernelDesc {
     }
 }
 
-/// Fixed header at offset 0 of the initrd bundle (`CRUCIBLE_FW_BUNDLE_V2`).
+/// Fixed header at offset 0 of the initrd bundle (`ASKEL_FW_BUNDLE_V2`).
 /// Every blob offset is 4 KiB-aligned inside the bundle so the guest can point
 /// GPU DMA directly at the in-place physical memory without copying 72 MiB!
 #[repr(C)]

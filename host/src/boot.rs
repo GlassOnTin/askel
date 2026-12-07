@@ -822,7 +822,7 @@ fn write_atomic(path: &Path, content: &str, mode: u32) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("crucible-tmp-{}", std::process::id()));
+    let tmp = path.with_extension(format!("askel-tmp-{}", std::process::id()));
     fs::write(&tmp, content).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
         .map_err(|e| format!("chmod {:o} {}: {e}", mode, tmp.display()))?;

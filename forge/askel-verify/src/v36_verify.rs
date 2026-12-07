@@ -141,7 +141,7 @@ fn parse_cli() -> Result<Cli, String> {
 fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf), String> {
     let model = if let Some(ref p) = cli.model {
         p.clone()
-    } else if let Ok(env_p) = env::var("CRUCIBLE_MODEL") {
+    } else if let Ok(env_p) = env::var("ASKEL_MODEL") {
         PathBuf::from(env_p)
     } else {
         discover_model(true, None)?.path
@@ -149,7 +149,7 @@ fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf), String> {
     let cubin = cli
         .cubin
         .clone()
-        .or_else(|| env::var("CRUCIBLE_CUBIN").ok().map(PathBuf::from))
+        .or_else(|| env::var("ASKEL_CUBIN").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("target/qwen4_sm120.cubin"));
     if !model.is_file() {
         return Err(format!("model not found: {}", model.display()));
@@ -166,7 +166,7 @@ fn resolve_cpu_model(cli: &Cli) -> Result<PathBuf, String> {
             return Ok(p.clone());
         }
     }
-    if let Ok(p) = env::var("CRUCIBLE_V36_CPU_MODEL") {
+    if let Ok(p) = env::var("ASKEL_V36_CPU_MODEL") {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Ok(pb);
@@ -191,7 +191,7 @@ fn resolve_llama_bin(cli: &Cli) -> Option<PathBuf> {
             return Some(p.clone());
         }
     }
-    if let Ok(p) = env::var("CRUCIBLE_LLAMA_BIN") {
+    if let Ok(p) = env::var("ASKEL_LLAMA_BIN") {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);

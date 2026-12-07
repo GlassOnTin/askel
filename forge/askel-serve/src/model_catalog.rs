@@ -891,7 +891,6 @@ pub fn select_default_cpu_model_tiered(
     for tier in [
         "explicit",
         "ASKEL_MODEL",
-        "CRUCIBLE_MODEL",
         "models-env",
         "xdg-cache",
         "xdg-data",

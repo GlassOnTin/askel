@@ -245,32 +245,20 @@ pub fn default_model_search_dirs() -> Vec<(PathBuf, &'static str, bool)> {
         }
     }
     if let Some(c) = xdg_cache {
-        dirs.push((PathBuf::from(&c).join("askel/models"), "xdg-cache", true));
-        dirs.push((PathBuf::from(c).join("crucible/models"), "xdg-cache", true));
+        dirs.push((PathBuf::from(c).join("askel/models"), "xdg-cache", true));
     } else if let Some(ref h) = home {
         dirs.push((
             PathBuf::from(h).join(".cache/askel/models"),
             "xdg-cache",
             true,
         ));
-        dirs.push((
-            PathBuf::from(h).join(".cache/crucible/models"),
-            "xdg-cache",
-            true,
-        ));
     }
 
     if let Some(d) = xdg_data {
-        dirs.push((PathBuf::from(&d).join("askel/models"), "xdg-data", true));
-        dirs.push((PathBuf::from(d).join("crucible/models"), "xdg-data", true));
+        dirs.push((PathBuf::from(d).join("askel/models"), "xdg-data", true));
     } else if let Some(ref h) = home {
         dirs.push((
             PathBuf::from(h).join(".local/share/askel/models"),
-            "xdg-data",
-            true,
-        ));
-        dirs.push((
-            PathBuf::from(h).join(".local/share/crucible/models"),
             "xdg-data",
             true,
         ));
@@ -280,7 +268,7 @@ pub fn default_model_search_dirs() -> Vec<(PathBuf, &'static str, bool)> {
         dirs.push((PathBuf::from(h).join("models"), "home-models", true));
     }
 
-    dirs.push((PathBuf::from("/tmp/crucible-v26-quants"), "tmp-fallback", false));
+    dirs.push((PathBuf::from("/tmp/askel-quants"), "tmp-fallback", false));
     dirs
 }
 
@@ -648,10 +636,10 @@ pub fn discover_any_model(
 pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
     let env_val = if let Some(suf) = env_var.strip_prefix("ASKEL_") {
         crate::askel_env(suf)
-    } else if let Some(suf) = env_var.strip_prefix("CRUCIBLE_") {
-        crate::askel_env(suf)
-    } else {
+    } else if !env_var.is_empty() {
         env::var(env_var)
+    } else {
+        Err(env::VarError::NotPresent)
     };
     if let Ok(val) = env_val {
         let trimmed = val.trim();
@@ -670,11 +658,9 @@ pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
     }
     if let Ok(exe) = env::current_exe() {
         if let Some(prefix) = exe.parent().and_then(|b| b.parent()) {
-            for ns in ["share/askel", "share/crucible"] {
-                let cand = prefix.join(ns).join(rel_path);
-                if cand.is_file() {
-                    return Some(cand);
-                }
+            let cand = prefix.join("share/askel").join(rel_path);
+            if cand.is_file() {
+                return Some(cand);
             }
         }
         let mut cur = exe.parent();
@@ -690,21 +676,17 @@ pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
     if let Ok(xdg) = env::var("XDG_DATA_HOME") {
         let t = xdg.trim();
         if !t.is_empty() {
-            for ns in ["askel", "crucible"] {
-                let cand = PathBuf::from(t).join(ns).join(rel_path);
-                if cand.is_file() {
-                    return Some(cand);
-                }
+            let cand = PathBuf::from(t).join("askel").join(rel_path);
+            if cand.is_file() {
+                return Some(cand);
             }
         }
     } else if let Ok(home) = env::var("HOME") {
         let t = home.trim();
         if !t.is_empty() {
-            for ns in [".local/share/askel", ".local/share/crucible"] {
-                let cand = PathBuf::from(t).join(ns).join(rel_path);
-                if cand.is_file() {
-                    return Some(cand);
-                }
+            let cand = PathBuf::from(t).join(".local/share/askel").join(rel_path);
+            if cand.is_file() {
+                return Some(cand);
             }
         }
     }

@@ -848,7 +848,7 @@ pub fn run_cow_branch_race<'c0, 'c1>(
     let mut cow_fork_total_us = 0.0f64;
 
     for (cand_idx, strat) in strategies.iter().enumerate() {
-        let cand_dir = std::env::temp_dir().join(format!("crucible-race-{task_id}-c{cand_idx}-{}", std::process::id()));
+        let cand_dir = std::env::temp_dir().join(format!("askel-race-{task_id}-c{cand_idx}-{}", std::process::id()));
         baseline_snap.materialize_into(&cand_dir)?;
         if workspace_root.join("target").is_dir() {
             let _ = std::process::Command::new("cp")

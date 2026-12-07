@@ -95,7 +95,7 @@ fn get_json_bool(json: &str, key: &str) -> Option<bool> {
     if rest.starts_with("true") { Some(true) } else if rest.starts_with("false") { Some(false) } else { None }
 }
 fn get_drive_name() -> String {
-    match crucible_hw::xfer(&[0x12, 0, 0, 0, 36, 0], 96) {
+    match askel_hw::xfer(&[0x12, 0, 0, 0, 36, 0], 96) {
         Ok(data) if data.len() >= 16 => {
             let s = String::from_utf8_lossy(&data[8..16]).trim().to_string();
             if s.is_empty() { "ASUS".to_string() } else { s }
@@ -104,7 +104,7 @@ fn get_drive_name() -> String {
     }
 }
 fn get_toc() -> Vec<u32> {
-    match crucible_hw::xfer(&[0x43, 0, 0, 0, 0, 0, 0, 3, 0x24, 0], 804) {
+    match askel_hw::xfer(&[0x43, 0, 0, 0, 0, 0, 0, 3, 0x24, 0], 804) {
         Ok(toc) if toc.len() >= 12 => {
             let mut starts = Vec::new();
             let end = (2 + u16::from_be_bytes([toc[0], toc[1]]) as usize).min(toc.len());
@@ -123,7 +123,7 @@ fn get_toc() -> Vec<u32> {
 }
 fn read_cd_sectors(lba: u32, n: u8) -> Vec<u8> {
     let cdb = [0xBE, 0x04, (lba >> 24) as u8, (lba >> 16) as u8, (lba >> 8) as u8, lba as u8, 0, 0, n, 0x10, 0, 0];
-    crucible_hw::xfer(&cdb, (n as u32) * 2352).unwrap_or_default()
+    askel_hw::xfer(&cdb, (n as u32) * 2352).unwrap_or_default()
 }
 fn compute_vu(pcm: &[u8], vu_l: &mut u8, vu_r: &mut u8) {
     let (mut ml, mut mr) = (0i32, 0i32);
@@ -226,29 +226,29 @@ fn main() {
         if (event_type == "pointerdown" && (84..=156).contains(&x) && (122..=156).contains(&y))
             || (event_type == "key" && (value == " " || value == "Enter")) {
             playing = !playing;
-            if !playing { let _ = crucible_hw::pcm_flush(); vu_l = 0; vu_r = 0; }
+            if !playing { let _ = askel_hw::pcm_flush(); vu_l = 0; vu_r = 0; }
         } else if event_type == "pointerdown" && (12..=78).contains(&x) && (122..=156).contains(&y) {
             track = if track <= 1 { n_tracks as u32 } else { track - 1 };
-            lba = starts[(track - 1) as usize]; playing = true; let _ = crucible_hw::pcm_flush();
+            lba = starts[(track - 1) as usize]; playing = true; let _ = askel_hw::pcm_flush();
         } else if event_type == "pointerdown" && (162..=228).contains(&x) && (122..=156).contains(&y) {
             track = (track % n_tracks as u32) + 1;
-            lba = starts[(track - 1) as usize]; playing = true; let _ = crucible_hw::pcm_flush();
+            lba = starts[(track - 1) as usize]; playing = true; let _ = askel_hw::pcm_flush();
         } else if event_type == "pointerdown" && (26..=46).contains(&y) && (104..=229).contains(&x) {
             let b = ((x - 104) / 25) as u32;
-            if b < n_tracks as u32 { track = b + 1; lba = starts[(track - 1) as usize]; playing = true; let _ = crucible_hw::pcm_flush(); }
+            if b < n_tracks as u32 { track = b + 1; lba = starts[(track - 1) as usize]; playing = true; let _ = askel_hw::pcm_flush(); }
         } else if event_type == "pointerdown" && (102..=118).contains(&y) && (16..=224).contains(&x) {
             let ts = starts[(track - 1) as usize]; let te = starts[track as usize];
             let pct = (((x - 16) * 100 / 208).min(99)) as u32;
-            lba = ts + (te - ts) * pct / 100; let _ = crucible_hw::pcm_flush();
+            lba = ts + (te - ts) * pct / 100; let _ = askel_hw::pcm_flush();
         }
     }
     let trk_start = starts[(track - 1) as usize];
     let trk_end = starts[track as usize];
-    if playing && crucible_hw::pcm_write(&[]).unwrap_or(999) < 240 {
+    if playing && askel_hw::pcm_write(&[]).unwrap_or(999) < 240 {
         let pcm = read_cd_sectors(lba, 10);
         if !pcm.is_empty() {
             compute_vu(&pcm, &mut vu_l, &mut vu_r);
-            let _ = crucible_hw::pcm_write(&pcm);
+            let _ = askel_hw::pcm_write(&pcm);
             lba += 10;
             if lba >= trk_end { track = (track % n_tracks as u32) + 1; lba = starts[(track - 1) as usize]; }
         }
@@ -530,7 +530,7 @@ fn main() {
 
 fn run_gate2_live_visual_self_repair(tmp: &Path, install_shared: bool) -> Result<Value, String> {
     let disc = discover_model(true, None)?;
-    let cubin_path = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+    let cubin_path = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
         .ok_or("missing qwen4_sm120.cubin for Gate 2")?;
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read cubin: {e}"))?;
 
@@ -569,7 +569,7 @@ fn run_gate2_live_visual_self_repair(tmp: &Path, install_shared: bool) -> Result
     // Seed `cd_deck` v1 with the exact V47 transposed-glyph + blank-`|<<`/`>>|` + off-by-one badge source
     let _seeded = store.forge_tool(
         "cd_deck",
-        "WASIp2 SCSI MMC 0x12/0x43/0xBE CD driver and 240x160 P6 Kitty player over crucible_hw",
+        "WASIp2 SCSI MMC 0x12/0x43/0xBE CD driver and 240x160 P6 Kitty player over askel_hw",
         V47_TRANSPOSED_CD_DECK_RS,
         "{}",
         "P6",
@@ -626,7 +626,7 @@ fn run_gate2_live_visual_self_repair(tmp: &Path, install_shared: bool) -> Result
     // Turn 2: Closed-loop visual self-repair + CoW rollback anchor across multimodal turn!
     let mut pre_last_logits = mgr.probe_logits(&mut engine, &mut pools, probe_tok)?;
     let prompt_repair = "\
-Read `cd_deck`'s source via `list_wasm_tools(name=\"cd_deck\", start_line=1, end_line=300)` and forge an updated `cd_deck` fixing all visual rendering issues while keeping all `crucible_hw` SCSI MMC `0x12`/`0x43`/`0xBE` logic, `# state:` JSON fields (`playing`, `track`, `lba`, `vu_l`, `vu_r`), and hitboxes intact:
+Read `cd_deck`'s source via `list_wasm_tools(name=\"cd_deck\", start_line=1, end_line=300)` and forge an updated `cd_deck` fixing all visual rendering issues while keeping all `askel_hw` SCSI MMC `0x12`/`0x43`/`0xBE` logic, `# state:` JSON fields (`playing`, `track`, `lba`, `vu_l`, `vu_r`), and hitboxes intact:
 1. Fix `draw_text` so `char_data` holds 7-row (or 5-row) horizontal bitmasks indexed by `row` (top-to-bottom) and bit `(4 - col)` (MSB on left, LSB on right) so every character renders upright left-to-right! Include complete glyphs for `0`..`9`, `A`..`Z` (at least `A,C,D,E,I,K,L,M,N,O,P,R,S,T,U,V,W,X,Y`), `:`, `/`, `-`, `<`, `>`, `|`, and `' '` (use `\"PREV\"` or `\"|<<\"` on the left button `12..78`, `\"PLAY\"`/`\"PAUSE\"` on the center button `84..156`, and `\"NEXT\"` or `\">>|\"` on the right button `162..228`).
 2. Fix the track badge highlight from `(i as u32) == track` to `(i + 1) as u32 == track` so badge `1` is highlighted when `track == 1`.
 3. Test with `test_input` `{}` and `expected_output_substr` `P6`, then call `invoke_wasm_tool(name=\"cd_deck\", input=\"{}\")` so you visually inspect the newly rendered frame and confirm all text and buttons are upright and legible.";
@@ -803,7 +803,7 @@ Read `cd_deck`'s source via `list_wasm_tools(name=\"cd_deck\", start_line=1, end
 }
 
 fn main() -> Result<(), String> {
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let install_shared = env::args().any(|a| a == "--install-shared");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));

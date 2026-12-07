@@ -2,20 +2,20 @@
 //!
 //! Packages a verified `WASIp2` tool (and its transitive `askel:tools/compose` callees,
 //! referenced `askel:blobs/cas` weight blobs, optional `.rs` provenance sources, and
-//! cumulative regression test cases) into a single tamper-evident, Ed25519-signed `.ask` file:
+//! cumulative regression test cases) into a single tamper-evident, FIPS 204 `ML-DSA-65`-signed `.ask` file:
 //!
-//! - **Binary layout (`148`-byte header + JSON manifest + raw immutable blobs):**
+//! - **Binary layout (`5,313`-byte header + JSON manifest + raw immutable blobs):**
 //!   - `0..8`: `b"ASKELCB1"`
 //!   - `8..12`: `version: u32 = 1` (LE)
-//!   - `12..44`: `author_pubkey: [u8; 32]` (Ed25519 public key)
-//!   - `44..108`: `signature: [u8; 64]` (Ed25519 signature over
+//!   - `12..1964`: `author_pubkey: [u8; 1952]` (NIST FIPS 204 `ML-DSA-65` public key)
+//!   - `1964..5273`: `signature: [u8; 3309]` (`ML-DSA-65` signature over
 //!     `b"askel-cartridge-v1\n" || manifest_sha256 || payload_sha256`)
-//!   - `108..140`: `payload_sha256: [u8; 32]` (`SHA-256` over `manifest_bytes || blob_section`)
-//!   - `140..148`: `manifest_len: u64` (LE, `<= 4 MiB`)
-//!   - `148 .. 148 + manifest_len`: UTF-8 JSON manifest
-//!   - `148 + manifest_len .. EOF`: concatenated immutable `.wasm`, `.rs`, and `CAS` blobs
+//!   - `5273..5305`: `payload_sha256: [u8; 32]` (`SHA-256` over `manifest_bytes || blob_section`)
+//!   - `5305..5313`: `manifest_len: u64` (LE, `<= 4 MiB`)
+//!   - `5313 .. 5313 + manifest_len`: UTF-8 JSON manifest
+//!   - `5313 + manifest_len .. EOF`: concatenated immutable `.wasm`, `.rs`, and `CAS` blobs
 //!
-//! - **Zero ambient authority on import:** Importing a `.ask` cartridge verifies Ed25519 origin,
+//! - **Zero ambient authority on import:** Importing a `.ask` cartridge verifies `ML-DSA-65` origin,
 //!   recomputes every `SHA-256` digest, audits `0` `wasi:filesystem`/`wasi:sockets`/`wasi:http`
 //!   imports, restores `CAS` blobs, and re-executes every regression test inside `Wasip2Sandbox`
 //!   with `hw_bus = None`. Hardware capabilities (`askel:hw/bus@0.1.0`) are reported as
@@ -27,7 +27,10 @@ use std::path::Path;
 
 use askel_runtime::sandbox::{WasmResourceLimits, Wasip2Sandbox};
 use askel_runtime::sha256::{digest_to_hex, sha256_bytes};
-use askel_runtime::sigil::{decode_hex, verify_ed25519_signature};
+use askel_runtime::sigil::{
+    decode_hex, pubkey_fingerprint_hex, verify_mldsa65_signature, ML_DSA_65_PUBKEY_BYTES,
+    ML_DSA_65_SIG_BYTES,
+};
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -43,7 +46,11 @@ use crate::wasm_tool_store::{validate_tool_name, WasmToolStore, WasmToolTestCase
 
 pub const CARTRIDGE_MAGIC: [u8; 8] = *b"ASKELCB1";
 pub const CARTRIDGE_VERSION: u32 = 1;
-pub const CARTRIDGE_HEADER_BYTES: usize = 148;
+const PUBKEY_OFFSET: usize = 12;
+const SIG_OFFSET: usize = PUBKEY_OFFSET + ML_DSA_65_PUBKEY_BYTES; // 1964
+const PAYLOAD_SHA_OFFSET: usize = SIG_OFFSET + ML_DSA_65_SIG_BYTES; // 5273
+const MANIFEST_LEN_OFFSET: usize = PAYLOAD_SHA_OFFSET + 32; // 5305
+pub const CARTRIDGE_HEADER_BYTES: usize = MANIFEST_LEN_OFFSET + 8; // 5313
 const MAX_CARTRIDGE_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CARTRIDGE_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 
@@ -52,9 +59,9 @@ const MAX_CARTRIDGE_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 pub enum CartridgeTrustPolicy {
     /// Accept only cartridges signed by this host's `owner.key` or a key already in `TrustedKeyStore`.
     LocalOrTrustedOnly,
-    /// Accept local/trusted keys OR a cartridge signed by this exact 64-hex Ed25519 public key.
+    /// Accept local/trusted keys OR a cartridge signed by this exact 64-hex SHA-256 fingerprint (or full 3904-hex ML-DSA-65 public key).
     TrustExpectedPubkey(String),
-    /// Accept any valid Ed25519-signed cartridge after full WASI purity + sandbox test verification.
+    /// Accept any valid ML-DSA-65-signed cartridge after full WASI purity + sandbox test verification.
     TrustAnyValidAuthor,
 }
 
@@ -82,6 +89,7 @@ pub struct CartridgeCasSummary {
 pub struct CartridgeInspection {
     pub entry_tool: String,
     pub author_pubkey_hex: String,
+    pub author_fingerprint_hex: String,
     pub signature_hex: String,
     pub manifest_sha256: String,
     pub payload_sha256: String,
@@ -281,7 +289,7 @@ fn topo_order_tools(nodes: &BTreeMap<String, RawToolNode>) -> Vec<String> {
 }
 
 /// Export one or more root `WASIp2` tools (plus transitive `compose` callees and `CAS` blobs)
-/// into an Ed25519-signed `ASKELCB1` binary cartridge in memory.
+/// into an ML-DSA-65-signed `ASKELCB1` binary cartridge in memory.
 pub fn export_cartridge_bytes(
     store: &WasmToolStore,
     root_tools: &[String],
@@ -459,30 +467,31 @@ pub fn export_cartridge_bytes(
     }
     let payload_sha = sha256_bytes(&payload_preimage);
     let sign_msg = canonical_cartridge_sign_message(&manifest_sha, &payload_sha);
-    let (pk_bytes, pk_hex, sig_hex) = store.sign_owner_message(&sign_msg);
+    let (pk_bytes, pk_hex, fp_hex, sig_hex) = store.sign_owner_message(&sign_msg);
     let sig_bytes = decode_hex(&sig_hex)?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| "internal Ed25519 signature length error".to_string())?;
+    if pk_bytes.len() != ML_DSA_65_PUBKEY_BYTES || sig_bytes.len() != ML_DSA_65_SIG_BYTES {
+        return Err("internal ML-DSA-65 key/signature length error".into());
+    }
 
     let mut out = Vec::with_capacity(CARTRIDGE_HEADER_BYTES + payload_preimage.len());
     out.extend_from_slice(&CARTRIDGE_MAGIC);
     out.extend_from_slice(&CARTRIDGE_VERSION.to_le_bytes());
     out.extend_from_slice(&pk_bytes);
-    out.extend_from_slice(&sig_arr);
+    out.extend_from_slice(&sig_bytes);
     out.extend_from_slice(&payload_sha);
     out.extend_from_slice(&(manifest_bytes.len() as u64).to_le_bytes());
     out.extend_from_slice(&payload_preimage);
 
     let receipt = CartridgeExportReceipt {
         entry_tool,
-        author_pubkey_hex: pk_hex,
+        author_pubkey_hex: fp_hex,
         payload_sha256: digest_to_hex(&payload_sha),
         total_bytes: out.len(),
         tools_packed: ordered_names,
         cas_blobs_packed: cas_vec,
         required_capabilities: req_caps,
     };
+    let _ = pk_hex;
     Ok((out, receipt))
 }
 
@@ -517,7 +526,9 @@ struct ParsedCartridge<'a> {
 
 fn parse_and_verify_cartridge<'a>(raw: &'a [u8]) -> Result<ParsedCartridge<'a>, String> {
     if raw.len() < CARTRIDGE_HEADER_BYTES {
-        return Err("InvalidCartridge: file shorter than 148-byte ASKELCB1 header".into());
+        return Err(format!(
+            "InvalidCartridge: file shorter than {CARTRIDGE_HEADER_BYTES}-byte ASKELCB1 header"
+        ));
     }
     if raw.len() > MAX_CARTRIDGE_TOTAL_BYTES {
         return Err("CartridgeTooLarge: exceeds 512 MiB limit".into());
@@ -529,13 +540,15 @@ fn parse_and_verify_cartridge<'a>(raw: &'a [u8]) -> Result<ParsedCartridge<'a>, 
     if ver != CARTRIDGE_VERSION {
         return Err(format!("UnsupportedCartridgeVersion: {ver}"));
     }
-    let author_pk_hex = bytes_to_hex(&raw[12..44]);
-    let sig_hex = bytes_to_hex(&raw[44..108]);
+    let pk_slice = &raw[PUBKEY_OFFSET..SIG_OFFSET];
+    let author_pk_hex = bytes_to_hex(pk_slice);
+    let author_fp_hex = pubkey_fingerprint_hex(pk_slice);
+    let sig_hex = bytes_to_hex(&raw[SIG_OFFSET..PAYLOAD_SHA_OFFSET]);
     let mut expected_payload_sha = [0u8; 32];
-    expected_payload_sha.copy_from_slice(&raw[108..140]);
-    let manifest_len = u64::from_le_bytes([
-        raw[140], raw[141], raw[142], raw[143], raw[144], raw[145], raw[146], raw[147],
-    ]) as usize;
+    expected_payload_sha.copy_from_slice(&raw[PAYLOAD_SHA_OFFSET..MANIFEST_LEN_OFFSET]);
+    let mut mlen_arr = [0u8; 8];
+    mlen_arr.copy_from_slice(&raw[MANIFEST_LEN_OFFSET..CARTRIDGE_HEADER_BYTES]);
+    let manifest_len = u64::from_le_bytes(mlen_arr) as usize;
     if manifest_len == 0 || manifest_len > MAX_CARTRIDGE_MANIFEST_BYTES {
         return Err(format!(
             "InvalidCartridge: invalid manifest_len {manifest_len}"
@@ -559,7 +572,7 @@ fn parse_and_verify_cartridge<'a>(raw: &'a [u8]) -> Result<ParsedCartridge<'a>, 
     let blob_section = &payload[manifest_len..];
     let manifest_sha = sha256_bytes(manifest_slice);
     let sign_msg = canonical_cartridge_sign_message(&manifest_sha, &actual_payload_sha);
-    verify_ed25519_signature(&author_pk_hex, &sign_msg, &sig_hex)?;
+    verify_mldsa65_signature(&author_pk_hex, &sign_msg, &sig_hex)?;
 
     let doc: Value = serde_json::from_slice(manifest_slice)
         .map_err(|e| format!("InvalidCartridge: malformed JSON manifest: {e}"))?;
@@ -785,6 +798,7 @@ fn parse_and_verify_cartridge<'a>(raw: &'a [u8]) -> Result<ParsedCartridge<'a>, 
     let inspection = CartridgeInspection {
         entry_tool,
         author_pubkey_hex: author_pk_hex,
+        author_fingerprint_hex: author_fp_hex,
         signature_hex: sig_hex,
         manifest_sha256: digest_to_hex(&manifest_sha),
         payload_sha256: digest_to_hex(&actual_payload_sha),
@@ -816,13 +830,13 @@ pub fn format_cartridge_inspection(insp: &CartridgeInspection) -> String {
         "=== Askel Signed Cartridge (ASKELCB1) ===\n\
          entry_tool:      {}\n\
          total_bytes:     {} B\n\
-         author_pubkey:   {} (Ed25519 signature VERIFIED)\n\
+         author_pubkey:   {} (ML-DSA-65 signature VERIFIED)\n\
          payload_sha256:  {}\n\
          capabilities:    {} (0 ambient hardware grants)\n\
          tools ({}):\n",
         insp.entry_tool,
         insp.total_bytes,
-        insp.author_pubkey_hex,
+        insp.author_fingerprint_hex,
         insp.payload_sha256,
         if insp.required_capabilities.is_empty() {
             "pure WASIp2 (none)".to_string()
@@ -862,21 +876,24 @@ pub fn import_cartridge_bytes(
 ) -> Result<CartridgeImportReceipt, String> {
     let parsed = parse_and_verify_cartridge(raw)?;
     let author = &parsed.inspection.author_pubkey_hex;
-    let locally_trusted = store.is_trusted_author(author);
+    let author_fp = &parsed.inspection.author_fingerprint_hex;
+    let locally_trusted = store.is_trusted_author(author) || store.is_trusted_author(author_fp);
 
     match trust_policy {
         CartridgeTrustPolicy::LocalOrTrustedOnly => {
             if !locally_trusted {
                 return Err(format!(
-                    "UntrustedAuthor: cartridge signed by external Ed25519 key '{author}' (inspect with `askel cartridge inspect <file.ask>`, then pass `--trust-pubkey {author}` or `--trust-author`)"
+                    "UntrustedAuthor: cartridge signed by external ML-DSA-65 key '{author_fp}' (inspect with `askel cartridge inspect <file.ask>`, then pass `--trust-pubkey {author_fp}` or `--trust-author`)"
                 ));
             }
         }
         CartridgeTrustPolicy::TrustExpectedPubkey(expected) => {
             let clean_exp = expected.trim().to_ascii_lowercase();
-            if !locally_trusted && author.to_ascii_lowercase() != clean_exp {
+            let matches_full = author.eq_ignore_ascii_case(&clean_exp);
+            let matches_fp = author_fp.eq_ignore_ascii_case(&clean_exp);
+            if !locally_trusted && !matches_full && !matches_fp {
                 return Err(format!(
-                    "UntrustedAuthor: cartridge key '{author}' != expected '--trust-pubkey {clean_exp}'"
+                    "UntrustedAuthor: cartridge key '{author_fp}' != expected '--trust-pubkey {clean_exp}'"
                 ));
             }
         }
@@ -911,7 +928,7 @@ pub fn import_cartridge_bytes(
 
     Ok(CartridgeImportReceipt {
         entry_tool: parsed.inspection.entry_tool,
-        author_pubkey_hex: parsed.inspection.author_pubkey_hex,
+        author_pubkey_hex: parsed.inspection.author_fingerprint_hex,
         tools_imported,
         cas_blobs_imported: cas_imported,
         required_capabilities: parsed.inspection.required_capabilities,
@@ -928,7 +945,7 @@ pub fn import_cartridge_file(
     import_cartridge_bytes(store, &raw, trust_policy)
 }
 
-/// Live on-demand verification of one registered `WASIp2` tool: checks Ed25519 signature,
+/// Live on-demand verification of one registered `WASIp2` tool: checks ML-DSA-65 signature,
 /// recomputes `.wasm` and `.rs` `SHA-256` digests on disk, audits `0` net/FS WASI imports,
 /// and re-executes every pinned regression test inside `Wasip2Sandbox` (`hw_bus = None`).
 pub fn verify_tool_proofs(store: &WasmToolStore, name: &str) -> Result<ToolVerifyReceipt, String> {
@@ -1011,7 +1028,7 @@ pub fn verify_all_tool_proofs(store: &WasmToolStore) -> Result<Vec<ToolVerifyRec
 
 pub fn format_verify_receipts(receipts: &[ToolVerifyReceipt]) -> String {
     let mut out = format!(
-        "=== Askel WASIp2 Proof Audit ({} tool(s), Ed25519 + SHA-256 + 0-net/0-FS + sandbox replay) ===\n",
+        "=== Askel WASIp2 Proof Audit ({} tool(s), ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox replay) ===\n",
         receipts.len()
     );
     for r in receipts {
@@ -1054,12 +1071,12 @@ mod tests {
 
         // Forge leaf CAS-backed tool + composed top-level tool in Store A
         let leaf_src = format!(
-            "fn main() {{\n    let w = crucible_blobs::read_f32_le(\"{sha}\", 0, 4).unwrap();\n    let sum: f32 = w.iter().sum();\n    print!(\"sum={{sum:.1}}\");\n}}\n"
+            "fn main() {{\n    let w = askel_blobs::read_f32_le(\"{sha}\", 0, 4).unwrap();\n    let sum: f32 = w.iter().sum();\n    print!(\"sum={{sum:.1}}\");\n}}\n"
         );
         store_a
             .forge_tool("cas_leaf", "Sum 4 CAS floats", &leaf_src, "", "sum=14.0")
             .unwrap();
-        let top_src = "fn main() {\n    let inner = crucible_tools::call_str(\"cas_leaf\", \"\").unwrap();\n    print!(\"top({inner})\");\n}\n";
+        let top_src = "fn main() {\n    let inner = askel_tools::call_str(\"cas_leaf\", \"\").unwrap();\n    print!(\"top({inner})\");\n}\n";
         store_a
             .forge_tool(
                 "composed_top",

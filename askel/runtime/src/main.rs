@@ -11,7 +11,7 @@ use askel_runtime::bridge::{
 };
 use askel_runtime::consent::{ConsentEnforcer, ConsentTier};
 use askel_runtime::mcp_server::{
-    spawn_mcp_server, spawn_mcp_server_with_policy, CrucibleRuntime, HttpSecurityPolicy,
+    spawn_mcp_server, spawn_mcp_server_with_policy, AskelRuntime, HttpSecurityPolicy,
 };
 use askel_runtime::sandbox::{inspect_proc_self_maps, Wasip2Sandbox};
 use askel_runtime::sha256::{digest_to_hex, sha256_bytes};
@@ -87,7 +87,7 @@ fn current_exe_sha256() -> String {
         .ok()
         .and_then(|p| fs::read(p).ok())
         .map(|b| digest_to_hex(&sha256_bytes(&b)))
-        .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"crucible-runtime")))
+        .unwrap_or_else(|| digest_to_hex(&sha256_bytes(b"askel-runtime")))
 }
 
 fn build_runtime_with_probe_mode(
@@ -95,7 +95,7 @@ fn build_runtime_with_probe_mode(
     fieldsmith_endpoint: &str,
     slab_dir: Option<PathBuf>,
     require_fieldsmith: bool,
-) -> Result<(Arc<CrucibleRuntime>, (usize, usize, f64), (String, usize)), String> {
+) -> Result<(Arc<AskelRuntime>, (usize, usize, f64), (String, usize)), String> {
     let slabs = Arc::new(SlabStore::new(32 * 1024 * 1024, slab_dir)?);
     let mut tree = HybridStateTree::new(Arc::clone(&slabs));
     let model_v1 = digest_to_hex(&sha256_bytes(b"Qwen3.8-Flash-Next-checkpoint-v1"));
@@ -137,7 +137,7 @@ fn build_runtime_with_probe_mode(
     };
 
     let consent = ConsentEnforcer::new();
-    let runtime = Arc::new(CrucibleRuntime::new(tree, consent, bridges, sandbox));
+    let runtime = Arc::new(AskelRuntime::new(tree, consent, bridges, sandbox));
     Ok((runtime, wasm_meta, probe_info))
 }
 
@@ -145,7 +145,7 @@ fn build_runtime(
     wasm_path: &Path,
     fieldsmith_endpoint: &str,
     slab_dir: Option<PathBuf>,
-) -> Result<(Arc<CrucibleRuntime>, (usize, usize, f64), (String, usize)), String> {
+) -> Result<(Arc<AskelRuntime>, (usize, usize, f64), (String, usize)), String> {
     build_runtime_with_probe_mode(wasm_path, fieldsmith_endpoint, slab_dir, true)
 }
 
@@ -414,7 +414,7 @@ fn cmd_verify_v8(
     // -----------------------------------------------------------------------
     // 3. Pure Rust + AVX-512 Tokenizer, Grammar Masker, Typed Spans & Router
     // -----------------------------------------------------------------------
-    let tok = BpeTokenizer::default_crucible();
+    let tok = BpeTokenizer::default_askel();
     let sample_prompt = br#"{"tool":"evaluate_hertz_contact","mode":"point","force_n":18.0,"r_mm":6.0}"#;
     let tok_ids = tok.encode(sample_prompt);
     if tok.decode(&tok_ids)? != sample_prompt {
@@ -430,7 +430,7 @@ fn cmd_verify_v8(
         let g = runtime.inner.lock().unwrap();
         g.tree
             .slabs
-            .put(SlabKind::BinaryBlob, b"crucible-hertz-sweep-binary-payload")?
+            .put(SlabKind::BinaryBlob, b"askel-hertz-sweep-binary-payload")?
     };
     let typed_spans = vec![
         InputSpan::TextTokens {
@@ -445,8 +445,8 @@ fn cmd_verify_v8(
         },
         InputSpan::BinarySlabHandle {
             slab_id: bin_slab_id,
-            media_type: "application/x-crucible-sweep".into(),
-            bytes: 35,
+            media_type: "application/x-askel-sweep".into(),
+            bytes: 32,
         },
     ];
     let r_reflex = route_request(&typed_spans[..1], false, false, 10);
@@ -544,8 +544,8 @@ fn cmd_verify_v8(
     }
 
     let mut client = StreamableHttpMcpClient::new(&server.endpoint_url());
-    let (srv_name, mcp_sid, notif_status) = client.initialize("crucible-v8-verifier")?;
-    if srv_name != "crucible-runtime" || mcp_sid.is_none() || notif_status != 202 {
+    let (srv_name, mcp_sid, notif_status) = client.initialize("askel-v8-verifier")?;
+    if srv_name != "askel-runtime" || mcp_sid.is_none() || notif_status != 202 {
         return Err(format!(
             "MCP handshake mismatch: srv={srv_name} sid={mcp_sid:?} notif={notif_status}"
         ));
@@ -838,7 +838,7 @@ fn cmd_verify_v8(
         messages: vec![
             Message {
                 role: "system".into(),
-                content: "Crucible Horizon 3 Stage A resident runtime (app/fieldsmith, 12 KV + 36 SSM CoW tree, live fieldsmith-mcp :18789 bridge, in-loop W^X WASIp2).".into(),
+                content: "Askel Horizon 3 Stage A resident runtime (app/fieldsmith, 12 KV + 36 SSM CoW tree, live fieldsmith-mcp :18789 bridge, in-loop W^X WASIp2).".into(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -879,7 +879,7 @@ fn cmd_verify_v8(
             },
         ],
         oracle: OracleVerdict {
-            verifier: "crucible-runtime verify-v8 + live fieldsmith-mcp :18789 evaluate_hertz_contact".into(),
+            verifier: "askel-runtime verify-v8 + live fieldsmith-mcp :18789 evaluate_hertz_contact".into(),
             passed: false,
             metrics: metrics_b,
             git_rev: git_rev.clone(),
@@ -897,7 +897,7 @@ fn cmd_verify_v8(
         messages: vec![
             Message {
                 role: "system".into(),
-                content: "Crucible Horizon 3 Stage A resident runtime (app/fieldsmith, 12 KV + 36 SSM CoW tree, live fieldsmith-mcp :18789 bridge, in-loop W^X WASIp2).".into(),
+                content: "Askel Horizon 3 Stage A resident runtime (app/fieldsmith, 12 KV + 36 SSM CoW tree, live fieldsmith-mcp :18789 bridge, in-loop W^X WASIp2).".into(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -956,7 +956,7 @@ fn cmd_verify_v8(
             },
         ],
         oracle: OracleVerdict {
-            verifier: "crucible-runtime verify-v8 + live fieldsmith-mcp :18789 evaluate_hertz_contact + in-loop W^X kv-stats.wasm".into(),
+            verifier: "askel-runtime verify-v8 + live fieldsmith-mcp :18789 evaluate_hertz_contact + in-loop W^X kv-stats.wasm".into(),
             passed: true,
             metrics: metrics_a,
             git_rev,
@@ -982,7 +982,7 @@ fn cmd_verify_v8(
             .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
     }
 
-    println!("=== Crucible Horizon 3 Stage A Verification (V8) ===");
+    println!("=== Askel Horizon 3 Stage A Verification (V8) ===");
     println!(
         "Process hygiene (/proc/{}/maps): PASS (rwxp={}, rxp={}, libcuda={}, libpython={})",
         maps.pid, maps.rwxp_mappings, maps.rxp_mappings, maps.libcuda_mappings, maps.libpython_mappings

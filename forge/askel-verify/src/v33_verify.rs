@@ -19,7 +19,7 @@ use std::process::{self, Command};
 use serde_json::Value;
 
 const HOST_BIN: &str = "target/release/askel-host";
-const CRUCIBLE_BIN: &str = "target/release/askel";
+const ASKEL_BIN: &str = "target/release/askel";
 
 fn run_host(args: &[&str]) -> Result<(i32, String, String), String> {
     let out = Command::new(HOST_BIN)
@@ -35,7 +35,7 @@ fn run_host(args: &[&str]) -> Result<(i32, String, String), String> {
 }
 
 fn run() -> Result<(), String> {
-    for p in [HOST_BIN, CRUCIBLE_BIN] {
+    for p in [HOST_BIN, ASKEL_BIN] {
         if !Path::new(p).is_file() {
             return Err(format!("missing required release binary: {p}"));
         }
@@ -50,7 +50,7 @@ fn run() -> Result<(), String> {
         "--user",
         "demo",
         "--bin",
-        CRUCIBLE_BIN,
+        ASKEL_BIN,
         "--workdir",
         ".",
         "--json",
@@ -105,7 +105,7 @@ fn run() -> Result<(), String> {
             "--user",
             "demo",
             "--bin",
-            CRUCIBLE_BIN,
+            ASKEL_BIN,
             "--workdir",
             ".",
             "--json",
@@ -239,7 +239,7 @@ fn run() -> Result<(), String> {
                 "--user",
                 "root",
                 "--bin",
-                CRUCIBLE_BIN,
+                ASKEL_BIN,
             ],
             "root",
         ),
@@ -251,7 +251,7 @@ fn run() -> Result<(), String> {
                 "--user",
                 "bad;user",
                 "--bin",
-                CRUCIBLE_BIN,
+                ASKEL_BIN,
             ],
             "invalid --user",
         ),
@@ -263,7 +263,7 @@ fn run() -> Result<(), String> {
                 "--user",
                 "demo",
                 "--bin",
-                CRUCIBLE_BIN,
+                ASKEL_BIN,
                 "--extra-kargs",
                 "iommu=pt; reboot",
             ],
@@ -277,7 +277,7 @@ fn run() -> Result<(), String> {
                 "--user",
                 "demo",
                 "--bin",
-                CRUCIBLE_BIN,
+                ASKEL_BIN,
                 "--workdir",
                 "/tmp/a$(id)",
             ],
@@ -290,7 +290,7 @@ fn run() -> Result<(), String> {
                 "--user",
                 "demo",
                 "--bin",
-                CRUCIBLE_BIN,
+                ASKEL_BIN,
                 "--workdir",
                 ".",
             ],

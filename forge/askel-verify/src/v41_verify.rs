@@ -218,11 +218,11 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<serde_json::Value, String> {
     // 5. Verify all 29 new V41 MoE kernel symbols are present in `target/qwen4_sm120.cubin`
     //    (falling back to `askel/gb202/kernels/qwen4_sm120.cu` on CPU-only checkouts without nvcc).
     let (artifact_label, artifact_bytes) =
-        if let Some(cubin_path) = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin") {
+        if let Some(cubin_path) = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin") {
             let b = fs::read(&cubin_path).map_err(|e| format!("read cubin: {e}"))?;
             ("cubin", b)
         } else {
-            let cu_path = discover_artifact("CRUCIBLE_CU", "askel/gb202/kernels/qwen4_sm120.cu")
+            let cu_path = discover_artifact("ASKEL_CU", "askel/gb202/kernels/qwen4_sm120.cu")
                 .ok_or("Gate 1 FAIL: neither target/qwen4_sm120.cubin nor qwen4_sm120.cu found")?;
             let b = fs::read(&cu_path).map_err(|e| format!("read cu: {e}"))?;
             ("cu-source", b)
@@ -377,7 +377,7 @@ fn run_live_gpu_bench(
     run_gate3: bool,
     tmp: &Path,
 ) -> Result<serde_json::Value, String> {
-    let cubin_path = discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+    let cubin_path = discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
         .ok_or("target/qwen4_sm120.cubin not found")?;
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read cubin: {e}"))?;
     let gguf = Arc::new(GgufFile::open(model_path)?);

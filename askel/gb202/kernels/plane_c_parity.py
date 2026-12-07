@@ -572,14 +572,14 @@ def main():
     cu = CudaDriver("0000:01:00.0")
     mod = cu.load_module(cubin)
 
-    fn_rms = cu.get_func(mod, "crucible_rmsnorm_rope")
-    fn_bf16 = cu.get_func(mod, "crucible_matmul_bf16_mma_lora")
-    fn_fp8 = cu.get_func(mod, "crucible_matmul_fp8_e4m3")
-    fn_q4 = cu.get_func(mod, "crucible_matmul_q4_0_lora")
-    fn_router = cu.get_func(mod, "crucible_moe_router_topk")
-    fn_moe = cu.get_func(mod, "crucible_moe_swiglu_combine")
-    fn_attn = cu.get_func(mod, "crucible_paged_causal_attn")
-    fn_ssm = cu.get_func(mod, "crucible_ssm_recurrent_step")
+    fn_rms = cu.get_func(mod, "askel_rmsnorm_rope")
+    fn_bf16 = cu.get_func(mod, "askel_matmul_bf16_mma_lora")
+    fn_fp8 = cu.get_func(mod, "askel_matmul_fp8_e4m3")
+    fn_q4 = cu.get_func(mod, "askel_matmul_q4_0_lora")
+    fn_router = cu.get_func(mod, "askel_moe_router_topk")
+    fn_moe = cu.get_func(mod, "askel_moe_swiglu_combine")
+    fn_attn = cu.get_func(mod, "askel_paged_causal_attn")
+    fn_ssm = cu.get_func(mod, "askel_ssm_recurrent_step")
 
     results = {}
 

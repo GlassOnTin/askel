@@ -397,11 +397,11 @@ pub fn git_dirty_files(dir: &Path) -> Result<Vec<String>, String> {
     Ok(dirty)
 }
 
-/// Format a branch label into a safe Git branch name (`crucible/<label>`).
+/// Format a branch label into a safe Git branch name (`askel/<label>`).
 pub fn format_worktree_branch_name(label: &str) -> String {
     let cleaned: String = label
         .trim()
-        .trim_start_matches("askel/").trim_start_matches("crucible/")
+        .trim_start_matches("askel/")
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/') {
@@ -649,9 +649,9 @@ pub fn promote_to_git_branch(
             worktree_dir,
             &[
                 "-c",
-                "user.name=Crucible",
+                "user.name=Askel",
                 "-c",
-                "user.email=crucible@localhost",
+                "user.email=askel@localhost",
                 "commit",
                 "-m",
                 &msg,

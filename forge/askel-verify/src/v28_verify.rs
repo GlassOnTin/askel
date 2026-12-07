@@ -1,16 +1,16 @@
 //! Crucible V28 Verification: Real `git worktree` Workflow & Live `125B` `RequestRollbackAndRetry`
 //!
 //! 1. Gate 1 (`0 MiB` VRAM, CPU `1.5B` `Q4_K_M`): `CpuWorkspaceManager` + real `git worktree`
-//!    (`open`, `fork` -> `crucible/feat-git`, `.gitignore` preservation, `diff`, transactional
+//!    (`open`, `fork` -> `askel/feat-git`, `.gitignore` preservation, `diff`, transactional
 //!    `rollback` with `0.000e0` CPU KV parity, `promote` -> reviewable Git commit leaving parent
 //!    checkout & uncommitted files untouched, `UntrustedExternal` `TaintEscalationDenied`, and
 //!    clean worktree/branch pruning on `drop`).
 //! 2. Gate 2 (`Dual-5090 125B`, `0000:49:00.0 = 0 MiB`): Disposable Git repo `/tmp/crucible-v28-git-repo`
-//!    opened in `WorkspaceManager`, forked to real `git worktree` `ws/v28-repo@fix` (`crucible/fix`),
+//!    opened in `WorkspaceManager`, forked to real `git worktree` `ws/v28-repo@fix` (`askel/fix`),
 //!    live speculative regression -> `bwrap` `exit=101` -> live `artifacts/agent-orchestrator.wasm`
 //!    `RequestRollbackAndRetry` -> transactional `git_worktree_rollback` + `O(1)` CoW GPU rollback
 //!    (`logit_max_abs_diff = 0.000e0`, `0` leaked slabs) -> live `125B` autonomous recovery until
-//!    `4/4` immutable held-out tests PASS -> `diff` + `promote` commit onto `crucible/fix` (parent
+//!    `4/4` immutable held-out tests PASS -> `diff` + `promote` commit onto `askel/fix` (parent
 //!    `main` untouched) -> Contract #4 `(rejected, accepted)` preference pair validated at
 //!    `forge/trajectories/horizon4-v28-git-rollback.jsonl`.
 
@@ -52,7 +52,7 @@ fn home_dir() -> PathBuf {
 }
 
 fn default_cpu_model_path() -> PathBuf {
-    if let Ok(p) = std::env::var("CRUCIBLE_CPU_MODEL") {
+    if let Ok(p) = std::env::var("ASKEL_CPU_MODEL") {
         if !p.trim().is_empty() {
             return PathBuf::from(p);
         }
@@ -65,7 +65,7 @@ fn default_cpu_model_path() -> PathBuf {
 }
 
 fn default_gpu_model_path() -> PathBuf {
-    if let Ok(p) = std::env::var("CRUCIBLE_MODEL") {
+    if let Ok(p) = std::env::var("ASKEL_MODEL") {
         if !p.trim().is_empty() {
             return PathBuf::from(p);
         }
@@ -311,14 +311,14 @@ fn run_gate1_cpu_git_worktree() -> Result<String, String> {
         &tok,
     )?;
 
-    // Fork real git worktree on branch crucible/feat-git
+    // Fork real git worktree on branch askel/feat-git
     let fork_m = mgr.fork_sub_branch("ws/cpu-repo", "feat-git")?;
     let branch_name = fork_m
         .git_branch
         .clone()
         .ok_or("expected git_branch on git-backed CPU worktree fork")?;
     if branch_name != "askel/feat-git" {
-        return Err(format!("expected branch crucible/feat-git, got {branch_name}"));
+        return Err(format!("expected branch askel/feat-git, got {branch_name}"));
     }
     let wt_root = mgr
         .get("ws/cpu-repo@feat-git")
@@ -374,7 +374,7 @@ fn run_gate1_cpu_git_worktree() -> Result<String, String> {
         return Err("git worktree rollback failed to clean files or preserve target/".into());
     }
 
-    // Re-apply verified edit and promote to reviewable git branch crucible/feat-git
+    // Re-apply verified edit and promote to reviewable git branch askel/feat-git
     fs::write(
         wt_root.join("src/lib.rs"),
         "pub fn clamp_unit(x: f64) -> f64 {\n    if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) }\n}\n",
@@ -504,7 +504,7 @@ fn run_gate2_live_rollback_recovery(git_rev: &str) -> Result<String, String> {
     let orch = WasmTurnOrchestrator::load_default()?;
     let (inv_before, _, _) = orch.telemetry();
 
-    // 3. Open git repo in WorkspaceManager & fork real git worktree ws/v28-repo@fix (branch crucible/fix)
+    // 3. Open git repo in WorkspaceManager & fork real git worktree ws/v28-repo@fix (branch askel/fix)
     let mux_state = PathBuf::from("/tmp/crucible-v28-gpu-mux");
     let _ = fs::remove_dir_all(&mux_state);
     let mut mgr = WorkspaceManager::new(mux_state)?;
@@ -732,7 +732,7 @@ apply minimal exact fixes with edit_file, and re-run run_cargo_test until all 4 
         return Err(format!("GPU slab leak after recovery: {slabs_post_recovery:?}"));
     }
 
-    // 7. Preview real git diff and promote verified commit onto crucible/fix (parent main UNTOUCHED!)
+    // 7. Preview real git diff and promote verified commit onto askel/fix (parent main UNTOUCHED!)
     let diff = mgr.diff_workspace(Some("ws/v28-repo@fix"))?;
     println!(
         "  [5/6] Real git diff ({} dirty file(s), sha256={}..):\n{}",

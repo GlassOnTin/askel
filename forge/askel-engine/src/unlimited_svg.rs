@@ -1148,13 +1148,13 @@ pub struct UnlimitedSvgEngine {
     lm_head: Bf16Mat,
 }
 
-/// Discover `Unlimited-SVG` model directory (`CRUCIBLE_UNLIMITED_SVG` > `$HOME/models/Unlimited-SVG`
-/// > `$XDG_CACHE_HOME/crucible/models/Unlimited-SVG` > `$XDG_DATA_HOME/crucible/models/Unlimited-SVG`).
+/// Discover `Unlimited-SVG` model directory (`ASKEL_UNLIMITED_SVG` > `$HOME/models/Unlimited-SVG`
+/// > `$XDG_CACHE_HOME/askel/models/Unlimited-SVG` > `$XDG_DATA_HOME/askel/models/Unlimited-SVG`).
 pub fn discover_unlimited_svg_dir() -> Option<PathBuf> {
     let has_files = |d: &Path| {
         d.join("model-00001-of-000001.safetensors").is_file() && d.join("tokenizer.json").is_file()
     };
-    if let Ok(v) = env::var("ASKEL_UNLIMITED_SVG").or_else(|_| env::var("CRUCIBLE_UNLIMITED_SVG")) {
+    if let Ok(v) = env::var("ASKEL_UNLIMITED_SVG") {
         let t = v.trim();
         if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("off") {
             return None;
@@ -1170,8 +1170,6 @@ pub fn discover_unlimited_svg_dir() -> Option<PathBuf> {
             h.join("models/Unlimited-SVG"),
             h.join(".cache/askel/models/Unlimited-SVG"),
             h.join(".local/share/askel/models/Unlimited-SVG"),
-            h.join(".cache/crucible/models/Unlimited-SVG"),
-            h.join(".local/share/crucible/models/Unlimited-SVG"),
         ] {
             if has_files(&cand) {
                 return Some(cand);
@@ -1179,19 +1177,15 @@ pub fn discover_unlimited_svg_dir() -> Option<PathBuf> {
         }
     }
     if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
-        for sub in ["askel/models/Unlimited-SVG", "crucible/models/Unlimited-SVG"] {
-            let p = PathBuf::from(&xdg).join(sub);
-            if has_files(&p) {
-                return Some(p);
-            }
+        let p = PathBuf::from(&xdg).join("askel/models/Unlimited-SVG");
+        if has_files(&p) {
+            return Some(p);
         }
     }
     if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-        for sub in ["askel/models/Unlimited-SVG", "crucible/models/Unlimited-SVG"] {
-            let p = PathBuf::from(&xdg).join(sub);
-            if has_files(&p) {
-                return Some(p);
-            }
+        let p = PathBuf::from(&xdg).join("askel/models/Unlimited-SVG");
+        if has_files(&p) {
+            return Some(p);
         }
     }
     None

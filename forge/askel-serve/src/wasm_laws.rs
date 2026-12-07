@@ -742,7 +742,7 @@ pub(crate) fn builtin_seed_specs() -> &'static [SeededBuiltinCache] {
                 "svg_render",
                 "artifacts/svg-render.wasm",
                 "askel/wasm-tools/svg-render/src/main.rs",
-                "Render SVG (or JSON {svg,width?,height?,bg?,state?,fps?}) to binary Netpbm P6 for inline terminal display, /gfx, mmproj self-attention, or crucible_tools::call(\"svg_render\", svg.as_bytes())",
+                "Render SVG (or JSON {svg,width?,height?,bg?,state?,fps?}) to binary Netpbm P6 for inline terminal display, /gfx, mmproj self-attention, or askel_tools::call(\"svg_render\", svg.as_bytes())",
                 &[(
                     "<svg viewBox=\"0 0 32 16\"><rect width=\"32\" height=\"16\" fill=\"#0f172a\"/><circle cx=\"16\" cy=\"8\" r=\"5\" fill=\"#22c55e\"/></svg>",
                     "P6\n32 16\n255\n",

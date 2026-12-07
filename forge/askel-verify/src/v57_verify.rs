@@ -159,7 +159,7 @@ use std::io::{self, Read};
 fn main() {
     let mut s = String::new();
     let _ = io::stdin().read_to_string(&mut s);
-    let dft = crucible_tools::call_str("heavy_dft", "frame_01").unwrap();
+    let dft = askel_tools::call_str("heavy_dft", "frame_01").unwrap();
     print!("slider={}|{}", s.trim(), dft);
 }
 "#;
@@ -242,8 +242,8 @@ fn main() {
 
     let meter_src = r#"
 fn main() {
-    let info = crucible_hw::info().unwrap_or_else(|e| format!("{{\"err\":{e:?}}}"));
-    match crucible_hw::pcm_read(16, 20) {
+    let info = askel_hw::info().unwrap_or_else(|e| format!("{{\"err\":{e:?}}}"));
+    match askel_hw::pcm_read(16, 20) {
         Ok(raw) => {
             let mut peak: i32 = 0;
             for ch in raw.chunks_exact(2) {
@@ -258,7 +258,7 @@ fn main() {
 "#;
     store.forge_tool(
         "mic_peak_meter",
-        "[pcm -> json] Read peak s16le sample over crucible:hw/bus",
+        "[pcm -> json] Read peak s16le sample over askel:hw/bus",
         meter_src,
         "{}",
         "\"peak_s16\":0",
@@ -268,7 +268,7 @@ fn main() {
     let (rec_code, rec_out_b, rec_err) = run_crucible_cmd(
         &crucible_bin,
         &tools_dir,
-        &[("CRUCIBLE_HW_PCM_CAPTURE_FILE", pcm_fix.to_str().unwrap())],
+        &[("ASKEL_HW_PCM_CAPTURE_FILE", pcm_fix.to_str().unwrap())],
         &[
             "tool",
             "run",
@@ -614,7 +614,7 @@ fn run_gate2_live_qwen4_haskell_laws(tmp: &Path) -> Result<Value, String> {
     let prompt = "Verify and compose a hardware-trace-backed WASIp2 thermocouple instrument using Hoogle lookup, QuickCheck laws, and deterministic `hw:replay:`:\n\
         1. Call `list_wasm_tools(sig=\"svg -> p6\")` to look up the built-in SVG-to-P6 renderer by arrow signature.\n\
         2. Forge `hex_frame_dec` (`description` prefixed with `\"[utf8 -> utf8]\"`) and `hex_frame_enc` (`description` prefixed with `\"[utf8 -> utf8]\"`): `hex_frame_enc` encodes UTF-8 stdin bytes as lowercase hex, and `hex_frame_dec` decodes lowercase hex back to UTF-8 (handling odd/non-hex bytes without panicking). Pass `quickcheck=\"no_trap\"` when forging `hex_frame_dec`, then pass `quickcheck=\"roundtrip:hex_frame_dec\"` when forging `hex_frame_enc`.\n\
-        3. Forge `thermo_scope` (`description` prefixed with `\"[bytes -> p6]\"`): call `crucible_hw::xfer(b\"READ?\\n\", 64)` (defaulting to `\"CH1=25.0C,CH2=25.0C\\n\"` on `Err` during selftest), parse `CH1=<f32>C,CH2=<f32>C`, build a `200x100` SVG chart string starting with `# state: {\"ch1_c\":<ch1>,\"ch2_c\":<ch2>}\\n<svg viewBox=\"0 0 200 100\">...</svg>`, call `crucible_tools::call(\"svg_render\", svg.as_bytes()).unwrap()`, and write the raw binary `P6` bytes to stdout via `std::io::Write::write_all` (`test_input` `\"\"`, `expected_output_substr` `\"P6\"`).\n\
+        3. Forge `thermo_scope` (`description` prefixed with `\"[bytes -> p6]\"`): call `askel_hw::xfer(b\"READ?\\n\", 64)` (defaulting to `\"CH1=25.0C,CH2=25.0C\\n\"` on `Err` during selftest), parse `CH1=<f32>C,CH2=<f32>C`, build a `200x100` SVG chart string starting with `# state: {\"ch1_c\":<ch1>,\"ch2_c\":<ch2>}\\n<svg viewBox=\"0 0 200 100\">...</svg>`, call `askel_tools::call(\"svg_render\", svg.as_bytes()).unwrap()`, and write the raw binary `P6` bytes to stdout via `std::io::Write::write_all` (`test_input` `\"\"`, `expected_output_substr` `\"P6\"`).\n\
         4. Call `invoke_wasm_tool(name=\"thermo_scope\", path=\"hw:replay:traces/thermocouple.hwjsonl\")` to run `thermo_scope` deterministically against the recorded serial trace, inspect the rendered `P6` frame, and report both temperatures.";
 
     let mut traces = Vec::new();
@@ -718,7 +718,7 @@ fn run_gate2_live_qwen4_haskell_laws(tmp: &Path) -> Result<Value, String> {
 }
 
 fn main() -> Result<(), String> {
-    env::set_var("CRUCIBLE_TERM_GFX", "off");
+    env::set_var("ASKEL_TERM_GFX", "off");
     let cuda_env = env::var("CUDA_VISIBLE_DEVICES").ok();
     let cpu_ci = matches!(cuda_env.as_deref(), Some(""));
     let mode_label = if cpu_ci {

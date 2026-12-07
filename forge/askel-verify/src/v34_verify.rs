@@ -55,7 +55,7 @@ fn parse_cli() -> Result<Cli, String> {
     let mut cli = Cli {
         model: None,
         cubin: None,
-        llama_bin: env::var("CRUCIBLE_LLAMA_BIN").ok().map(PathBuf::from),
+        llama_bin: env::var("ASKEL_LLAMA_BIN").ok().map(PathBuf::from),
         llama_extra: Vec::new(),
         n_runs: 3,
         gate1_only: false,
@@ -150,7 +150,7 @@ fn resolve_paths(cli: &Cli) -> Result<(PathBuf, PathBuf), String> {
     };
     let cubin = match cli.cubin.as_deref() {
         Some(p) => p.to_path_buf(),
-        None => discover_artifact("CRUCIBLE_CUBIN", "target/qwen4_sm120.cubin")
+        None => discover_artifact("ASKEL_CUBIN", "target/qwen4_sm120.cubin")
             .ok_or_else(|| "missing target/qwen4_sm120.cubin".to_string())?,
     };
     Ok((model, cubin))
@@ -857,7 +857,7 @@ fn extract_tok_per_sec(line: &str) -> Option<f64> {
 
 fn run_llama_bench_once(cli: &Cli, model_path: &Path, prompt_file: &Path) -> Result<(), String> {
     let llama_bin = discover_llama_bin(cli)
-        .ok_or_else(|| "llama-completion binary not found (set --llama-bin or CRUCIBLE_LLAMA_BIN)".to_string())?;
+        .ok_or_else(|| "llama-completion binary not found (set --llama-bin or ASKEL_LLAMA_BIN)".to_string())?;
     let mut cmd = Command::new(&llama_bin);
     cmd.env("CUDA_VISIBLE_DEVICES", "0,1,2")
         .arg("-m")

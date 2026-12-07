@@ -579,12 +579,12 @@ fn run_contained_cargo_test_inner(
     }
 
     let seq = BWRAP_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let unit_name = format!("crucible-bwrap-{}-{seq}", std::process::id());
+    let unit_name = format!("askel-bwrap-{}-{seq}", std::process::id());
 
     // Create a per-invocation empty read-only directory (0o555) to shadow `/work/.cargo`
     // unconditionally and block `/work/.git` creation when absent.
     let ro_empty_dir = std::env::temp_dir().join(format!(
-        "crucible-ro-empty-{}-{seq}",
+        "askel-ro-empty-{}-{seq}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&ro_empty_dir);
@@ -746,10 +746,10 @@ fn run_contained_cargo_test_inner(
         c.args(&bwrap_args);
         (c, true, false)
     } else if Path::new("/usr/bin/prlimit").exists() {
-        // Headless bare-bwrap fallback: apply bounded per-UID nproc headroom (+256 over current
-        // host UID threads so busy desktops don't starve bwrap, while still bounding fork bombs)
-        // and a hard 256 MiB per-file write cap (--fsize=268435456).
-        let nproc_cap = current_uid_thread_count().saturating_add(256).max(256);
+        // Headless bare-bwrap fallback: apply bounded per-UID nproc headroom (+1024 over current
+        // host UID threads so parallel builds on high-core desktops don't starve bwrap, while still
+        // bounding fork bombs) and a hard 256 MiB per-file write cap (--fsize=268435456).
+        let nproc_cap = current_uid_thread_count().saturating_add(1024).max(1024);
         let mut c = Command::new("/usr/bin/prlimit");
         c.args([
             &format!("--nproc={nproc_cap}"),

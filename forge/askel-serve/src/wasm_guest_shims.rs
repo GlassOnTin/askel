@@ -194,10 +194,7 @@ pub mod askel_hw {
         xfer(&[0x00], max_len.clamp(1, 4096))
     }
 }
-#[allow(unused_imports)]
-pub use askel_hw as crucible_hw;
 "#;
-pub const GUEST_CRUCIBLE_HW_SHIM: &str = GUEST_ASKEL_HW_SHIM;
 
 /// Zero-dependency Canonical ABI guest shim for `askel:tools/compose@0.1.0`, automatically
 /// linked into single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references
@@ -247,10 +244,7 @@ pub mod askel_tools {
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 }
-#[allow(unused_imports)]
-pub use askel_tools as crucible_tools;
 "#;
-pub const GUEST_CRUCIBLE_TOOLS_SHIM: &str = GUEST_ASKEL_TOOLS_SHIM;
 
 /// Zero-dependency Canonical ABI guest shim for `askel:blobs/cas@0.1.0`, automatically linked
 /// into single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references
@@ -319,10 +313,7 @@ pub mod askel_blobs {
         Ok(out)
     }
 }
-#[allow(unused_imports)]
-pub use askel_blobs as crucible_blobs;
 "#;
-pub const GUEST_CRUCIBLE_BLOBS_SHIM: &str = GUEST_ASKEL_BLOBS_SHIM;
 
 fn check_rustc_has_wasip2(rustc: &Path) -> Option<WasmToolchain> {
     if !rustc.is_file() {
@@ -514,7 +505,7 @@ pub fn compile_rust_to_wasip2_contained(
     })?;
     let tmp_id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let work_dir = env::temp_dir().join(format!(
-        "crucible-wasm-forge-{}-{tmp_id}",
+        "askel-wasm-forge-{}-{tmp_id}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&work_dir);
@@ -522,24 +513,15 @@ pub fn compile_rust_to_wasip2_contained(
     let src_path = work_dir.join("tool.rs");
     let out_path = work_dir.join("tool.wasm");
     let mut effective_source = rust_source.to_string();
-    if (rust_source.contains("askel_hw") || rust_source.contains("crucible_hw"))
-        && !rust_source.contains("mod askel_hw")
-        && !rust_source.contains("mod crucible_hw")
-    {
+    if rust_source.contains("askel_hw") && !rust_source.contains("mod askel_hw") {
         effective_source.push('\n');
         effective_source.push_str(GUEST_ASKEL_HW_SHIM);
     }
-    if (rust_source.contains("askel_tools") || rust_source.contains("crucible_tools"))
-        && !rust_source.contains("mod askel_tools")
-        && !rust_source.contains("mod crucible_tools")
-    {
+    if rust_source.contains("askel_tools") && !rust_source.contains("mod askel_tools") {
         effective_source.push('\n');
         effective_source.push_str(GUEST_ASKEL_TOOLS_SHIM);
     }
-    if (rust_source.contains("askel_blobs") || rust_source.contains("crucible_blobs"))
-        && !rust_source.contains("mod askel_blobs")
-        && !rust_source.contains("mod crucible_blobs")
-    {
+    if rust_source.contains("askel_blobs") && !rust_source.contains("mod askel_blobs") {
         effective_source.push('\n');
         effective_source.push_str(GUEST_ASKEL_BLOBS_SHIM);
     }

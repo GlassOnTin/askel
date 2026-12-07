@@ -499,8 +499,8 @@ pub fn cmd_verify_v11(
     }
 
     let mut client = StreamableHttpMcpClient::new(&srv.endpoint);
-    let (srv_name, _, notif) = client.initialize("crucible-v11-verifier")?;
-    if srv_name != "crucible-runtime" || notif != 202 {
+    let (srv_name, _, notif) = client.initialize("askel-v11-verifier")?;
+    if srv_name != "askel-runtime" || notif != 202 {
         srv.kill_and_wait();
         return Err(format!("MCP initialize mismatch: {srv_name} {notif}"));
     }

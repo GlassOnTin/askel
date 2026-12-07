@@ -37,7 +37,7 @@ fn median(mut xs: Vec<f64>) -> f64 {
 }
 
 fn resolve_llama_bin() -> Option<PathBuf> {
-    if let Ok(p) = env::var("CRUCIBLE_LLAMA_BIN") {
+    if let Ok(p) = env::var("ASKEL_LLAMA_BIN") {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);

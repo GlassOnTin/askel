@@ -51,7 +51,7 @@ forged ema_lp -> v1 (1e779d08b807, 5531 B, compile=0.55 ms [in-process-wasip2-en
 $ askel tool forge scope "pipe: tone_pcm |> pcm_samples |> ema_lp |> plot_svg |> svg_render" --test-in "660,12,0.85" --test-expect "P6"
 forged scope -> v1 (58b2e8c5183f, 5981 B, compile=0.77 ms [in-process-wasip2-encoder (0 rustc)], aot=4.8 ms, tests=1, fuel=9212404)
 $ askel pack scope -o scope.ask
-packed scope.ask (358841 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=750514427ed4, sha256=a63fc8042533, 0 ambient hw grants)
+packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, sha256=7d3d114bcda2, 0 ambient hw grants)
 ```
 
 ## Why WebAssembly
@@ -106,8 +106,8 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 
 ## Proofs, trust, and license
 
-- **What tool proofs check:** Every registered tool carries deterministic input/output regression cases, optional `QuickCheck` property laws (`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`) with counterexample shrinking, static `0`-net/`0`-FS WASI import verification, bounded fuel, and Ed25519 signatures. These gates catch regressions, panics, and capability leaks rather than proving full formal specification equivalence.
-- **Cartridge trust:** `askel unpack <file.ask>` verifies Ed25519 + SHA-256 integrity (`PayloadTampered` on any byte flip), rejects unknown external keys by default (`UntrustedAuthor` unless `--trust-pubkey <64hex>` or `--trust-author` is passed), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access (`--hw <spec>` remains explicit at runtime).
+- **What tool proofs check:** Every registered tool carries deterministic input/output regression cases, optional `QuickCheck` property laws (`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`) with counterexample shrinking, static `0`-net/`0`-FS WASI import verification, bounded fuel, and NIST FIPS 204 `ML-DSA-65` post-quantum signatures. These gates catch regressions, panics, and capability leaks rather than proving full formal specification equivalence.
+- **Cartridge trust:** `askel unpack <file.ask>` verifies `ML-DSA-65` + SHA-256 integrity (`PayloadTampered` on any byte flip), rejects unknown external keys by default (`UntrustedAuthor` unless `--trust-pubkey <64hex>` or `--trust-author` is passed), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access (`--hw <spec>` remains explicit at runtime).
 - **License boundary:** The Askel host runtime is `AGPL-3.0-or-later`. Independent `.wasm` tools and `.ask` cartridges that you build and exchange over standard `WASIp2` / stdio interfaces carry your own chosen license.
 
 Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V61](forge/verification/), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
