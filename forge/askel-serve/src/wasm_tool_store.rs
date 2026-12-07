@@ -1083,17 +1083,22 @@ impl WasmToolStore {
                             "rust_source: [requested start_line={s} > {total} total lines]\n"
                         ));
                     } else {
-                        let req_e = end_line
-                            .unwrap_or(s + MAX_INSPECT_SOURCE_LINES - 1)
-                            .max(s)
-                            .min(s + MAX_INSPECT_SOURCE_LINES - 1)
-                            .min(total);
+                        let full_unbounded = end_line == Some(usize::MAX);
+                        let req_e = if full_unbounded {
+                            total
+                        } else {
+                            end_line
+                                .unwrap_or(s + MAX_INSPECT_SOURCE_LINES - 1)
+                                .max(s)
+                                .min(s + MAX_INSPECT_SOURCE_LINES - 1)
+                                .min(total)
+                        };
                         let mut body = String::new();
                         let mut actual_e = s - 1;
                         let mut truncated = false;
                         for (off, line) in lines[(s - 1)..req_e].iter().enumerate() {
                             let numbered = format!("{:>4} | {line}\n", s + off);
-                            if off > 0 && body.len() + numbered.len() > MAX_INSPECT_SOURCE_BYTES {
+                            if !full_unbounded && off > 0 && body.len() + numbered.len() > MAX_INSPECT_SOURCE_BYTES {
                                 truncated = true;
                                 break;
                             }
@@ -1104,11 +1109,11 @@ impl WasmToolStore {
                             "rust_source [lines {s}..{actual_e} of {total}]:\n{body}"
                         ));
                         if truncated || actual_e < total {
+                            let next_s = actual_e + 1;
+                            let next_e = (actual_e + MAX_INSPECT_SOURCE_LINES).min(total);
                             out.push_str(&format!(
-                                "[source truncated; pass name={:?} start_line={} end_line={} to list_wasm_tools to read further]\n",
-                                e.name,
-                                actual_e + 1,
-                                (actual_e + MAX_INSPECT_SOURCE_LINES).min(total)
+                                "[source truncated; run `askel tool inspect {} --lines {next_s}..{next_e}` (or pass start_line={next_s} end_line={next_e} to list_wasm_tools) to read further]\n",
+                                e.name
                             ));
                         }
                     }
@@ -1236,6 +1241,11 @@ impl WasmToolStore {
             push_dedup(&mut cumulative, tc.clone());
         }
 
+        crate::wasm_guest_shims::validate_static_compose_literals(
+            name,
+            Some(rust_source),
+            &map.keys().cloned().collect(),
+        )?;
         let (wasm_bytes, compile_ms, containment) = compile_rust_to_wasip2_contained(rust_source)?;
         let insp = self.audit_wasm_bytes(&wasm_bytes)?;
 

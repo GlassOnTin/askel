@@ -19,7 +19,7 @@ use wasmtime::{
 };
 use wasmtime_wasi::p2::bindings::sync::CommandPre;
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{I32Exit, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 /// Resource limits enforced on every Wasm execution via Wasmtime fuel metering, `StoreLimits`,
 /// and epoch interruption.
@@ -750,6 +750,32 @@ impl Wasip2Sandbox {
                 fuel_used,
             }),
             Err(e) => {
+                if let Some(exit) = e.downcast_ref::<I32Exit>() {
+                    if exit.0 == 0 {
+                        return Ok(WasmExecResult {
+                            tool_name: name.to_string(),
+                            ok: true,
+                            stdout: out_s,
+                            stdout_bytes: raw_out,
+                            stderr: err_s,
+                            trap: None,
+                            instantiate_us,
+                            run_us,
+                            fuel_used,
+                        });
+                    }
+                    return Ok(WasmExecResult {
+                        tool_name: name.to_string(),
+                        ok: false,
+                        stdout: out_s,
+                        stdout_bytes: raw_out,
+                        stderr: err_s,
+                        trap: Some(format!("exit_nonzero({})", exit.0)),
+                        instantiate_us,
+                        run_us,
+                        fuel_used,
+                    });
+                }
                 let trap_name = match e.downcast_ref::<Trap>() {
                     Some(Trap::OutOfFuel) => "ResourceLimitExceeded::OutOfFuel".to_string(),
                     Some(Trap::Interrupt) => "ResourceLimitExceeded::WallTimeout".to_string(),

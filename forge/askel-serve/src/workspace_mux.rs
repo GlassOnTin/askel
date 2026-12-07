@@ -1610,12 +1610,30 @@ impl WorkspaceManager {
 
                 match decision {
                     OrchestratorDecision::FinishSummary { .. }
-                    | OrchestratorDecision::ContinueWithFeedback { .. }
                     | OrchestratorDecision::RequestRollbackAndRetry { .. } => {
                         if let Some(mut b) = step_pre_decode.take() {
                             b.release(pools);
                         }
                         break;
+                    }
+                    OrchestratorDecision::ContinueWithFeedback { feedback_prompt, .. } => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            b.release(pools);
+                        }
+                        if feedback_prompt.trim().is_empty() || step_idx >= max_tool_steps {
+                            break;
+                        }
+                        let delta_chunk = format!("<|im_end|>\n{feedback_prompt}");
+                        next_prefill_ids = tok.encode(&delta_chunk, true);
+                        let norm_resp = normalize_tool_response_chatml(&feedback_prompt);
+                        let norm_toks = tok.encode(&norm_resp, true).len();
+                        new_ledger.push(LedgerEntry {
+                            seq: next_seq,
+                            role: "raw".into(),
+                            content: norm_resp,
+                            token_count: norm_toks,
+                        });
+                        next_seq += 1;
                     }
                     OrchestratorDecision::AbortBudget { .. } => {
                         if let Some(mut b) = step_pre_decode.take() {

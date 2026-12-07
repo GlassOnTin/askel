@@ -685,13 +685,20 @@ links the corresponding zero-dependency Canonical ABI guest module (`0` network 
 
 2. `askel_tools` (`askel:tools/compose@0.1.0`: direct verified WASIp2-to-WASIp2 composition):
    - `askel_tools::call(target: &str, input: &[u8]) -> Result<Vec<u8>, String>`
-     (`target` can be `\"tool_name\"`, `\"tool_name@<64hex_sha256>\"`, or `\"@<64hex_sha256>\"`)
+     (`target` can be `\"tool_name\"`, `\"tool_name@<64hex_sha256>\"`, or `\"@<64hex_sha256>\"`; literal names must exist in store)
    - `askel_tools::call_str(target: &str, input: &str) -> Result<String, String>`
+   Note: Built-in `svg_render` (`svg -> p6`) renders inline presentation attributes (`fill`, `stroke`, `font-size`,
+   `<defs>/<linearGradient>/<use href>`); it does not parse `<style>` CSS class selectors.
 
 3. `askel_hw` (`askel:hw/bus@0.1.0`: capability-gated hardware packet/PCM bus; requires `--hw <spec>`):
-   - `askel_hw::info() -> Result<String, String>`
-   - `askel_hw::xfer(tx: &[u8], rx_len: u32) -> Result<Vec<u8>, String>`
+   - `askel_hw::info() -> Result<String, String>` (returns JSON bus descriptor string, or `Err(\"CapabilityDenied: ...\")` when `--hw` is omitted)
+   - `askel_hw::xfer(tx: &[u8], rx_len: u32) -> Result<Vec<u8>, String>` (sends raw `tx` bytes, returns up to `rx_len` raw response bytes unpadded)
    - `askel_hw::pcm_write(samples_s16le: &[u8]) -> Result<u32, String>` / `pcm_read(bytes, timeout_ms)`
+   - Offline & exit contract: tests and `askel unpack` run with `hw_bus = None` (`0` ambient grants), where `askel_hw::*`
+     returns `Err(\"CapabilityDenied: ...\")`; handle `Err` gracefully. Both returning from `main()` and `std::process::exit(0)` succeed cleanly.
+   - Deterministic `.hwjsonl` trace format (`--hw hw:replay:<trace.hwjsonl>` / `--record <out.hwjsonl>`):
+     `{\"op\":\"info\",\"ok\":\"{\\\"bus\\\":\\\"serial\\\",...}\"}` (idempotent metadata) and sequential byte-exact
+     `{\"op\":\"xfer\",\"tx_hex\":\"a55a...\",\"rx_len\":64,\"ok_hex\":\"a55a...\"}` (`ReplayTxMismatch` on `tx` diff, `ReplayExhausted` at EOF).
 
 Minimal CAS text/CSV reader example (`@calib_reader.rs`):
 ```rust
@@ -747,12 +754,14 @@ usage: askel tool forge <name> <source_or_@file.rs> [options]
   Tool names: 1..=48 chars matching `[a-z0-9][a-z0-9_-]*` (leading lowercase letter or digit).
 
 Options:
-  --desc, -d <text>             human description (required on first Rust v1 forge; inherited on v2+ upgrades if omitted)
+  --desc, -d <text>             human description (required on v1 Rust forge unless `--sig` is set; inherited on v2+ upgrades)
   --sig <in -> out>             explicit port signature (e.g. --sig \"csv -> json\"; overrides heuristic inference)
   --test-in <stdin_text>        deterministic regression stdin (repeatable; optional for `unit -> *` tools)
   --test-expect <substr|json>   expected stdout substring (or JSON object key-subset when stdout & expect parse as `{...}`)
-  --quickcheck, --law <law>     property check (64 generated inputs + binary-chop shrinking):
+  --quickcheck, --law <law>     property check (64 generated inputs in 0..=64 B + binary-chop shrinking):
                                   no_trap | utf8 | json | p6 | idempotent | roundtrip:<inv> | bytes_roundtrip:<inv>
+                                (`roundtrip:<inv>` checks UTF-8 strings; `bytes_roundtrip:<inv>` checks arbitrary raw bytes;
+                                 forge `<inv>` first so `<inv>(tool(x)) == x` can be checked and bundled by `askel pack`)
 
 Tier A - Zero-rustc in-process WASIp2 kernels (~1 ms compile, ~5-8 KiB .wasm, 0 host compiler):
   1. `stream: in=<csv|pcm|tone> out=<csv|json|svg|pcm> [cas=<64hex>:<f32_count>] => <expr>`
@@ -795,8 +804,10 @@ Options:
   --input-file, -i <path>    read tool stdin directly from `<path>` (avoids blocking on open pipes)
   --output, -o <path>        write raw tool stdout bytes (e.g. binary Netpbm P6 or JSON) to `<path>`
   --compute                  raise sandbox budget to compute tier (500M fuel, 128 MiB RAM)
-  --hw <spec>                grant explicit hardware bus capability (e.g. hw:pcm, hw:mic, hw:usb, hw:replay:<file>)
-  --record <trace.hwjsonl>   record hardware bus traffic alongside `--hw <spec>`
+  --hw <spec>                grant explicit hardware bus capability:
+                               hw:replay:<trace.hwjsonl> | hw:serial[:/dev/ttyUSB0@115200] | hw:usb[:vid:pid]
+                               hw:pcm[:rate[:ch]] | hw:mic | hw:gpio[:N] | hw:hidraw[:N] | hw:cdrom
+  --record <trace.hwjsonl>   record canonical `.hwjsonl` (`info`/`xfer`/`pcm_write`) traffic alongside `--hw <spec>`
 
 Note: If no `--input`/`--input-file` is passed and stdin is redirected/piped, `run` reads stdin to EOF
 (procedural `shader:` tools auto-continue with empty input if an unclosed pipe sends 0 bytes within 50 ms).
@@ -824,9 +835,9 @@ usage: askel tool list
         ),
         "inspect" => Some(
             "\
-usage: askel tool inspect <tool_name | file.ask>
+usage: askel tool inspect <tool_name | file.ask> [--lines <start..end>]
   Verify ML-DSA-65 signature and display arrow signature, WASI capability audit, pinned regression
-  tests, attached QuickCheck laws, fuel usage, and line-numbered source (or inspect a `.ask` cartridge).
+  tests, attached QuickCheck laws, fuel usage, and full line-numbered source (or `--lines S..E` slice).
 ",
         ),
         "verify" => Some(
@@ -1154,6 +1165,212 @@ pub fn rollback_tool_to_prefix(
     Err(format!("RollbackTargetNotFound: hash prefix '{pfx}' exceeded 32-step lineage cap"))
 }
 
+/// Extract inverse tool names referenced by `roundtrip:<inv>` / `bytes_roundtrip:<inv>` QuickCheck laws.
+pub fn extract_quickcheck_inverse_deps(laws: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in laws {
+        let s = raw.trim();
+        if let Some(inv) = s
+            .strip_prefix("roundtrip:")
+            .or_else(|| s.strip_prefix("ascii_roundtrip:"))
+            .or_else(|| s.strip_prefix("utf8_roundtrip:"))
+            .or_else(|| s.strip_prefix("bytes_roundtrip:"))
+        {
+            let clean = inv.trim();
+            if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                out.push(clean.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Strip `// ...` line comments while preserving string literals so comment examples never trigger
+/// false static dependency checks.
+fn strip_rust_line_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_str = false;
+    let mut esc = false;
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            out.push(b as char);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Statically verify that any plain string literal `"target"` passed to `askel_tools::call` /
+/// `askel_tools::call_str` names a tool currently registered in `known_tools` (ignoring `@<sha256>`
+/// pure-hash pins and dynamic variable targets).
+pub fn validate_static_compose_literals(
+    self_name: &str,
+    rust_source: Option<&str>,
+    known_tools: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let Some(raw_src) = rust_source else {
+        return Ok(());
+    };
+    if crate::wasm_prelude_forge::is_zero_rustc_kernel_source(raw_src) {
+        return Ok(());
+    }
+    let clean = strip_rust_line_comments(raw_src);
+    for pat in [
+        "askel_tools::call(",
+        "askel_tools::call_str(",
+        "crucible_tools::call(",
+        "crucible_tools::call_str(",
+    ] {
+        let mut rest = clean.as_str();
+        while let Some(pos) = rest.find(pat) {
+            let after = rest[pos + pat.len()..].trim_start();
+            if let Some(lit_rest) = after.strip_prefix('"') {
+                let mut target = String::new();
+                let mut esc = false;
+                let mut closed = false;
+                for ch in lit_rest.chars() {
+                    if esc {
+                        target.push(ch);
+                        esc = false;
+                    } else if ch == '\\' {
+                        esc = true;
+                    } else if ch == '"' {
+                        closed = true;
+                        break;
+                    } else {
+                        target.push(ch);
+                    }
+                }
+                if closed {
+                    let base_name = target.split('@').next().unwrap_or("").trim();
+                    if !base_name.is_empty()
+                        && base_name != self_name
+                        && !known_tools.contains(base_name)
+                    {
+                        return Err(format!(
+                            "ToolNotFound: composed target '{base_name}' referenced in `{pat}\"{target}\", ...)` is not registered in store"
+                        ));
+                    }
+                }
+            }
+            rest = &rest[pos + pat.len()..];
+        }
+    }
+    Ok(())
+}
+
+/// Compute transitive dependency edges for `.ask` cartridge packaging: merges `askel:tools/compose`
+/// callees with QuickCheck `roundtrip:<inv>` / `bytes_roundtrip:<inv>` inverse tools and rejects
+/// any missing static literal or law inverse with `ToolNotFound`.
+pub fn collect_cartridge_node_deps(
+    self_name: &str,
+    has_compose: bool,
+    wasm_bytes: &[u8],
+    rust_source: Option<&str>,
+    quickcheck_laws: &[String],
+    known_tools: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    validate_static_compose_literals(self_name, rust_source, known_tools)?;
+    let mut deps = crate::wasm_cartridge::discover_composed_callees(
+        self_name,
+        has_compose,
+        wasm_bytes,
+        rust_source,
+        known_tools,
+    );
+    for inv in extract_quickcheck_inverse_deps(quickcheck_laws) {
+        if inv == self_name {
+            continue;
+        }
+        if !known_tools.contains(&inv) {
+            return Err(format!(
+                "ToolNotFound: QuickCheck law on '{self_name}' requires inverse tool '{inv}', which is not registered"
+            ));
+        }
+        if !deps.contains(&inv) {
+            deps.push(inv);
+        }
+    }
+    deps.sort();
+    Ok(deps)
+}
+
+/// Replay persisted QuickCheck property laws across tools freshly imported from a `.ask` cartridge.
+pub fn replay_imported_quickcheck_laws(
+    store: &crate::wasm_tool_store::WasmToolStore,
+    imported_tools: &[String],
+) -> Result<(), String> {
+    for tname in imported_tools {
+        let info = store.inspect_tool(tname)?;
+        for law_spec in &info.entry.quickcheck_laws {
+            let law = crate::wasm_laws::QuickCheckLaw::parse(law_spec)?;
+            let _ = crate::wasm_laws::run_quickcheck_registered(store, tname, &law, 64)?;
+        }
+    }
+    Ok(())
+}
+
+/// Parse `askel tool inspect <name | file.ask> [--lines <start..end>]` CLI arguments.
+/// Defaults to full source (`1..=usize::MAX`) on the CLI unless `--lines` is specified.
+pub fn parse_inspect_cli_args(args: &[String]) -> Result<(String, Option<usize>, Option<usize>), String> {
+    let usage = "usage: askel tool inspect <name | file.ask> [--lines <start..end>]";
+    let mut target: Option<String> = None;
+    let mut start_line: Option<usize> = Some(1);
+    let mut end_line: Option<usize> = Some(usize::MAX);
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lines" | "-l" if i + 1 < args.len() => {
+                let spec = args[i + 1].trim();
+                let (s_str, e_str) = spec
+                    .split_once("..")
+                    .or_else(|| spec.split_once('-'))
+                    .ok_or_else(|| format!("invalid --lines '{spec}' (expected e.g. `1..80` or `80-160`)"))?;
+                let e_clean = e_str.trim_start_matches('=');
+                let s: usize = s_str.trim().parse().map_err(|_| format!("invalid start line in '{spec}'"))?;
+                let e: usize = e_clean.trim().parse().map_err(|_| format!("invalid end line in '{spec}'"))?;
+                start_line = Some(s.max(1));
+                end_line = Some(e.max(s.max(1)));
+                i += 2;
+            }
+            "--full" => {
+                start_line = Some(1);
+                end_line = Some(usize::MAX);
+                i += 1;
+            }
+            tok if tok.starts_with('-') => return Err(format!("unknown flag '{tok}'; {usage}")),
+            tok if target.is_none() => {
+                target = Some(tok.to_string());
+                i += 1;
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    let name = target.ok_or_else(|| usage.to_string())?;
+    Ok((name, start_line, end_line))
+}
+
 #[cfg(test)]
 mod ux_feedback_tests {
     use super::*;
@@ -1376,6 +1593,177 @@ mod ux_feedback_tests {
         let jumped = rollback_tool_to_prefix(&store_a, "judge_evol", Some(&j1.entry.sha256[..8])).unwrap();
         assert_eq!(jumped.version, 1);
         assert_eq!(jumped.sha256, j1.entry.sha256);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn round3_fixes_i32exit0_law_closure_static_compose_full_inspect_and_tool_xml() {
+        use crate::protocol::parse_assistant_output;
+        use crate::wasm_cartridge::verify_all_tool_proofs;
+        use crate::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator};
+
+        let base = env::temp_dir().join(format!("askel-r3-fixes-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let store_a = WasmToolStore::open(base.join("store-a")).unwrap();
+
+        // 1. `std::process::exit(0)` is treated as a clean exit (`no_trap` passes), while `exit(3)` reports `exit_nonzero(3)`
+        let dec_exit0_rs = r#"
+            use std::io::{self, Read, Write};
+            // Commented call must not trigger static check: askel_tools::call("not_real_in_comment", b"")
+            fn main() {
+                let mut hex = String::new();
+                let _ = io::stdin().read_to_string(&mut hex);
+                let t = hex.trim();
+                if t.len() % 2 != 0 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    eprintln!("bad hex");
+                    std::process::exit(0);
+                }
+                let mut out = Vec::with_capacity(t.len() / 2);
+                let bytes = t.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let s = std::str::from_utf8(&bytes[i..i + 2]).unwrap();
+                    out.push(u8::from_str_radix(s, 16).unwrap());
+                    i += 2;
+                }
+                io::stdout().write_all(&out).unwrap();
+                std::process::exit(0);
+            }
+        "#;
+        store_a
+            .forge_tool_with_cases_and_law(
+                "r3_dec",
+                "[hex -> bytes] exit(0) hex decoder",
+                dec_exit0_rs,
+                "4142",
+                "AB",
+                &[],
+                Some("no_trap"),
+            )
+            .expect("std::process::exit(0) must succeed under --quickcheck no_trap");
+
+        let exit3_rs = r#"fn main() { eprintln!("boom3"); std::process::exit(3); }"#;
+        let exit3_err = store_a.forge_tool("r3_exit3", "exit 3 probe", exit3_rs, "", "").unwrap_err();
+        assert!(
+            exit3_err.contains("exit_nonzero") && exit3_err.contains("boom3"),
+            "exit3_err={exit3_err}"
+        );
+
+        // 2. Static `askel_tools::call("missing_xyz", ...)` fails immediately at forge time
+        let missing_dep_rs = r#"
+            fn main() {
+                let _ = askel_tools::call("no_such_tool_xyz", b"hi");
+            }
+        "#;
+        let dep_err = store_a
+            .forge_tool("r3_bad_caller", "missing dep probe", missing_dep_rs, "", "")
+            .unwrap_err();
+        assert!(
+            dep_err.contains("ToolNotFound") && dep_err.contains("no_such_tool_xyz"),
+            "dep_err={dep_err}"
+        );
+
+        // 3. `bytes_roundtrip` shrunk counterexample shows `decoded ... != expected ...` + hex,
+        //    and packing `r3_enc` alone automatically bundles inverse `r3_dec` into the `.ask` closure!
+        let enc_buggy_rs = r#"
+            use std::io::{self, Read};
+            fn main() {
+                let mut b = Vec::new();
+                io::stdin().read_to_end(&mut b).unwrap();
+                if b.len() >= 3 { b[0] ^= 0xff; }
+                for byte in b { print!("{byte:02x}"); }
+            }
+        "#;
+        let shrink_err = store_a
+            .forge_tool_with_cases_and_law(
+                "r3_enc_buggy",
+                "[bytes -> hex] buggy",
+                enc_buggy_rs,
+                "A",
+                "41",
+                &[],
+                Some("bytes_roundtrip:r3_dec"),
+            )
+            .unwrap_err();
+        assert!(
+            shrink_err.contains("decoded ") && shrink_err.contains("!= expected ") && shrink_err.contains("0x"),
+            "shrink_err={shrink_err}"
+        );
+
+        let enc_ok_rs = r#"
+            use std::io::{self, Read};
+            fn main() {
+                let mut b = Vec::new();
+                io::stdin().read_to_end(&mut b).unwrap();
+                for byte in b { print!("{byte:02x}"); }
+            }
+        "#;
+        let mut padded_src = String::from(enc_ok_rs);
+        for line_no in 0..180 {
+            padded_src.push_str(&format!("// pad line {line_no}\n"));
+        }
+        store_a
+            .forge_tool_with_cases_and_law(
+                "r3_enc",
+                "[bytes -> hex] valid encoder",
+                &padded_src,
+                "AB",
+                "4142",
+                &[],
+                Some("bytes_roundtrip:r3_dec"),
+            )
+            .expect("forge valid r3_enc");
+
+        // 4. Full CLI `format_tool_inspection` (`Some(usize::MAX)`) renders >180 lines with 0 truncation
+        let full_insp = store_a.format_tool_inspection("r3_enc", Some(1), Some(usize::MAX)).unwrap();
+        assert!(full_insp.contains("pad line 179") && !full_insp.contains("[source truncated"), "full_insp={full_insp}");
+        let (_, sl, el) = parse_inspect_cli_args(&["inspect".into(), "r3_enc".into(), "--lines".into(), "5..12".into()]).unwrap();
+        assert_eq!((sl, el), (Some(5), Some(12)));
+
+        // 5. Packing `r3_enc` alone bundles `r3_dec`, replays `bytes_roundtrip:r3_dec` on unpack, and passes `verify --all`!
+        let ask_path = base.join("r3_enc_only.ask");
+        let pack_rec = export_cartridge_file(&store_a, &["r3_enc".to_string()], &[], &ask_path).unwrap();
+        assert!(
+            pack_rec.tools_packed.contains(&"r3_dec".to_string())
+                && pack_rec.tools_packed.contains(&"r3_enc".to_string()),
+            "packed tools={:?}",
+            pack_rec.tools_packed
+        );
+
+        let store_b = WasmToolStore::open(base.join("store-b")).unwrap();
+        let imp_rec = import_cartridge_file(&store_b, &ask_path, &CartridgeTrustPolicy::TrustAnyValidAuthor).unwrap();
+        assert!(imp_rec.tools_imported.contains(&"r3_dec".to_string()));
+        let receipts = verify_all_tool_proofs(&store_b).expect("verify --all on unpacked inverse closure");
+        let enc_v = receipts.iter().find(|r| r.name == "r3_enc").expect("r3_enc receipt");
+        assert_eq!(enc_v.laws_checked, vec!["bytes_roundtrip:r3_dec".to_string()]);
+
+        // 6. `<tool_call>function=NAME>` (missing `<`) parses cleanly, and unparseable `<tool_call>` triggers `ContinueWithFeedback`
+        let elided_xml = "Checking signature.<tool_call>function=list_wasm_tools>\n<parameter=sig>\nsvg -> p6\n</parameter>\n</function>\n</tool_call>";
+        let parsed = parse_assistant_output(elided_xml, false);
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "list_wasm_tools");
+
+        let orch = WasmTurnOrchestrator::load_default().unwrap();
+        let (dec_ok, _) = orch
+            .decide_interactive_with_tools(elided_xml, "Clean", &[], 1, 8, false, &[])
+            .unwrap();
+        match dec_ok {
+            OrchestratorDecision::ExecuteToolCalls { tool_calls, .. } => {
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].name, "list_wasm_tools");
+            }
+            other => panic!("expected ExecuteToolCalls on elided `<`, got {other:?}"),
+        }
+
+        let broken_xml = "Trying a call.<tool_call>not valid xml or json</tool_call>";
+        let (dec_fb, _) = orch
+            .decide_interactive_with_tools(broken_xml, "Clean", &[], 1, 8, false, &[])
+            .unwrap();
+        assert!(
+            matches!(dec_fb, OrchestratorDecision::ContinueWithFeedback { .. }),
+            "expected ContinueWithFeedback on malformed <tool_call>, got {dec_fb:?}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

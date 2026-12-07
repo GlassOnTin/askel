@@ -324,13 +324,14 @@ pub fn export_cartridge_bytes(
         }
         let (entry, insp, wasm_bytes, src_opt) = store.read_verified_tool_bundle(&name)?;
         let has_compose = !insp.compose_imports.is_empty();
-        let compose_deps = discover_composed_callees(
+        let compose_deps = crate::wasm_guest_shims::collect_cartridge_node_deps(
             &name,
             has_compose,
             &wasm_bytes,
             src_opt.as_deref(),
+            &entry.quickcheck_laws,
             &known_tools,
-        );
+        )?;
         for dep in &compose_deps {
             if !nodes.contains_key(dep) {
                 queue.push(dep.clone());
@@ -934,6 +935,7 @@ pub fn import_cartridge_bytes(
         total_tests_passed += outcome.total_test_cases;
         tools_imported.push(summary.name.clone());
     }
+    crate::wasm_guest_shims::replay_imported_quickcheck_laws(store, &tools_imported)?;
 
     Ok(CartridgeImportReceipt {
         entry_tool: parsed.inspection.entry_tool,

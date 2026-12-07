@@ -298,19 +298,22 @@ fn generate_corpus(arbitrary_bytes: bool, count: usize) -> Vec<Vec<u8>> {
     out
 }
 
+fn bytes_hex_preview(bytes: &[u8]) -> String {
+    let mut hex = String::from("0x");
+    for b in bytes.iter().take(32) {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    if bytes.len() > 32 {
+        hex.push_str("...");
+    }
+    hex
+}
+
 fn format_counterexample(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
-        Ok(s) => format!("{s:?}"),
-        Err(_) => {
-            let mut hex = String::from("0x");
-            for b in bytes.iter().take(48) {
-                hex.push_str(&format!("{b:02x}"));
-            }
-            if bytes.len() > 48 {
-                hex.push_str("...");
-            }
-            hex
-        }
+        Ok(_) if bytes.is_empty() => "\"\"".to_string(),
+        Ok(s) => format!("{s:?} ({})", bytes_hex_preview(bytes)),
+        Err(_) => bytes_hex_preview(bytes),
     }
 }
 
@@ -484,9 +487,9 @@ pub fn run_quickcheck_on_loaded(
                     )))
                 } else if dec.stdout_bytes != inp {
                     Ok(Some(format!(
-                        "{inv}(encode({})) == {} (encoded={})",
-                        format_counterexample(inp),
+                        "{inv}(encode(x)) != x: decoded {} != expected {} (encoded={})",
                         format_counterexample(&dec.stdout_bytes),
+                        format_counterexample(inp),
                         format_counterexample(&out)
                     )))
                 } else {

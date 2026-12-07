@@ -305,15 +305,13 @@ pub fn run_tool_cli_subcommand(
             Ok(())
         }
         "inspect" => {
-            let name = args
-                .get(1)
-                .ok_or_else(|| "usage: askel tool inspect <name | file.ask>".to_string())?;
-            if name.ends_with(".ask") || name.ends_with(".crb") || Path::new(name).is_file() {
-                let insp = inspect_cartridge_file(Path::new(name))?;
+            let (name, s_line, e_line) = crate::wasm_guest_shims::parse_inspect_cli_args(args)?;
+            if name.ends_with(".ask") || name.ends_with(".crb") || Path::new(&name).is_file() {
+                let insp = inspect_cartridge_file(Path::new(&name))?;
                 print!("{}", format_cartridge_inspection(&insp));
                 return Ok(());
             }
-            let report = store.format_tool_inspection(name, None, None)?;
+            let report = store.format_tool_inspection(&name, s_line, e_line)?;
             print!("{report}");
             Ok(())
         }
@@ -703,8 +701,9 @@ pub fn run_forge_cli(store: &WasmToolStore, args: &[String]) -> Result<(), Strin
         }
     }
     let short = &out.entry.sha256[..12.min(out.entry.sha256.len())];
+    let laws_sfx = if out.entry.quickcheck_laws.is_empty() { String::new() } else { format!(", laws={:?}(64)", out.entry.quickcheck_laws) };
     println!(
-        "forged {} -> v{} ({short}, {} B, compile={:.2} ms [{}], aot={:.1} ms, tests={}, fuel={})",
+        "forged {} -> v{} ({short}, {} B, compile={:.2} ms [{}], aot={:.1} ms, tests={}{laws_sfx}, fuel={})",
         out.entry.name, out.entry.version, out.entry.byte_len, out.compile_ms,
         out.containment, out.aot_ms, out.total_test_cases, out.max_selftest_fuel,
     );

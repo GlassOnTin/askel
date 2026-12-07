@@ -459,8 +459,11 @@ fn parse_param_value(raw: &str) -> Value {
 fn parse_single_tool_call_body(body: &str, call_idx: usize) -> Option<ParsedToolCall> {
     let trimmed = body.trim();
     // 1. Try native Qwen3.8 XML format: `<function=NAME> <parameter=K>V</parameter> </function>`
-    if let Some(fn_start) = trimmed.find("<function=") {
-        let after_eq = &trimmed[fn_start + "<function=".len()..];
+    let xml_after_eq = trimmed
+        .find("<function=")
+        .map(|fn_start| &trimmed[fn_start + "<function=".len()..])
+        .or_else(|| trimmed.strip_prefix("function="));
+    if let Some(after_eq) = xml_after_eq {
         let gt = after_eq.find('>')?;
         let name = after_eq[..gt].trim().to_string();
         let inner = &after_eq[gt + 1..];

@@ -987,12 +987,33 @@ impl CpuWorkspaceManager {
 
                 match decision {
                     OrchestratorDecision::FinishSummary { .. }
-                    | OrchestratorDecision::ContinueWithFeedback { .. }
                     | OrchestratorDecision::RequestRollbackAndRetry { .. } => {
                         if let Some(mut b) = step_pre_decode.take() {
                             let _ = b.release_all();
                         }
                         break;
+                    }
+                    OrchestratorDecision::ContinueWithFeedback { feedback_prompt, .. } => {
+                        if let Some(mut b) = step_pre_decode.take() {
+                            let _ = b.release_all();
+                        }
+                        if feedback_prompt.trim().is_empty() || step_idx >= max_tool_steps {
+                            break;
+                        }
+                        let fb_clean = feedback_prompt
+                            .strip_suffix("<think>\n\n</think>\n\n")
+                            .unwrap_or(&feedback_prompt);
+                        let delta_chunk = format!("<|im_end|>\n{fb_clean}");
+                        next_prefill_ids = tok.encode(&delta_chunk, true);
+                        let norm_resp = normalize_tool_response_chatml(fb_clean);
+                        let norm_toks = tok.encode(&norm_resp, true).len();
+                        new_ledger.push(LedgerEntry {
+                            seq: next_seq,
+                            role: "raw".into(),
+                            content: norm_resp,
+                            token_count: norm_toks,
+                        });
+                        next_seq += 1;
                     }
                     OrchestratorDecision::AbortBudget { .. } => {
                         if let Some(mut b) = step_pre_decode.take() {

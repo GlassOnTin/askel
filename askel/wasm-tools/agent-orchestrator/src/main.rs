@@ -468,8 +468,14 @@ fn parse_single_tool_call(body: &str) -> Option<ParsedCall> {
     }
 
     // 2. Qwen XML `<function=NAME><parameter=K>V</parameter></function>` format
-    let fn_start = body.find("<function=")?;
-    let after_fn = &body[fn_start + "<function=".len()..];
+    // (also accepts `function=NAME>` right after `<tool_call>` when `<` is elided)
+    let after_fn = if let Some(fn_start) = body.find("<function=") {
+        &body[fn_start + "<function=".len()..]
+    } else if let Some(rest) = trimmed.strip_prefix("function=") {
+        rest
+    } else {
+        return None;
+    };
     let fn_end = after_fn.find('>')?;
     let name = after_fn[..fn_end].trim().to_string();
     if name.is_empty() {
@@ -1035,8 +1041,21 @@ fn handle_decide_turn(root: &JsonVal) {
         return;
     }
 
-    // State-machine rule 3: interactive mode finishes immediately when no tool call is emitted;
-    // tdd_fix mode finishes once tests pass.
+    // State-machine rule 3: if interactive output opened `<tool_call>` without producing a valid
+    // call (within budget), return structured syntax feedback so the model can self-correct;
+    // otherwise interactive mode finishes immediately when no tool call is emitted.
+    if interactive && raw_text.contains("<tool_call>") && turn_idx <= max_turns {
+        let feedback = format!(
+            "<|im_start|>user\n<tool_response>\n[orchestrator]\nMalformedToolCall: `<tool_call>` block could not be parsed. Re-emit using exact `<tool_call>\\n<function=NAME>\\n<parameter=KEY>\\nVALUE\\n</parameter>\\n</function>\\n</tool_call>` syntax.\n</tool_response><|im_end|>\n{ASSISTANT_TURN_HDR}"
+        );
+        println!(
+            "{{\"decision\":\"ContinueWithFeedback\",\"thinking\":{},\"text\":{},\"feedback_prompt\":{}}}",
+            think_json,
+            json_escape(&text),
+            json_escape(&feedback)
+        );
+        return;
+    }
     if interactive || test_passed {
         println!(
             "{{\"decision\":\"FinishSummary\",\"thinking\":{},\"text\":{}}}",
