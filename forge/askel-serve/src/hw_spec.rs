@@ -49,6 +49,7 @@ pub(crate) enum ParsedBusSpec {
     },
     Tty { cols: u16, rows: u16 },
     Gui { display: Option<String> },
+    Hailo { model: Option<String> },
     Replay { path: PathBuf },
 }
 
@@ -218,6 +219,7 @@ pub(crate) fn parse_hw_bus_spec(spec: &str) -> Option<ParsedBusSpec> {
             })
         }
         "gui" | "cua" | "desktop" | "x11" => return Some(ParsedBusSpec::Gui { display: None }),
+        "hailo" | "npu" => return Some(ParsedBusSpec::Hailo { model: None }),
         _ => {}
     }
     if let Some(rest) = lower
@@ -370,6 +372,21 @@ pub(crate) fn parse_hw_bus_spec(spec: &str) -> Option<ParsedBusSpec> {
             };
             return Some(ParsedBusSpec::Gui {
                 display: Some(disp),
+            });
+        }
+        return None;
+    }
+    if let Some(rest_orig) = body
+        .get(6..)
+        .filter(|_| lower.starts_with("hailo:"))
+        .or_else(|| body.get(4..).filter(|_| lower.starts_with("npu:")))
+    {
+        if rest_orig == "0" {
+            return Some(ParsedBusSpec::Hailo { model: None });
+        }
+        if crate::hw_hailo::is_valid_hailo_model_token(rest_orig) {
+            return Some(ParsedBusSpec::Hailo {
+                model: Some(rest_orig.to_string()),
             });
         }
         return None;

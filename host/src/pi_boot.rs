@@ -89,6 +89,7 @@ pub struct PiBootInstallOptions {
     pub workdir: Option<PathBuf>,
     pub model: Option<PathBuf>,
     pub gfx_tool: Option<String>,
+    pub gfx_hw: Option<String>,
     pub kernel_img: Option<PathBuf>,
     pub root_dir: PathBuf,
     pub dry_run: bool,
@@ -213,6 +214,7 @@ fn render_pi_systemd_units(
     workdir: Option<&Path>,
     model: Option<&Path>,
     gfx_tool: Option<&str>,
+    gfx_hw: Option<&str>,
 ) -> Result<(String, String), String> {
     if user.trim().is_empty() || user.trim() == "root" {
         return Err("--user must be a non-root account".into());
@@ -232,12 +234,26 @@ fn render_pi_systemd_units(
             return Err(format!("invalid --gfx-tool '{gt}'"));
         }
     }
+    if let Some(hw) = gfx_hw {
+        if !hw.starts_with("hw:")
+            || hw.contains("..")
+            || !hw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.' | b'@'))
+        {
+            return Err(format!("invalid --gfx-hw '{hw}'"));
+        }
+    }
     let wd = workdir
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| format!("/home/{user}"));
     let mut exec = bin.display().to_string();
     let (stderr_mode, restart_mode, extra_env) = if let Some(gt) = gfx_tool {
         exec.push_str(&format!(" gfx {gt} fb"));
+        if let Some(hw) = gfx_hw {
+            exec.push(' ');
+            exec.push_str(hw);
+        }
         (
             "journal",
             "always",
@@ -347,6 +363,7 @@ pub fn run_pi_boot_install(opts: &PiBootInstallOptions) -> Result<PiBootInstallR
                 opts.workdir.as_deref(),
                 opts.model.as_deref(),
                 opts.gfx_tool.as_deref(),
+                opts.gfx_hw.as_deref(),
             )?;
             let askel_cmd = filter_pi_cmdline_for_appliance(&orig_cmd, opts.gfx_tool.is_some())?;
             cmdline_askel_content = Some(askel_cmd.clone());
@@ -990,6 +1007,7 @@ mod tests {
             workdir: None,
             model: None,
             gfx_tool: Some("pi5_deck".into()),
+            gfx_hw: Some("hw:hailo:resnet_v1_50_h10.hef".into()),
             kernel_img: None,
             root_dir: root.clone(),
             dry_run: false,
@@ -1004,7 +1022,9 @@ mod tests {
         assert!(cmd_a.contains("systemd.unit=askel.target"));
         assert!(!cmd_a.contains("quiet") && !cmd_a.contains("splash"));
         let svc_txt = fs::read_to_string(root.join(REL_SERVICE)).unwrap();
-        assert!(svc_txt.contains("ExecStart=/usr/local/bin/askel gfx pi5_deck fb"));
+        assert!(svc_txt.contains(
+            "ExecStart=/usr/local/bin/askel gfx pi5_deck fb hw:hailo:resnet_v1_50_h10.hef"
+        ));
         assert!(svc_txt.contains("StandardError=journal"));
 
         let st = run_pi_boot_status(&root);
@@ -1022,6 +1042,7 @@ mod tests {
             workdir: None,
             model: None,
             gfx_tool: None,
+            gfx_hw: None,
             kernel_img: Some(bad_img),
             root_dir: root.clone(),
             dry_run: false,
@@ -1040,6 +1061,7 @@ mod tests {
             workdir: None,
             model: None,
             gfx_tool: None,
+            gfx_hw: None,
             kernel_img: Some(good_img),
             root_dir: root.clone(),
             dry_run: false,

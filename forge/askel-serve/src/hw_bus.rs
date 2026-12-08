@@ -225,6 +225,9 @@ pub fn open_linux_hw_bus_with_origin(
                 explicit_cli_grant,
             ));
         }
+        ParsedBusSpec::Hailo { model } => {
+            return crate::hw_hailo::open_linux_hailo_bus(spec, model);
+        }
         _ => {}
     }
     let mut pcm_rate = 44_100u32;
@@ -269,7 +272,8 @@ pub fn open_linux_hw_bus_with_origin(
         ),
         ParsedBusSpec::Replay { .. }
         | ParsedBusSpec::Tty { .. }
-        | ParsedBusSpec::Gui { .. } => unreachable!(),
+        | ParsedBusSpec::Gui { .. }
+        | ParsedBusSpec::Hailo { .. } => unreachable!(),
     };
 
     Arc::new(LinuxRawPacketBus {

@@ -450,6 +450,7 @@ pub fn build_detailed_hw_scan_report(tool_store: Option<&WasmToolStore>) -> Stri
         }
     }
     crate::hw_bus_wire::append_i2c_spi_scan_lines(&mut out);
+    crate::hw_hailo::append_hailo_scan_lines(&mut out);
 
     out.push_str("\nAmbient authority: 0 WASIp2 tools receive hardware access unless `--hw <spec>` (Clean branch) is passed.\n");
     out

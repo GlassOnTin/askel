@@ -15,6 +15,7 @@ pub mod git_worktree;
 pub mod hw_bus;
 pub mod hw_bus_wire;
 pub mod hw_gui;
+pub mod hw_hailo;
 pub(crate) mod hw_pcm;
 pub(crate) mod hw_probe;
 pub mod hw_setting;

@@ -54,7 +54,7 @@ USAGE:
   askel-host boot-uninstall [--root-dir <DIR>] [--dry-run] [--json]
   askel-host pi-kvm-run --kernel <ASKEL_2712.IMG> [--json]
   askel-host pi-boot-status [--root-dir <DIR>] [--json]
-  askel-host pi-boot-install [--pi-mode <appliance|baremetal>] [--user <USER>] [--bin <PATH>] [--gfx-tool <TOOL>] [--kernel <ASKEL_2712.IMG>] [--root-dir <DIR>] [--dry-run] [--json]
+  askel-host pi-boot-install [--pi-mode <appliance|baremetal>] [--user <USER>] [--bin <PATH>] [--gfx-tool <TOOL>] [--gfx-hw <HW_SPEC>] [--kernel <ASKEL_2712.IMG>] [--root-dir <DIR>] [--dry-run] [--json]
   askel-host pi-boot-uninstall [--root-dir <DIR>] [--dry-run] [--json]
 
 SAFETY:
@@ -702,6 +702,7 @@ fn run() -> Result<i32, String> {
     let mut boot_extra_kargs: Option<String> = None;
     let mut pi_mode = PiTrybootMode::Appliance;
     let mut pi_gfx_tool: Option<String> = None;
+    let mut pi_gfx_hw: Option<String> = None;
     let mut root_dir = PathBuf::from("/");
 
     let mut i = 0;
@@ -772,6 +773,9 @@ fn run() -> Result<i32, String> {
             }
             "--gfx-tool" => {
                 pi_gfx_tool = Some(parse_flag_value(rest, &mut i, "--gfx-tool")?)
+            }
+            "--gfx-hw" => {
+                pi_gfx_hw = Some(parse_flag_value(rest, &mut i, "--gfx-hw")?)
             }
             "--root-dir" => {
                 root_dir = PathBuf::from(parse_flag_value(rest, &mut i, "--root-dir")?)
@@ -899,6 +903,7 @@ fn run() -> Result<i32, String> {
                 workdir: boot_workdir,
                 model: boot_model,
                 gfx_tool: pi_gfx_tool,
+                gfx_hw: pi_gfx_hw,
                 kernel_img: kernel_path,
                 root_dir,
                 dry_run,

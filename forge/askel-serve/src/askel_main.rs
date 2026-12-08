@@ -3156,6 +3156,7 @@ pub(crate) fn run() -> Result<(), String> {
                             | "tour"
                             | "trace"
                             | "hw"
+                            | "hailo"
                             | "ui"
                             | "gfx"
                             | "lang"
@@ -3318,6 +3319,7 @@ pub(crate) fn run() -> Result<(), String> {
             print!("{}", build_detailed_hw_scan_report(None));
             Ok(())
         }
+        Some("hailo") => askel_serve::hw_hailo::run_hailo_cli_command(&pos[1..], sub_has_help),
         Some("trace") => {
             if sub_has_help {
                 println!("usage: askel trace <image.png|ppm> [--size 1024|2048] [--max-tokens N] [--out out.svg] [--svg-model <dir>]");
