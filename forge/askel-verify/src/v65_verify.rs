@@ -302,7 +302,7 @@ out_str("\"}");
         let ci = fs::read_to_string(".github/workflows/ci.yml").map_err(|e| e.to_string())?;
         let rel = fs::read_to_string(".github/workflows/release.yml").map_err(|e| e.to_string())?;
         let inst = fs::read_to_string("install.sh").map_err(|e| e.to_string())?;
-        for needle in ["macos-14", "windows-latest", "ubuntu-24.04-arm", "askel-v65-verify"] {
+        for needle in ["macos-15", "windows-latest", "ubuntu-24.04-arm", "askel-v65-verify"] {
             if !ci.contains(needle) {
                 return Err(format!("Gate 1 FAIL: ci.yml missing '{needle}'"));
             }
