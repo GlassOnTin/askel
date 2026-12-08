@@ -18,6 +18,11 @@ REPO = Path(__file__).resolve().parent.parent
 LOCALES = ["ar", "bn", "de", "es", "fr", "hi", "ja", "ko", "pt", "ru", "zh"]
 
 REQUIRED_ANCHORS = [
+    "01-everyday-prompts.md",
+    "02-web-studio-and-cartridges.md",
+    "03-rf-signal-chain.md",
+    "04-orbital-slingshot-reuse.md",
+    "05-multi-model-studios.md",
     "askel tour",
     "askel doctor",
     'askel tool find "pcm -> csv"',
@@ -135,6 +140,27 @@ def main() -> int:
             if 'href="../../README.md"' not in text:
                 errors += 1
                 print(f"✖ {rel}: missing switcher back-link to ../../README.md", file=sys.stderr)
+
+    # Also verify every linked example walkthrough in docs/examples/*.md
+    ex_files = sorted((REPO / "docs" / "examples").glob("*.md"))
+    if len(ex_files) < 5:
+        errors += 1
+        print(f"✖ Expected at least 5 docs/examples/*.md guides, found {len(ex_files)}", file=sys.stderr)
+    for ex_path in ex_files:
+        ex_rel = ex_path.relative_to(REPO)
+        ex_text = ex_path.read_text(encoding="utf-8")
+        if "\u2014" in ex_text:
+            errors += 1
+            print(f"✖ {ex_rel}: contains em-dash U+2014", file=sys.stderr)
+        if "\u2011" in ex_text:
+            errors += 1
+            print(f"✖ {ex_rel}: contains non-breaking hyphen U+2011", file=sys.stderr)
+        if "/home/" in ex_text:
+            errors += 1
+            print(f"✖ {ex_rel}: contains hardcoded /home/ path", file=sys.stderr)
+        for lerr in check_links(ex_path, ex_text):
+            errors += 1
+            print(f"✖ {ex_rel}: {lerr}", file=sys.stderr)
 
     if errors:
         print(f"\n{errors} multilingual README parity error(s).", file=sys.stderr)
