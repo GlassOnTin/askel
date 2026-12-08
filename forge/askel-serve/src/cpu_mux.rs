@@ -819,8 +819,21 @@ impl CpuWorkspaceManager {
 
         let im_end_id = tok.encode("<|im_end|>", true).first().copied();
         let eot_id = tok.encode("<|endoftext|>", true).first().copied();
+        let has_think = tok.encode("<think>", true).len() == 1;
+        fn adapt_turn_hdr(s: &str, keep_think: bool) -> &str {
+            if keep_think {
+                s
+            } else {
+                s.strip_suffix("<think>\n\n</think>\n\n").unwrap_or(s)
+            }
+        }
+        let asst_hdr = if has_think {
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        } else {
+            "<|im_start|>assistant\n"
+        };
 
-        let first_chunk = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+        let first_chunk = format!("<|im_start|>user\n{prompt}<|im_end|>\n{asst_hdr}");
         let mut next_prefill_ids = tok.encode(&first_chunk, true);
         let mut new_ledger: Vec<LedgerEntry> = Vec::new();
         let mut next_seq = pre_ledger_len;
@@ -1000,9 +1013,7 @@ impl CpuWorkspaceManager {
                         if feedback_prompt.trim().is_empty() || step_idx >= max_tool_steps {
                             break;
                         }
-                        let fb_clean = feedback_prompt
-                            .strip_suffix("<think>\n\n</think>\n\n")
-                            .unwrap_or(&feedback_prompt);
+                        let fb_clean = adapt_turn_hdr(&feedback_prompt, has_think);
                         let delta_chunk = format!("<|im_end|>\n{fb_clean}");
                         next_prefill_ids = tok.encode(&delta_chunk, true);
                         let norm_resp = normalize_tool_response_chatml(fb_clean);
@@ -1029,7 +1040,7 @@ impl CpuWorkspaceManager {
                         let synth_prefix = "Based on the workspace files, ";
                         let synth_user = "<tool_response>\n[tool limit reached; answer in plain text now]\n</tool_response>";
                         let synth_chunk = format!(
-                            "<|im_end|>\n<|im_start|>user\n{synth_user}\n<|im_end|>\n<|im_start|>assistant\n{synth_prefix}"
+                            "<|im_end|>\n<|im_start|>user\n{synth_user}\n<|im_end|>\n{asst_hdr}{synth_prefix}"
                         );
                         let synth_ids = tok.encode(&synth_chunk, true);
                         new_ledger.push(LedgerEntry {
@@ -1188,9 +1199,7 @@ impl CpuWorkspaceManager {
                             } else {
                                 fmt.chatml_turn
                             };
-                            let turn_clean = formatted_turn
-                                .strip_suffix("<think>\n\n</think>\n\n")
-                                .unwrap_or(&formatted_turn);
+                            let turn_clean = adapt_turn_hdr(&formatted_turn, has_think);
                             if let Some(stub_asst) = stub_opt {
                                 let stub_toks = tok.encode(&stub_asst, true).len();
                                 new_ledger.push(LedgerEntry {
@@ -1329,9 +1338,7 @@ impl CpuWorkspaceManager {
                             } else {
                                 f_fmt.chatml_turn
                             };
-                            let f_turn_clean = f_formatted
-                                .strip_suffix("<think>\n\n</think>\n\n")
-                                .unwrap_or(&f_formatted);
+                            let f_turn_clean = adapt_turn_hdr(&f_formatted, has_think);
 
                             let normal_refs: Vec<(&str, &str)> = raw_outputs
                                 .iter()
@@ -1339,10 +1346,7 @@ impl CpuWorkspaceManager {
                                 .collect();
                             let (n_fmt, _) =
                                 orchestrator.format_tool_response(&normal_refs, 24_576)?;
-                            let n_clean = n_fmt
-                                .chatml_turn
-                                .strip_suffix("<think>\n\n</think>\n\n")
-                                .unwrap_or(&n_fmt.chatml_turn);
+                            let n_clean = adapt_turn_hdr(&n_fmt.chatml_turn, has_think);
                             let raw_total = forge_episode.as_ref().unwrap().raw_tokens
                                 + tok.encode(&format!("<|im_end|>\n{n_clean}"), true).len();
                             let folded_chunk = format!("{folded_asst}<|im_end|>\n{f_turn_clean}");
@@ -1408,9 +1412,7 @@ impl CpuWorkspaceManager {
                         } else {
                             fmt.chatml_turn
                         };
-                        let turn_clean = formatted_turn
-                            .strip_suffix("<think>\n\n</think>\n\n")
-                            .unwrap_or(&formatted_turn);
+                        let turn_clean = adapt_turn_hdr(&formatted_turn, has_think);
                         let delta_chunk = format!("<|im_end|>\n{turn_clean}");
                         next_prefill_ids = tok.encode(&delta_chunk, true);
                         let norm_resp = normalize_tool_response_chatml(turn_clean);

@@ -957,10 +957,7 @@ impl WasmToolStore {
         stdin_bytes: &[u8],
         hw_bus: Option<Arc<dyn HwBusCapability>>,
     ) -> Result<WasmToolExecOutcome, String> {
-        let limits = WasmResourceLimits {
-            max_fuel: 50_000_000,
-            ..WasmResourceLimits::default()
-        };
+        let limits = WasmResourceLimits { max_fuel: 250_000_000, max_memory_mib: 64, ..WasmResourceLimits::default() };
         self.invoke_tool_with_options(name, &[], stdin_bytes, limits, hw_bus)
     }
 
@@ -1301,7 +1298,7 @@ impl WasmToolStore {
             let in_bytes = crate::wasm_guest_shims::decode_test_input_bytes(&tc.input)?;
             let st_res = self.sandbox.run_tool_with_all_caps(
                 &selftest_key, &[], &in_bytes,
-                WasmResourceLimits { max_fuel: 50_000_000, max_memory_mib: 64, max_wall_ms: 5_000 },
+                WasmResourceLimits { max_fuel: 250_000_000, max_memory_mib: 64, max_wall_ms: 5_000 },
                 None, Some(self.composer_handle()), Some(self.blob_reader_handle()), 0,
             )?;
             total_selftest_us += st_res.instantiate_us + st_res.run_us;

@@ -717,7 +717,7 @@ impl Wasip2Sandbox {
                 .clone()
         };
 
-        let stdout = MemoryOutputPipe::new(4 * 1024 * 1024);
+        let stdout = MemoryOutputPipe::new(8 * 1024 * 1024);
         let stderr = MemoryOutputPipe::new(64 * 1024);
         let mut builder = WasiCtxBuilder::new();
         // Zero ambient authority: NO preopened_dir, NO inherit_network, NO inherit_env.

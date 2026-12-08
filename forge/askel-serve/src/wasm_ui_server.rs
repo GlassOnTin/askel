@@ -36,7 +36,7 @@ use crate::wasm_tool_store::{validate_tool_name, WasmToolStore};
 pub const DEFAULT_UI_BIND: &str = "127.0.0.1:18791";
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 const MAX_PPM_DIM: u32 = 1280;
-const MAX_PPM_RGB_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PPM_RGB_BYTES: usize = 6 * 1024 * 1024;
 const MAX_CONCURRENT_UI_CONNS: usize = 16;
 
 pub const UI_CSP_HEADER: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-src blob: data:; form-action 'none'; base-uri 'none'";

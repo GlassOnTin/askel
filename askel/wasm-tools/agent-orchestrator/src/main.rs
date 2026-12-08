@@ -439,6 +439,99 @@ fn json_val_to_param_string(v: &JsonVal) -> String {
     }
 }
 
+fn is_known_param_key(k: &str) -> bool {
+    matches!(
+        k,
+        "name"
+            | "description"
+            | "rust_source"
+            | "test_input"
+            | "expected_output_substr"
+            | "quickcheck"
+            | "input"
+            | "path"
+            | "hw"
+            | "filter"
+            | "start_line"
+            | "end_line"
+            | "old_text"
+            | "new_text"
+            | "package"
+            | "op"
+            | "from"
+            | "summary"
+            | "output_path"
+            | "sig"
+            | "pattern"
+            | "csv"
+    )
+}
+
+fn parse_kv_param_lines(area: &str) -> BTreeMap<String, String> {
+    let mut params = BTreeMap::new();
+    let mut cur_key: Option<String> = None;
+    let mut cur_val = String::new();
+    for raw_ln in area.lines() {
+        let mut ln = raw_ln.trim_end_matches('\r');
+        if let Some(s) = ln.strip_suffix("</function>") {
+            ln = s;
+        }
+        let had_close_param = ln.ends_with("</parameter>");
+        if let Some(s) = ln.strip_suffix("</parameter>") {
+            ln = s;
+        }
+        let t = ln.trim();
+        if (t.is_empty() && cur_key.is_none()) || t == "</parameter>" || t == "</function>" {
+            continue;
+        }
+        let probe = if let Some(r) = t.strip_prefix("<parameter=") {
+            r
+        } else if t.starts_with('<') && t.ends_with('>') && t.contains('=') {
+            &t[1..t.len() - 1]
+        } else {
+            t
+        };
+        let mut started_new = false;
+        if let Some(eq_idx) = probe.find(['=', '>']) {
+            let cand_key = probe[..eq_idx].trim();
+            if is_known_param_key(cand_key) {
+                if let Some(prev_k) = cur_key.take() {
+                    params.insert(prev_k, cur_val.trim_matches('\n').to_string());
+                    cur_val.clear();
+                }
+                cur_key = Some(cand_key.to_string());
+                let rest = &probe[eq_idx + 1..];
+                cur_val.push_str(rest);
+                if had_close_param {
+                    if let Some(k) = cur_key.take() {
+                        params.insert(k, cur_val.trim_matches('\n').to_string());
+                        cur_val.clear();
+                    }
+                }
+                started_new = true;
+            }
+        }
+        if !started_new {
+            if cur_key.is_some() {
+                if !cur_val.is_empty() {
+                    cur_val.push('\n');
+                }
+                cur_val.push_str(ln);
+                if had_close_param {
+                    if let Some(k) = cur_key.take() {
+                        params.insert(k, cur_val.trim_matches('\n').to_string());
+                        cur_val.clear();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(k) = cur_key {
+        params.insert(k, cur_val.trim_matches('\n').to_string());
+    }
+    params
+}
+
 fn parse_single_tool_call(body: &str) -> Option<ParsedCall> {
     let trimmed = body.trim();
     // 1. JSON `<tool_call>{"name":"...","arguments":{...}}</tool_call>` format
@@ -468,46 +561,77 @@ fn parse_single_tool_call(body: &str) -> Option<ParsedCall> {
     }
 
     // 2. Qwen XML `<function=NAME><parameter=K>V</parameter></function>` format
-    // (also accepts `function=NAME>` right after `<tool_call>` when `<` is elided)
-    let after_fn = if let Some(fn_start) = body.find("<function=") {
-        &body[fn_start + "<function=".len()..]
-    } else if let Some(rest) = trimmed.strip_prefix("function=") {
-        rest
-    } else {
-        return None;
-    };
-    let fn_end = after_fn.find('>')?;
-    let name = after_fn[..fn_end].trim().to_string();
-    if name.is_empty() {
-        return None;
-    }
-    let mut param_area = &after_fn[fn_end + 1..];
-    if let Some(close_fn) = param_area.find("</function>") {
-        param_area = &param_area[..close_fn];
-    }
-    let mut params = BTreeMap::new();
-    let mut pcur = param_area;
-    while let Some(pstart) = pcur.find("<parameter=") {
-        let after_p = &pcur[pstart + "<parameter=".len()..];
-        let Some(pend) = after_p.find('>') else {
-            break;
-        };
-        let key = after_p[..pend].trim().to_string();
-        let after_gt = &after_p[pend + 1..];
-        let Some(pclose) = after_gt.find("</parameter>") else {
-            break;
-        };
-        let mut val = &after_gt[..pclose];
-        if let Some(stripped) = val.strip_prefix('\n') {
-            val = stripped;
+    // (also accepts `function=NAME>` or small-model `<tool_call>\nNAME\nkey=val...` elision)
+    if let Some(after_fn) = body
+        .find("<function=")
+        .map(|i| &body[i + "<function=".len()..])
+        .or_else(|| trimmed.strip_prefix("function="))
+    {
+        if let Some(fn_end) = after_fn.find(['>', '\n']) {
+            let name = after_fn[..fn_end].trim().to_string();
+            if !name.is_empty() {
+                let mut param_area = &after_fn[fn_end + 1..];
+                if let Some(close_fn) = param_area.find("</function>") {
+                    param_area = &param_area[..close_fn];
+                }
+                let mut params = BTreeMap::new();
+                let mut pcur = param_area;
+                while let Some(pstart) = pcur.find("<parameter=") {
+                    let after_p = &pcur[pstart + "<parameter=".len()..];
+                    let Some(pend) = after_p.find(['>', '\n']) else {
+                        break;
+                    };
+                    let key = after_p[..pend].trim().to_string();
+                    if key.is_empty() || key.contains(char::is_whitespace) {
+                        break;
+                    }
+                    let after_gt = &after_p[pend + 1..];
+                    let Some(pclose) = after_gt.find("</parameter>") else {
+                        break;
+                    };
+                    let mut val = &after_gt[..pclose];
+                    if let Some(stripped) = val.strip_prefix('\n') {
+                        val = stripped;
+                    }
+                    if let Some(stripped) = val.strip_suffix('\n') {
+                        val = stripped;
+                    }
+                    params.insert(key, val.to_string());
+                    pcur = &after_gt[pclose + "</parameter>".len()..];
+                }
+                if params.is_empty() && !param_area.trim().is_empty() {
+                    params = parse_kv_param_lines(param_area);
+                }
+                return Some(ParsedCall { name, params });
+            }
         }
-        if let Some(stripped) = val.strip_suffix('\n') {
-            val = stripped;
-        }
-        params.insert(key, val.to_string());
-        pcur = &after_gt[pclose + "</parameter>".len()..];
     }
-    Some(ParsedCall { name, params })
+
+    // 3. Compact edge-model `<tool_call>\nTOOL_NAME\nkey=value\n...</tool_call>` fallback
+    let mut lines = trimmed.lines();
+    let first_raw = lines.next()?.trim();
+    let cand_name = first_raw
+        .trim_start_matches('<')
+        .strip_prefix("function=")
+        .unwrap_or(first_raw.trim_start_matches('<'))
+        .trim_end_matches('>')
+        .trim();
+    if cand_name.is_empty()
+        || !cand_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let rest_offset = trimmed.find('\n').map(|i| i + 1).unwrap_or(trimmed.len());
+    let params = parse_kv_param_lines(&trimmed[rest_offset..]);
+    if is_known_askel_tool(cand_name) || !params.is_empty() {
+        return Some(ParsedCall {
+            name: cand_name.to_string(),
+            params,
+        });
+    }
+    None
 }
 
 fn normalize_rel(p: &str) -> String {

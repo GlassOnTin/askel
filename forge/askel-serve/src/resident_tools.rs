@@ -658,15 +658,48 @@ pub fn build_interactive_system_prompt(
     })
     .unwrap_or_else(|| crate::cli_ux::INTERACTIVE_CHAT_SYSTEM_PROMPT.to_string());
 
+    let mut extra = String::new();
     let tty_on = crate::hw_tty::is_tty_seat_granted();
     let gui_on = crate::hw_tty::is_gui_seat_granted();
     if tty_on || gui_on {
-        base.push_str("\n[Human-Seat Capabilities Granted]\n");
+        extra.push_str("\n[Human-Seat Capabilities Granted]\n");
         if tty_on {
-            base.push_str("- `hw:tty`: interactive Linux PTY terminal seat (`invoke_wasm_tool` with `hw: \"hw:tty\"`). A `WASIp2` tool using `hw_xfer` can send shell commands/keystrokes (e.g. `adb devices\\n`) or `{\"op\":\"screen\"}` / `{\"op\":\"screenshot\"}` (returns a `P6` frame for visual attention).\n");
+            extra.push_str("- `hw:tty`: interactive Linux PTY terminal seat (`invoke_wasm_tool` with `path: \"hw:tty\"`). A `WASIp2` tool using `hw_xfer` can send shell commands/keystrokes (e.g. `adb devices\\n`) or `{\"op\":\"screen\"}` / `{\"op\":\"screenshot\"}` (returns a `P6` frame for visual attention).\n");
         }
         if gui_on {
-            base.push_str("- `hw:gui`: Linux desktop GUI seat (`invoke_wasm_tool` with `hw: \"hw:gui\"`). A `WASIp2` tool using `hw_xfer` can send `{\"op\":\"screenshot\"}` (`P6` screen capture), `{\"op\":\"tree\"}` (AT-SPI controls + windows), `{\"op\":\"click\",\"x\":X,\"y\":Y}`, `{\"op\":\"key\",\"key\":\"Return\"}`, or `{\"op\":\"type\",\"text\":\"...\"}`.\n");
+            extra.push_str("- `hw:gui`: Linux desktop GUI seat (`invoke_wasm_tool` with `path: \"hw:gui\"`). A `WASIp2` tool using `hw_xfer` can send `{\"op\":\"screenshot\"}` (`P6` screen capture), `{\"op\":\"tree\"}` (AT-SPI controls + windows), `{\"op\":\"click\",\"x\":X,\"y\":Y}`, `{\"op\":\"key\",\"key\":\"Return\"}`, or `{\"op\":\"type\",\"text\":\"...\"}`.\n");
+        }
+    }
+    if Path::new("/dev/hailo0").exists() {
+        extra.push_str(
+            "\n[Hailo PCIe NPU & CSI Camera Capability]\n\
+- Hardware bus path `hw:hailo:resnet_v1_50_h10.hef` connects to the live 40-TOPS Hailo-10H NPU and autofocus PiSP CSI camera facing the external display/scene.\n\
+- To create the `hailo_recognize` WASIp2 camera recognizer (when not yet listed in Registered shared WASIp2 tools), call `forge_wasm_tool` as a single standalone step with:\n\
+  * `name`: `hailo_recognize`\n\
+  * `description`: `[utf8 -> json] Hailo-10H CSI camera recognizer`\n\
+  * `test_input`: `ping`\n\
+  * `expected_output_substr`: `0`\n\
+  * `rust_source`:\n\
+fn: in=utf8 out=utf8\n\
+set_u8(0, 7);\n\
+let n = hw_xfer(0, 1, 4096);\n\
+if n > 0 { out_rx(0, n); } else { out_int(0); }\n\
+- Once `hailo_recognize` is registered, call `invoke_wasm_tool` with `name` = `hailo_recognize` and `path` = `hw:hailo:resnet_v1_50_h10.hef` to capture a live CSI camera frame, classify what is shown in front of the Pi on `/dev/hailo0`, update the Pi Touch Display HUD, and read the returned `{label, confidence_pct, npu_ms, temp_c, top3}` JSON (do not call `run_cargo_test`; answer directly from the JSON result).\n",
+        );
+    }
+    if !extra.is_empty() {
+        if let Some(stripped) = base.strip_suffix("<|im_end|>\n") {
+            let mut s = stripped.to_string();
+            s.push_str(&extra);
+            s.push_str("<|im_end|>\n");
+            base = s;
+        } else if let Some(stripped) = base.strip_suffix("<|im_end|>") {
+            let mut s = stripped.to_string();
+            s.push_str(&extra);
+            s.push_str("<|im_end|>");
+            base = s;
+        } else {
+            base.push_str(&extra);
         }
     }
     base
@@ -719,9 +752,12 @@ pub fn format_tool_trace(calls: &[ParsedToolCall]) -> String {
             }
             "invoke_wasm_tool" => {
                 let tn = c.input.get("name").and_then(Value::as_str).unwrap_or("");
-                match c.input.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                    Some(p) => format!("{tn}, path={p}"),
-                    None => tn.to_string(),
+                if let Some(p) = c.input.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    format!("{tn}, path={p}")
+                } else if let Some(h) = c.input.get("hw").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    format!("{tn}, hw={h}")
+                } else {
+                    tn.to_string()
                 }
             }
             "forge_wasm_tool" => c

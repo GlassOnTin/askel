@@ -32,10 +32,10 @@ const CAS_REQ: u32 = 48;
 const STATIC_BASE: u32 = 64;
 const STATIC_LIMIT: u32 = 0x4000;
 const MEM_BUF_BASE: u32 = 0x4000;
-const MEM_BUF_BYTES: u32 = 0x40000; // 256 KiB random-access scratch buffer
+const MEM_BUF_BYTES: u32 = 0x400000; // 4 MiB random-access scratch buffer (native 720x1280 RGB24)
 const MEM_BUF_MASK: i64 = (MEM_BUF_BYTES as i64) - 1;
 const MEM_I64_SLOTS_MASK: i64 = ((MEM_BUF_BYTES / 8) as i64) - 1;
-const HEAP_START: i32 = (MEM_BUF_BASE + MEM_BUF_BYTES) as i32; // 0x44000
+const HEAP_START: i32 = (MEM_BUF_BASE + MEM_BUF_BYTES) as i32; // 0x404000
 
 // Globals
 const G_HEAP: u32 = 0;
@@ -2345,6 +2345,92 @@ fn emit_call(
                 a[1],
             )?;
         }
+        "copy_mem" | "copy_rx" => {
+            let a = req_expr_args(name, args, 3)?;
+            emit_expr(f, ctx, a[0])?;
+            emit!(f, I32WrapI64, LocalSet(ta)); // dst_off in MEM_BUF
+            emit_expr(f, ctx, a[1])?;
+            emit!(f, I32WrapI64, LocalSet(tb)); // src_off in MEM_BUF or G_RX_PTR
+            emit_expr(f, ctx, a[2])?;
+            emit!(f, I32WrapI64, LocalSet(tc)); // byte_len
+            // Bounds check: dst >= 0 && src >= 0 && len > 0 && dst + len <= MEM_BUF_BYTES && src + len <= src_cap
+            emit!(
+                f,
+                LocalGet(ta),
+                I32Const(0),
+                I32GeS,
+                LocalGet(tb),
+                I32Const(0),
+                I32GeS,
+                I32And,
+                LocalGet(tc),
+                I32Const(0),
+                I32GtS,
+                I32And,
+                LocalGet(tc),
+                I32Const(MEM_BUF_BYTES as i32),
+                LocalGet(ta),
+                I32Sub,
+                I32LeS,
+                I32And
+            );
+            if name == "copy_rx" {
+                emit!(
+                    f,
+                    LocalGet(tb),
+                    GlobalGet(G_RX_LEN),
+                    I32LeS,
+                    I32And,
+                    LocalGet(tc),
+                    GlobalGet(G_RX_LEN),
+                    LocalGet(tb),
+                    I32Sub,
+                    I32LeS,
+                    I32And
+                );
+            } else {
+                emit!(
+                    f,
+                    LocalGet(tb),
+                    I32Const(MEM_BUF_BYTES as i32),
+                    I32LeS,
+                    I32And,
+                    LocalGet(tc),
+                    I32Const(MEM_BUF_BYTES as i32),
+                    LocalGet(tb),
+                    I32Sub,
+                    I32LeS,
+                    I32And
+                );
+            }
+            emit!(f, If(BlockType::Result(ValType::I64)));
+            ctx.depth += 1;
+            emit!(
+                f,
+                I32Const(MEM_BUF_BASE as i32),
+                LocalGet(ta),
+                I32Add
+            );
+            if name == "copy_rx" {
+                emit!(f, GlobalGet(G_RX_PTR), LocalGet(tb), I32Add);
+            } else {
+                emit!(f, I32Const(MEM_BUF_BASE as i32), LocalGet(tb), I32Add);
+            }
+            emit!(
+                f,
+                LocalGet(tc),
+                MemoryCopy {
+                    src_mem: 0,
+                    dst_mem: 0
+                },
+                LocalGet(tc),
+                I64ExtendI32U,
+                Else,
+                I64Const(0),
+                End
+            );
+            ctx.depth -= 1;
+        }
         "min" | "max" => {
             let a = req_expr_args(name, args, 2)?;
             emit_expr(f, ctx, a[0])?;
@@ -3023,7 +3109,7 @@ pub fn compile_zero_rustc_imperative_wasip2(source: &str) -> Result<(Vec<u8>, f6
 
     let mut mems = MemorySection::new();
     mems.memory(MemoryType {
-        minimum: 8, // 512 KiB initial
+        minimum: 72, // 4.5 MiB initial (4 MiB MEM_BUF + static/heap headroom)
         maximum: None,
         memory64: false,
         shared: false,

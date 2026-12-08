@@ -31,7 +31,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use askel_runtime::sandbox::HwBusCapability;
@@ -39,6 +39,43 @@ use serde_json::json;
 
 const DEFAULT_VISION_HEF: &str = "resnet_v1_50_h10.hef";
 const DEFAULT_LLM_HEF: &str = "qwen2.5-1.5b-instruct-h10h.hef";
+const SHARED_HUD_SHM_PATH: &str = "/tmp/askel-hailo-hud.bin";
+const RAW_IMAGENET_LABELS: &str = include_str!("imagenet_labels.txt");
+
+/// Lookup human-readable English ImageNet-1000 category label (`0..999`).
+pub fn imagenet_label(class_id: usize) -> &'static str {
+    static LABELS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let table = LABELS.get_or_init(|| RAW_IMAGENET_LABELS.lines().map(str::trim).collect());
+    table.get(class_id).copied().unwrap_or("unknown")
+}
+
+/// Format an uppercase ASCII display label (max 31 chars, zero-padded to 32 bytes) for HUD headers.
+pub fn encode_hud_label32(label: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut n = 0usize;
+    for ch in label.chars() {
+        if n >= 31 {
+            break;
+        }
+        let b = if ch.is_ascii_alphanumeric() {
+            ch.to_ascii_uppercase() as u8
+        } else if matches!(ch, ' ' | '-' | '_' | '/' | '.') {
+            b' '
+        } else {
+            continue;
+        };
+        if b == b' ' && (n == 0 || out[n - 1] == b' ') {
+            continue;
+        }
+        out[n] = b;
+        n += 1;
+    }
+    while n > 0 && out[n - 1] == b' ' {
+        out[n - 1] = 0;
+        n -= 1;
+    }
+    out
+}
 
 /// Validate a safe `.hef` model stem or filename in `hw:hailo:<model>` (no slashes or `..`).
 pub fn is_valid_hailo_model_token(raw: &str) -> bool {
@@ -255,15 +292,10 @@ pub fn parse_bmp24_to_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w as u32, h as u32, rgb))
 }
 
-/// Capture a single autofocused `RGB8` (`width x height x 3`) frame from a Raspberry Pi 5 / Pi 4
-/// CSI camera via `rpicam-still --nopreview --autofocus-on-capture -t 200 --encoding bmp`.
-pub fn capture_rpicam_ppm_rgb(width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let w = width.clamp(32, 1920);
-    let h = height.clamp(32, 1920);
-    // Request >= 1600x1200 from PiSP so libcamera selects the full-sensor 2x2 binned mode
-    // (e.g. 2304x1296 on IMX708, 1640x1232 on IMX219) instead of the 1536x864 center crop.
-    let sensor_w = w.max(1600);
-    let sensor_h = h.max(1200);
+/// Capture a full-sensor autofocused `RGB8` (`>= 1600x1200`) frame from the Pi CSI camera.
+pub fn capture_rpicam_full_rgb(min_w: u32, min_h: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let sensor_w = min_w.clamp(32, 2304).max(1600);
+    let sensor_h = min_h.clamp(32, 1728).max(1200);
     let out = Command::new("rpicam-still")
         .args([
             "--nopreview",
@@ -292,11 +324,77 @@ pub fn capture_rpicam_ppm_rgb(width: u32, height: u32) -> Result<Vec<u8>, String
             "NoCsiCamera: rpicam-still failed ({first_err}); note: Pi 5 probes CSI cameras at boot via camera_auto_detect=1"
         ));
     }
-    let (bw, bh, rgb) = parse_bmp24_to_rgb(&out.stdout)?;
+    parse_bmp24_to_rgb(&out.stdout)
+}
+
+/// Aspect-preserving center-crop + area box-averaging RGB8 downsampler (`src_w x src_h` -> `dst_w x dst_h`).
+/// Eliminates LCD subpixel moire when photographing a monitor and avoids aspect distortion.
+pub fn crop_box_average_rgb(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let sw = (src_w as usize).max(1);
+    let sh = (src_h as usize).max(1);
+    let dw = (dst_w as usize).max(1);
+    let dh = (dst_h as usize).max(1);
+    let mut out = vec![0u8; dw * dh * 3];
+    if src.len() < sw * sh * 3 {
+        return out;
+    }
+    // Aspect-preserving centered crop window `(cx0, cy0, cw, ch)` in source coordinates
+    let (cw, ch) = if (sw as u64) * (dh as u64) > (sh as u64) * (dw as u64) {
+        let w_crop = (((sh as u64) * (dw as u64)) / (dh as u64)).clamp(1, sw as u64) as usize;
+        (w_crop, sh)
+    } else {
+        let h_crop = (((sw as u64) * (dh as u64)) / (dw as u64)).clamp(1, sh as u64) as usize;
+        (sw, h_crop)
+    };
+    let cx0 = (sw - cw) / 2;
+    let cy0 = (sh - ch) / 2;
+
+    for dy in 0..dh {
+        let sy0 = cy0 + (dy * ch) / dh;
+        let sy1 = (cy0 + ((dy + 1) * ch) / dh).max(sy0 + 1).min(cy0 + ch);
+        for dx in 0..dw {
+            let sx0 = cx0 + (dx * cw) / dw;
+            let sx1 = (cx0 + ((dx + 1) * cw) / dw).max(sx0 + 1).min(cx0 + cw);
+            let mut r_acc = 0u32;
+            let mut g_acc = 0u32;
+            let mut b_acc = 0u32;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                let row_base = sy * sw * 3;
+                for sx in sx0..sx1 {
+                    let si = row_base + sx * 3;
+                    r_acc += src[si] as u32;
+                    g_acc += src[si + 1] as u32;
+                    b_acc += src[si + 2] as u32;
+                    cnt += 1;
+                }
+            }
+            let di = (dy * dw + dx) * 3;
+            let div = cnt.max(1);
+            out[di] = ((r_acc + div / 2) / div) as u8;
+            out[di + 1] = ((g_acc + div / 2) / div) as u8;
+            out[di + 2] = ((b_acc + div / 2) / div) as u8;
+        }
+    }
+    out
+}
+
+/// Capture a single autofocused `RGB8` (`width x height x 3`) frame from a Raspberry Pi 5 / Pi 4
+/// CSI camera with aspect-preserving anti-moire box averaging.
+pub fn capture_rpicam_ppm_rgb(width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let w = width.clamp(32, 1920);
+    let h = height.clamp(32, 1920);
+    let (bw, bh, rgb) = capture_rpicam_full_rgb(w, h)?;
     if bw == w && bh == h {
         return Ok(rgb);
     }
-    Ok(resize_rgb_nearest(&rgb, bw, bh, w, h))
+    Ok(crop_box_average_rgb(&rgb, bw, bh, w, h))
 }
 
 /// Pure-Rust nearest-neighbor RGB8 resizer (`src_w x src_h` -> `dst_w x dst_h`).
@@ -709,6 +807,109 @@ pub fn run_hailo_hef_single_infer(
     Ok((out_vec, hw_us, in_sz, out_sz))
 }
 
+fn build_shared_hud_packet(
+    hw_us: u64,
+    ts0_c_x100: i32,
+    sorted_scores: &[(usize, u8)],
+    disp_w: u32,
+    disp_h: u32,
+    disp_rgb: &[u8],
+) -> Vec<u8> {
+    let (top1_idx, top1_sc) = sorted_scores.first().copied().unwrap_or((0, 0));
+    let (top2_idx, top2_sc) = sorted_scores.get(1).copied().unwrap_or((0, 0));
+    let lbl1 = encode_hud_label32(imagenet_label(top1_idx));
+    let seq = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u32)
+        .unwrap_or(1))
+    .max(1);
+
+    let mut pkt = Vec::with_capacity(64 + disp_rgb.len());
+    pkt.extend_from_slice(&(hw_us.min(u32::MAX as u64) as u32).to_le_bytes()); // 0..4
+    pkt.extend_from_slice(&ts0_c_x100.to_le_bytes()); // 4..8
+    pkt.extend_from_slice(&(top1_idx as u32).to_le_bytes()); // 8..12
+    pkt.extend_from_slice(&(top1_sc as u32).to_le_bytes()); // 12..16
+    pkt.extend_from_slice(&(top2_idx as u32).to_le_bytes()); // 16..20
+    pkt.extend_from_slice(&(top2_sc as u32).to_le_bytes()); // 20..24
+    pkt.extend_from_slice(&lbl1); // 24..56
+    pkt.extend_from_slice(&seq.to_le_bytes()); // 56..60
+    pkt.extend_from_slice(&(disp_w as u16).to_le_bytes()); // 60..62
+    pkt.extend_from_slice(&(disp_h as u16).to_le_bytes()); // 62..64
+    pkt.extend_from_slice(disp_rgb); // 64..
+    pkt
+}
+
+fn write_shared_hud_shm(pkt: &[u8]) {
+    let tmp = format!("{SHARED_HUD_SHM_PATH}.tmp.{}", std::process::id());
+    if fs::write(&tmp, pkt).is_ok() {
+        let _ = fs::rename(&tmp, SHARED_HUD_SHM_PATH);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_and_classify_hud(
+    hef_path: &Path,
+    disp_w: u32,
+    disp_h: u32,
+) -> Result<(Vec<u8>, serde_json::Value), String> {
+    let t_cam = Instant::now();
+    let (full_w, full_h, full_rgb) = capture_rpicam_full_rgb(1600, 1200)?;
+    let cam_ms = t_cam.elapsed().as_secs_f64() * 1000.0;
+    let npu_224 = crop_box_average_rgb(&full_rgb, full_w, full_h, 224, 224);
+    let disp_rgb = crop_box_average_rgb(&full_rgb, full_w, full_h, disp_w, disp_h);
+    let (out_tensor, hw_us, _in_sz, out_sz) = run_hailo_hef_single_infer(hef_path, &npu_224)?;
+    let ts0_c = query_live_hailo_telemetry().map(|t| t.ts0_c).unwrap_or(0.0);
+    let mut indexed: Vec<(usize, u8)> = out_tensor[..out_sz].iter().copied().enumerate().collect();
+    indexed.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let hud_pkt = build_shared_hud_packet(
+        hw_us,
+        (ts0_c * 100.0).round() as i32,
+        &indexed,
+        disp_w,
+        disp_h,
+        &disp_rgb,
+    );
+    write_shared_hud_shm(&hud_pkt);
+
+    let (top1_idx, top1_sc) = indexed.first().copied().unwrap_or((0, 0));
+    let top1_lbl = if out_sz == 1000 {
+        imagenet_label(top1_idx)
+    } else {
+        "class"
+    };
+    let top3_json: Vec<serde_json::Value> = indexed
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(r, (cid, sc))| {
+            let lbl = if out_sz == 1000 { imagenet_label(*cid) } else { "class" };
+            let pct = ((*sc as f64) * 1000.0 / 255.0).round() / 10.0;
+            json!({
+                "rank": r + 1,
+                "class_id": *cid,
+                "label": lbl,
+                "score": *sc,
+                "confidence_pct": pct,
+            })
+        })
+        .collect();
+    let doc = json!({
+        "ok": true,
+        "camera": format!("imx708_noir ({full_w}x{full_h})"),
+        "npu": "HAILO10H @ 0001:01:00.0",
+        "model": hef_path.file_name().unwrap_or_default().to_string_lossy(),
+        "label": top1_lbl,
+        "class_id": top1_idx,
+        "confidence_pct": ((top1_sc as f64) * 1000.0 / 255.0).round() / 10.0,
+        "capture_ms": (cam_ms * 10.0).round() / 10.0,
+        "npu_ms": ((hw_us as f64) / 100.0).round() / 10.0,
+        "temp_c": ((ts0_c as f64) * 10.0).round() / 10.0,
+        "top3": top3_json,
+    });
+    Ok((hud_pkt, doc))
+}
+
 // ---------------------------------------------------------------------------
 // Capability-Gated `WASIp2` Hardware Bus (`hw:hailo[:<model.hef>]`)
 // ---------------------------------------------------------------------------
@@ -886,7 +1087,58 @@ impl HwBusCapability for LinuxHailoBus {
                         return Ok(cached[..take].to_vec());
                     }
                 }
+                if let Ok(bytes) = fs::read(SHARED_HUD_SHM_PATH) {
+                    let take = bytes.len().min(max_rx);
+                    return Ok(bytes[..take].to_vec());
+                }
                 Err("NoCachedCameraFrame".into())
+            }
+            0x06 | 0x07 => {
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = max_rx;
+                    Err("CSI camera + Hailo NPU capture is only supported on Linux".into())
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let is_json = tx[0] == 0x07;
+                    let disp_w = if tx.len() >= 5 {
+                        u16::from_le_bytes([tx[1], tx[2]]).clamp(64, 720) as u32
+                    } else {
+                        656
+                    };
+                    let disp_h = if tx.len() >= 5 {
+                        u16::from_le_bytes([tx[3], tx[4]]).clamp(64, 640) as u32
+                    } else {
+                        492
+                    };
+                    let hef_path = resolve_hailo_hef_path(self.model_token.as_deref(), false)
+                        .ok_or_else(|| {
+                            format!(
+                                "HailoHefNotFound: no vision .hef found in {}",
+                                default_hailo_models_dir().display()
+                            )
+                        })?;
+                    let (hud_pkt, json_doc) =
+                        capture_and_classify_hud(&hef_path, disp_w, disp_h)?;
+                    if let Ok(mut g) = self.last_cam_packet.lock() {
+                        *g = Some(hud_pkt.clone());
+                    }
+                    if is_json {
+                        let mut jb = json_doc.to_string().into_bytes();
+                        jb.truncate(max_rx);
+                        Ok(jb)
+                    } else {
+                        let take = hud_pkt.len().min(max_rx);
+                        Ok(hud_pkt[..take].to_vec())
+                    }
+                }
+            }
+            0x08 => {
+                let bytes = fs::read(SHARED_HUD_SHM_PATH)
+                    .map_err(|_| "NoSharedHudFrame".to_string())?;
+                let take = bytes.len().min(max_rx);
+                Ok(bytes[..take].to_vec())
             }
             other => Err(format!("HailoUnknownOpcode: 0x{other:02x}")),
         }
@@ -1449,15 +1701,16 @@ pub fn run_hailo_cli_command(args: &[String], has_help: bool) -> Result<(), Stri
                     (224, 224)
                 };
                 let t_cam = Instant::now();
-                let cam_res = capture_rpicam_ppm_rgb(cap_w, cap_h);
-                let cam_ms = t_cam.elapsed().as_secs_f64() * 1000.0;
-                let cam_rgb = match cam_res {
-                    Ok(rgb) => rgb,
+                let (full_w, full_h, full_rgb) = match capture_rpicam_full_rgb(cap_w, cap_h) {
+                    Ok(v) => v,
                     Err(e) => {
                         unsafe { (bridge.infer_close)(handle) };
                         return Err(e);
                     }
                 };
+                let cam_ms = t_cam.elapsed().as_secs_f64() * 1000.0;
+                let cam_rgb = crop_box_average_rgb(&full_rgb, full_w, full_h, cap_w, cap_h);
+                let preview_rgb = crop_box_average_rgb(&full_rgb, full_w, full_h, 656, 492);
                 let mut out_buf = vec![0u8; out_sz.max(1)];
                 let mut hw_us = 0u64;
                 let rc_r = unsafe {
@@ -1478,28 +1731,44 @@ pub fn run_hailo_cli_command(args: &[String], has_help: bool) -> Result<(), Stri
                 }
                 if let Some(ref dst) = out_file {
                     if dst.extension().and_then(|x| x.to_str()) == Some("png") {
-                        let png = askel_runtime::sigil::encode_rgb_png(cap_w, cap_h, &cam_rgb)?;
+                        let png = askel_runtime::sigil::encode_rgb_png(656, 492, &preview_rgb)?;
                         fs::write(dst, png).map_err(|e| format!("write {}: {e}", dst.display()))?;
                     } else {
-                        let mut ppm = format!("P6\n{cap_w} {cap_h}\n255\n").into_bytes();
-                        ppm.extend_from_slice(&cam_rgb);
+                        let mut ppm = String::from("P6\n656 492\n255\n").into_bytes();
+                        ppm.extend_from_slice(&preview_rgb);
                         fs::write(dst, ppm).map_err(|e| format!("write {}: {e}", dst.display()))?;
                     }
                 }
-                let _ = crate::term_gfx::maybe_emit_inline_chat_ppm(cap_w, cap_h, &cam_rgb);
+                let _ = crate::term_gfx::maybe_emit_inline_chat_ppm(656, 492, &preview_rgb);
                 let mut indexed: Vec<(usize, u8)> =
                     out_buf[..out_sz].iter().copied().enumerate().collect();
                 indexed.sort_by(|a, b| b.1.cmp(&a.1));
                 let top3: Vec<String> = indexed
                     .iter()
                     .take(3)
-                    .map(|(idx, sc)| format!("class#{idx}={sc}/255"))
+                    .map(|(idx, sc)| {
+                        let lbl = if out_sz == 1000 { imagenet_label(*idx) } else { "class" };
+                        let pct = (*sc as f64) * 100.0 / 255.0;
+                        format!("{lbl} ({pct:.1}%, #{idx})")
+                    })
                     .collect();
-                let temp_s = query_live_hailo_telemetry()
-                    .map(|t| format!(" · temp {:.1} C", t.ts0_c))
-                    .unwrap_or_default();
+                let ts0_c = query_live_hailo_telemetry().map(|t| t.ts0_c).unwrap_or(0.0);
+                let hud_pkt = build_shared_hud_packet(
+                    hw_us,
+                    (ts0_c * 100.0).round() as i32,
+                    &indexed,
+                    656,
+                    492,
+                    &preview_rgb,
+                );
+                write_shared_hud_shm(&hud_pkt);
+                let temp_s = if ts0_c > 0.0 {
+                    format!(" · temp {ts0_c:.1} C")
+                } else {
+                    String::new()
+                };
                 println!(
-                    "hailo cam · {} ({cap_w}x{cap_h}) · capture {cam_ms:.1} ms · npu {:.2} ms · top3=[{}]{temp_s}",
+                    "hailo cam · {} ({full_w}x{full_h} -> {cap_w}x{cap_h}) · capture {cam_ms:.1} ms · npu {:.2} ms · top3=[{}]{temp_s}",
                     hef_path.file_name().unwrap_or_default().to_string_lossy(),
                     (hw_us as f64) / 1000.0,
                     top3.join(", ")
