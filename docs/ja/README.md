@@ -6,7 +6,6 @@ Haskell のように、関数型 LLM 用の最小ランタイム。ハードウ�
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
   <a href="https://ko-fi.com/glassontin"><img src="https://img.shields.io/badge/Ko--fi-support-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
@@ -96,6 +95,16 @@ askel ui --root <tool>
 **マイクロ秒レベルの合成** 検証済みツールは `askel:tools/compose` を介して直接呼び合い、トークン生成を経由しません。純粋ツールは自動的に `(epoch, sha256, input)` メモ化されます。
 
 **ベアメタル移植性** 同一の `.wasm` バイナリは、現在は薄い Linux スーパーバイザ上で、将来はベアメタルカーネル上でも動作します。
+
+## Platforms and hardware
+
+![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+
+- **プラットフォーム:** ネイティブ `x86_64` と `aarch64` の Linux、`aarch64` macOS（Apple Silicon）、そして `x86_64` Windows（`WASIp2` サンドボックス、ゼロ `rustc` コンパイラ、署名済み `.ask` カートリッジ、3 つすべてでループバック Web UI）。
+- **計算ターゲット:** マルチ GPU テンソル並列 CUDA（`sm_80` から `sm_120`、`K=2 MTP`）、シングル GPU 量子化 Vulkan 1.0+ と MoltenVK、マルチスレッド CPU（`AVX-512` と ARM64 `NEON`）、さらに `#![no_std]` のベアメタル Blackwell `QMDV05_00` と `0xCAB5` CoW limb（[baremetal-gates.md](../baremetal-gates.md)）。
+- **I/O とシリコン（`askel:hw/bus`）:** 機能制御された Linux デバイスとヒューマンシートバス（`USB`、`SCSI SG_IO`、`HID`、`serial`、`I2C`、`SPI`、`GPIO`、`ALSA/PipeWire PCM`、`hw:tty`、`hw:gui`）、加えてゼロ `/dev` の決定論的 `.hwjsonl` 再生を Linux、macOS、Windows で提供。
 
 ## インストール
 

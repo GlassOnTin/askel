@@ -6,7 +6,6 @@ Haskell এর মতো, ফাংশনাল LLM গুলোর জন্য
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
   <a href="https://ko-fi.com/glassontin"><img src="https://img.shields.io/badge/Ko--fi-support-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
@@ -96,6 +95,16 @@ askel ui --root <tool>
 **মাইক্রোসেকেন্ড কম্পোজিশন।** যাচাই করা টুলগুলো সরাসরি `askel:tools/compose` এর মাধ্যমে একে অপরকে কল করে, টোকেন জেনারেশনের মাধ্যমে মধ্যবর্তী ডেটা রাউট না করে। শুদ্ধ টুলগুলো স্বয়ংক্রিয় `(epoch, sha256, input)` মেমোইজেশন ব্যবহার করে।
 
 **বেয়ার-মেটাল পোর্টেবিলিটি।** একই `.wasm` বাইনারি আজ পাতলা লিনাক্স সুপারভাইজরে এবং আগামীকাল বেয়ার-মেটাল কার্নেলে চালানো যায়।
+
+## Platforms and hardware
+
+![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+
+- **Platforms:** নেটিভ `x86_64` এবং `aarch64` লিনাক্স, `aarch64` macOS (Apple Silicon), এবং `x86_64` উইন্ডোজ (`WASIp2` স্যান্ডবক্স, শূন্য-`rustc` কম্পাইলার, স্বাক্ষরিত `.ask` কার্ট্রিজ, এবং তিনটি সিস্টেমে লুপব্যাক ওয়েব UI)।
+- **Compute targets:** মাল্টি-GPU টেনসর-প্যারালেল CUDA (`sm_80` থেকে `sm_120`, `K=2 MTP`), সিঙ্গল-GPU কোয়ান্টাইজড Vulkan 1.0+ এবং MoltenVK, মাল্টি-থ্রেডেড CPU (`AVX-512` এবং ARM64 `NEON`), পাশাপাশি `#![no_std]` বেয়ার-মেটাল Blackwell `QMDV05_00` এবং `0xCAB5` CoW লিম্ব ([baremetal-gates.md](../baremetal-gates.md))।
+- **I/O and silicon (`askel:hw/bus`):** ক্যাপাবিলিটি-গেটেড লিনাক্স ডিভাইস এবং হিউম্যান-সিট বাস (`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `hw:tty`, `hw:gui`), পাশাপাশি শূন্য-`/dev` নির্ধারিত `.hwjsonl` রেপ্লে লিনাক্স, macOS, এবং উইন্ডোজে।
 
 ## ইনস্টল
 

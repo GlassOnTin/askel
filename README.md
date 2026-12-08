@@ -6,7 +6,6 @@ Like Haskell, for functional LLMs. Minimal runtime for hardware-resident languag
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
   <a href="https://ko-fi.com/glassontin"><img src="https://img.shields.io/badge/Ko--fi-support-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
@@ -96,6 +95,16 @@ askel ui --root <tool>
 **Microsecond composition.** Verified tools call each other directly through `askel:tools/compose` without routing intermediate data back through token generation. Pure tools use automatic `(epoch, sha256, input)` memoization.
 
 **Bare-metal portability.** The same `.wasm` binary runs over a thin Linux supervisor today and a bare-metal kernel tomorrow.
+
+## Platforms and hardware
+
+![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+
+- **Platforms:** Native `x86_64` and `aarch64` Linux, `aarch64` macOS (Apple Silicon), and `x86_64` Windows (`WASIp2` sandbox, zero-`rustc` compilers, signed `.ask` cartridges, and loopback web UI on all three).
+- **Compute targets:** Multi-GPU tensor-parallel CUDA (`sm_80` to `sm_120`, `K=2 MTP`), single-GPU quantized Vulkan 1.0+ and MoltenVK, multi-threaded CPU (`AVX-512` and ARM64 `NEON`), plus a `#![no_std]` bare-metal Blackwell `QMDV05_00` and `0xCAB5` CoW limb ([baremetal-gates.md](docs/baremetal-gates.md)).
+- **I/O and silicon (`askel:hw/bus`):** Capability-gated Linux device and human-seat buses (`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `hw:tty`, `hw:gui`), plus zero-`/dev` deterministic `.hwjsonl` replay on Linux, macOS, and Windows.
 
 ## Install
 

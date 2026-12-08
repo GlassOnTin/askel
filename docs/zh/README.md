@@ -6,7 +6,6 @@
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
   <a href="https://ko-fi.com/glassontin"><img src="https://img.shields.io/badge/Ko--fi-support-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
@@ -96,6 +95,16 @@ askel ui --root <tool>
 **微秒级组合。** 已验证的工具通过 `askel:tools/compose` 直接相互调用，无需把中间数据路由回 token 生成阶段。纯工具使用自动的 `(epoch, sha256, input)` 记忆化。
 
 **裸金属可移植性。** 同一 `.wasm` 二进制今天可以在轻量 Linux 监督进程上运行，明天可以在裸金属内核上运行。
+
+## Platforms and hardware
+
+![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+
+- **平台：** 本地 `x86_64` 与 `aarch64` Linux，`aarch64` macOS（Apple Silicon），以及 `x86_64` Windows（`WASIp2` 沙箱、零 `rustc` 编译器、已签名 `.ask` 卡带，三者均提供回环 Web UI）。
+- **计算目标：** 多 GPU 张量并行 CUDA（`sm_80` 到 `sm_120`，`K=2 MTP`），单 GPU 量化 Vulkan 1.0+ 与 MoltenVK，多线程 CPU（`AVX-512` 与 ARM64 `NEON`），以及 `#![no_std]` 裸金属 Blackwell `QMDV05_00` 与 `0xCAB5` CoW limb（[baremetal-gates.md](../baremetal-gates.md)）。
+- **I/O 与硅层（`askel:hw/bus`）：** 受能力限制的 Linux 设备和人机总线（`USB`、`SCSI SG_IO`、`HID`、`serial`、`I2C`、`SPI`、`GPIO`、`ALSA/PipeWire PCM`、`hw:tty`、`hw:gui`），以及零 ` /dev` 确定性的 `.hwjsonl` 重放，支持 Linux、macOS 与 Windows。
 
 ## 安装
 

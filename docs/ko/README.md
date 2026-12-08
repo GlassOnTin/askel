@@ -6,7 +6,6 @@ Haskell처럼 함수형 LLM을 위한 최소 런타임. 하드웨어에 상주�
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
   <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
   <a href="https://ko-fi.com/glassontin"><img src="https://img.shields.io/badge/Ko--fi-support-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
@@ -96,6 +95,16 @@ askel ui --root <tool>
 **마이크로초 수준 조합.** 검증된 도구는 `askel:tools/compose` 를 통해 직접 호출되며, 토큰 생성으로 중간 데이터를 라우팅하지 않습니다. 순수 도구는 자동 `(epoch, sha256, input)` 메모이제이션을 사용합니다.
 
 **베어 메탈 이식성.** 동일한 `.wasm` 바이너리는 오늘은 얇은 Linux 슈퍼바이저 위에서, 내일은 베어 메탈 커널 위에서 실행됩니다.
+
+## Platforms and hardware
+
+![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+
+- **플랫폼:** 네이티브 `x86_64` 및 `aarch64` Linux, `aarch64` macOS(Apple Silicon), 그리고 `x86_64` Windows(`WASIp2` 샌드박스, 제로 `rustc` 컴파일러, 서명된 `.ask` 카트리지, 세 플랫폼 모두에서 루프백 웹 UI).
+- **컴퓨팅 대상:** 멀티-GPU 텐서-패럴렐 CUDA(`sm_80`부터 `sm_120`, `K=2 MTP`), 싱글-GPU 양자화 Vulkan 1.0+ 및 MoltenVK, 멀티스레드 CPU(`AVX-512`와 ARM64 `NEON`), 그리고 `#![no_std]` 베어메탈 Blackwell `QMDV05_00` 및 `0xCAB5` CoW 림([baremetal-gates.md](../baremetal-gates.md)).
+- **I/O 및 실리콘(`askel:hw/bus`):** 기능 제한 Linux 디바이스 및 인간-시트 버스(`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `hw:tty`, `hw:gui`), 그리고 제로 `/dev` 결정론적 `.hwjsonl` 재생을 Linux, macOS, Windows에서 지원.
 
 ## 설치
 
