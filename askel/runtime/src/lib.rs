@@ -33,6 +33,8 @@ pub mod v18_verify;
 pub mod v19_verify;
 pub mod v20_verify;
 pub mod v9_verify;
+pub mod vulkan_compute;
+pub mod vulkan_spirv;
 
 /// Read `ASKEL_<suffix>` from the process environment.
 pub fn askel_env(suffix: &str) -> Result<String, std::env::VarError> {

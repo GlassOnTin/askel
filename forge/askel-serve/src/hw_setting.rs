@@ -201,6 +201,7 @@ pub fn build_passive_setting_summary(tool_store: Option<&WasmToolStore>) -> Stri
     if !fb.is_empty() {
         buses.push(format!("fb({})", fb.join(",")));
     }
+    crate::hw_bus_wire::append_i2c_spi_passive_buses(&mut buses);
 
     let mut out = format!(
         "Setting: {cpu_name} ({logical_cores}T, {simd}), RAM {:.1}/{:.1} GiB avail, {gpu_str}, display={}\n",
@@ -228,7 +229,7 @@ pub fn build_passive_setting_summary(tool_store: Option<&WasmToolStore>) -> Stri
 }
 
 /// Passive (`0` subprocesses, `< 0.1 ms`) forge-tier probe: reports `"rustc+kernel"` when a
-/// `wasm32-wasip2` `rustc` sysroot exists on disk, or `"zero-rustc-kernel (pipe:/stream:/shader:; 0 rustc)"`
+/// `wasm32-wasip2` `rustc` sysroot exists on disk, or `"zero-rustc-kernel (pipe:/stream:/shader:/html:/svg:; 0 rustc)"`
 /// on compiler-free machines (or when `ASKEL_WASM_RUSTC` points to a missing/non-wasip2 toolchain).
 pub fn passive_forge_tier_label() -> &'static str {
     if let Ok(explicit) = crate::askel_env("WASM_RUSTC") {
@@ -244,7 +245,7 @@ pub fn passive_forge_tier_label() -> &'static str {
                 return "rustc+kernel";
             }
         }
-        return "zero-rustc-kernel (pipe:/stream:/shader:; 0 rustc)";
+        return "zero-rustc-kernel (pipe:/stream:/shader:/html:/svg:; 0 rustc)";
     }
     let rustup_home = env::var("RUSTUP_HOME")
         .ok()
@@ -271,7 +272,7 @@ pub fn passive_forge_tier_label() -> &'static str {
     {
         return "rustc+kernel";
     }
-    "zero-rustc-kernel (pipe:/stream:/shader:; 0 rustc)"
+    "zero-rustc-kernel (pipe:/stream:/shader:/html:/svg:; 0 rustc)"
 }
 
 fn append_inventory_line(
@@ -436,6 +437,7 @@ pub fn build_detailed_hw_scan_report(tool_store: Option<&WasmToolStore>) -> Stri
             out.push_str(&format!("  {:<26} SG_IO /dev/{sr} ({model})\n", "hw:cdrom"));
         }
     }
+    crate::hw_bus_wire::append_i2c_spi_scan_lines(&mut out);
 
     out.push_str("\nAmbient authority: 0 WASIp2 tools receive hardware access unless `--hw <spec>` (Clean branch) is passed.\n");
     out
@@ -466,7 +468,9 @@ mod tests {
                         !s.starts_with("/dev/ttyUSB")
                             && !s.starts_with("/dev/ttyACM")
                             && !s.starts_with("/dev/snd/")
-                            && !s.starts_with("/dev/gpiochip"),
+                            && !s.starts_with("/dev/gpiochip")
+                            && !s.starts_with("/dev/i2c-")
+                            && !s.starts_with("/dev/spidev"),
                         "passive probe must not hold open hardware device fd: {s}"
                     );
                 }

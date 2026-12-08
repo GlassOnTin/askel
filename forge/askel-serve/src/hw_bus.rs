@@ -19,8 +19,9 @@ use serde_json::json;
 use crate::hw_pcm::{detect_audio_sink_name, detect_audio_source_name, BoundedPcmAudio};
 use crate::hw_spec::{
     baud_to_termios_const, detect_sysfs_bus_path, parse_hw_bus_spec, resolve_gpio_device_node,
-    resolve_hidraw_device_node, resolve_serial_device_node, resolve_sg_device_node,
-    resolve_usb_device_node, ParsedBusSpec, O_NOCTTY_FLAG, O_NONBLOCK,
+    resolve_hidraw_device_node, resolve_i2c_device_node, resolve_serial_device_node,
+    resolve_sg_device_node, resolve_spi_device_node, resolve_usb_device_node, ParsedBusSpec,
+    O_NOCTTY_FLAG, O_NONBLOCK,
 };
 pub use crate::hw_spec::is_hw_bus_spec;
 #[cfg(target_os = "linux")]
@@ -177,6 +178,8 @@ enum BusKind {
     },
     Gpio,
     HidRaw,
+    I2c { bus_idx: u32, addr: Option<u16> },
+    Spi { bus_idx: u32, cs_idx: u32, speed_hz: u32, mode: u8, configured: AtomicBool },
 }
 
 /// Generic Linux raw kernel bus (`SG_IO`, `usbfs`, `termios` serial, `gpiochip` v2, `hidraw`) +
@@ -233,6 +236,11 @@ pub fn open_linux_hw_bus(spec: &str) -> Arc<dyn HwBusCapability> {
         ),
         ParsedBusSpec::Gpio { chip_idx } => (resolve_gpio_device_node(chip_idx), BusKind::Gpio),
         ParsedBusSpec::HidRaw { dev_idx } => (resolve_hidraw_device_node(dev_idx), BusKind::HidRaw),
+        ParsedBusSpec::I2c { bus_idx, addr } => (resolve_i2c_device_node(bus_idx), BusKind::I2c { bus_idx, addr }),
+        ParsedBusSpec::Spi { bus_idx, cs_idx, speed_hz, mode } => (
+            resolve_spi_device_node(bus_idx, cs_idx),
+            BusKind::Spi { bus_idx, cs_idx, speed_hz, mode, configured: AtomicBool::new(false) },
+        ),
         ParsedBusSpec::Replay { .. } => unreachable!(),
     };
 
@@ -563,8 +571,16 @@ impl LinuxRawPacketBus {
                     Ok((rc as u32).to_le_bytes().to_vec())
                 }
             }
+            0x03 => {
+                let fd = self.open_cached_fd(true, false)?;
+                crate::hw_bus_wire::xfer_usb_set_interface_fd(fd, claimed_mask, tx)
+            }
+            0x04 => {
+                let fd = self.open_cached_fd(true, false)?;
+                crate::hw_bus_wire::xfer_usb_iso_fd(fd, claimed_mask, tx, rx_len)
+            }
             other => Err(format!(
-                "UnsupportedUsbOp: 0x{other:02x} (expected 0x00 descriptors, 0x01 control, 0x02 bulk)"
+                "UnsupportedUsbOp: 0x{other:02x} (expected 0x00 desc, 0x01 ctrl, 0x02 bulk, 0x03 setiface, 0x04 iso)"
             )),
         }
     }
@@ -906,6 +922,19 @@ impl HwBusCapability for LinuxRawPacketBus {
                 "connected": self.dev_path.is_some(),
                 "device": dev_str,
             }),
+            BusKind::I2c { bus_idx, addr } => json!({
+                "bus": "i2c",
+                "spec": self.spec,
+                "connected": self.dev_path.is_some(),
+                "device": dev_str,
+                "bus_idx": bus_idx,
+                "addr": addr.map(|a| format!("0x{a:02x}")).unwrap_or_else(|| "dynamic".into()),
+            }),
+            BusKind::Spi { bus_idx, cs_idx, speed_hz, mode, .. } => json!({
+                "bus": "spi", "spec": self.spec, "connected": self.dev_path.is_some(),
+                "device": dev_str, "bus_idx": bus_idx, "cs_idx": cs_idx,
+                "speed_hz": speed_hz, "mode": mode,
+            }),
         };
         Ok(doc.to_string())
     }
@@ -937,6 +966,14 @@ impl HwBusCapability for LinuxRawPacketBus {
             BusKind::Serial { baud, configured } => self.xfer_serial(*baud, configured, tx, rx_len),
             BusKind::Gpio => self.xfer_gpio(tx, rx_len),
             BusKind::HidRaw => self.xfer_hidraw(tx, rx_len),
+            BusKind::I2c { addr, .. } => {
+                let fd = self.open_cached_fd(true, false)?;
+                crate::hw_bus_wire::xfer_i2c_fd(fd, *addr, tx, rx_len)
+            }
+            BusKind::Spi { speed_hz, mode, configured, .. } => {
+                let fd = self.open_cached_fd(true, false)?;
+                crate::hw_bus_wire::xfer_spi_fd(fd, *speed_hz, *mode, configured, tx, rx_len)
+            }
         }
     }
 
@@ -1031,6 +1068,18 @@ mod tests {
             "hw:pcm:16000:1",
             "hw:pcm:24000:1",
             "hw:audio:48000:2",
+            "hw:i2c",
+            "hw:i2c:0",
+            "hw:i2c:1:0x76",
+            "hw:i2c:i2c-0:48",
+            "hw:spi",
+            "hw:spi:0.0",
+            "hw:spi:0.1@8000000",
+            "hw:spi:1.0@10000000:mode3",
+            "hw:spi:spidev0.0:4000000:0",
+            "hw:usb-iso",
+            "hw:usb-iso:0483:f123",
+            "hw:usb-iso:001/004",
         ] {
             assert!(is_hw_bus_spec(ok_spec), "expected valid hw spec: {ok_spec}");
         }
@@ -1045,6 +1094,10 @@ mod tests {
             "hw:usb:1/2",
             "hw:gpio:../0",
             "hw:hidraw:999",
+            "hw:i2c:0:0x01",
+            "hw:i2c:0:0x7f",
+            "hw:spi:0.0@50",
+            "hw:spi:0.0@1000000:mode9",
         ] {
             assert!(
                 !is_hw_bus_spec(bad_spec),

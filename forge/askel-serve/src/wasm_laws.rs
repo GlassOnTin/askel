@@ -651,7 +651,7 @@ fn types_unify(out_ty: &str, in_ty: &str) -> bool {
     if in_ty == "unit" && matches!(out_ty, "unit" | "json" | "utf8") {
         return true;
     }
-    let text_family = ["utf8", "json", "svg", "csv", "hex"];
+    let text_family = ["utf8", "json", "svg", "html", "csv", "hex"];
     if (out_ty == "utf8" && text_family.contains(&in_ty))
         || (in_ty == "utf8" && text_family.contains(&out_ty))
     {

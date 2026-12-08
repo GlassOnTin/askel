@@ -39,7 +39,67 @@ pub(crate) enum ParsedBusSpec {
     Serial { dev_hint: Option<String>, baud: u32 },
     Gpio { chip_idx: u32 },
     HidRaw { dev_idx: Option<u32> },
+    I2c { bus_idx: u32, addr: Option<u16> },
+    Spi {
+        bus_idx: u32,
+        cs_idx: u32,
+        speed_hz: u32,
+        mode: u8,
+    },
     Replay { path: PathBuf },
+}
+
+fn parse_i2c_addr7(raw: &str) -> Option<u16> {
+    let hex = raw.strip_prefix("0x").unwrap_or(raw);
+    if hex.is_empty() || hex.len() > 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let addr = u16::from_str_radix(hex, 16).ok()?;
+    (0x03..=0x77).contains(&addr).then_some(addr)
+}
+
+fn parse_spi_spec_rest(rest: &str) -> Option<ParsedBusSpec> {
+    let (dev_part, cfg_opt) = if let Some((d, c)) = rest.split_once('@') {
+        (d, Some(c))
+    } else if let Some((d, c)) = rest.split_once(':') {
+        (d, Some(c))
+    } else {
+        (rest, None)
+    };
+    let dev_clean = dev_part.strip_prefix("spidev").unwrap_or(dev_part);
+    let (bus_s, cs_s) = dev_clean.split_once('.')?;
+    if !is_digits(bus_s, 2) || !is_digits(cs_s, 2) {
+        return None;
+    }
+    let bus_idx: u32 = bus_s.parse().ok()?;
+    let cs_idx: u32 = cs_s.parse().ok()?;
+    let (speed_hz, mode) = match cfg_opt {
+        None => (1_000_000u32, 0u8),
+        Some(cfg) => {
+            let (spd_s, mode_v) = match cfg.split_once(':') {
+                Some((s, m_raw)) => {
+                    let m_clean = m_raw.strip_prefix("mode").unwrap_or(m_raw);
+                    let m: u8 = m_clean.parse().ok()?;
+                    if m > 3 {
+                        return None;
+                    }
+                    (s, m)
+                }
+                None => (cfg, 0u8),
+            };
+            let spd: u32 = spd_s.parse().ok()?;
+            if !(1_000..=125_000_000).contains(&spd) {
+                return None;
+            }
+            (spd, mode_v)
+        }
+    };
+    Some(ParsedBusSpec::Spi {
+        bus_idx,
+        cs_idx,
+        speed_hz,
+        mode,
+    })
 }
 
 fn is_hex4(s: &str) -> bool {
@@ -125,7 +185,21 @@ pub(crate) fn parse_hw_bus_spec(spec: &str) -> Option<ParsedBusSpec> {
                 channels: 1,
             })
         }
-        "usb" => return Some(ParsedBusSpec::Usb { selector: None }),
+        "usb" | "usb-iso" => return Some(ParsedBusSpec::Usb { selector: None }),
+        "i2c" => {
+            return Some(ParsedBusSpec::I2c {
+                bus_idx: 0,
+                addr: None,
+            })
+        }
+        "spi" => {
+            return Some(ParsedBusSpec::Spi {
+                bus_idx: 0,
+                cs_idx: 0,
+                speed_hz: 1_000_000,
+                mode: 0,
+            })
+        }
         "serial" => {
             return Some(ParsedBusSpec::Serial {
                 dev_hint: None,
@@ -172,7 +246,10 @@ pub(crate) fn parse_hw_bus_spec(spec: &str) -> Option<ParsedBusSpec> {
             });
         }
     }
-    if let Some(rest) = lower.strip_prefix("usb:") {
+    if let Some(rest) = lower
+        .strip_prefix("usb:")
+        .or_else(|| lower.strip_prefix("usb-iso:"))
+    {
         if let Some((vid, pid)) = rest.split_once(':') {
             if is_hex4(vid) && is_hex4(pid) {
                 return Some(ParsedBusSpec::Usb {
@@ -233,6 +310,23 @@ pub(crate) fn parse_hw_bus_spec(spec: &str) -> Option<ParsedBusSpec> {
             });
         }
         return None;
+    }
+    if let Some(rest) = lower.strip_prefix("i2c:") {
+        let (bus_raw, addr) = match rest.split_once(':') {
+            Some((b, a)) => (b, Some(parse_i2c_addr7(a)?)),
+            None => (rest, None),
+        };
+        let bus_s = bus_raw.strip_prefix("i2c-").unwrap_or(bus_raw);
+        if is_digits(bus_s, 2) {
+            return Some(ParsedBusSpec::I2c {
+                bus_idx: bus_s.parse().ok()?,
+                addr,
+            });
+        }
+        return None;
+    }
+    if let Some(rest) = lower.strip_prefix("spi:") {
+        return parse_spi_spec_rest(rest);
     }
     if let Some(rest_orig) = body.get(7..).filter(|_| lower.starts_with("replay:")) {
         if !rest_orig.is_empty() {
@@ -415,6 +509,28 @@ pub(crate) fn resolve_hidraw_device_node(dev_idx: Option<u32>) -> Option<PathBuf
         }
     }
     None
+}
+
+pub(crate) fn resolve_i2c_device_node(bus_idx: u32) -> Option<PathBuf> {
+    if let Ok(env_dev) = crate::askel_env("HW_I2C_DEV") {
+        let p = PathBuf::from(env_dev.trim());
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let p = PathBuf::from(format!("/dev/i2c-{bus_idx}"));
+    p.exists().then_some(p)
+}
+
+pub(crate) fn resolve_spi_device_node(bus_idx: u32, cs_idx: u32) -> Option<PathBuf> {
+    if let Ok(env_dev) = crate::askel_env("HW_SPI_DEV") {
+        let p = PathBuf::from(env_dev.trim());
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let p = PathBuf::from(format!("/dev/spidev{bus_idx}.{cs_idx}"));
+    p.exists().then_some(p)
 }
 
 pub(crate) fn detect_sysfs_bus_path(dev_path: &Path) -> String {

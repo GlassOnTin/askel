@@ -193,6 +193,47 @@ pub mod askel_hw {
     pub fn hid_report_descriptor(max_len: u32) -> Result<Vec<u8>, String> {
         xfer(&[0x00], max_len.clamp(1, 4096))
     }
+
+    pub fn i2c_write_read(tx: &[u8], rx_len: u32) -> Result<Vec<u8>, String> {
+        xfer(tx, rx_len)
+    }
+
+    pub fn i2c_write_read_addr(addr: u8, tx: &[u8], rx_len: u32) -> Result<Vec<u8>, String> {
+        let mut pkt = Vec::with_capacity(1 + tx.len());
+        pkt.push(addr);
+        pkt.extend_from_slice(tx);
+        xfer(&pkt, rx_len)
+    }
+
+    pub fn spi_transfer(tx: &[u8], rx_len: u32) -> Result<Vec<u8>, String> {
+        xfer(tx, rx_len)
+    }
+
+    pub fn usb_set_interface(interface: u8, alt_setting: u8) -> Result<(), String> {
+        let _ = xfer(&[0x03, interface, alt_setting], 4)?;
+        Ok(())
+    }
+
+    pub fn usb_iso_in(ep: u8, pkt_size: u16, num_pkts: u16) -> Result<Vec<u8>, String> {
+        let [pl, ph] = pkt_size.to_le_bytes();
+        let [nl, nh] = num_pkts.to_le_bytes();
+        let cap = (pkt_size as u32).saturating_mul(num_pkts as u32);
+        xfer(&[0x04, ep | 0x80, pl, ph, nl, nh], cap)
+    }
+
+    pub fn usb_iso_out(ep: u8, pkt_size: u16, num_pkts: u16, data: &[u8]) -> Result<u32, String> {
+        let [pl, ph] = pkt_size.to_le_bytes();
+        let [nl, nh] = num_pkts.to_le_bytes();
+        let mut pkt = Vec::with_capacity(6 + data.len());
+        pkt.extend_from_slice(&[0x04, ep & !0x80, pl, ph, nl, nh]);
+        pkt.extend_from_slice(data);
+        let b = xfer(&pkt, 4)?;
+        Ok(if b.len() >= 4 {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            0
+        })
+    }
 }
 "#;
 

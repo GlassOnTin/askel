@@ -71,6 +71,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone)]
 struct CliConfig {
     prefer_gpu: bool,
+    prefer_vulkan: bool,
+    vulkan_device: Option<usize>,
     auto_hardware: bool,
     explicit_gpus: Option<String>,
     explicit_model: Option<PathBuf>,
@@ -93,6 +95,8 @@ impl Default for CliConfig {
     fn default() -> Self {
         Self {
             prefer_gpu: false,
+            prefer_vulkan: false,
+            vulkan_device: None,
             auto_hardware: false,
             explicit_gpus: None,
             explicit_model: None,
@@ -138,8 +142,10 @@ fn print_main_help() {
          \n\
          Options:\n\
          \x20 --auto, --auto-model        auto-select best Qwen model & backend (GPU sm_120 vs CPU) for this host\n\
-         \x20 --gpu                       use GPU qwen4exp backend (auto 3-GPU/2-GPU/1-GPU) instead of 0 MiB VRAM CPU\n\
-         \x20 --gpus <list>               explicit GPU ordinals (e.g. 0, 0,2, or 0,1,2; implies --gpu)\n\
+         \x20 --gpu                       use NVIDIA CUDA qwen4exp backend (auto 3-GPU/2-GPU/1-GPU) instead of 0 MiB VRAM CPU\n\
+         \x20 --gpus <list>               explicit NVIDIA GPU ordinals (e.g. 0, 0,2, or 0,1,2; implies --gpu)\n\
+         \x20 --vulkan                    use cross-vendor Vulkan 1.0 compute backend (AMD RADV / Intel ANV) for dense Qwen models\n\
+         \x20 --vulkan-device <idx>       explicit Vulkan physical device index (implies --vulkan)\n\
          \x20 --model <#|alias|path>      model index (#1), alias (0.5b, 1.5b, 8b, qwen4, qwen4-q8, 125b), or path\n\
          \x20 --ple <path>                explicit PLE / Engram companion GGUF path (overrides ASKEL_PLE)\n\
          \x20 --dir <dir>                 destination directory for `askel pull` (default: ~/.cache/askel/models)\n\
@@ -693,17 +699,40 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
             }
         }
     }
+    let mut drm_vk = Vec::new();
+    if let Ok(rd) = fs::read_dir("/sys/class/drm") {
+        let mut rnodes: Vec<String> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("renderD"))
+            .collect();
+        rnodes.sort();
+        for rn in rnodes {
+            let v = fs::read_to_string(format!("/sys/class/drm/{rn}/device/vendor"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(v.as_str(), "0x1002" | "0x8086") {
+                let lbl = if v == "0x1002" { "AMD" } else { "Intel" };
+                drm_vk.push(format!("{rn} ({lbl} {v})"));
+            }
+        }
+    }
     let nv_count = nv_rows.len();
-    if nv_rows.is_empty() && vfio_nv.is_empty() {
+    if nv_rows.is_empty() && vfio_nv.is_empty() && drm_vk.is_empty() {
         println!("  gpus:         none detected (CPU-only mode ready)");
     } else {
         println!(
-            "  gpus:         {} nvidia, {} vfio-pci",
+            "  gpus:         {} nvidia, {} vulkan-drm, {} vfio-pci",
             nv_rows.len(),
+            drm_vk.len(),
             vfio_nv.len()
         );
         for row in nv_rows {
             println!("    - {row}");
+        }
+        for vk_row in drm_vk {
+            println!("    - {vk_row} [Vulkan compute ready via --vulkan]");
         }
         for bdf in vfio_nv {
             println!("    - {bdf} (vfio-pci isolated)");
@@ -761,6 +790,39 @@ enum SessionOutcome {
 }
 
 fn resolve_startup_model_and_backend(cfg: &CliConfig) -> Result<(DiscoveredModel, bool), String> {
+    if cfg.prefer_vulkan {
+        let vk_devs = askel_runtime::vulkan_compute::VulkanComputeContext::probe_devices()?;
+        if vk_devs.is_empty() {
+            return Err("Vulkan backend requested (--vulkan), but 0 compute-capable Vulkan physical devices were detected.".into());
+        }
+        if let Some(want) = cfg.vulkan_device {
+            if !vk_devs.iter().any(|d| d.index == want) {
+                return Err(format!(
+                    "Vulkan device index {want} not found (available indices: {:?})",
+                    vk_devs.iter().map(|d| d.index).collect::<Vec<_>>()
+                ));
+            }
+        }
+        if cfg.explicit_model.is_some() {
+            let m = discover_any_model(false, cfg.explicit_model.as_deref())?;
+            if m.is_gpu_compatible() {
+                return Err(format!(
+                    "Vulkan backend (--vulkan) supports dense Qwen2.5/Qwen3 GGUF models; '{}' ({}) uses qwen4exp MoE/hybrid tensors (use --gpu for NVIDIA CUDA or omit --vulkan for CPU).",
+                    m.display_name, m.arch
+                ));
+            }
+            return Ok((m, false));
+        }
+        let dense: Vec<DiscoveredModel> = discover_all_models()
+            .into_iter()
+            .filter(|m| m.is_cpu_runnable() && !m.is_gpu_compatible())
+            .collect();
+        let hw = detect_host_profile(cfg);
+        if let Some(m) = select_best_model_for_hardware(&dense, false, &hw) {
+            return Ok((m, false));
+        }
+        return Err("No local dense Qwen2.5/Qwen3 GGUF model found for --vulkan (run `askel pull qwen2.5-1.5b`).".into());
+    }
     let hw = detect_host_profile(cfg);
     let env_model = askel_serve::askel_env("MODEL")
         .ok()
@@ -921,7 +983,14 @@ impl CpuSession {
         let model_sha = sha256_file_head4m(&discovered.path)?;
         let gguf = Arc::new(GgufFile::open(&discovered.path)?);
         let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
-        let model = QwenModel::from_gguf(gguf, cfg.threads)?;
+        let mut model = QwenModel::from_gguf_with_repack(
+            gguf,
+            cfg.threads,
+            !cfg.prefer_vulkan && askel_runtime::qwen_engine::cpu_repack_enabled(),
+        )?;
+        if cfg.prefer_vulkan {
+            let _ = model.attach_vulkan(cfg.vulkan_device)?;
+        }
         let orch = resolve_wasm(cfg).and_then(|p| WasmTurnOrchestrator::load(&p).ok());
         let tool_store = WasmToolStore::open_default().ok().map(Arc::new);
         let mut mgr = CpuWorkspaceManager::new(state_dir.clone())?;
@@ -1053,10 +1122,19 @@ impl CpuSession {
             .map(|b| format!(" ({b})"))
             .unwrap_or_default();
         let wake_tag = if woke { " · restored" } else { "" };
-        println!(
-            "askel {VERSION} · cpu · {} · 0 MiB VRAM",
-            self.discovered.display_name
-        );
+        if let Some(vk) = self.model.vulkan_device_info() {
+            println!(
+                "askel {VERSION} · vulkan · {} · {} ({})",
+                self.discovered.display_name,
+                vk.name,
+                vk.vendor_label()
+            );
+        } else {
+            println!(
+                "askel {VERSION} · cpu · {} · 0 MiB VRAM",
+                self.discovered.display_name
+            );
+        }
         println!(
             "workspace: {ws_name}{branch} · {toks} tok · {:.2} s{wake_tag} · type a prompt or /help",
             elapsed_ms / 1000.0
@@ -2717,6 +2795,17 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
     let _ = session.open_or_wake_dir(ws_dir, WorkspaceTaint::Clean)?;
     let mut stdout = io::stdout();
     let sigint = SigintTurnGuard::install();
+    let backend_badge = session
+        .model
+        .vulkan_device_info()
+        .map(|vk| {
+            if vk.name.starts_with(vk.vendor_label()) {
+                format!("vulkan: {}", vk.name)
+            } else {
+                format!("vulkan: {} {}", vk.vendor_label(), vk.name)
+            }
+        })
+        .unwrap_or_else(|| "0 MiB VRAM".to_string());
     if let Some(ref orch) = session.orch {
         let m = session.mgr.ask_streaming_with_tools_cancellable(
             prompt,
@@ -2737,12 +2826,12 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
             println!("\n^C (turn cancelled; workspace state preserved)");
         } else if m.tool_steps > 0 {
             println!(
-                "\n({} tok · {:.1} tok/s · {} tool step(s) · 0 MiB VRAM)",
+                "\n({} tok · {:.1} tok/s · {} tool step(s) · {backend_badge})",
                 m.out_tokens, m.decode_tok_s, m.tool_steps
             );
         } else {
             println!(
-                "\n({} tok · {:.1} tok/s · 0 MiB VRAM)",
+                "\n({} tok · {:.1} tok/s · {backend_badge})",
                 m.out_tokens, m.decode_tok_s
             );
         }
@@ -2754,7 +2843,7 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
                 let _ = stdout.flush();
             })?;
         println!(
-            "\n({} tok · {:.1} tok/s · 0 MiB VRAM)",
+            "\n({} tok · {:.1} tok/s · {backend_badge})",
             m.out_tokens, m.decode_tok_s
         );
     }
@@ -2799,6 +2888,19 @@ pub(crate) fn run() -> Result<(), String> {
             "--gpus" if i + 1 < raw_args.len() => {
                 cfg.prefer_gpu = true;
                 cfg.explicit_gpus = Some(raw_args[i + 1].clone());
+                i += 2;
+            }
+            "--vulkan" => {
+                cfg.prefer_vulkan = true;
+                i += 1;
+            }
+            "--vulkan-device" if i + 1 < raw_args.len() => {
+                cfg.prefer_vulkan = true;
+                cfg.vulkan_device = Some(
+                    raw_args[i + 1]
+                        .parse::<usize>()
+                        .map_err(|e| format!("invalid --vulkan-device: {e}"))?,
+                );
                 i += 2;
             }
             "--no-save" => {

@@ -16,6 +16,9 @@ pub use crate::wasm_kernel_codegen::compile_zero_rustc_wasip2;
 /// Returns `true` when `source` uses the zero-`rustc` functional kernel / pipeline notation
 /// (`pipe:`, `stream:`, or `shader:` on its first non-empty, non-`//` comment line).
 pub fn is_zero_rustc_kernel_source(source: &str) -> bool {
+    if crate::wasm_static_codegen::is_zero_rustc_markup_source(source) {
+        return true;
+    }
     for line in source.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with("//") || t.starts_with('#') {
@@ -608,6 +611,22 @@ pub fn validate_and_describe_zero_rustc_kernel(
     description: &str,
 ) -> Result<String, String> {
     use crate::wasm_laws::{check_pipe_compatibility, ArrowSig};
+    if let Some(res) = crate::wasm_static_codegen::describe_zero_rustc_markup(source) {
+        let (kind, uses_stdin) = res?;
+        let in_ty = if uses_stdin { "utf8" } else { "unit" };
+        let (out_ty, fallback) = match kind {
+            crate::wasm_static_codegen::MarkupKind::Html => ("html", "Zero-rustc WASIp2 HTML UI"),
+            crate::wasm_static_codegen::MarkupKind::Svg => ("svg", "Zero-rustc WASIp2 SVG view"),
+        };
+        let trimmed = description.trim();
+        return Ok(if trimmed.is_empty() {
+            format!("[{in_ty} -> {out_ty}] {fallback}")
+        } else if trimmed.starts_with('[') && trimmed.contains("->") {
+            trimmed.to_string()
+        } else {
+            format!("[{in_ty} -> {out_ty}] {trimmed}")
+        });
+    }
     let ir = parse_kernel_ir(source)?;
     let (in_ty, out_ty, fallback) = match &ir {
         KernelIr::Shader { width, height, .. } => (

@@ -57,7 +57,7 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/askel-bwrap-test --selfcheck
 
-      - name: Run V45-V63 CPU-safe verification checks
+      - name: Run V45-V64 CPU-safe verification checks
         run: |
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v45-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v46-verify
@@ -78,6 +78,7 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v61-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v62-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v63-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v64-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
           CUDA_VISIBLE_DEVICES="" ./target/release/askel doctor
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tour --no-gfx
@@ -98,7 +99,7 @@ jobs:
       - name: Audit askel-runtime dynamic library purity
         run: |
           ldd target/release/askel-runtime
-          if ldd target/release/askel-runtime | grep -E 'libcuda|libpython|libssl|libstdc'; then
+          if ldd target/release/askel-runtime | grep -E 'libcuda|libvulkan|libpython|libssl|libstdc'; then
             echo "ERROR: forbidden dynamic dependency linked into askel-runtime"
             exit 1
           fi

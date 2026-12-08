@@ -559,6 +559,9 @@ fn emit_copy_static(f: &mut Function, dst_local: u32, (s_ptr, s_len): (i32, i32)
 /// Compile a zero-`rustc` functional kernel (`pipe:`, `stream:`, `shader:`) directly into a
 /// spec-compliant `WASIp2` component byte vector (`wasi:cli/command@0.2.0`).
 pub fn compile_zero_rustc_wasip2(source: &str) -> Result<(Vec<u8>, f64), String> {
+    if crate::wasm_static_codegen::is_zero_rustc_markup_source(source) {
+        return crate::wasm_static_codegen::compile_zero_rustc_markup_wasip2(source);
+    }
     let t0 = Instant::now();
     let ir = parse_kernel_ir(source)?;
     let mode = match &ir {

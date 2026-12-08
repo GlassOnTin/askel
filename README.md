@@ -56,7 +56,7 @@ $ askel pack scope -o scope.ask
 packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, payload_sha256=7d3d114bcda2, 0 ambient hw grants)
 ```
 
-Run `askel tool forge --help` for the built-in `stream:`, `pipe:`, and `shader:` (`0..255` RGB byte scale) DSL reference, and `askel tool sdk` for the auto-injected Rust `WASIp2` guest APIs (`askel_blobs`, `askel_tools`, `askel_hw`) and `CAS` commands (`askel tool blob-put -q <file>`, `askel tool blobs`).
+Run `askel tool forge --help` for the built-in `stream:`, `pipe:`, `shader:` (`0..255` RGB byte scale), `html:`, and `svg:` DSL reference, and `askel tool sdk` for the auto-injected Rust `WASIp2` guest APIs (`askel_blobs`, `askel_tools`, `askel_hw`) and `CAS` commands (`askel tool blob-put -q <file>`, `askel tool blobs`).
 
 ## Why WebAssembly
 
@@ -87,7 +87,7 @@ askel pull qwen2.5-1.5b   # or: askel pull qwen4
 askel --auto
 ```
 
-To deploy without a Rust compiler on target hosts (`askel` ships a 9-tool `WASIp2` Starter Orchestra and compiles `pipe:`, `stream:`, and `shader:` `.wasm` components in-process with `0` `rustc`; host `rustc` `wasm32-wasip2` is only needed for custom general-purpose Rust `.wasm` tools), package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` (SHA-256 verified before extraction).
+To deploy without a Rust compiler on target hosts (`askel` ships a 9-tool `WASIp2` Starter Orchestra and compiles `pipe:`, `stream:`, `shader:`, `html:`, and `svg:` `.wasm` components in-process with `0` `rustc`; host `rustc` `wasm32-wasip2` is only needed for custom general-purpose Rust `.wasm` tools), package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` (SHA-256 verified before extraction).
 
 ## Pros and cons vs. a conventional OS + agent
 
@@ -102,11 +102,9 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 
 **Cons**
 
-- Linux only (`x86_64` and `aarch64`, plus `bubblewrap`); the bare-metal microVM path covers GPU compute queues while everyday host housekeeping stays on Linux. Zero-`rustc` `.wasm` forging covers typed `pipe:`, `stream:` DSP/CSV/PCM/CAS, and `shader:` `P6` kernels, while arbitrary custom Rust `.wasm` tools still invoke `rustc` (`wasm32-wasip2`). `aarch64` has been verified under `qemu-aarch64` rather than benchmarked on physical ARM silicon.
-- `Qwen2.5`, `Qwen3`, and `Qwen4` run on CPU at `0 MiB` VRAM, and `qwen4_cuda.fatbin` builds native SASS for NVIDIA `sm_80` through `sm_120` (`Ampere` to `Blackwell`), though physical GPU benchmarks so far are on `sm_120` (`RTX 5090`). AMD and Apple GPUs are unsupported.
-- Raw hardware passthrough (`askel:hw/bus`) covers `SG_IO`, `usbfs` control/bulk/interrupt, `hidraw`, `termios` serial, `gpiochip` v2, framebuffers, cameras, and PCM audio capture and playback; `I2C`, `SPI`, and isochronous USB transfers are not wired yet.
-- Local model capability is bounded by your RAM and VRAM; prefill leads `llama.cpp` by `18-73%`, CPU decode sits within `0-3%`, and 3-GPU `125B` pipeline-parallel decode runs at `99.2-114.6 tok/s` with lossless `K=2 MTP` (`+7%` to `+25%` vs `llama.cpp` at `91.6-92.7 tok/s`, or `90.6-103.7 tok/s` at non-speculative `K=1`).
-- Tools are self-contained `WASIp2` components and do not wrap mutable desktop apps or host shell scripts.
+- Linux only (`x86_64` and `aarch64`, plus `bubblewrap`), with no macOS or Windows port; `aarch64` is verified under `qemu-aarch64` rather than benchmarked on physical ARM silicon.
+- Full `Qwen4` MoE and `K=2 MTP` CUDA-graph pipelines require NVIDIA `sm_80` to `sm_120` GPUs (physically benchmarked on `sm_120` RTX 5090), while cross-vendor Vulkan compute (`--vulkan`, verified on AMD Radeon `RADV`) covers single-GPU dense `Qwen2.5` and `Qwen3` models; Apple Metal is unsupported.
+- Local reasoning scales with your RAM and VRAM, general-purpose Rust `.wasm` tools beyond `pipe:`/`stream:`/`shader:`/`html:`/`svg:` invoke `rustc` (`wasm32-wasip2`), and tools do not wrap mutable desktop apps or host shell scripts.
 
 ## Proofs, trust, and license
 
@@ -114,4 +112,4 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 - **Cartridge trust:** `askel unpack <file.ask>` verifies `ML-DSA-65` + SHA-256 integrity (`PayloadTampered` on any byte flip), rejects unknown external keys by default (`UntrustedAuthor` unless `--trust-pubkey <64hex>` or `--trust-author` is passed), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access (`--hw <spec>` remains explicit at runtime).
 - **License boundary:** The Askel host runtime is `AGPL-3.0-or-later`. Independent `.wasm` tools and `.ask` cartridges that you build and exchange over standard `WASIp2` / stdio interfaces carry your own chosen license.
 
-Copyright (C) 2026 GlassOnTin. Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V63](forge/verification/), [NOTICE](NOTICE), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V64](forge/verification/), [NOTICE](NOTICE), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
