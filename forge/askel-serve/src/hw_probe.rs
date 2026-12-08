@@ -272,7 +272,11 @@ pub(crate) fn passive_edge_accel_summary() -> Option<String> {
                     "0x2864" => "Hailo-8/8L AI HAT+ [1e60:2864]",
                     _ => "Hailo PCIe NPU [1e60]",
                 };
-                parts.push(format!("{name}@{bdf}"));
+                if Path::new("/dev/hailo0").exists() {
+                    parts.push(format!("{name}@{bdf} [/dev/hailo0]"));
+                } else {
+                    parts.push(format!("{name}@{bdf}"));
+                }
             }
         }
     }

@@ -1304,6 +1304,1094 @@ pub fn run_interactive_tty_gfx(
     )
 }
 
+// ---------------------------------------------------------------------------
+// Direct Linux Framebuffer (`/dev/fb0`) + `evdev` Capacitive Touch Backend
+// ---------------------------------------------------------------------------
+
+/// Framebuffer pixel bitfield layout (`16`-bpp RGB565, `24`-bpp RGB/BGR, or `32`-bpp XRGB/BGRX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FbPixelFormat {
+    pub bits_per_pixel: u32,
+    pub red_offset: u32,
+    pub red_length: u32,
+    pub green_offset: u32,
+    pub green_length: u32,
+    pub blue_offset: u32,
+    pub blue_length: u32,
+}
+
+impl FbPixelFormat {
+    pub const fn xrgb8888() -> Self {
+        Self {
+            bits_per_pixel: 32,
+            red_offset: 16,
+            red_length: 8,
+            green_offset: 8,
+            green_length: 8,
+            blue_offset: 0,
+            blue_length: 8,
+        }
+    }
+
+    #[inline]
+    pub fn bytes_per_pixel(self) -> usize {
+        ((self.bits_per_pixel as usize) + 7) / 8
+    }
+
+    #[inline]
+    pub fn is_standard_xrgb8888(self) -> bool {
+        self.bits_per_pixel == 32
+            && self.red_offset == 16
+            && self.red_length == 8
+            && self.green_offset == 8
+            && self.green_length == 8
+            && self.blue_offset == 0
+            && self.blue_length == 8
+    }
+
+    #[inline]
+    pub fn pack_pixel(self, r: u8, g: u8, b: u8) -> u32 {
+        if self.is_standard_xrgb8888() {
+            return ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        }
+        let scale = |v: u8, len: u32, off: u32| -> u32 {
+            if len == 0 || len > 16 || off >= 32 {
+                0
+            } else if len >= 8 {
+                (v as u32) << (off + (len - 8))
+            } else {
+                ((v as u32) >> (8 - len)) << off
+            }
+        };
+        scale(r, self.red_length, self.red_offset)
+            | scale(g, self.green_length, self.green_offset)
+            | scale(b, self.blue_length, self.blue_offset)
+    }
+}
+
+/// Centered aspect-preserving destination rectangle on a `fb_w x fb_h` physical panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FbViewport {
+    pub dst_x: u32,
+    pub dst_y: u32,
+    pub dst_w: u32,
+    pub dst_h: u32,
+}
+
+/// Compute aspect-preserving centered viewport on `(fb_w, fb_h)` for a `(src_w, src_h)` `P6` frame.
+/// When `(src_w, src_h)` shares the panel aspect ratio (for example `360x640` on the `720x1280`
+/// Raspberry Pi Touch Display 2), this yields an exact `2x` integer full-panel fill (`0, 0, 720, 1280`).
+pub fn compute_fb_viewport(fb_w: u32, fb_h: u32, src_w: u32, src_h: u32) -> FbViewport {
+    let fw = fb_w.max(1);
+    let fh = fb_h.max(1);
+    if src_w == 0 || src_h == 0 {
+        return FbViewport {
+            dst_x: 0,
+            dst_y: 0,
+            dst_w: fw,
+            dst_h: fh,
+        };
+    }
+    let (dst_w, dst_h) = if (fw as u64) * (src_h as u64) <= (fh as u64) * (src_w as u64) {
+        let h = (((fw as u64) * (src_h as u64)) / (src_w as u64)).clamp(1, fh as u64) as u32;
+        (fw, h)
+    } else {
+        let w = (((fh as u64) * (src_w as u64)) / (src_h as u64)).clamp(1, fw as u64) as u32;
+        (w, fh)
+    };
+    FbViewport {
+        dst_x: (fw - dst_w) / 2,
+        dst_y: (fh - dst_h) / 2,
+        dst_w,
+        dst_h,
+    }
+}
+
+/// Inverse-map a physical screen pixel `(fb_x, fb_y)` back onto `(0..frame_w-1, 0..frame_h-1)`.
+pub fn map_fb_pixel_to_frame(
+    fb_x: u32,
+    fb_y: u32,
+    fb_w: u32,
+    fb_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+) -> (u32, u32) {
+    if frame_w == 0 || frame_h == 0 {
+        return (0, 0);
+    }
+    let vp = compute_fb_viewport(fb_w, fb_h, frame_w, frame_h);
+    let rel_x = fb_x.saturating_sub(vp.dst_x).min(vp.dst_w.saturating_sub(1));
+    let rel_y = fb_y.saturating_sub(vp.dst_y).min(vp.dst_h.saturating_sub(1));
+    let px = ((rel_x as u64 * frame_w as u64) / (vp.dst_w.max(1) as u64))
+        .min(frame_w.saturating_sub(1) as u64) as u32;
+    let py = ((rel_y as u64 * frame_h as u64) / (vp.dst_h.max(1) as u64))
+        .min(frame_h.saturating_sub(1) as u64) as u32;
+    (px, py)
+}
+
+#[inline]
+fn write_packed_fb_pixel(dst: &mut [u8], bpp_bytes: usize, packed: u32) {
+    let le = packed.to_le_bytes();
+    match bpp_bytes {
+        4 => dst.copy_from_slice(&le),
+        3 => dst.copy_from_slice(&le[..3]),
+        2 => dst.copy_from_slice(&le[..2]),
+        _ => {}
+    }
+}
+
+/// Blit an `RGB8` `P6` image (`src_w x src_h`) into a linear framebuffer byte slice (`fb_w x fb_h`,
+/// `stride_bytes` bytes per scanline) with nearest-neighbor scaling and `#080c12` letterbox fill.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgb_to_fb_buffer(
+    dst: &mut [u8],
+    fb_w: u32,
+    fb_h: u32,
+    stride_bytes: usize,
+    fmt: FbPixelFormat,
+    src_w: u32,
+    src_h: u32,
+    rgb: &[u8],
+) -> Result<FbViewport, String> {
+    let bpp_bytes = fmt.bytes_per_pixel();
+    if !matches!(bpp_bytes, 2..=4) {
+        return Err(format!(
+            "unsupported framebuffer bits_per_pixel={} (expected 16, 24, or 32)",
+            fmt.bits_per_pixel
+        ));
+    }
+    let fw = fb_w as usize;
+    let fh = fb_h as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    if fw == 0 || fh == 0 || sw == 0 || sh == 0 || rgb.len() != sw * sh * 3 {
+        return Err(format!(
+            "invalid blit dimensions src={src_w}x{src_h} (rgb={}) -> fb={fb_w}x{fb_h}",
+            rgb.len()
+        ));
+    }
+    if stride_bytes < fw * bpp_bytes || dst.len() < fh * stride_bytes {
+        return Err(format!(
+            "framebuffer buffer too small: len={} < {} * {stride_bytes}",
+            dst.len(),
+            fh
+        ));
+    }
+
+    let vp = compute_fb_viewport(fb_w, fb_h, src_w, src_h);
+    let dx0 = vp.dst_x as usize;
+    let dy0 = vp.dst_y as usize;
+    let dw = vp.dst_w as usize;
+    let dh = vp.dst_h as usize;
+    let border_px = fmt.pack_pixel(8, 12, 18);
+
+    // Precompute source X byte offsets (`sx * 3`) once per frame so inner loop is division-free.
+    let mut x_off = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx = (dx * sw / dw).min(sw - 1);
+        x_off.push(sx * 3);
+    }
+
+    let fast_xrgb = fmt.is_standard_xrgb8888();
+    for fy in 0..fh {
+        let row = &mut dst[fy * stride_bytes..fy * stride_bytes + fw * bpp_bytes];
+        if fy < dy0 || fy >= dy0 + dh {
+            for px in row.chunks_exact_mut(bpp_bytes) {
+                write_packed_fb_pixel(px, bpp_bytes, border_px);
+            }
+            continue;
+        }
+        if dx0 > 0 {
+            for px in row[..dx0 * bpp_bytes].chunks_exact_mut(bpp_bytes) {
+                write_packed_fb_pixel(px, bpp_bytes, border_px);
+            }
+        }
+        let dy = fy - dy0;
+        let sy = (dy * sh / dh).min(sh - 1);
+        let src_row = &rgb[sy * sw * 3..(sy + 1) * sw * 3];
+        let active = &mut row[dx0 * bpp_bytes..(dx0 + dw) * bpp_bytes];
+        if fast_xrgb {
+            for (px, &so) in active.chunks_exact_mut(4).zip(x_off.iter()) {
+                px[0] = src_row[so + 2];
+                px[1] = src_row[so + 1];
+                px[2] = src_row[so];
+                px[3] = 0;
+            }
+        } else {
+            for (px, &so) in active.chunks_exact_mut(bpp_bytes).zip(x_off.iter()) {
+                let packed = fmt.pack_pixel(src_row[so], src_row[so + 1], src_row[so + 2]);
+                write_packed_fb_pixel(px, bpp_bytes, packed);
+            }
+        }
+        if dx0 + dw < fw {
+            for px in row[(dx0 + dw) * bpp_bytes..].chunks_exact_mut(bpp_bytes) {
+                write_packed_fb_pixel(px, bpp_bytes, border_px);
+            }
+        }
+    }
+    Ok(vp)
+}
+
+/// Decoded input event from `evdev` capacitive touch / pointer devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FbInputEvent {
+    Quit,
+    Pointer {
+        kind: &'static str, // "pointerdown" | "pointermove" | "pointerup"
+        fb_x: u32,
+        fb_y: u32,
+        button: u8,
+    },
+}
+
+/// Atomic `SYN_REPORT`-synchronized `evdev` touch & mouse state machine.
+/// Deduplicates hybrid Type-B Multitouch (`ABS_MT_TRACKING_ID` + `ABS_MT_POSITION_X/Y`) and
+/// legacy single-touch (`BTN_TOUCH` + `ABS_X/Y`) packets emitted together by controllers such as
+/// the Goodix `11-005d` Capacitive TouchScreen on Raspberry Pi Touch Display 2.
+#[derive(Debug, Clone)]
+pub struct EvdevTouchTracker {
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    fb_w: u32,
+    fb_h: u32,
+    active_slot: i32,
+    cur_raw_x: i32,
+    cur_raw_y: i32,
+    touch_down: bool,
+    pending_down: bool,
+    pending_up: bool,
+    pending_move: bool,
+}
+
+impl EvdevTouchTracker {
+    pub fn new(min_x: i32, max_x: i32, min_y: i32, max_y: i32, fb_w: u32, fb_h: u32) -> Self {
+        let cx = min_x + (max_x.saturating_sub(min_x)) / 2;
+        let cy = min_y + (max_y.saturating_sub(min_y)) / 2;
+        Self {
+            min_x,
+            max_x: max_x.max(min_x + 1),
+            min_y,
+            max_y: max_y.max(min_y + 1),
+            fb_w: fb_w.max(1),
+            fb_h: fb_h.max(1),
+            active_slot: 0,
+            cur_raw_x: cx,
+            cur_raw_y: cy,
+            touch_down: false,
+            pending_down: false,
+            pending_up: false,
+            pending_move: false,
+        }
+    }
+
+    fn scale_coords(&self) -> (u32, u32) {
+        let span_x = (self.max_x - self.min_x).max(1) as u64;
+        let span_y = (self.max_y - self.min_y).max(1) as u64;
+        let clamped_x = (self.cur_raw_x - self.min_x).clamp(0, span_x as i32) as u64;
+        let clamped_y = (self.cur_raw_y - self.min_y).clamp(0, span_y as i32) as u64;
+        let fx = if self.fb_w <= 1 {
+            0
+        } else {
+            ((clamped_x * (self.fb_w - 1) as u64 + span_x / 2) / span_x) as u32
+        };
+        let fy = if self.fb_h <= 1 {
+            0
+        } else {
+            ((clamped_y * (self.fb_h - 1) as u64 + span_y / 2) / span_y) as u32
+        };
+        (fx.min(self.fb_w - 1), fy.min(self.fb_h - 1))
+    }
+
+    /// Feed one raw `(type_, code, value)` `input_event` triple, appending committed events to `out`
+    /// when `EV_SYN` (`SYN_REPORT`) arrives.
+    pub fn push_raw_event(&mut self, type_: u16, code: u16, value: i32, out: &mut Vec<FbInputEvent>) {
+        const EV_SYN: u16 = 0x00;
+        const EV_KEY: u16 = 0x01;
+        const EV_REL: u16 = 0x02;
+        const EV_ABS: u16 = 0x03;
+
+        const SYN_REPORT: u16 = 0x00;
+        const KEY_ESC: u16 = 1;
+        const KEY_Q: u16 = 16;
+        const BTN_LEFT: u16 = 0x110;
+        const BTN_TOUCH: u16 = 0x14a;
+
+        const REL_X: u16 = 0x00;
+        const REL_Y: u16 = 0x01;
+
+        const ABS_X: u16 = 0x00;
+        const ABS_Y: u16 = 0x01;
+        const ABS_MT_SLOT: u16 = 0x2f;
+        const ABS_MT_POSITION_X: u16 = 0x35;
+        const ABS_MT_POSITION_Y: u16 = 0x36;
+        const ABS_MT_TRACKING_ID: u16 = 0x39;
+
+        match type_ {
+            EV_ABS => match code {
+                ABS_MT_SLOT => self.active_slot = value,
+                ABS_MT_TRACKING_ID if self.active_slot == 0 => {
+                    if value >= 0 && !self.touch_down {
+                        self.touch_down = true;
+                        self.pending_down = true;
+                    } else if value < 0 && self.touch_down {
+                        self.touch_down = false;
+                        self.pending_up = true;
+                    }
+                }
+                ABS_MT_POSITION_X if self.active_slot == 0 => {
+                    self.cur_raw_x = value;
+                    self.pending_move = true;
+                }
+                ABS_MT_POSITION_Y if self.active_slot == 0 => {
+                    self.cur_raw_y = value;
+                    self.pending_move = true;
+                }
+                ABS_X => {
+                    self.cur_raw_x = value;
+                    self.pending_move = true;
+                }
+                ABS_Y => {
+                    self.cur_raw_y = value;
+                    self.pending_move = true;
+                }
+                _ => {}
+            },
+            EV_REL => match code {
+                REL_X => {
+                    self.cur_raw_x = (self.cur_raw_x + value).clamp(self.min_x, self.max_x);
+                    self.pending_move = true;
+                }
+                REL_Y => {
+                    self.cur_raw_y = (self.cur_raw_y + value).clamp(self.min_y, self.max_y);
+                    self.pending_move = true;
+                }
+                _ => {}
+            },
+            EV_KEY => match code {
+                BTN_TOUCH | BTN_LEFT => {
+                    if value == 1 && !self.touch_down {
+                        self.touch_down = true;
+                        self.pending_down = true;
+                    } else if value == 0 && self.touch_down {
+                        self.touch_down = false;
+                        self.pending_up = true;
+                    }
+                }
+                KEY_ESC | KEY_Q if value == 1 => {
+                    out.push(FbInputEvent::Quit);
+                }
+                _ => {}
+            },
+            EV_SYN if code == SYN_REPORT => {
+                let (fb_x, fb_y) = self.scale_coords();
+                if self.pending_down {
+                    out.push(FbInputEvent::Pointer {
+                        kind: "pointerdown",
+                        fb_x,
+                        fb_y,
+                        button: 0,
+                    });
+                    if self.pending_up {
+                        out.push(FbInputEvent::Pointer {
+                            kind: "pointerup",
+                            fb_x,
+                            fb_y,
+                            button: 0,
+                        });
+                    }
+                } else if self.pending_up {
+                    out.push(FbInputEvent::Pointer {
+                        kind: "pointerup",
+                        fb_x,
+                        fb_y,
+                        button: 0,
+                    });
+                } else if self.pending_move && self.touch_down {
+                    out.push(FbInputEvent::Pointer {
+                        kind: "pointermove",
+                        fb_x,
+                        fb_y,
+                        button: 0,
+                    });
+                }
+                self.pending_down = false;
+                self.pending_up = false;
+                self.pending_move = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Summary metrics from a direct Linux framebuffer `/gfx <tool> fb` session.
+#[derive(Debug, Clone)]
+pub struct FbGfxSessionStats {
+    pub fb_path: String,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub bits_per_pixel: u32,
+    pub touch_devices: Vec<String>,
+    pub frames_rendered: u64,
+    pub events_dispatched: u64,
+    pub last_state: Value,
+}
+
+/// Deterministic event-driven framebuffer `/gfx` loop writing raw scanout bytes via `commit_fb`
+/// (shared by live `/dev/fb0` hardware scanout and CI/unit verification).
+#[allow(clippy::too_many_arguments)]
+pub fn run_fbdev_gfx_loop_with_poller<C, P>(
+    store: &WasmToolStore,
+    tool: &str,
+    opt_rel_path: Option<&str>,
+    active_ws: Option<&Path>,
+    explicit_bus: Option<Arc<dyn HwBusCapability>>,
+    fb_path_label: &str,
+    fb_width: u32,
+    fb_height: u32,
+    stride_bytes: usize,
+    fmt: FbPixelFormat,
+    touch_devices: Vec<String>,
+    max_frames: Option<u64>,
+    state_out_file: Option<&Path>,
+    mut commit_fb: C,
+    mut poll_event: P,
+) -> Result<FbGfxSessionStats, String>
+where
+    C: FnMut(&[u8]) -> Result<(), String>,
+    P: FnMut(Duration) -> Option<FbInputEvent>,
+{
+    validate_tool_name(tool)?;
+    if !store.has_tool(tool) {
+        return Err(format!("ToolNotFound: shared WASIp2 tool '{tool}' is not registered"));
+    }
+
+    let mut hw_bus = explicit_bus;
+    let mut hw_path_tag: Option<String> = None;
+    let file_content_opt = match opt_rel_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rel) if is_hw_bus_spec(rel) => {
+            if hw_bus.is_none() {
+                hw_bus = Some(open_linux_hw_bus(rel));
+            }
+            hw_path_tag = Some(rel.to_string());
+            None
+        }
+        Some(rel) => {
+            let ws = active_ws.ok_or_else(|| {
+                format!("workspace path '{rel}' requested without an active workspace")
+            })?;
+            Some((rel.to_string(), read_workspace_file_nofollow(ws, rel)?))
+        }
+        None => None,
+    };
+
+    let mut backbuf = vec![0u8; (fb_height as usize) * stride_bytes];
+    let mut cur_state = json!({});
+    let mut last_frame_dims = (fb_width.max(1), fb_height.max(1));
+    let mut target_fps: u32 = 0;
+    let mut frames_rendered = 0u64;
+    let mut events_dispatched = 0u64;
+    let mut pending_ev: Option<Value> = Some(json!({ "type": "init" }));
+
+    loop {
+        if let Some(ev_json) = pending_ev.take() {
+            let mut payload = json!({
+                "state": cur_state,
+                "event": ev_json,
+            });
+            if let Some(ref rel) = hw_path_tag {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("path".into(), Value::String(rel.clone()));
+                }
+            } else if let Some((ref rel, ref content)) = file_content_opt {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("path".into(), Value::String(rel.clone()));
+                    obj.insert("content".into(), Value::String(content.clone()));
+                }
+            }
+            let exec = store.invoke_tool_with_hw_bus(
+                tool,
+                payload.to_string().as_bytes(),
+                hw_bus.clone(),
+            )?;
+            if !exec.ok {
+                return Err(format!(
+                    "WASIp2 tool '{tool}' trapped: {:?} {}",
+                    exec.trap,
+                    exec.stderr.trim()
+                ));
+            }
+
+            let ppm = parse_ppm_p6(&exec.stdout_bytes).ok_or_else(|| {
+                format!(
+                    "framebuffer mode requires a P6 RGB frame from WASIp2 tool '{tool}' (got {} bytes)",
+                    exec.stdout_bytes.len()
+                )
+            })?;
+            last_frame_dims = (ppm.width, ppm.height);
+            target_fps = ppm.fps.unwrap_or(0).min(60);
+            if let Some(ref st_s) = ppm.state_json {
+                if let Ok(parsed) = serde_json::from_str::<Value>(st_s) {
+                    cur_state = parsed;
+                }
+            }
+            blit_rgb_to_fb_buffer(
+                &mut backbuf,
+                fb_width,
+                fb_height,
+                stride_bytes,
+                fmt,
+                ppm.width,
+                ppm.height,
+                ppm.rgb,
+            )?;
+            commit_fb(&backbuf)?;
+            frames_rendered += 1;
+
+            if let Some(st_path) = state_out_file {
+                if let Some(parent) = st_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let snap = json!({
+                    "tool": tool,
+                    "fb_path": fb_path_label,
+                    "fb_width": fb_width,
+                    "fb_height": fb_height,
+                    "bits_per_pixel": fmt.bits_per_pixel,
+                    "touch_devices": touch_devices,
+                    "frames_rendered": frames_rendered,
+                    "events_dispatched": events_dispatched,
+                    "last_exec_us": exec.exec_us,
+                    "last_state": cur_state,
+                });
+                let tmp_path = st_path.with_extension("json.tmp");
+                if std::fs::write(&tmp_path, snap.to_string()).is_ok() {
+                    let _ = std::fs::rename(&tmp_path, st_path);
+                }
+            }
+
+            if cur_state.get("quit").and_then(Value::as_bool) == Some(true) {
+                break;
+            }
+            if let Some(cap) = max_frames {
+                if frames_rendered >= cap {
+                    break;
+                }
+            }
+        }
+
+        let wait = if target_fps > 0 {
+            Duration::from_micros(1_000_000 / (target_fps as u64))
+        } else {
+            Duration::from_millis(250)
+        };
+
+        match poll_event(wait) {
+            Some(FbInputEvent::Quit) => break,
+            Some(FbInputEvent::Pointer {
+                kind,
+                fb_x,
+                fb_y,
+                button,
+            }) => {
+                if kind == "pointermove" && target_fps == 0 {
+                    continue;
+                }
+                events_dispatched += 1;
+                let (px, py) = map_fb_pixel_to_frame(
+                    fb_x,
+                    fb_y,
+                    fb_width,
+                    fb_height,
+                    last_frame_dims.0,
+                    last_frame_dims.1,
+                );
+                pending_ev = Some(json!({
+                    "type": kind,
+                    "x": px,
+                    "y": py,
+                    "fb_x": fb_x,
+                    "fb_y": fb_y,
+                    "button": button,
+                }));
+            }
+            None => {
+                if target_fps > 0 {
+                    let dt = 1.0f64 / (target_fps as f64);
+                    pending_ev = Some(json!({
+                        "type": "tick",
+                        "frame": frames_rendered,
+                        "dt": dt,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(FbGfxSessionStats {
+        fb_path: fb_path_label.to_string(),
+        fb_width,
+        fb_height,
+        bits_per_pixel: fmt.bits_per_pixel,
+        touch_devices,
+        frames_rendered,
+        events_dispatched,
+        last_state: cur_state,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LinuxFbBitfield {
+    offset: u32,
+    length: u32,
+    msb_right: u32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LinuxFbVarScreeninfo {
+    xres: u32,
+    yres: u32,
+    xres_virtual: u32,
+    yres_virtual: u32,
+    xoffset: u32,
+    yoffset: u32,
+    bits_per_pixel: u32,
+    grayscale: u32,
+    red: LinuxFbBitfield,
+    green: LinuxFbBitfield,
+    blue: LinuxFbBitfield,
+    transp: LinuxFbBitfield,
+    nonstd: u32,
+    activate: u32,
+    height: u32,
+    width: u32,
+    accel_flags: u32,
+    pixclock: u32,
+    left_margin: u32,
+    right_margin: u32,
+    upper_margin: u32,
+    lower_margin: u32,
+    hsync_len: u32,
+    vsync_len: u32,
+    sync: u32,
+    vmode: u32,
+    rotate: u32,
+    colorspace: u32,
+    reserved: [u32; 4],
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxFbFixScreeninfo {
+    id: [u8; 16],
+    smem_start: usize,
+    smem_len: u32,
+    type_: u32,
+    type_aux: u32,
+    visual: u32,
+    xpanstep: u16,
+    ypanstep: u16,
+    ywrapstep: u16,
+    line_length: u32,
+    mmio_start: usize,
+    mmio_len: u32,
+    accel: u32,
+    capabilities: u16,
+    reserved: [u16; 2],
+}
+
+#[cfg(target_os = "linux")]
+impl Default for LinuxFbFixScreeninfo {
+    fn default() -> Self {
+        Self {
+            id: [0u8; 16],
+            smem_start: 0,
+            smem_len: 0,
+            type_: 0,
+            type_aux: 0,
+            visual: 0,
+            xpanstep: 0,
+            ypanstep: 0,
+            ywrapstep: 0,
+            line_length: 0,
+            mmio_start: 0,
+            mmio_len: 0,
+            accel: 0,
+            capabilities: 0,
+            reserved: [0u16; 2],
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LinuxInputAbsinfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LinuxInputEvent {
+    tv_sec: isize,
+    tv_usec: isize,
+    type_: u16,
+    code: u16,
+    value: i32,
+}
+
+#[cfg(target_os = "linux")]
+static FB_SIGNAL_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+extern "C" fn fb_sig_handler(_sig: i32) {
+    FB_SIGNAL_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxEvdevDevice {
+    label: String,
+    file: std::fs::File,
+    tracker: EvdevTouchTracker,
+}
+
+#[cfg(target_os = "linux")]
+fn discover_linux_evdev_touch_devices(fb_w: u32, fb_h: u32) -> Vec<LinuxEvdevDevice> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const O_NONBLOCK: i32 = 0o4000;
+    const EVIOCGNAME_255: usize = 0x80ff_4506;
+    const EVIOCGABS_BASE: usize = 0x8018_4540;
+    const ABS_X: usize = 0x00;
+    const ABS_Y: usize = 0x01;
+    const ABS_MT_POSITION_X: usize = 0x35;
+    const ABS_MT_POSITION_Y: usize = 0x36;
+
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(explicit) = crate::askel_env("TOUCH_DEV") {
+        for part in explicit.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            candidates.push(std::path::PathBuf::from(part));
+        }
+    } else if let Ok(rd) = std::fs::read_dir("/dev/input") {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name.starts_with("event") {
+                candidates.push(ent.path());
+            }
+        }
+        candidates.sort();
+    }
+
+    let mut out = Vec::new();
+    for path in candidates {
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(&path)
+        else {
+            continue;
+        };
+        let fd = file.as_raw_fd();
+        let mut mt_x = LinuxInputAbsinfo::default();
+        let mut mt_y = LinuxInputAbsinfo::default();
+        let mut abs_x = LinuxInputAbsinfo::default();
+        let mut abs_y = LinuxInputAbsinfo::default();
+        let has_mt = unsafe {
+            ioctl(fd, EVIOCGABS_BASE + ABS_MT_POSITION_X, &mut mt_x as *mut _) == 0
+                && ioctl(fd, EVIOCGABS_BASE + ABS_MT_POSITION_Y, &mut mt_y as *mut _) == 0
+                && mt_x.maximum > mt_x.minimum
+                && mt_y.maximum > mt_y.minimum
+        };
+        let has_abs = unsafe {
+            ioctl(fd, EVIOCGABS_BASE + ABS_X, &mut abs_x as *mut _) == 0
+                && ioctl(fd, EVIOCGABS_BASE + ABS_Y, &mut abs_y as *mut _) == 0
+                && abs_x.maximum > abs_x.minimum
+                && abs_y.maximum > abs_y.minimum
+        };
+        if !has_mt && !has_abs {
+            continue;
+        }
+        let (min_x, max_x, min_y, max_y) = if has_mt {
+            (mt_x.minimum, mt_x.maximum, mt_y.minimum, mt_y.maximum)
+        } else {
+            (abs_x.minimum, abs_x.maximum, abs_y.minimum, abs_y.maximum)
+        };
+        let mut name_buf = [0u8; 255];
+        let dev_name = if unsafe { ioctl(fd, EVIOCGNAME_255, name_buf.as_mut_ptr()) } >= 0 {
+            let len = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+            String::from_utf8_lossy(&name_buf[..len]).trim().to_string()
+        } else {
+            String::new()
+        };
+        let label = if dev_name.is_empty() {
+            path.display().to_string()
+        } else {
+            format!("{} ({dev_name})", path.display())
+        };
+        out.push(LinuxEvdevDevice {
+            label,
+            file,
+            tracker: EvdevTouchTracker::new(min_x, max_x, min_y, max_y, fb_w, fb_h),
+        });
+    }
+    out
+}
+
+/// Run an interactive `WASIp2` `P6` UI directly on a Linux framebuffer (`/dev/fb0`) with
+/// automatic `evdev` capacitive touchscreen discovery (`0` X11, `0` Wayland, `0` browser).
+pub fn run_interactive_fbdev_gfx(
+    store: &WasmToolStore,
+    tool: &str,
+    fb_path_override: Option<&Path>,
+    opt_rel_path: Option<&str>,
+    active_ws: Option<&Path>,
+    max_frames: Option<u64>,
+) -> Result<FbGfxSessionStats, String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store, tool, fb_path_override, opt_rel_path, active_ws, max_frames);
+        Err("Linux framebuffer (/dev/fb0) graphics backend is only supported on Linux".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::{Seek, SeekFrom};
+        use std::os::fd::AsRawFd;
+
+        const FBIOGET_VSCREENINFO: usize = 0x4600;
+        const FBIOGET_FSCREENINFO: usize = 0x4602;
+        const SIGINT: i32 = 2;
+        const SIGTERM: i32 = 15;
+
+        let default_fb = crate::askel_env("FB_PATH").unwrap_or_else(|_| "/dev/fb0".into());
+        let fb_path = fb_path_override
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(default_fb));
+        let mut fb_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fb_path)
+            .map_err(|e| {
+                format!(
+                    "open framebuffer {}: {e} (ensure user is in 'video' group and desktop compositor is stopped)",
+                    fb_path.display()
+                )
+            })?;
+        let fb_fd = fb_file.as_raw_fd();
+
+        let mut var = LinuxFbVarScreeninfo::default();
+        if unsafe { ioctl(fb_fd, FBIOGET_VSCREENINFO, &mut var as *mut _) } != 0 {
+            return Err(format!(
+                "FBIOGET_VSCREENINFO failed on {}: {}",
+                fb_path.display(),
+                io::Error::last_os_error()
+            ));
+        }
+        let mut fix = LinuxFbFixScreeninfo::default();
+        if unsafe { ioctl(fb_fd, FBIOGET_FSCREENINFO, &mut fix as *mut _) } != 0 {
+            return Err(format!(
+                "FBIOGET_FSCREENINFO failed on {}: {}",
+                fb_path.display(),
+                io::Error::last_os_error()
+            ));
+        }
+
+        let fb_w = var.xres.max(1);
+        let fb_h = var.yres.max(1);
+        let fmt = FbPixelFormat {
+            bits_per_pixel: var.bits_per_pixel,
+            red_offset: var.red.offset,
+            red_length: var.red.length,
+            green_offset: var.green.offset,
+            green_length: var.green.length,
+            blue_offset: var.blue.offset,
+            blue_length: var.blue.length,
+        };
+        let bpp_bytes = fmt.bytes_per_pixel();
+        let stride_bytes = if (fix.line_length as usize) >= (fb_w as usize) * bpp_bytes {
+            fix.line_length as usize
+        } else {
+            (fb_w as usize) * bpp_bytes
+        };
+        let base_offset = (var.yoffset as u64) * (stride_bytes as u64)
+            + (var.xoffset as u64) * (bpp_bytes as u64);
+
+        let mut evdevs = discover_linux_evdev_touch_devices(fb_w, fb_h);
+        let touch_labels: Vec<String> = evdevs.iter().map(|d| d.label.clone()).collect();
+
+        FB_SIGNAL_STOP.store(false, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            let _ = signal(SIGINT, fb_sig_handler as *const () as usize);
+            let _ = signal(SIGTERM, fb_sig_handler as *const () as usize);
+        }
+
+        let tty_stdin = io::stdin().is_terminal();
+        let linux_vt_stdout = io::stdout().is_terminal()
+            && env::var("TERM").unwrap_or_default().starts_with("linux");
+        let _raw_guard = if tty_stdin { TtyRawGuard::enter(0) } else { None };
+        if linux_vt_stdout {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(b"\x1b[?25l\x1b[2J\x1b[H");
+            let _ = out.flush();
+        }
+
+        let state_file_opt = crate::askel_env("FB_STATE_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from);
+        let mut queued_events: std::collections::VecDeque<FbInputEvent> =
+            std::collections::VecDeque::new();
+        let mut tty_buf: Vec<u8> = Vec::with_capacity(64);
+        let ev_size = std::mem::size_of::<LinuxInputEvent>();
+
+        let res = run_fbdev_gfx_loop_with_poller(
+            store,
+            tool,
+            opt_rel_path,
+            active_ws,
+            None,
+            &fb_path.display().to_string(),
+            fb_w,
+            fb_h,
+            stride_bytes,
+            fmt,
+            touch_labels,
+            max_frames,
+            state_file_opt.as_deref(),
+            |frame_bytes: &[u8]| {
+                fb_file
+                    .seek(SeekFrom::Start(base_offset))
+                    .map_err(|e| format!("seek {}: {e}", fb_path.display()))?;
+                fb_file
+                    .write_all(frame_bytes)
+                    .map_err(|e| format!("write {}: {e}", fb_path.display()))
+            },
+            |timeout: Duration| {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    if FB_SIGNAL_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Some(FbInputEvent::Quit);
+                    }
+                    if let Some(ev) = queued_events.pop_front() {
+                        return Some(ev);
+                    }
+                    if tty_stdin {
+                        if let Some((tev, consumed)) = parse_term_input_event(&tty_buf) {
+                            tty_buf.drain(..consumed);
+                            if tev == TermInputEvent::Quit {
+                                return Some(FbInputEvent::Quit);
+                            }
+                        }
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    let rem_ms = deadline.saturating_duration_since(now).as_millis().min(100) as i32;
+                    let mut pfds: Vec<LinuxPollFd> = Vec::with_capacity(evdevs.len() + 1);
+                    for d in &evdevs {
+                        pfds.push(LinuxPollFd {
+                            fd: d.file.as_raw_fd(),
+                            events: 1, // POLLIN
+                            revents: 0,
+                        });
+                    }
+                    if tty_stdin {
+                        pfds.push(LinuxPollFd {
+                            fd: 0,
+                            events: 1,
+                            revents: 0,
+                        });
+                    }
+                    if pfds.is_empty() {
+                        std::thread::sleep(Duration::from_millis(rem_ms.max(1) as u64));
+                        if FB_SIGNAL_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Some(FbInputEvent::Quit);
+                        }
+                        if Instant::now() >= deadline {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as u64, rem_ms) };
+                    if FB_SIGNAL_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Some(FbInputEvent::Quit);
+                    }
+                    if rc <= 0 {
+                        if Instant::now() >= deadline {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let mut batch = Vec::new();
+                    for (idx, d) in evdevs.iter_mut().enumerate() {
+                        if (pfds[idx].revents & 1) == 0 {
+                            continue;
+                        }
+                        let mut raw_evs = [LinuxInputEvent::default(); 32];
+                        loop {
+                            let n = unsafe {
+                                read(
+                                    d.file.as_raw_fd(),
+                                    raw_evs.as_mut_ptr().cast(),
+                                    raw_evs.len() * ev_size,
+                                )
+                            };
+                            if n < (ev_size as isize) {
+                                break;
+                            }
+                            let count = (n as usize) / ev_size;
+                            for ev in &raw_evs[..count] {
+                                d.tracker.push_raw_event(ev.type_, ev.code, ev.value, &mut batch);
+                            }
+                        }
+                    }
+                    for ev in batch {
+                        queued_events.push_back(ev);
+                    }
+                    if tty_stdin {
+                        let tty_pfd = pfds[evdevs.len()];
+                        if (tty_pfd.revents & 1) != 0 {
+                            let mut tmp = [0u8; 64];
+                            if let Ok(n) = read_tty_fd0_unbuffered(&mut tmp) {
+                                if n == 0 {
+                                    return Some(FbInputEvent::Quit);
+                                }
+                                tty_buf.extend_from_slice(&tmp[..n]);
+                            }
+                        }
+                    }
+                }
+            },
+        );
+
+        if linux_vt_stdout {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(b"\x1b[?25h");
+            let _ = out.flush();
+        }
+        res
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1456,6 +2544,164 @@ fn main() {
         assert!(raw_s.contains("\x1b[?1049h"));
         assert!(raw_s.contains("\x1b_Ga=T,f=100,q=2,i=77,C=1"));
         assert!(raw_s.ends_with("\x1b[0m\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fbdev_blitter_goodix_evdev_tracker_and_wasm_touch_loop() {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            assert_eq!(std::mem::size_of::<LinuxFbVarScreeninfo>(), 160);
+            assert_eq!(std::mem::offset_of!(LinuxFbFixScreeninfo, line_length), 48);
+            assert_eq!(std::mem::size_of::<LinuxInputEvent>(), 24);
+        }
+
+        // 1. Exact 2x integer fill for 360x640 WASIp2 P6 on 720x1280 Raspberry Pi Touch Display 2
+        let vp = compute_fb_viewport(720, 1280, 360, 640);
+        assert_eq!(
+            vp,
+            FbViewport {
+                dst_x: 0,
+                dst_y: 0,
+                dst_w: 720,
+                dst_h: 1280,
+            }
+        );
+        assert_eq!(map_fb_pixel_to_frame(0, 0, 720, 1280, 360, 640), (0, 0));
+        assert_eq!(map_fb_pixel_to_frame(719, 1279, 720, 1280, 360, 640), (359, 639));
+        assert_eq!(map_fb_pixel_to_frame(360, 640, 720, 1280, 360, 640), (180, 320));
+
+        // 2. Goodix 11-005d atomic SYN_REPORT deduplication (BTN_TOUCH before ABS_X/Y + MT_TRACKING_ID)
+        let mut tracker = EvdevTouchTracker::new(0, 719, 0, 1279, 720, 1280);
+        let mut out = Vec::new();
+        tracker.push_raw_event(0x03, 0x39, 17, &mut out); // ABS_MT_TRACKING_ID = 17
+        tracker.push_raw_event(0x01, 0x14a, 1, &mut out); // BTN_TOUCH = 1 (before coords!)
+        tracker.push_raw_event(0x03, 0x35, 540, &mut out); // ABS_MT_POSITION_X = 540
+        tracker.push_raw_event(0x03, 0x36, 960, &mut out); // ABS_MT_POSITION_Y = 960
+        tracker.push_raw_event(0x03, 0x00, 540, &mut out); // ABS_X = 540
+        tracker.push_raw_event(0x03, 0x01, 960, &mut out); // ABS_Y = 960
+        assert!(out.is_empty(), "must not emit before SYN_REPORT");
+        tracker.push_raw_event(0x00, 0x00, 0, &mut out); // SYN_REPORT
+        assert_eq!(
+            out,
+            vec![FbInputEvent::Pointer {
+                kind: "pointerdown",
+                fb_x: 540,
+                fb_y: 960,
+                button: 0,
+            }]
+        );
+        out.clear();
+        tracker.push_raw_event(0x03, 0x39, -1, &mut out); // ABS_MT_TRACKING_ID = -1
+        tracker.push_raw_event(0x01, 0x14a, 0, &mut out); // BTN_TOUCH = 0
+        tracker.push_raw_event(0x00, 0x00, 0, &mut out); // SYN_REPORT
+        assert_eq!(
+            out,
+            vec![FbInputEvent::Pointer {
+                kind: "pointerup",
+                fb_x: 540,
+                fb_y: 960,
+                button: 0,
+            }]
+        );
+
+        // 3. End-to-end zero-rustc `fn:` WASIp2 P6 tool blitted to XRGB8888 mock framebuffer
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("askel-fb-gfx-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = WasmToolStore::open(dir.join("tools")).unwrap();
+
+        let fn_src = r#"fn: in=utf8 out=p6
+fn parse_num(idx) {
+    let n = in_len();
+    while idx < n {
+        let c = in_u8(idx);
+        if c >= 48 && c <= 57 { break; }
+        idx += 1;
+    }
+    let acc = 0;
+    while idx < n {
+        let c = in_u8(idx);
+        if c < 48 || c > 57 { break; }
+        acc = acc * 10 + (c - 48);
+        idx += 1;
+    }
+    return acc;
+}
+let n = in_len();
+let taps = 0;
+let last_x = 0;
+let is_down = 0;
+let i = 0;
+while i + 4 <= n {
+    let w = in_u32le(i);
+    if w == 0x73706174 { taps = parse_num(i + 5); }
+    if w == 0x3a227822 { last_x = parse_num(i + 4); }
+    if w == 0x6e776f64 { is_down = 1; }
+    i += 1;
+}
+if is_down == 1 { taps += 1; }
+out_str("P6\n# state: {\"taps\":");
+out_int(taps);
+out_str(",\"last_x\":");
+out_int(last_x);
+out_str("}\n4 8\n255\n");
+let p = 0;
+while p < 32 {
+    out_u8(32 + taps * 40);
+    out_u8(200);
+    out_u8(96);
+    p += 1;
+}
+"#;
+        store
+            .forge_tool("fb_touch_fn", "Zero-rustc P6 touch surface", fn_src, "{}", "P6\n")
+            .unwrap();
+
+        let mut mock_fb = vec![0u8; 8 * 16 * 4];
+        let state_file = dir.join("fb-state.json");
+        let mut ev_q = VecDeque::from(vec![
+            FbInputEvent::Pointer {
+                kind: "pointerdown",
+                fb_x: 6, // maps to x=3 on 8->4 (2x scale)
+                fb_y: 10,
+                button: 0,
+            },
+            FbInputEvent::Quit,
+        ]);
+        let stats = run_fbdev_gfx_loop_with_poller(
+            &store,
+            "fb_touch_fn",
+            None,
+            None,
+            None,
+            "/tmp/mock_fb0",
+            8,
+            16,
+            8 * 4,
+            FbPixelFormat::xrgb8888(),
+            vec!["/dev/input/event5 (Goodix)".into()],
+            None,
+            Some(&state_file),
+            |bytes| {
+                mock_fb.copy_from_slice(bytes);
+                Ok(())
+            },
+            |_| ev_q.pop_front(),
+        )
+        .unwrap();
+
+        assert_eq!(stats.frames_rendered, 2);
+        assert_eq!(stats.events_dispatched, 1);
+        assert_eq!(stats.last_state["taps"], 1);
+        assert_eq!(stats.last_state["last_x"], 3);
+        // XRGB8888 little-endian: [B=96, G=200, R=32+40=72, A=0]
+        assert_eq!(&mock_fb[0..4], &[96, 200, 72, 0]);
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        assert_eq!(persisted["frames_rendered"], 2);
+        assert_eq!(persisted["last_state"]["taps"], 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

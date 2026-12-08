@@ -1176,7 +1176,7 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
                 if matches!(
                     low.as_str(),
                     "kitty" | "apc" | "iterm" | "iterm2" | "osc1337" | "1337" | "sixel" | "dcs"
-                        | "blocks" | "halfblock" | "ansi" | "utf8"
+                        | "blocks" | "halfblock" | "ansi" | "utf8" | "fb" | "fb0" | "fbdev"
                 ) {
                     Some(SlashCommand::Gfx {
                         tool: (*tool).to_string(),
@@ -1197,7 +1197,7 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
                 path: Some((*path).to_string()),
             }),
             _ => Some(SlashCommand::Unknown(
-                "usage: /gfx <tool> [kitty|iterm2|sixel|blocks] [workspace_path]".into(),
+                "usage: /gfx <tool> [kitty|iterm2|sixel|blocks|fb] [workspace_path]".into(),
             )),
         },
         "/reset" | "/clear" => Some(SlashCommand::Reset),

@@ -52,7 +52,9 @@ use askel_serve::resident_tools::{build_interactive_system_prompt, SigintTurnGua
 use askel_serve::sandbox_exec::{
     default_immutable_rel_paths, interactive_immutable_rel_paths, run_contained_cargo_test,
 };
-use askel_serve::term_gfx::{run_interactive_tty_gfx, TermGfxProtocol};
+use askel_serve::term_gfx::{
+    run_interactive_fbdev_gfx, run_interactive_tty_gfx, TermGfxProtocol,
+};
 use askel_serve::wasm_cartridge::{
     export_cartridge_file, format_cartridge_inspection, format_verify_receipts,
     import_cartridge_file, inspect_cartridge_file, verify_all_tool_proofs, verify_tool_proofs,
@@ -507,12 +509,33 @@ fn handle_gfx_command(
         eprintln!("{}", i18n::tr("repl_tool_store_unavailable"));
         return;
     };
+    if matches!(
+        proto_opt.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("fb" | "fb0" | "fbdev")
+    ) {
+        match run_interactive_fbdev_gfx(store, tool, None, path_opt, active_ws_root, None) {
+            Ok(stats) => {
+                println!(
+                    "gfx closed · {tool} · fb {} ({}x{} {}bpp, {} touch dev(s)) · {} frame(s) · {} event(s)",
+                    stats.fb_path,
+                    stats.fb_width,
+                    stats.fb_height,
+                    stats.bits_per_pixel,
+                    stats.touch_devices.len(),
+                    stats.frames_rendered,
+                    stats.events_dispatched
+                );
+            }
+            Err(e) => eprintln!("gfx error: {e}"),
+        }
+        return;
+    }
     let parsed_proto = match proto_opt {
         Some(raw) => match TermGfxProtocol::parse(raw) {
             Some(p) => Some(p),
             None => {
                 eprintln!(
-                    "unknown terminal graphics protocol '{raw}' (expected kitty, iterm2, sixel, or blocks)"
+                    "unknown terminal graphics protocol '{raw}' (expected kitty, iterm2, sixel, blocks, or fb)"
                 );
                 return;
             }
@@ -3305,10 +3328,50 @@ pub(crate) fn run() -> Result<(), String> {
         Some("ui") => run_ui_cli_command(&pos[1..], sub_has_help),
         Some("gfx") => {
             if sub_has_help {
-                println!("usage: askel gfx <tool> [kitty|iterm2|sixel|blocks] [path_or_hw:cdrom]");
+                println!(
+                    "usage: askel gfx <tool> [kitty|iterm2|sixel|blocks|fb] [path_or_hw:*] [--fb [/dev/fb0]] [--max-frames <N>]"
+                );
                 return Ok(());
             }
-            let cmd_line = format!("/gfx {}", pos[1..].join(" "));
+            let mut use_fb = false;
+            let mut fb_path_opt: Option<PathBuf> = None;
+            let mut max_frames_opt: Option<u64> = None;
+            let mut clean_args: Vec<String> = Vec::new();
+            let mut gi = 1usize;
+            while gi < pos.len() {
+                match pos[gi].as_str() {
+                    "--fb" => {
+                        use_fb = true;
+                        if gi + 1 < pos.len() && pos[gi + 1].starts_with("/dev/") {
+                            fb_path_opt = Some(PathBuf::from(&pos[gi + 1]));
+                            gi += 2;
+                        } else {
+                            gi += 1;
+                        }
+                    }
+                    s if s.starts_with("--fb=") => {
+                        use_fb = true;
+                        let p = s.trim_start_matches("--fb=").trim();
+                        if !p.is_empty() {
+                            fb_path_opt = Some(PathBuf::from(p));
+                        }
+                        gi += 1;
+                    }
+                    "--max-frames" if gi + 1 < pos.len() => {
+                        max_frames_opt = Some(
+                            pos[gi + 1]
+                                .parse::<u64>()
+                                .map_err(|e| format!("invalid --max-frames: {e}"))?,
+                        );
+                        gi += 2;
+                    }
+                    _ => {
+                        clean_args.push(pos[gi].clone());
+                        gi += 1;
+                    }
+                }
+            }
+            let cmd_line = format!("/gfx {}", clean_args.join(" "));
             match parse_interactive_line(&cmd_line) {
                 Some(SlashCommand::Gfx {
                     tool,
@@ -3317,17 +3380,42 @@ pub(crate) fn run() -> Result<(), String> {
                 }) => {
                     let store = WasmToolStore::open_default()?;
                     let cwd = env::current_dir().ok();
-                    handle_gfx_command(
-                        Some(&store),
-                        &tool,
+                    let proto_is_fb = matches!(
                         protocol.as_deref(),
-                        path.as_deref(),
-                        cwd.as_deref(),
+                        Some("fb" | "fb0" | "fbdev")
                     );
+                    if use_fb || proto_is_fb {
+                        let stats = run_interactive_fbdev_gfx(
+                            &store,
+                            &tool,
+                            fb_path_opt.as_deref(),
+                            path.as_deref(),
+                            cwd.as_deref(),
+                            max_frames_opt,
+                        )?;
+                        println!(
+                            "gfx closed · {tool} · fb {} ({}x{} {}bpp, {} touch dev(s)) · {} frame(s) · {} event(s)",
+                            stats.fb_path,
+                            stats.fb_width,
+                            stats.fb_height,
+                            stats.bits_per_pixel,
+                            stats.touch_devices.len(),
+                            stats.frames_rendered,
+                            stats.events_dispatched
+                        );
+                    } else {
+                        handle_gfx_command(
+                            Some(&store),
+                            &tool,
+                            protocol.as_deref(),
+                            path.as_deref(),
+                            cwd.as_deref(),
+                        );
+                    }
                     Ok(())
                 }
                 _ => Err(
-                    "usage: askel gfx <tool> [kitty|iterm2|sixel|blocks] [path_or_hw:cdrom]"
+                    "usage: askel gfx <tool> [kitty|iterm2|sixel|blocks|fb] [path_or_hw:*] [--fb [/dev/fb0]] [--max-frames <N>]"
                         .into(),
                 ),
             }

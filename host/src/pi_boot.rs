@@ -88,6 +88,7 @@ pub struct PiBootInstallOptions {
     pub bin: Option<PathBuf>,
     pub workdir: Option<PathBuf>,
     pub model: Option<PathBuf>,
+    pub gfx_tool: Option<String>,
     pub kernel_img: Option<PathBuf>,
     pub root_dir: PathBuf,
     pub dry_run: bool,
@@ -175,7 +176,7 @@ pub fn validate_arm64_image_bytes(bytes: &[u8]) -> Result<u64, String> {
     Ok(bytes.len() as u64)
 }
 
-fn filter_pi_cmdline_for_appliance(raw_cmdline: &str) -> Result<String, String> {
+fn filter_pi_cmdline_for_appliance(raw_cmdline: &str, hide_vt_cursor: bool) -> Result<String, String> {
     let mut kept: Vec<&str> = Vec::new();
     let mut has_root = false;
     for tok in raw_cmdline.split_whitespace() {
@@ -184,6 +185,7 @@ fn filter_pi_cmdline_for_appliance(raw_cmdline: &str) -> Result<String, String> 
             || tok.starts_with("plymouth.")
             || tok.starts_with("systemd.unit=")
             || tok.starts_with("init=")
+            || tok.starts_with("vt.global_cursor_default=")
         {
             continue;
         }
@@ -198,6 +200,9 @@ fn filter_pi_cmdline_for_appliance(raw_cmdline: &str) -> Result<String, String> 
     if !kept.iter().any(|t| *t == "console=tty1") {
         kept.push("console=tty1");
     }
+    if hide_vt_cursor {
+        kept.push("vt.global_cursor_default=0");
+    }
     kept.push("systemd.unit=askel.target");
     Ok(format!("{}\n", kept.join(" ")))
 }
@@ -207,6 +212,7 @@ fn render_pi_systemd_units(
     bin: &Path,
     workdir: Option<&Path>,
     model: Option<&Path>,
+    gfx_tool: Option<&str>,
 ) -> Result<(String, String), String> {
     if user.trim().is_empty() || user.trim() == "root" {
         return Err("--user must be a non-root account".into());
@@ -217,13 +223,32 @@ fn render_pi_systemd_units(
     {
         return Err(format!("invalid --user '{user}'"));
     }
+    if let Some(gt) = gfx_tool {
+        if gt.trim().is_empty()
+            || !gt
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(format!("invalid --gfx-tool '{gt}'"));
+        }
+    }
     let wd = workdir
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| format!("/home/{user}"));
     let mut exec = bin.display().to_string();
-    if let Some(m) = model {
-        exec.push_str(&format!(" --model {}", m.display()));
-    }
+    let (stderr_mode, restart_mode, extra_env) = if let Some(gt) = gfx_tool {
+        exec.push_str(&format!(" gfx {gt} fb"));
+        (
+            "journal",
+            "always",
+            format!("Environment=ASKEL_FB_STATE_FILE=/home/{user}/.cache/askel/fb-state.json\n"),
+        )
+    } else {
+        if let Some(m) = model {
+            exec.push_str(&format!(" --model {}", m.display()));
+        }
+        ("tty", "on-failure", String::new())
+    };
 
     let target = "[Unit]\n\
 Description=Askel Raspberry Pi 5 Thin-Linux Appliance Target (tty1, SSH + tty2..tty6 active)\n\
@@ -244,14 +269,14 @@ User={user}\n\
 WorkingDirectory={wd}\n\
 Environment=HOME=/home/{user}\n\
 Environment=TERM=linux\n\
-ExecStart={exec}\n\
+{extra_env}ExecStart={exec}\n\
 StandardInput=tty\n\
 StandardOutput=tty\n\
-StandardError=tty\n\
+StandardError={stderr_mode}\n\
 TTYPath=/dev/tty1\n\
 TTYReset=yes\n\
 TTYVHangup=yes\n\
-Restart=on-failure\n\
+Restart={restart_mode}\n\
 RestartSec=2\n\
 \n\
 [Install]\n\
@@ -321,16 +346,20 @@ pub fn run_pi_boot_install(opts: &PiBootInstallOptions) -> Result<PiBootInstallR
                 bin,
                 opts.workdir.as_deref(),
                 opts.model.as_deref(),
+                opts.gfx_tool.as_deref(),
             )?;
-            let askel_cmd = filter_pi_cmdline_for_appliance(&orig_cmd)?;
+            let askel_cmd = filter_pi_cmdline_for_appliance(&orig_cmd, opts.gfx_tool.is_some())?;
             cmdline_askel_content = Some(askel_cmd.clone());
 
             let mut tb = orig_cfg.trim_end().to_string();
             tb.push_str(
                 "\n\n# Askel one-shot tryboot appliance override (reverts to config.txt on next boot)\n\
-[all]\n\
-cmdline=cmdline-askel.txt\n",
+[all]\n",
             );
+            if !orig_cfg.contains("dtparam=i2c_arm=off") {
+                tb.push_str("dtparam=i2c_arm=on\n");
+            }
+            tb.push_str("cmdline=cmdline-askel.txt\n");
 
             if !opts.dry_run {
                 let wants_dir = opts.root_dir.join(REL_WANTS_DIR);
@@ -953,24 +982,30 @@ mod tests {
         let orig_cfg = fs::read_to_string(root.join(REL_PI_CONFIG)).unwrap();
         let orig_cmd = fs::read_to_string(root.join(REL_PI_CMDLINE)).unwrap();
 
-        // 1. Appliance mode
+        // 1. Appliance mode (including Touch Display --gfx-tool surface)
         let r_app = run_pi_boot_install(&PiBootInstallOptions {
             mode: PiTrybootMode::Appliance,
             user: Some("demo".into()),
             bin: Some(PathBuf::from("/usr/local/bin/askel")),
             workdir: None,
             model: None,
+            gfx_tool: Some("pi5_deck".into()),
             kernel_img: None,
             root_dir: root.clone(),
             dry_run: false,
         })
         .unwrap();
         assert!(r_app.config_txt_untouched && r_app.cmdline_txt_untouched);
+        assert!(r_app.tryboot_content.contains("dtparam=i2c_arm=on"));
         assert!(r_app.tryboot_content.contains("cmdline=cmdline-askel.txt"));
         let cmd_a = r_app.cmdline_askel_content.unwrap();
         assert!(cmd_a.contains("root=PARTUUID=36e15cb0-02"));
+        assert!(cmd_a.contains("vt.global_cursor_default=0"));
         assert!(cmd_a.contains("systemd.unit=askel.target"));
         assert!(!cmd_a.contains("quiet") && !cmd_a.contains("splash"));
+        let svc_txt = fs::read_to_string(root.join(REL_SERVICE)).unwrap();
+        assert!(svc_txt.contains("ExecStart=/usr/local/bin/askel gfx pi5_deck fb"));
+        assert!(svc_txt.contains("StandardError=journal"));
 
         let st = run_pi_boot_status(&root);
         assert!(st.tryboot_installed && st.tryboot_mode == "appliance");
@@ -986,6 +1021,7 @@ mod tests {
             bin: None,
             workdir: None,
             model: None,
+            gfx_tool: None,
             kernel_img: Some(bad_img),
             root_dir: root.clone(),
             dry_run: false,
@@ -1003,6 +1039,7 @@ mod tests {
             bin: None,
             workdir: None,
             model: None,
+            gfx_tool: None,
             kernel_img: Some(good_img),
             root_dir: root.clone(),
             dry_run: false,
