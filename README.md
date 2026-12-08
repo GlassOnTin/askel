@@ -104,13 +104,17 @@ askel ui --root <tool>
 
 ## Platforms and hardware
 
-![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
-![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
-![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
-- **Platforms:** Native `x86_64` and `aarch64` Linux, `aarch64` macOS (Apple Silicon), and `x86_64` Windows (`WASIp2` sandbox, zero-`rustc` compilers, signed `.ask` cartridges, and loopback web UI on all three).
-- **Compute targets:** Multi-GPU tensor-parallel CUDA (`sm_80` to `sm_120`, `K=2 MTP`), single-GPU quantized Vulkan 1.0+ and MoltenVK, multi-threaded CPU (`AVX-512` and ARM64 `NEON`), plus a `#![no_std]` bare-metal Blackwell `QMDV05_00` and `0xCAB5` CoW limb ([baremetal-gates.md](docs/baremetal-gates.md)).
-- **I/O and silicon (`askel:hw/bus`):** Capability-gated Linux device and human-seat buses (`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `hw:tty`, `hw:gui`), plus zero-`/dev` deterministic `.hwjsonl` replay on Linux, macOS, and Windows.
+- **Platforms:** Native `x86_64` and `aarch64` Linux (including Raspberry Pi 5 `askel.target`), `aarch64` macOS (Apple Silicon), and `x86_64` Windows (`WASIp2` sandbox, zero-`rustc` compilers, signed `.ask` cartridges, and loopback web UI).
+- **Compute targets:** Multi-GPU tensor-parallel CUDA (`sm_80` to `sm_120`, `K=2 MTP`), single-GPU quantized Vulkan 1.0+ and MoltenVK, multi-threaded CPU (`AVX-512` and ARM64 `NEON`/`SDOT`), `Hailo-10H` PCIe NPU (`hw:hailo`), plus `#![no_std]` bare-metal `x86_64` UEFI (`ASKEL.EFI`), Blackwell `QMDV05_00` / `0xCAB5` CoW, and Raspberry Pi 5 `tryboot` limbs ([baremetal-gates.md](docs/baremetal-gates.md)).
+- **I/O and silicon (`askel:hw/bus`):** Capability-gated Linux device, display, camera, and human-seat buses (`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `/dev/fb0` + `evdev` touch, `PiSP` CSI camera + `hw:hailo`, `hw:tty`, `hw:gui`), plus zero-`/dev` deterministic `.hwjsonl` replay on Linux, macOS, and Windows.
+
+![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](assets/askel-pi5-hailo-hero.webp)
+
+> **Recorded on Raspberry Pi 5 (`askel.target`, `363 MiB` OS RAM):** local `Qwen3-1.7B` on Cortex-A76 `SDOT` forges and composes a `WASIp2` `IMX708` CSI camera + `Hailo-10H` (`40 TOPS`) `resnet_v1_50` classifier from a plain-English prompt, classifying 4 live camera scenes in `5.88-6.01 ms` per frame while driving a native `720×1280` `/dev/fb0` HUD on Touch Display 2.
 
 ## Install
 

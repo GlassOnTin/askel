@@ -102,15 +102,19 @@ askel ui --root <tool>
 
 **बेयर-मेटल पोर्टेबिलिटी।** वही `.wasm` बाइनरी आज एक हल्के Linux सुपरवाइज़र पर चलती है और कल बेयर-मेटल कर्नेल पर।
 
-## Platforms and hardware
+## प्लेटफ़ॉर्म और हार्डवेयर
 
-![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
-![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
-![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
-- **Platforms:** नेटिव `x86_64` और `aarch64` Linux, `aarch64` macOS (Apple Silicon), और `x86_64` Windows (`WASIp2` सैंडबॉक्स, ज़ीरो-`rustc` कंपाइलर, साइन किए हुए `.ask` कार्ट्रिज, और सभी तीनों पर लूपबैक वेब UI)।
-- **Compute targets:** मल्टी-GPU टेंसर-पैरालेल CUDA (`sm_80` से `sm_120`, `K=2 MTP`), सिंगल-GPU क्वांटाइज़्ड Vulkan 1.0+ और MoltenVK, मल्टी-थ्रेडेड CPU (`AVX-512` और ARM64 `NEON`), साथ ही `#![no_std]` बेयर-मेटल Blackwell `QMDV05_00` और `0xCAB5` CoW लिम्ब ([baremetal-gates.md](../baremetal-gates.md))।
-- **I/O and silicon (`askel:hw/bus`):** क्षमता-गेटेड Linux डिवाइस और ह्यूमन-सीट बसें (`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `hw:tty`, `hw:gui`), साथ ही ज़ीरो-`/dev` निर्धारक `.hwjsonl` रीप्ले Linux, macOS, और Windows पर।
+- **प्लेटफ़ॉर्म:** नेटिव `x86_64` और `aarch64` लिनक्स (रास्पबेरी पाई 5 `askel.target` सहित), `aarch64` macOS (एप्पल सिलिकॉन), और `x86_64` विंडोज़ (`WASIp2` सैंडबॉक्स, ज़ीरो-`rustc` कंपाइलर, साइन्ड `.ask` कार्ट्रिज, और लूपबैक वेब UI)।
+- **कम्प्यूट टार्गेट:** मल्टी-GPU टेंसर-पैरालल CUDA (`sm_80` से `sm_120`, `K=2 MTP`), सिंगल-GPU क्वांटाइज़्ड Vulkan 1.0+ और MoltenVK, मल्टी-थ्रेडेड CPU (`AVX-512` और ARM64 `NEON`/`SDOT`), `Hailo-10H` PCIe NPU (`hw:hailo`), साथ ही `#![no_std]` बेयर-मेटल `x86_64` UEFI (`ASKEL.EFI`), ब्लैकवेल `QMDV05_00` / `0xCAB5` CoW, और रास्पबेरी पाई 5 `tryboot` लिम्ब्स ([baremetal-gates.md](../baremetal-gates.md))।
+- **I/O और सिलिकॉन (`askel:hw/bus`):** क्षमता-गेटेड लिनक्स डिवाइस, डिस्प्ले, कैमरा, और ह्यूमन-सीट बस (`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `/dev/fb0` + `evdev` टच, `PiSP` CSI कैमरा + `hw:hailo`, `hw:tty`, `hw:gui`), साथ ही ज़ीरो-`/dev` डिटरमिनिस्टिक `.hwjsonl` रीप्ले लिनक्स, macOS, और विंडोज़ पर।
+
+![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
+
+> **रास्पबेरी पाई 5 (`askel.target`, `363 MiB` OS RAM) पर रिकॉर्ड किया गया:** स्थानीय `Qwen3-1.7B` Cortex-A76 `SDOT` पर फोर्ज़ और कंपोज़ करता है `WASIp2` `IMX708` CSI कैमरा + `Hailo-10H` (`40 TOPS`) `resnet_v1_50` क्लासिफायर को साधारण-अंग्रेज़ी प्रॉम्प्ट से, 4 लाइव कैमरा सीन को `5.88-6.01 ms` प्रति फ्रेम में क्लासिफ़ाई करता है जबकि नेटिव `720×1280` `/dev/fb0` HUD को टच डिस्प्ले 2 पर चलाता है।
 
 ## इंस्टॉल
 

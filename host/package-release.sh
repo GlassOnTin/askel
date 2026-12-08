@@ -63,6 +63,9 @@ done
 if [ -f "${REPO_ROOT}/target/qwen4_cuda.fatbin" ]; then
     install -m 0644 "${REPO_ROOT}/target/qwen4_cuda.fatbin" "${STAGE}/share/askel/artifacts/qwen4_cuda.fatbin"
 fi
+if [ -f "${REPO_ROOT}/askel/efi/target/x86_64-unknown-uefi/release/askel-efi.efi" ]; then
+    install -m 0644 "${REPO_ROOT}/askel/efi/target/x86_64-unknown-uefi/release/askel-efi.efi" "${STAGE}/share/askel/artifacts/ASKEL.EFI"
+fi
 
 if [ -f "${REPO_ROOT}/LICENSE" ]; then
     install -m 0644 "${REPO_ROOT}/LICENSE" "${STAGE}/LICENSE"

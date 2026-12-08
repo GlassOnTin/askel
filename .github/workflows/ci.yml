@@ -65,11 +65,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap python3-pil
 
-      - name: Install pinned Rust toolchain and wasm32-wasip2 target
+      - name: Install pinned Rust toolchain and wasm32-wasip2 + x86_64-unknown-uefi targets
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup default 1.97.1
-          rustup target add wasm32-wasip2
+          rustup target add wasm32-wasip2 x86_64-unknown-uefi
           rustc --version
           cargo --version
 
@@ -112,9 +112,9 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/askel-bwrap-test --selfcheck
 
-      - name: Run V45-V66 CPU-safe verification checks
+      - name: Run V45-V67 CPU-safe verification checks
         run: |
-          for v in $(seq 45 66); do
+          for v in $(seq 45 67); do
             CUDA_VISIBLE_DEVICES="" "./target/release/askel-v${v}-verify"
           done
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version

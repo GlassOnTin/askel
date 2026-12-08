@@ -11,6 +11,7 @@ members = [
     "forge/askel-verify",
 ]
 exclude = [
+    "askel/efi",
     "askel/kernel",
     "askel/pi5-kernel",
     "askel/wasm-statement",

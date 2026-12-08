@@ -102,15 +102,19 @@ askel ui --root <tool>
 
 **裸金属可移植性。** 同一 `.wasm` 二进制今天可以在轻量 Linux 监督进程上运行，明天可以在裸金属内核上运行。
 
-## Platforms and hardware
+## 平台与硬件
 
-![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
-![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
-![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
-- **平台：** 本地 `x86_64` 与 `aarch64` Linux，`aarch64` macOS（Apple Silicon），以及 `x86_64` Windows（`WASIp2` 沙箱、零 `rustc` 编译器、已签名 `.ask` 卡带，三者均提供回环 Web UI）。
-- **计算目标：** 多 GPU 张量并行 CUDA（`sm_80` 到 `sm_120`，`K=2 MTP`），单 GPU 量化 Vulkan 1.0+ 与 MoltenVK，多线程 CPU（`AVX-512` 与 ARM64 `NEON`），以及 `#![no_std]` 裸金属 Blackwell `QMDV05_00` 与 `0xCAB5` CoW limb（[baremetal-gates.md](../baremetal-gates.md)）。
-- **I/O 与硅层（`askel:hw/bus`）：** 受能力限制的 Linux 设备和人机总线（`USB`、`SCSI SG_IO`、`HID`、`serial`、`I2C`、`SPI`、`GPIO`、`ALSA/PipeWire PCM`、`hw:tty`、`hw:gui`），以及零 ` /dev` 确定性的 `.hwjsonl` 重放，支持 Linux、macOS 与 Windows。
+- **平台：** 原生 `x86_64` 与 `aarch64` Linux（包括树莓派 5 `askel.target`），`aarch64` macOS（Apple Silicon），以及 `x86_64` Windows（`WASIp2` 沙箱、零 `rustc` 编译器、已签名 `.ask` 卡带、回环网页 UI）。
+- **计算目标：** 多 GPU 张量并行 CUDA（`sm_80` 到 `sm_120`，`K=2 MTP`），单 GPU 量化 Vulkan 1.0+ 与 MoltenVK，多线程 CPU（`AVX-512` 与 ARM64 `NEON`/`SDOT`），`Hailo-10H` PCIe NPU（`hw:hailo`），以及 `#![no_std]` 裸金属 `x86_64` UEFI（`ASKEL.EFI`），Blackwell `QMDV05_00` / `0xCAB5` CoW，和树莓派 5 `tryboot` 分支（[baremetal-gates.md](../baremetal-gates.md)）。
+- **I/O 与硅层（`askel:hw/bus`）：** 受能力限制的 Linux 设备、显示、摄像头和人机总线（`USB`、`SCSI SG_IO`、`HID`、`serial`、`I2C`、`SPI`、`GPIO`、`ALSA/PipeWire PCM`、`/dev/fb0` + `evdev` 触摸、`PiSP` CSI 摄像头 + `hw:hailo`、`hw:tty`、`hw:gui`），以及零 ` /dev` 确定性 `.hwjsonl` 重放，适用于 Linux、macOS 与 Windows。
+
+![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
+
+> **在树莓派 5 (`askel.target`, `363 MiB` OS RAM) 上记录：** 本地 `Qwen3-1.7B` 在 Cortex-A76 `SDOT` 上锻造并组合 `WASIp2` `IMX708` CSI 摄像头 + `Hailo-10H`（`40 TOPS`）`resnet_v1_50` 分类器，依据纯英文提示，对 4 场实时摄像头画面进行 `5.88-6.01 ms` 每帧的分类，同时在触摸显示屏 2 上驱动原生 `720×1280` `/dev/fb0` HUD。
 
 ## 安装
 

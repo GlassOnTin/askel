@@ -26,6 +26,8 @@ Status: `V33` CLI (`askel-host boot-status`, `boot-install`, `boot-uninstall`) a
 
 Goal: prove the entire `x86_64-unknown-uefi` boot path in a virtual UEFI machine before touching any real host EFI System Partition (ESP).
 
+Status: **Gate B1.1** (`askel/efi` -> `ASKEL.EFI`, `150 KiB` zero-dependency `#![no_std]` `PE32+` `EFI_APPLICATION`) is implemented and verified under QEMU OVMF (`4608 MiB` RAM) via `askel-v67-verify` (`1280×800` UEFI GOP console pixels, `SimpleFileSystem` bundle load, `MCFG` ECAM scan + read-only display-GPU isolation, `ExitBootServices()`, `> 4 GiB` 48-bit 4-level `CR3` canary, `3/3` `#DE`/`#UD`/`#PF` trap recovery, and `OVMF_VARS` `AskelReceipt` NVRAM persistence). **Gate B1.2** (`GB202` `V6`/`V7`/`V31` bring-up wired in `askel/efi/src/gb202_boot.rs`) is pending interactive `sudo` `vfio-pci` bind of `0000:49:00.0`.
+
 | Gate | Requirement | Pass Criterion |
 | :--- | :--- | :--- |
 | **B1.1** | UEFI GOP console, memory map, and `ExitBootServices` | `ASKEL.EFI` boots under QEMU OVMF, loads `gb202-fw-bundle.bin` from a FAT32 disk image via UEFI `SimpleFileSystem`, renders a readable text console directly to the UEFI GOP linear framebuffer (no serial cable required), parses the `> 4 GiB` physical memory map and ACPI `MCFG`, calls `ExitBootServices()`, loads Askel page tables + IDT, passes `#DE`/`#UD`/`#PF` trap self-tests, and exits cleanly. |
@@ -36,6 +38,8 @@ Goal: prove the entire `x86_64-unknown-uefi` boot path in a virtual UEFI machine
 ## Stage 2: Real-Hardware Pre-Flight Safety Rails
 
 Goal: eliminate bricking or blind-hang risk before the first native UEFI boot on real silicon.
+
+Status: **Gates B2.1 & B2.2** host safety tooling (`askel-host efi-status`, `efi-stage`, `efi-bootnext`, `efi-receipt`, and `efi-uninstall`) is implemented and verified under staged ESP + OVMF NVRAM runs (`askel-v67-verify`), including passive Secure Boot detection, active display-GPU collision rejection, isolated `EFI/askel/` staging (`host_loaders_untouched = true`), 120 s hardware UEFI watchdog + post-`ExitBootServices` `AskelReceipt` NVRAM variable persistence, and `zero_residue = true` uninstall. Live `/boot/efi/EFI/askel/` staging and motherboard `BootNext` reboot (**Gate B3.1**) remain human-gated.
 
 | Gate | Requirement | Pass Criterion |
 | :--- | :--- | :--- |

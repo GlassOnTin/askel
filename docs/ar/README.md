@@ -116,15 +116,19 @@ askel ui --root <tool>
 
 **قابلية نقل للعتاد الصلب.** نفس ملف `.wasm` الثنائي يعمل على مشرف لينكس خفيف اليوم وعلى نواة عتاد صلب غدًا.
 
-## Platforms and hardware
+## المنصات والأجهزة
 
-![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
-![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
-![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
-- **المنصات:** لينكس أصلي `x86_64` و `aarch64`، macOS `aarch64` (Apple Silicon)، و Windows `x86_64` (`WASIp2` sandbox، مترجمات صفرية `rustc`، خراطيش `.ask` موقعة، وواجهة ويب حلقة رجوع على الثلاثة جميعًا).
-- **أهداف الحوسبة:** توازي موتر متعدد-GPU CUDA (`sm_80` إلى `sm_120`، `K=2 MTP`)، Vulkan 1.0+ ومولتن VK مُكمٍّ بكمية واحدة GPU، CPU متعدد الخيوط (`AVX-512` و ARM64 `NEON`)، بالإضافة إلى بيئة `#![no_std]` بلا-نظام Blackwell `QMDV05_00` و `0xCAB5` CoW limb ([baremetal-gates.md](../baremetal-gates.md)).
-- **الإدخال/الإخراج والسليكون (`askel:hw/bus`):** حافلات جهاز لينكس ومقابض بشرية مقيدة بالقدرات (`USB`، `SCSI SG_IO`، `HID`، `serial`، `I2C`، `SPI`، `GPIO`، `ALSA/PipeWire PCM`، `hw:tty`، `hw:gui`)، بالإضافة إلى إعادة تشغيل `.hwjsonl` حتمية صفرية `/dev` على لينكس، macOS، و Windows.
+- **المنصات:** لينكس أصلي `x86_64` و `aarch64` (بما في ذلك Raspberry Pi 5 `askel.target`)، macOS `aarch64` (Apple Silicon)، و Windows `x86_64` (صندوق رمل `WASIp2`، مترجمات `rustc` صفرية، خراطيش `.ask` موقعة، وواجهة ويب حلقة رجوع).
+- **أهداف الحوسبة:** CUDA متوازية على عدة GPU (`sm_80` إلى `sm_120`، `K=2 MTP`)، Vulkan 1.0+ ومولتن VK على GPU واحد مُكمًّة، CPU متعدد الخيوط (`AVX-512` و ARM64 `NEON`/`SDOT`)، NPU PCIe `Hailo-10H` (`hw:hailo`)، بالإضافة إلى `#![no_std]` bare-metal `x86_64` UEFI (`ASKEL.EFI`)، Blackwell `QMDV05_00` / `0xCAB5` CoW، وأذرع Raspberry Pi 5 `tryboot` ([baremetal-gates.md](../baremetal-gates.md)).
+- **الإدخال/الإخراج والسليكون (`askel:hw/bus`):** جهاز لينكس مقيد بالقدرات، عرض، كاميرا، وحافلات للمستخدم البشري (`USB`، `SCSI SG_IO`، `HID`، `serial`، `I2C`، `SPI`، `GPIO`، `ALSA/PipeWire PCM`، `/dev/fb0` + لمسة `evdev`، كاميرا CSI `PiSP` + `hw:hailo`، `hw:tty`، `hw:gui`)، بالإضافة إلى إعادة تشغيل `.hwjsonl` حتمية صفرية ` /dev` على لينكس، macOS، و Windows.
+
+![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
+
+> **مسجَّل على Raspberry Pi 5 (`askel.target`، `363 MiB` RAM نظام):** نموذج `Qwen3-1.7B` محلي على Cortex-A76 `SDOT` يصنع ويجمع كاميرا CSI `IMX708` `WASIp2` + NPU `Hailo-10H` (`40 TOPS`) مصنف `resnet_v1_50` من موجه إنجليزي بسيط، يصنّف 4 مشاهد كاميرا مباشرة في `5.88-6.01 ms` لكل إطار بينما يعرض HUD أصلي `720×1280` على `/dev/fb0` في Touch Display 2.
 
 ## التثبيت
 

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 GlassOnTin
 
 mod boot;
+mod efi_boot;
 mod json;
 mod kvm;
 mod nvidia;
@@ -17,6 +18,10 @@ use std::process;
 use boot::{
     run_boot_install, run_boot_status, run_boot_uninstall, BootInstallOptions, BootInstallReport,
     BootStatusReport, BootUninstallOptions, BootUninstallReport,
+};
+use efi_boot::{
+    run_efi_bootnext, run_efi_receipt, run_efi_stage, run_efi_status, run_efi_uninstall,
+    EfiBootNextOptions, EfiStageOptions,
 };
 use pi_boot::{
     run_pi_boot_install, run_pi_boot_status, run_pi_boot_uninstall, run_pi_kvm_microvm,
@@ -56,6 +61,11 @@ USAGE:
   askel-host pi-boot-status [--root-dir <DIR>] [--json]
   askel-host pi-boot-install [--pi-mode <appliance|baremetal>] [--user <USER>] [--bin <PATH>] [--gfx-tool <TOOL>] [--gfx-hw <HW_SPEC>] [--kernel <ASKEL_2712.IMG>] [--root-dir <DIR>] [--dry-run] [--json]
   askel-host pi-boot-uninstall [--root-dir <DIR>] [--dry-run] [--json]
+  askel-host efi-status [--root-dir <DIR>] [--esp-dir <DIR>] [--json]
+  askel-host efi-stage --efi-bin <ASKEL.EFI> [--fw-bundle <BUNDLE>] [--target-bdf <0000:49:00.0>] [--protect-bdf <0000:01:00.0>] [--reset-mode <shutdown|cold|warm>] [--require-gpu] [--require-v31] [--root-dir <DIR>] [--esp-dir <DIR>] [--dry-run] [--json]
+  askel-host efi-bootnext [--disk </dev/nvme0n1>] [--part <1>] [--root-dir <DIR>] [--esp-dir <DIR>] [--dry-run] [--json]
+  askel-host efi-receipt [--efivar <PATH> | --ovmf-vars <OVMF_VARS.fd>] [--root-dir <DIR>] [--json]
+  askel-host efi-uninstall [--root-dir <DIR>] [--esp-dir <DIR>] [--dry-run] [--json]
 
 SAFETY:
   askel-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
@@ -704,6 +714,16 @@ fn run() -> Result<i32, String> {
     let mut pi_gfx_tool: Option<String> = None;
     let mut pi_gfx_hw: Option<String> = None;
     let mut root_dir = PathBuf::from("/");
+    let mut esp_dir: Option<PathBuf> = None;
+    let mut efi_bin: Option<PathBuf> = None;
+    let mut fw_bundle: Option<PathBuf> = None;
+    let mut target_bdf: Option<String> = None;
+    let mut protect_bdf: Option<String> = None;
+    let mut reset_mode = "shutdown".to_string();
+    let mut efi_disk = "/dev/nvme0n1".to_string();
+    let mut efi_part: u32 = 1;
+    let mut efivar_path: Option<PathBuf> = None;
+    let mut ovmf_vars_path: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < rest.len() {
@@ -779,6 +799,37 @@ fn run() -> Result<i32, String> {
             }
             "--root-dir" => {
                 root_dir = PathBuf::from(parse_flag_value(rest, &mut i, "--root-dir")?)
+            }
+            "--esp-dir" => {
+                esp_dir = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--esp-dir")?))
+            }
+            "--efi-bin" => {
+                efi_bin = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--efi-bin")?))
+            }
+            "--fw-bundle" => {
+                fw_bundle = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--fw-bundle")?))
+            }
+            "--target-bdf" => {
+                target_bdf = Some(parse_flag_value(rest, &mut i, "--target-bdf")?)
+            }
+            "--protect-bdf" => {
+                protect_bdf = Some(parse_flag_value(rest, &mut i, "--protect-bdf")?)
+            }
+            "--reset-mode" => {
+                reset_mode = parse_flag_value(rest, &mut i, "--reset-mode")?
+            }
+            "--disk" => {
+                efi_disk = parse_flag_value(rest, &mut i, "--disk")?
+            }
+            "--part" => {
+                let v = parse_flag_value(rest, &mut i, "--part")?;
+                efi_part = v.parse().map_err(|_| format!("invalid --part '{v}'"))?;
+            }
+            "--efivar" => {
+                efivar_path = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--efivar")?))
+            }
+            "--ovmf-vars" => {
+                ovmf_vars_path = Some(PathBuf::from(parse_flag_value(rest, &mut i, "--ovmf-vars")?))
             }
             "-h" | "--help" => {
                 usage();
@@ -915,6 +966,66 @@ fn run() -> Result<i32, String> {
             let report = run_pi_boot_uninstall(&root_dir, dry_run)?;
             println!("{}", report.to_json().to_pretty_string());
             Ok(if report.zero_residue { EXIT_OK } else { EXIT_ERROR })
+        }
+        "efi-status" => {
+            let report = run_efi_status(&root_dir, esp_dir.as_deref());
+            println!("{}", report.to_json().to_pretty_string());
+            Ok(EXIT_OK)
+        }
+        "efi-stage" => {
+            let bin = efi_bin
+                .ok_or_else(|| "missing required --efi-bin <PATH_TO_ASKEL.EFI>".to_string())?;
+            let report = run_efi_stage(&EfiStageOptions {
+                root_dir,
+                esp_dir,
+                efi_bin: bin,
+                fw_bundle,
+                target_bdf,
+                protect_bdf,
+                reset_mode,
+                require_gpu,
+                require_v31,
+                dry_run,
+            })?;
+            println!("{}", report.to_json().to_pretty_string());
+            Ok(if report.host_loaders_untouched {
+                EXIT_OK
+            } else {
+                EXIT_ERROR
+            })
+        }
+        "efi-bootnext" => {
+            let report = run_efi_bootnext(&EfiBootNextOptions {
+                root_dir,
+                esp_dir,
+                disk: efi_disk,
+                part: efi_part,
+                dry_run,
+            })?;
+            println!("{}", report.to_json().to_pretty_string());
+            Ok(if report.preflight_ok {
+                EXIT_OK
+            } else {
+                EXIT_ERROR
+            })
+        }
+        "efi-receipt" => {
+            let report = run_efi_receipt(&root_dir, efivar_path.as_deref(), ovmf_vars_path.as_deref())?;
+            println!("{}", report.to_json().to_pretty_string());
+            Ok(if report.gate_b1_1_passed {
+                EXIT_OK
+            } else {
+                EXIT_ERROR
+            })
+        }
+        "efi-uninstall" => {
+            let report = run_efi_uninstall(&root_dir, esp_dir.as_deref(), dry_run)?;
+            println!("{}", report.to_json().to_pretty_string());
+            Ok(if report.zero_residue && report.host_loaders_untouched {
+                EXIT_OK
+            } else {
+                EXIT_ERROR
+            })
         }
         "-h" | "--help" | "help" => {
             usage();

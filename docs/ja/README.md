@@ -102,15 +102,19 @@ askel ui --root <tool>
 
 **ベアメタル移植性** 同一の `.wasm` バイナリは、現在は薄い Linux スーパーバイザ上で、将来はベアメタルカーネル上でも動作します。
 
-## Platforms and hardware
+## プラットフォームとハードウェア
 
-![Platform: Linux, macOS, Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square)
-![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON-2e8b57?style=flat-square)
-![Hardware I/O: USB, I2C, SPI, GPIO, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
+![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
-- **プラットフォーム:** ネイティブ `x86_64` と `aarch64` の Linux、`aarch64` macOS（Apple Silicon）、そして `x86_64` Windows（`WASIp2` サンドボックス、ゼロ `rustc` コンパイラ、署名済み `.ask` カートリッジ、3 つすべてでループバック Web UI）。
-- **計算ターゲット:** マルチ GPU テンソル並列 CUDA（`sm_80` から `sm_120`、`K=2 MTP`）、シングル GPU 量子化 Vulkan 1.0+ と MoltenVK、マルチスレッド CPU（`AVX-512` と ARM64 `NEON`）、さらに `#![no_std]` のベアメタル Blackwell `QMDV05_00` と `0xCAB5` CoW limb（[baremetal-gates.md](../baremetal-gates.md)）。
-- **I/O とシリコン（`askel:hw/bus`）:** 機能制御された Linux デバイスとヒューマンシートバス（`USB`、`SCSI SG_IO`、`HID`、`serial`、`I2C`、`SPI`、`GPIO`、`ALSA/PipeWire PCM`、`hw:tty`、`hw:gui`）、加えてゼロ `/dev` の決定論的 `.hwjsonl` 再生を Linux、macOS、Windows で提供。
+- **プラットフォーム:** ネイティブ `x86_64` と `aarch64` Linux（Raspberry Pi 5 `askel.target` を含む）、`aarch64` macOS（Apple Silicon）、および `x86_64` Windows（`WASIp2` サンドボックス、ゼロ `rustc` コンパイラ、署名済み `.ask` カートリッジ、ループバック Web UI）。
+- **コンピュート対象:** マルチ GPU テンソル並列 CUDA（`sm_80` から `sm_120`、`K=2 MTP`）、シングル GPU 量子化 Vulkan 1.0+ と MoltenVK、マルチスレッド CPU（`AVX-512` と ARM64 `NEON`/`SDOT`）、`Hailo-10H` PCIe NPU（`hw:hailo`）、さらに `#![no_std]` ベアメタル `x86_64` UEFI（`ASKEL.EFI`）、Blackwell `QMDV05_00` / `0xCAB5` CoW、Raspberry Pi 5 `tryboot` リム（[baremetal-gates.md](../baremetal-gates.md)）。
+- **I/O とシリコン (`askel:hw/bus`):** 機能制御された Linux デバイス、ディスプレイ、カメラ、ヒューマンシートバス（`USB`、`SCSI SG_IO`、`HID`、`serial`、`I2C`、`SPI`、`GPIO`、`ALSA/PipeWire PCM`、`/dev/fb0` + `evdev` タッチ、`PiSP` CSI カメラ + `hw:hailo`、`hw:tty`、`hw:gui`）、さらにゼロ ` /dev` 決定論的 `.hwjsonl` 再生を Linux、macOS、Windows で提供。
+
+![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
+
+> **Raspberry Pi 5 (`askel.target`、`363 MiB` OS RAM) で記録:** ローカル `Qwen3-1.7B` が Cortex-A76 `SDOT` で `WASIp2` `IMX708` CSI カメラ + `Hailo-10H`（`40 TOPS`）`resnet_v1_50` 分類器をプレーン英語プロンプトから生成し、1 フレームあたり `5.88-6.01 ms` で 4 つのライブカメラシーンを分類しながら、ネイティブ `720×1280` `/dev/fb0` HUD をタッチディスプレイ 2 に表示。
 
 ## インストール
 

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 GlassOnTin
+
+[package]
+name = "askel-efi"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Zero-dependency no_std x86_64-unknown-uefi bare-metal microkernel (UEFI GOP console, ACPI MCFG ECAM, ExitBootServices, 64-bit CR3+IDT, NVRAM receipt, and GB202 QMDV05_00/0xCAB5 bring-up)"
+
+[dependencies]
+askel-gb202 = { path = "../gb202" }
+
+[[bin]]
+name = "askel-efi"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
