@@ -5,6 +5,7 @@
 //! without `wasi:filesystem` authority, path traversal, or loading multi-MiB assets into Wasm
 //! linear memory at once.
 
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};

@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 //! Real pure-Rust + targeted `AVX-512 VNNI` multi-quant (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q5_1`,
 //! `BF16`, `F16`, `F32`) neural forward pass for `Qwen2.5` and `Qwen3` (`qwen2` / `qwen3`),
 //! writing real `K`/`V` attention tensors directly into content-addressed CoW slabs
@@ -1504,17 +1505,14 @@ impl QwenModel {
         &self.out_mat
     }
 
-    /// Attach a zero-link-dependency `dlopen("libvulkan.so.1")` Vulkan 1.0 compute backend
-    /// (`AMD RADV`, `Intel ANV`, etc.) and upload packed-FP16 dense transformer weights.
+    /// Attach a zero-link-dependency Vulkan 1.0 quantized compute backend (`AMD RADV`, `Intel ANV`,
+    /// `Apple MoltenVK`, Windows `vulkan-1.dll`) for dense `Qwen2.5`/`Qwen3` OR hybrid `Qwen4` MoE (`qwen4exp`).
     pub fn attach_vulkan(
         &mut self,
         prefer_device_idx: Option<usize>,
     ) -> Result<crate::vulkan_compute::VulkanDeviceInfo, String> {
-        if self.hybrid.is_some() {
-            return Err(
-                "VulkanArchUnsupported: --vulkan currently accelerates dense Qwen2.5/Qwen3 GGUF models; MoE/hybrid qwen4exp models require NVIDIA CUDA (--gpu) or CPU"
-                    .into(),
-            );
+        if let Some(ref mut h) = self.hybrid {
+            return h.attach_vulkan(prefer_device_idx);
         }
         let ctx = crate::vulkan_compute::VulkanComputeContext::open(prefer_device_idx)?;
         let info = ctx.info.clone();
@@ -1524,9 +1522,21 @@ impl QwenModel {
     }
 
     pub fn vulkan_device_info(&self) -> Option<crate::vulkan_compute::VulkanDeviceInfo> {
+        if let Some(ref h) = self.hybrid {
+            return h.vulkan_device_info();
+        }
         self.vulkan
             .as_ref()
             .and_then(|m| m.lock().ok().map(|g| g.ctx.info.clone()))
+    }
+
+    pub fn vulkan_weight_bytes(&self) -> Option<usize> {
+        if let Some(ref h) = self.hybrid {
+            return h.vulkan_weight_bytes();
+        }
+        self.vulkan
+            .as_ref()
+            .and_then(|m| m.lock().ok().map(|g| g.weight_bytes))
     }
 
     pub fn model_sha256(&self) -> &str {

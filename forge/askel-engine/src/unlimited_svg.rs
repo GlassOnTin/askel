@@ -11,7 +11,10 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -67,6 +70,28 @@ const PROT_READ: i32 = 1;
 #[cfg(unix)]
 const MAP_PRIVATE: i32 = 2;
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileMappingW(
+        file: *mut std::ffi::c_void,
+        attrs: *const std::ffi::c_void,
+        protect: u32,
+        max_hi: u32,
+        max_lo: u32,
+        name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn MapViewOfFile(
+        mapping: *mut std::ffi::c_void,
+        access: u32,
+        off_hi: u32,
+        off_lo: u32,
+        bytes: usize,
+    ) -> *mut u8;
+    fn UnmapViewOfFile(addr: *const std::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+}
+
 /// Read-only `mmap` backing `model-00001-of-000001.safetensors`.
 struct MmapBytes {
     ptr: *const u8,
@@ -108,9 +133,32 @@ impl MmapBytes {
                 len,
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            Err("SafeTensors mmap requires unix".into())
+            let ptr = unsafe {
+                let hmap = CreateFileMappingW(
+                    file.as_raw_handle() as *mut std::ffi::c_void,
+                    std::ptr::null(),
+                    0x02,
+                    0,
+                    0,
+                    std::ptr::null(),
+                );
+                if hmap.is_null() {
+                    return Err(format!("CreateFileMappingW({}, {len} B) failed", path.display()));
+                }
+                let view = MapViewOfFile(hmap, 0x0004, 0, 0, len);
+                let _ = CloseHandle(hmap);
+                if view.is_null() {
+                    return Err(format!("MapViewOfFile({}, {len} B) failed", path.display()));
+                }
+                view as *const u8
+            };
+            Ok(Self { ptr, len })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err("SafeTensors mmap requires unix or windows".into())
         }
     }
 
@@ -125,6 +173,10 @@ impl Drop for MmapBytes {
         #[cfg(unix)]
         unsafe {
             let _ = munmap(self.ptr as *mut std::ffi::c_void, self.len);
+        }
+        #[cfg(windows)]
+        unsafe {
+            let _ = UnmapViewOfFile(self.ptr as *const std::ffi::c_void);
         }
     }
 }

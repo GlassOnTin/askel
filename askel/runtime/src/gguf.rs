@@ -6,16 +6,23 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use crate::sha256::{digest_to_hex, Sha256};
 
+#[cfg(unix)]
 const PROT_READ: i32 = 0x1;
+#[cfg(unix)]
 const MAP_PRIVATE: i32 = 0x02;
 const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
+#[cfg(unix)]
 const MADV_DONTNEED: i32 = 4;
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn mmap(
         addr: *mut u8,
@@ -27,6 +34,33 @@ unsafe extern "C" {
     ) -> *mut u8;
     fn munmap(addr: *mut u8, length: usize) -> i32;
     fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
+}
+
+#[cfg(windows)]
+const PAGE_READONLY: u32 = 0x02;
+#[cfg(windows)]
+const FILE_MAP_READ: u32 = 0x0004;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileMappingW(
+        file: *mut core::ffi::c_void,
+        attrs: *const core::ffi::c_void,
+        protect: u32,
+        max_hi: u32,
+        max_lo: u32,
+        name: *const u16,
+    ) -> *mut core::ffi::c_void;
+    fn MapViewOfFile(
+        mapping: *mut core::ffi::c_void,
+        access: u32,
+        off_hi: u32,
+        off_lo: u32,
+        bytes: usize,
+    ) -> *mut u8;
+    fn UnmapViewOfFile(addr: *const core::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
 }
 
 /// GGML tensor data types defined by GGUF v3.
@@ -261,8 +295,13 @@ unsafe impl Sync for GgufFile {}
 impl Drop for GgufFile {
     fn drop(&mut self) {
         if !self.base.is_null() && self.base != MAP_FAILED && self.len > 0 {
+            #[cfg(unix)]
             unsafe {
                 let _ = munmap(self.base, self.len);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = UnmapViewOfFile(self.base as *const core::ffi::c_void);
             }
         }
     }
@@ -428,18 +467,55 @@ impl GgufFile {
             return Err(format!("GGUF file {} too small ({len} B)", path.display()));
         }
 
-        let base = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+        #[cfg(unix)]
+        let base = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ,
+                MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        #[cfg(unix)]
         if base == MAP_FAILED || base.is_null() {
             return Err(format!("mmap({}, {len} B) failed", path.display()));
         }
-        // `file` fd can be closed immediately after `mmap` on Linux.
+        #[cfg(windows)]
+        let base = unsafe {
+            let hmap = CreateFileMappingW(
+                file.as_raw_handle() as *mut core::ffi::c_void,
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if hmap.is_null() {
+                return Err(format!("CreateFileMappingW({}, {len} B) failed", path.display()));
+            }
+            let view = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, len);
+            let _ = CloseHandle(hmap);
+            if view.is_null() {
+                return Err(format!("MapViewOfFile({}, {len} B) failed", path.display()));
+            }
+            view
+        };
         let data = unsafe { std::slice::from_raw_parts(base, len) };
         let mut parsed = Self::parse_slice(data, base, len);
         match &mut parsed {
             Ok(g) => g.path = Some(path.to_path_buf()),
-            Err(_) => unsafe {
-                let _ = munmap(base, len);
-            },
+            Err(_) => {
+                #[cfg(unix)]
+                unsafe {
+                    let _ = munmap(base, len);
+                }
+                #[cfg(windows)]
+                unsafe {
+                    let _ = UnmapViewOfFile(base as *const core::ffi::c_void);
+                }
+            }
         }
         parsed
     }
@@ -536,19 +612,24 @@ impl GgufFile {
     /// for `[off..off+len]` inside this `mmap` so streaming through a `106 GiB` checkpoint stays
     /// far below a `16 GiB` cgroup `MemoryMax` cap.
     pub fn evict_range(&self, off: usize, len: usize) {
-        const PAGE: usize = 4096;
-        let end = off.saturating_add(len).min(self.len);
-        let aligned_start = (off + PAGE - 1) & !(PAGE - 1);
-        let aligned_end = end & !(PAGE - 1);
-        if aligned_end > aligned_start {
-            unsafe {
-                let _ = madvise(
-                    self.base.add(aligned_start),
-                    aligned_end - aligned_start,
-                    MADV_DONTNEED,
-                );
+        #[cfg(unix)]
+        {
+            const PAGE: usize = 4096;
+            let end = off.saturating_add(len).min(self.len);
+            let aligned_start = (off + PAGE - 1) & !(PAGE - 1);
+            let aligned_end = end & !(PAGE - 1);
+            if aligned_end > aligned_start {
+                unsafe {
+                    let _ = madvise(
+                        self.base.add(aligned_start),
+                        aligned_end - aligned_start,
+                        MADV_DONTNEED,
+                    );
+                }
             }
         }
+        #[cfg(not(unix))]
+        let _ = (off, len);
     }
 
     pub fn tensor_bytes(&self, name: &str) -> Result<(&GgufTensorInfo, &[u8]), String> {

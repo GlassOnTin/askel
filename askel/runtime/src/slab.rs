@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -17,14 +16,21 @@ use std::thread::{self, JoinHandle};
 use crate::io_uring::IoUring;
 use crate::sha256::{digest_to_hex, sha256_bytes, Sha256Digest};
 
-// Linux x86_64 mmap / madvise constants (avoids pulling in libc crate)
+#[cfg(unix)]
 const PROT_READ: i32 = 0x1;
+#[cfg(unix)]
 const PROT_WRITE: i32 = 0x2;
+#[cfg(unix)]
 const MAP_PRIVATE: i32 = 0x02;
+#[cfg(target_os = "linux")]
 const MAP_ANONYMOUS: i32 = 0x20;
+#[cfg(all(unix, not(target_os = "linux")))]
+const MAP_ANONYMOUS: i32 = 0x1000;
+#[cfg(target_os = "linux")]
 const MADV_HUGEPAGE: i32 = 14;
 const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn mmap(
         addr: *mut u8,
@@ -35,7 +41,22 @@ unsafe extern "C" {
         offset: isize,
     ) -> *mut u8;
     fn munmap(addr: *mut u8, length: usize) -> i32;
+    #[cfg(target_os = "linux")]
     fn madvise(addr: *mut u8, length: usize, advice: i32) -> i32;
+}
+
+#[cfg(windows)]
+const MEM_COMMIT_RESERVE: u32 = 0x0000_1000 | 0x0000_2000;
+#[cfg(windows)]
+const MEM_RELEASE: u32 = 0x0000_8000;
+#[cfg(windows)]
+const PAGE_READWRITE: u32 = 0x04;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
+    fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
 }
 
 /// Content-addressed immutable slab identifier (`SHA-256` digest).
@@ -112,25 +133,42 @@ impl HugepageArena {
     fn new(capacity: usize) -> Result<Self, String> {
         let align_2m = 2 * 1024 * 1024;
         let cap = capacity.max(align_2m).div_ceil(align_2m) * align_2m;
-        let ptr = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                cap,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+        #[cfg(unix)]
+        let (ptr, madv_ok) = {
+            let p = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    cap,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if p == MAP_FAILED || p.is_null() {
+                return Err(format!("mmap({cap} bytes) failed"));
+            }
+            #[cfg(target_os = "linux")]
+            let ok = unsafe { madvise(p, cap, MADV_HUGEPAGE) } == 0;
+            #[cfg(not(target_os = "linux"))]
+            let ok = false;
+            (p, ok)
         };
-        if ptr == MAP_FAILED || ptr.is_null() {
-            return Err(format!("mmap({cap} bytes) failed"));
-        }
-        let madv_rc = unsafe { madvise(ptr, cap, MADV_HUGEPAGE) };
+        #[cfg(windows)]
+        let (ptr, madv_ok) = {
+            let p = unsafe {
+                VirtualAlloc(std::ptr::null_mut(), cap, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+            };
+            if p.is_null() {
+                return Err(format!("VirtualAlloc({cap} bytes) failed"));
+            }
+            (p, false)
+        };
         Ok(Self {
             base: ptr,
             capacity: cap,
             used: 0,
-            madv_hugepage_ok: madv_rc == 0,
+            madv_hugepage_ok: madv_ok,
         })
     }
 
@@ -153,8 +191,13 @@ impl HugepageArena {
 impl Drop for HugepageArena {
     fn drop(&mut self) {
         if !self.base.is_null() && self.base != MAP_FAILED {
+            #[cfg(unix)]
             unsafe {
                 let _ = munmap(self.base, self.capacity);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = VirtualFree(self.base, 0, MEM_RELEASE);
             }
         }
     }
@@ -268,7 +311,7 @@ impl SlabStore {
                                         let write_ok = if let Some(ref mut r) = ring {
                                             let s0 = r.sqes_submitted;
                                             let c0 = r.cqes_completed;
-                                            let ok = r.write_all_and_fsync(f.as_raw_fd(), &data).is_ok();
+                                            let ok = r.write_file_and_fsync(&f, &data).is_ok();
                                             sqe_cnt.fetch_add(r.sqes_submitted - s0, Ordering::Relaxed);
                                             cqe_cnt.fetch_add(r.cqes_completed - c0, Ordering::Relaxed);
                                             ok
@@ -426,7 +469,7 @@ impl SlabStore {
             if let Some(ref mut r) = *guard {
                 let s0 = r.sqes_submitted;
                 let c0 = r.cqes_completed;
-                let res = r.read_exact(f.as_raw_fd(), len);
+                let res = r.read_file_exact(&f, len);
                 self.io_uring_sqes
                     .fetch_add(r.sqes_submitted - s0, Ordering::Relaxed);
                 self.io_uring_cqes

@@ -16,7 +16,9 @@ pub use crate::wasm_kernel_codegen::compile_zero_rustc_wasip2;
 /// Returns `true` when `source` uses the zero-`rustc` functional kernel / pipeline notation
 /// (`pipe:`, `stream:`, or `shader:` on its first non-empty, non-`//` comment line).
 pub fn is_zero_rustc_kernel_source(source: &str) -> bool {
-    if crate::wasm_static_codegen::is_zero_rustc_markup_source(source) {
+    if crate::wasm_static_codegen::is_zero_rustc_markup_source(source)
+        || crate::wasm_imperative_codegen::is_zero_rustc_imperative_source(source)
+    {
         return true;
     }
     for line in source.lines() {
@@ -625,6 +627,36 @@ pub fn validate_and_describe_zero_rustc_kernel(
             trimmed.to_string()
         } else {
             format!("[{in_ty} -> {out_ty}] {trimmed}")
+        });
+    }
+    if let Some(res) = crate::wasm_imperative_codegen::inspect_zero_rustc_imperative(source) {
+        let sum = res?;
+        for callee in &sum.compose_callees {
+            if !store.has_tool(callee) {
+                return Err(format!(
+                    "FnComposeUnknownTool: `fn:` calls unregistered tool '{callee}'"
+                ));
+            }
+        }
+        for sha in &sum.cas_digests {
+            if !store.cas().has_blob(sha) {
+                return Err(format!(
+                    "FnCasMissingBlob: `fn:` references missing CAS blob '{sha}'"
+                ));
+            }
+        }
+        let trimmed = description.trim();
+        let fallback = if sum.uses_hw {
+            "Zero-rustc WASIp2 hardware driver"
+        } else {
+            "Zero-rustc WASIp2 imperative tool"
+        };
+        return Ok(if trimmed.is_empty() {
+            format!("[{} -> {}] {fallback}", sum.in_port, sum.out_port)
+        } else if trimmed.starts_with('[') && trimmed.contains("->") {
+            trimmed.to_string()
+        } else {
+            format!("[{} -> {}] {trimmed}", sum.in_port, sum.out_port)
         });
     }
     let ir = parse_kernel_ir(source)?;

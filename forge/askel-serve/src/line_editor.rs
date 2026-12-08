@@ -6,6 +6,7 @@
 //! with an RAII [`RawModeGuard`] that restores terminal state on every exit or panic.
 //! Automatically falls back to plain `BufRead::read_line` when stdin is not a TTY.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};

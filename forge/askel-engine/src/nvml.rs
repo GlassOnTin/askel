@@ -26,10 +26,32 @@ pub const NVML_THROTTLE_SW_THERMAL_SLOWDOWN: u64 = 0x0000_0000_0000_0020;
 pub const NVML_THROTTLE_HW_THERMAL_SLOWDOWN: u64 = 0x0000_0000_0000_0040;
 pub const NVML_THROTTLE_HW_POWER_BRAKE_SLOWDOWN: u64 = 0x0000_0000_0000_0080;
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryA(filename: *const c_char) -> *mut c_void;
+    fn GetProcAddress(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn FreeLibrary(handle: *mut c_void) -> c_int;
+}
+
+#[cfg(windows)]
+unsafe fn dlopen(filename: *const c_char, _flag: c_int) -> *mut c_void {
+    unsafe { LoadLibraryA(filename) }
+}
+#[cfg(windows)]
+unsafe fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+    unsafe { GetProcAddress(handle, symbol) }
+}
+#[cfg(windows)]
+unsafe fn dlclose(handle: *mut c_void) -> c_int {
+    unsafe { FreeLibrary(handle) }
 }
 
 type NvmlDevice = *mut c_void;
@@ -217,6 +239,9 @@ impl NvmlProbe {
     }
 
     fn open_inner(no_attach: bool) -> Result<Self, String> {
+        #[cfg(windows)]
+        let candidates: [&[u8]; 1] = [b"nvml.dll\0"];
+        #[cfg(not(windows))]
         let candidates: [&[u8]; 4] = [
             b"libnvidia-ml.so.1\0",
             b"/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1\0",

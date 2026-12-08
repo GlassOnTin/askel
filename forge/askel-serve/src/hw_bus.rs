@@ -6,6 +6,7 @@
 //! `GPIO` pin maps, `HID` usage pages, DSP, and UI rendering) live 100% inside signed `W^X`
 //! `WASIp2` components.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,11 +19,12 @@ use serde_json::json;
 
 use crate::hw_pcm::{detect_audio_sink_name, detect_audio_source_name, BoundedPcmAudio};
 use crate::hw_spec::{
-    baud_to_termios_const, detect_sysfs_bus_path, parse_hw_bus_spec, resolve_gpio_device_node,
-    resolve_hidraw_device_node, resolve_i2c_device_node, resolve_serial_device_node,
-    resolve_sg_device_node, resolve_spi_device_node, resolve_usb_device_node, ParsedBusSpec,
-    O_NOCTTY_FLAG, O_NONBLOCK,
+    detect_sysfs_bus_path, parse_hw_bus_spec, resolve_gpio_device_node, resolve_hidraw_device_node,
+    resolve_i2c_device_node, resolve_serial_device_node, resolve_sg_device_node,
+    resolve_spi_device_node, resolve_usb_device_node, ParsedBusSpec,
 };
+#[cfg(target_os = "linux")]
+use crate::hw_spec::{baud_to_termios_const, O_NOCTTY_FLAG, O_NONBLOCK};
 pub use crate::hw_spec::is_hw_bus_spec;
 #[cfg(target_os = "linux")]
 pub use crate::hw_spec::open_kernel_pty_pair;

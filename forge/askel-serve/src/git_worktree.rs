@@ -14,7 +14,10 @@
 
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -24,8 +27,13 @@ use askel_runtime::sha256::{digest_to_hex, sha256_bytes};
 use crate::sandbox_exec::{is_always_immutable_rel_path, is_immutable_rel_path};
 use crate::workspace_mux::{WorkspaceDiff, WorkspaceTaint};
 
-/// Linux `O_NOFOLLOW` flag (`0o400000` = `0x20000`).
-const O_NOFOLLOW_LINUX: i32 = 0x20000;
+/// Platform `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` flag.
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW_OS: i32 = 0x20000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW_OS: i32 = 0x0100;
+#[cfg(windows)]
+const O_NOFOLLOW_OS: u32 = 0x0020_0000;
 
 /// Default hard timeout for any host `git` invocation (`30 s`).
 pub const GIT_DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -101,7 +109,7 @@ impl GitWorktreeMeta {
 
         let mut f = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW_LINUX)
+            .custom_flags(O_NOFOLLOW_OS)
             .open(&dot_git)
             .map_err(|e| {
                 format!(

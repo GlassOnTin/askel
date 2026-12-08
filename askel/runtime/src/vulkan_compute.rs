@@ -14,22 +14,132 @@ use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::qwen_engine::{
-    f32_to_f16_bits_pub, LayerWeights, QuantMatrix, QwenConfig, QwenModel, PREFILL_BATCH_SIZE,
-};
+use crate::qwen_engine::{LayerWeights, QuantMatrix, QwenConfig, QwenModel, PREFILL_BATCH_SIZE};
 use crate::vulkan_spirv::{
     build_gemv_f16x2_spirv, build_swiglu_f32_spirv, GemvPushConstants, SwigluPushConstants,
     GEMV_WG_STRIDE_Y, GEMV_WORKGROUP_SIZE,
 };
+use crate::vulkan_spirv_quant::{
+    build_quant_gemv_spirv, QuantGemvPushConstants, QuantShaderKind,
+};
 
+#[cfg(unix)]
 const RTLD_NOW: i32 = 0x0002;
+#[cfg(unix)]
 const RTLD_LOCAL: i32 = 0x0000;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryA(filename: *const c_char) -> *mut c_void;
+    fn GetProcAddress(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn FreeLibrary(handle: *mut c_void) -> i32;
+}
+
+const VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR: u32 = 0x0000_0001;
+
+fn dyn_open_vulkan() -> Result<*mut c_void, String> {
+    #[cfg(target_os = "linux")]
+    let candidates: &[&core::ffi::CStr] = &[c"libvulkan.so.1", c"libvulkan.so"];
+    #[cfg(target_os = "macos")]
+    let candidates: &[&core::ffi::CStr] = &[
+        c"libvulkan.1.dylib",
+        c"libvulkan.dylib",
+        c"libMoltenVK.dylib",
+        c"/opt/homebrew/lib/libvulkan.1.dylib",
+        c"/opt/homebrew/lib/libMoltenVK.dylib",
+        c"/usr/local/lib/libvulkan.1.dylib",
+        c"/usr/local/lib/libMoltenVK.dylib",
+    ];
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    let candidates: &[&core::ffi::CStr] = &[c"libvulkan.so"];
+    #[cfg(windows)]
+    let candidates: &[&core::ffi::CStr] = &[c"vulkan-1.dll"];
+
+    for cand in candidates {
+        #[cfg(unix)]
+        let h = unsafe { dlopen(cand.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
+        #[cfg(windows)]
+        let h = unsafe { LoadLibraryA(cand.as_ptr()) };
+        if !h.is_null() {
+            return Ok(h);
+        }
+    }
+    Err("VulkanUnavailable: runtime Vulkan/MoltenVK loader library not found".into())
+}
+
+#[inline]
+unsafe fn dyn_sym(lib: *mut c_void, sym: &core::ffi::CStr) -> *mut c_void {
+    #[cfg(unix)]
+    {
+        unsafe { dlsym(lib, sym.as_ptr()) }
+    }
+    #[cfg(windows)]
+    {
+        unsafe { GetProcAddress(lib, sym.as_ptr()) }
+    }
+}
+
+#[inline]
+unsafe fn dyn_close(lib: *mut c_void) {
+    if !lib.is_null() {
+        #[cfg(unix)]
+        unsafe {
+            let _ = dlclose(lib);
+        }
+        #[cfg(windows)]
+        unsafe {
+            let _ = FreeLibrary(lib);
+        }
+    }
+}
+
+unsafe fn create_vk_instance_portable(create_inst: FnCreateInstance) -> Result<VkInstance, String> {
+    let app = VkApplicationInfo {
+        s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        p_next: null(),
+        p_application_name: c"askel".as_ptr(),
+        application_version: 1,
+        p_engine_name: c"askel-vulkan".as_ptr(),
+        engine_version: 1,
+        api_version: VK_API_VERSION_1_0,
+    };
+    let ci = VkInstanceCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        p_next: null(),
+        flags: 0,
+        p_application_info: &app,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: null(),
+    };
+    let mut inst: VkInstance = null_mut();
+    let rc = unsafe { create_inst(&ci, null(), &mut inst) };
+    if rc == VK_SUCCESS && !inst.is_null() {
+        return Ok(inst);
+    }
+    // MoltenVK / VK_KHR_portability_enumeration fallback on macOS (Apple Metal)
+    let port_ext = c"VK_KHR_portability_enumeration".as_ptr();
+    let ci_port = VkInstanceCreateInfo {
+        flags: VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR,
+        enabled_extension_count: 1,
+        pp_enabled_extension_names: &port_ext,
+        ..ci
+    };
+    let mut inst_port: VkInstance = null_mut();
+    let rc2 = unsafe { create_inst(&ci_port, null(), &mut inst_port) };
+    if rc2 == VK_SUCCESS && !inst_port.is_null() {
+        return Ok(inst_port);
+    }
+    Err(format!("VulkanInstanceFailed: vkCreateInstance rc={rc} (portability rc={rc2})"))
 }
 
 const VK_SUCCESS: i32 = 0;
@@ -60,7 +170,7 @@ const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_QUEUE_COMPUTE_BIT: u32 = 0x0002;
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x0001;
 const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x0002;
-const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x0020;
+pub(crate) const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x0020;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0001;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0002;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0004;
@@ -75,22 +185,22 @@ const VK_ACCESS_SHADER_READ_BIT: u32 = 0x0020;
 const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x0040;
 const VK_WHOLE_SIZE: u64 = u64::MAX;
 
-/// Max bytes per packed-FP16 weight chunk buffer (`512 MiB` keeps well below `maxStorageBufferRange`).
-const WEIGHT_CHUNK_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Max bytes per quantized weight chunk buffer (`512 MiB` keeps well below `maxStorageBufferRange`).
+pub(crate) const WEIGHT_CHUNK_MAX_BYTES: usize = 512 * 1024 * 1024;
 
 type VkInstance = *mut c_void;
 type VkPhysicalDevice = *mut c_void;
 type VkDevice = *mut c_void;
 type VkQueue = *mut c_void;
-type VkCommandBuffer = *mut c_void;
+pub(crate) type VkCommandBuffer = *mut c_void;
 type VkBuffer = u64;
 type VkDeviceMemory = u64;
 type VkShaderModule = u64;
 type VkDescriptorSetLayout = u64;
 type VkPipelineLayout = u64;
 type VkPipeline = u64;
-type VkDescriptorPool = u64;
-type VkDescriptorSet = u64;
+pub(crate) type VkDescriptorPool = u64;
+pub(crate) type VkDescriptorSet = u64;
 type VkCommandPool = u64;
 type VkFence = u64;
 
@@ -640,10 +750,10 @@ impl VulkanDeviceInfo {
     }
 }
 
-struct AllocatedBuffer {
-    buf: VkBuffer,
-    mem: VkDeviceMemory,
-    mapped: *mut u8,
+pub(crate) struct AllocatedBuffer {
+    pub(crate) buf: VkBuffer,
+    pub(crate) mem: VkDeviceMemory,
+    pub(crate) mapped: *mut u8,
 }
 
 /// Live `dlopen("libvulkan.so.1")` Vulkan 1.0 compute context + compiled pure-Rust SPIR-V pipelines.
@@ -660,8 +770,10 @@ pub struct VulkanComputeContext {
     pipe_layout: VkPipelineLayout,
     shader_gemv: VkShaderModule,
     shader_swiglu: VkShaderModule,
+    shaders_quant: [VkShaderModule; QuantShaderKind::COUNT],
     pipe_gemv: VkPipeline,
     pipe_swiglu: VkPipeline,
+    pipes_quant: [VkPipeline; QuantShaderKind::COUNT],
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
@@ -715,13 +827,7 @@ fn parse_device_info(
 }
 
 impl VulkanComputeContext {
-    #[cfg(not(target_os = "linux"))]
-    pub fn probe_devices() -> Result<Vec<VulkanDeviceInfo>, String> {
-        Err("VulkanUnsupportedPlatform: Linux libvulkan.so.1 required".into())
-    }
-
-    /// Enumerate compute-capable Vulkan physical devices via `dlopen("libvulkan.so.1")` (`0` link deps).
-    #[cfg(target_os = "linux")]
+    /// Enumerate compute-capable Vulkan physical devices via runtime loader (`0` link deps; Linux/macOS-MoltenVK/Windows).
     pub fn probe_devices() -> Result<Vec<VulkanDeviceInfo>, String> {
         if matches!(
             crate::askel_env("VULKAN_VISIBLE_DEVICES").ok().as_deref(),
@@ -729,13 +835,10 @@ impl VulkanComputeContext {
         ) {
             return Err("VulkanDisabled: ASKEL_VULKAN_VISIBLE_DEVICES is empty".into());
         }
-        let lib = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        if lib.is_null() {
-            return Err("VulkanUnavailable: dlopen(libvulkan.so.1) failed".into());
-        }
-        let raw_gipa = unsafe { dlsym(lib, c"vkGetInstanceProcAddr".as_ptr()) };
+        let lib = dyn_open_vulkan()?;
+        let raw_gipa = unsafe { dyn_sym(lib, c"vkGetInstanceProcAddr") };
         if raw_gipa.is_null() {
-            unsafe { dlclose(lib) };
+            unsafe { dyn_close(lib) };
             return Err("VulkanUnavailable: vkGetInstanceProcAddr missing".into());
         }
         let gipa: FnGetInstanceProcAddr = unsafe { core::mem::transmute(raw_gipa) };
@@ -743,35 +846,17 @@ impl VulkanComputeContext {
             match unsafe { load_proc(gipa, null_mut(), b"vkCreateInstance\0") } {
                 Ok(f) => f,
                 Err(e) => {
-                    unsafe { dlclose(lib) };
+                    unsafe { dyn_close(lib) };
                     return Err(e);
                 }
             };
-        let app = VkApplicationInfo {
-            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            p_next: null(),
-            p_application_name: c"askel".as_ptr(),
-            application_version: 1,
-            p_engine_name: c"askel-vulkan".as_ptr(),
-            engine_version: 1,
-            api_version: VK_API_VERSION_1_0,
+        let inst = match unsafe { create_vk_instance_portable(create_inst) } {
+            Ok(i) => i,
+            Err(e) => {
+                unsafe { dyn_close(lib) };
+                return Err(e);
+            }
         };
-        let ci = VkInstanceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            p_next: null(),
-            flags: 0,
-            p_application_info: &app,
-            enabled_layer_count: 0,
-            pp_enabled_layer_names: null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: null(),
-        };
-        let mut inst: VkInstance = null_mut();
-        let rc = unsafe { create_inst(&ci, null(), &mut inst) };
-        if rc != VK_SUCCESS || inst.is_null() {
-            unsafe { dlclose(lib) };
-            return Err(format!("VulkanInstanceFailed: vkCreateInstance rc={rc}"));
-        }
 
         let res = (|| -> Result<Vec<VulkanDeviceInfo>, String> {
             let destroy_inst: FnDestroyInstance =
@@ -828,17 +913,11 @@ impl VulkanComputeContext {
             unsafe { destroy_inst(inst, null()) };
             Ok(list)
         })();
-        unsafe { dlclose(lib) };
+        unsafe { dyn_close(lib) };
         res
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub fn open(_prefer_idx: Option<usize>) -> Result<Arc<Self>, String> {
-        Err("VulkanUnsupportedPlatform: Linux libvulkan.so.1 required".into())
-    }
-
-    /// Open a Vulkan 1.0 compute device and compile pure-Rust SPIR-V `gemv_f16x2` + `swiglu_f32` pipelines.
-    #[cfg(target_os = "linux")]
+    /// Open a Vulkan 1.0 compute device and compile pure-Rust SPIR-V pipelines (Linux/macOS-MoltenVK/Windows).
     pub fn open(prefer_idx: Option<usize>) -> Result<Arc<Self>, String> {
         if matches!(
             crate::askel_env("VULKAN_VISIBLE_DEVICES").ok().as_deref(),
@@ -846,47 +925,21 @@ impl VulkanComputeContext {
         ) {
             return Err("VulkanDisabled: ASKEL_VULKAN_VISIBLE_DEVICES is empty".into());
         }
-        let lib = unsafe { dlopen(c"libvulkan.so.1".as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        if lib.is_null() {
-            return Err("VulkanUnavailable: dlopen(libvulkan.so.1) failed".into());
-        }
-        let raw_gipa = unsafe { dlsym(lib, c"vkGetInstanceProcAddr".as_ptr()) };
+        let lib = dyn_open_vulkan()?;
+        let raw_gipa = unsafe { dyn_sym(lib, c"vkGetInstanceProcAddr") };
         if raw_gipa.is_null() {
-            unsafe { dlclose(lib) };
+            unsafe { dyn_close(lib) };
             return Err("VulkanUnavailable: vkGetInstanceProcAddr missing".into());
         }
         let gipa: FnGetInstanceProcAddr = unsafe { core::mem::transmute(raw_gipa) };
         let create_inst: FnCreateInstance =
             unsafe { load_proc(gipa, null_mut(), b"vkCreateInstance\0") }
                 .inspect_err(|_| unsafe {
-                    dlclose(lib);
+                    dyn_close(lib);
                 })?;
-
-        let app = VkApplicationInfo {
-            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            p_next: null(),
-            p_application_name: c"askel".as_ptr(),
-            application_version: 1,
-            p_engine_name: c"askel-vulkan".as_ptr(),
-            engine_version: 1,
-            api_version: VK_API_VERSION_1_0,
-        };
-        let ci = VkInstanceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            p_next: null(),
-            flags: 0,
-            p_application_info: &app,
-            enabled_layer_count: 0,
-            pp_enabled_layer_names: null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: null(),
-        };
-        let mut inst: VkInstance = null_mut();
-        let rc = unsafe { create_inst(&ci, null(), &mut inst) };
-        if rc != VK_SUCCESS || inst.is_null() {
-            unsafe { dlclose(lib) };
-            return Err(format!("VulkanInstanceFailed: vkCreateInstance rc={rc}"));
-        }
+        let inst = unsafe { create_vk_instance_portable(create_inst) }.inspect_err(|_| unsafe {
+            dyn_close(lib);
+        })?;
 
         let init_res = (|| -> Result<Arc<Self>, String> {
             let destroy_instance: FnDestroyInstance =
@@ -950,7 +1003,7 @@ impl VulkanComputeContext {
                     3 => 100, // Virtual GPU
                     _ => 10,
                 };
-                if matches!(props.vendor_id, 0x1002 | 0x8086) {
+                if matches!(props.vendor_id, 0x1002 | 0x8086 | 0x106b) {
                     score += 50;
                 }
                 if best.as_ref().is_none_or(|b| score > b.0) {
@@ -984,7 +1037,17 @@ impl VulkanComputeContext {
                 p_enabled_features: null(),
             };
             let mut dev: VkDevice = null_mut();
-            let drc = unsafe { create_dev(pdev, &dci, null(), &mut dev) };
+            let mut drc = unsafe { create_dev(pdev, &dci, null(), &mut dev) };
+            if drc != VK_SUCCESS || dev.is_null() {
+                // MoltenVK / VK_KHR_portability_subset fallback on macOS
+                let sub_ext = c"VK_KHR_portability_subset".as_ptr();
+                let dci_sub = VkDeviceCreateInfo {
+                    enabled_extension_count: 1,
+                    pp_enabled_extension_names: &sub_ext,
+                    ..dci
+                };
+                drc = unsafe { create_dev(pdev, &dci_sub, null(), &mut dev) };
+            }
             if drc != VK_SUCCESS || dev.is_null() {
                 return Err(format!("vkCreateDevice({}) rc={drc}", info.name));
             }
@@ -1118,6 +1181,11 @@ impl VulkanComputeContext {
             };
             let shader_gemv = create_sm(&spv_gemv, "gemv_f16x2")?;
             let shader_swiglu = create_sm(&spv_swiglu, "swiglu_f32")?;
+            let mut shaders_quant = [0u64; QuantShaderKind::COUNT];
+            for kind in QuantShaderKind::ALL {
+                let spv = build_quant_gemv_spirv(kind);
+                shaders_quant[kind as usize] = create_sm(&spv, kind.label())?;
+            }
 
             let make_cp = |sm: VkShaderModule| -> VkComputePipelineCreateInfo {
                 VkComputePipelineCreateInfo {
@@ -1140,14 +1208,28 @@ impl VulkanComputeContext {
                     _pad1: 0,
                 }
             };
-            let cp_cis = [make_cp(shader_gemv), make_cp(shader_swiglu)];
-            let mut pipes = [0u64; 2];
+            let mut cp_cis = Vec::with_capacity(2 + QuantShaderKind::COUNT);
+            cp_cis.push(make_cp(shader_gemv));
+            cp_cis.push(make_cp(shader_swiglu));
+            for &sm in &shaders_quant {
+                cp_cis.push(make_cp(sm));
+            }
+            let mut pipes = [0u64; 2 + QuantShaderKind::COUNT];
             let rc_cp = unsafe {
-                (fns.create_compute_pipelines)(dev, 0, 2, cp_cis.as_ptr(), null(), pipes.as_mut_ptr())
+                (fns.create_compute_pipelines)(
+                    dev,
+                    0,
+                    cp_cis.len() as u32,
+                    cp_cis.as_ptr(),
+                    null(),
+                    pipes.as_mut_ptr(),
+                )
             };
             if rc_cp != VK_SUCCESS {
                 return Err(format!("vkCreateComputePipelines rc={rc_cp}"));
             }
+            let mut pipes_quant = [0u64; QuantShaderKind::COUNT];
+            pipes_quant.copy_from_slice(&pipes[2..]);
 
             let cp_ci = VkCommandPoolCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1199,8 +1281,10 @@ impl VulkanComputeContext {
                 pipe_layout,
                 shader_gemv,
                 shader_swiglu,
+                shaders_quant,
                 pipe_gemv: pipes[0],
                 pipe_swiglu: pipes[1],
+                pipes_quant,
                 cmd_pool,
                 cmd_buf,
                 fence,
@@ -1213,7 +1297,7 @@ impl VulkanComputeContext {
             if let Ok(di) = destroy_inst {
                 unsafe { di(inst, null()) };
             }
-            unsafe { dlclose(lib) };
+            unsafe { dyn_close(lib) };
         }
         init_res
     }
@@ -1231,7 +1315,7 @@ impl VulkanComputeContext {
         None
     }
 
-    fn alloc_buffer(
+    pub(crate) fn alloc_buffer(
         &self,
         byte_len: usize,
         usage: u32,
@@ -1328,7 +1412,7 @@ impl VulkanComputeContext {
         })
     }
 
-    fn free_buffer(&self, ab: &mut AllocatedBuffer) {
+    pub(crate) fn free_buffer(&self, ab: &mut AllocatedBuffer) {
         unsafe {
             if !ab.mapped.is_null() {
                 (self.fns.unmap_memory)(self.device, ab.mem);
@@ -1345,7 +1429,7 @@ impl VulkanComputeContext {
         }
     }
 
-    fn upload_static_bytes(&self, data: &[u8]) -> Result<AllocatedBuffer, String> {
+    pub(crate) fn upload_static_bytes(&self, data: &[u8]) -> Result<AllocatedBuffer, String> {
         let mut dst = self.alloc_buffer(
             data.len(),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -1382,7 +1466,50 @@ impl VulkanComputeContext {
         Ok(dst)
     }
 
-    fn record_and_submit_sync<F: FnOnce(VkCommandBuffer)>(&self, rec: F) -> Result<(), String> {
+    /// Zero-intermediate-heap scatter upload: allocates one `chunk_len` device buffer and copies
+    /// `(dst_off, raw_off, byte_len)` spans straight from `raw` (`mmap`) into mapped BAR or staging.
+    pub(crate) fn upload_scatter_ranges(
+        &self,
+        raw: &[u8],
+        chunk_len: usize,
+        spans: &[(usize, usize, usize)],
+    ) -> Result<AllocatedBuffer, String> {
+        let mut dst = self.alloc_buffer(
+            chunk_len,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            false,
+        )?;
+        if !dst.mapped.is_null() {
+            unsafe {
+                let mut cursor = 0usize;
+                for &(dst_off, raw_off, byte_len) in spans {
+                    if dst_off > cursor {
+                        core::ptr::write_bytes(dst.mapped.add(cursor), 0, dst_off - cursor);
+                    }
+                    core::ptr::copy_nonoverlapping(
+                        raw.as_ptr().add(raw_off),
+                        dst.mapped.add(dst_off),
+                        byte_len,
+                    );
+                    cursor = dst_off + byte_len;
+                }
+                if chunk_len > cursor {
+                    core::ptr::write_bytes(dst.mapped.add(cursor), 0, chunk_len - cursor);
+                }
+                (self.fns.unmap_memory)(self.device, dst.mem);
+                dst.mapped = null_mut();
+            }
+            return Ok(dst);
+        }
+        let mut tmp = vec![0u8; chunk_len];
+        for &(dst_off, raw_off, byte_len) in spans {
+            tmp[dst_off..dst_off + byte_len].copy_from_slice(&raw[raw_off..raw_off + byte_len]);
+        }
+        self.free_buffer(&mut dst);
+        self.upload_static_bytes(&tmp)
+    }
+
+    pub(crate) fn record_and_submit_sync<F: FnOnce(VkCommandBuffer)>(&self, rec: F) -> Result<(), String> {
         unsafe {
             let _ = (self.fns.reset_command_buffer)(self.cmd_buf, 0);
             let bi = VkCommandBufferBeginInfo {
@@ -1429,6 +1556,7 @@ impl VulkanComputeContext {
         Ok(())
     }
 
+    #[cfg(test)]
     fn cmd_dispatch_gemv(
         &self,
         cb: VkCommandBuffer,
@@ -1462,7 +1590,167 @@ impl VulkanComputeContext {
         }
     }
 
-    fn cmd_compute_barrier(&self, cb: VkCommandBuffer) {
+    pub(crate) fn cmd_dispatch_quant_gemv(
+        &self,
+        cb: VkCommandBuffer,
+        kind: QuantShaderKind,
+        ds: VkDescriptorSet,
+        pc: &QuantGemvPushConstants,
+        batch_m: u32,
+    ) {
+        let gx = pc.n_rows.min(GEMV_WG_STRIDE_Y);
+        let gy = pc.n_rows.div_ceil(GEMV_WG_STRIDE_Y);
+        unsafe {
+            (self.fns.cmd_bind_pipeline)(
+                cb,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.pipes_quant[kind as usize],
+            );
+            (self.fns.cmd_bind_descriptor_sets)(
+                cb,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.pipe_layout,
+                0,
+                1,
+                &ds,
+                0,
+                null(),
+            );
+            (self.fns.cmd_push_constants)(
+                cb,
+                self.pipe_layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                core::mem::size_of::<QuantGemvPushConstants>() as u32,
+                pc as *const QuantGemvPushConstants as *const c_void,
+            );
+            (self.fns.cmd_dispatch)(cb, gx, gy, batch_m.max(1));
+        }
+    }
+
+    pub(crate) fn cmd_dispatch_swiglu(
+        &self,
+        cb: VkCommandBuffer,
+        ds: VkDescriptorSet,
+        pc: &SwigluPushConstants,
+    ) {
+        unsafe {
+            (self.fns.cmd_bind_pipeline)(cb, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipe_swiglu);
+            (self.fns.cmd_bind_descriptor_sets)(
+                cb,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                self.pipe_layout,
+                0,
+                1,
+                &ds,
+                0,
+                null(),
+            );
+            (self.fns.cmd_push_constants)(
+                cb,
+                self.pipe_layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                core::mem::size_of::<SwigluPushConstants>() as u32,
+                pc as *const SwigluPushConstants as *const c_void,
+            );
+            (self.fns.cmd_dispatch)(cb, pc.n.div_ceil(GEMV_WORKGROUP_SIZE), 1, 1);
+        }
+    }
+
+    pub(crate) fn create_chunk_descriptor_sets(
+        &self,
+        weight_chunks: &[AllocatedBuffer],
+        act_buf: &AllocatedBuffer,
+        bias_buf: &AllocatedBuffer,
+    ) -> Result<(VkDescriptorPool, Vec<VkDescriptorSet>), String> {
+        let n_sets = weight_chunks.len() as u32;
+        let pool_sz = VkDescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: n_sets * 4,
+        };
+        let dp_ci = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: null(),
+            flags: 0,
+            max_sets: n_sets,
+            pool_size_count: 1,
+            p_pool_sizes: &pool_sz,
+        };
+        let mut desc_pool: VkDescriptorPool = 0;
+        let rc_dp = unsafe {
+            (self.fns.create_descriptor_pool)(self.device, &dp_ci, null(), &mut desc_pool)
+        };
+        if rc_dp != VK_SUCCESS {
+            return Err(format!("vkCreateDescriptorPool rc={rc_dp}"));
+        }
+        let layouts = vec![self.ds_layout; weight_chunks.len()];
+        let ds_ai = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: null(),
+            descriptor_pool: desc_pool,
+            descriptor_set_count: n_sets,
+            _pad: 0,
+            p_set_layouts: layouts.as_ptr(),
+        };
+        let mut desc_sets = vec![0u64; weight_chunks.len()];
+        let rc_ds = unsafe {
+            (self.fns.allocate_descriptor_sets)(self.device, &ds_ai, desc_sets.as_mut_ptr())
+        };
+        if rc_ds != VK_SUCCESS {
+            unsafe { (self.fns.destroy_descriptor_pool)(self.device, desc_pool, null()) };
+            return Err(format!("vkAllocateDescriptorSets rc={rc_ds}"));
+        }
+        for (i, &ds) in desc_sets.iter().enumerate() {
+            let infos = [
+                VkDescriptorBufferInfo {
+                    buffer: weight_chunks[i].buf,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: act_buf.buf,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: act_buf.buf,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: bias_buf.buf,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                },
+            ];
+            let writes: [VkWriteDescriptorSet; 4] =
+                core::array::from_fn(|b| VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: null(),
+                    dst_set: ds,
+                    dst_binding: b as u32,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: null(),
+                    p_buffer_info: &infos[b],
+                    p_texel_buffer_view: null(),
+                });
+            unsafe {
+                (self.fns.update_descriptor_sets)(self.device, 4, writes.as_ptr(), 0, null());
+            }
+        }
+        Ok((desc_pool, desc_sets))
+    }
+
+    pub(crate) fn destroy_descriptor_pool_raw(&self, pool: VkDescriptorPool) {
+        if pool != 0 {
+            unsafe { (self.fns.destroy_descriptor_pool)(self.device, pool, null()) };
+        }
+    }
+
+    pub(crate) fn cmd_compute_barrier(&self, cb: VkCommandBuffer) {
         let mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: null(),
@@ -1496,11 +1784,21 @@ impl Drop for VulkanComputeContext {
                 if self.cmd_pool != 0 {
                     (self.fns.destroy_command_pool)(self.device, self.cmd_pool, null());
                 }
+                for &p in &self.pipes_quant {
+                    if p != 0 {
+                        (self.fns.destroy_pipeline)(self.device, p, null());
+                    }
+                }
                 if self.pipe_gemv != 0 {
                     (self.fns.destroy_pipeline)(self.device, self.pipe_gemv, null());
                 }
                 if self.pipe_swiglu != 0 {
                     (self.fns.destroy_pipeline)(self.device, self.pipe_swiglu, null());
+                }
+                for &sm in &self.shaders_quant {
+                    if sm != 0 {
+                        (self.fns.destroy_shader_module)(self.device, sm, null());
+                    }
                 }
                 if self.shader_gemv != 0 {
                     (self.fns.destroy_shader_module)(self.device, self.shader_gemv, null());
@@ -1519,20 +1817,18 @@ impl Drop for VulkanComputeContext {
             if !self.instance.is_null() {
                 (self.fns.destroy_instance)(self.instance, null());
             }
-            #[cfg(target_os = "linux")]
-            if !self.lib_handle.is_null() {
-                dlclose(self.lib_handle);
-            }
+            dyn_close(self.lib_handle);
         }
     }
 }
 
 #[derive(Clone, Copy)]
 struct GpuMatrixSlice {
+    kind: QuantShaderKind,
     chunk_idx: usize,
-    w_base_pairs: u32,
+    w_base_bytes: u32,
     n_rows: u32,
-    n_pairs: u32,
+    n_cols: u32,
     bias_offset: Option<u32>,
 }
 
@@ -1574,27 +1870,6 @@ pub struct VulkanQwenBackend {
 unsafe impl Send for VulkanQwenBackend {}
 unsafe impl Sync for VulkanQwenBackend {}
 
-fn pack_quant_matrix_f16x2(raw: &[u8], mat: &QuantMatrix, dst_words: &mut [u32]) -> Result<(), String> {
-    if !mat.n_cols.is_multiple_of(2) {
-        return Err(format!(
-            "VulkanMatrixAlignment: n_cols={} must be even",
-            mat.n_cols
-        ));
-    }
-    let pairs_per_row = mat.n_cols / 2;
-    let mut row_f32 = vec![0.0f32; mat.n_cols];
-    for r in 0..mat.n_rows {
-        mat.dequant_row(raw, r, &mut row_f32)?;
-        let out_row = &mut dst_words[r * pairs_per_row..(r + 1) * pairs_per_row];
-        for p in 0..pairs_per_row {
-            let lo = f32_to_f16_bits_pub(row_f32[2 * p]) as u32;
-            let hi = f32_to_f16_bits_pub(row_f32[2 * p + 1]) as u32;
-            out_row[p] = lo | (hi << 16);
-        }
-    }
-    Ok(())
-}
-
 impl VulkanQwenBackend {
     pub fn upload_from_model(
         ctx: Arc<VulkanComputeContext>,
@@ -1605,34 +1880,30 @@ impl VulkanQwenBackend {
         let raw = model.gguf.raw_bytes();
         let model_layers: &[LayerWeights] = model.layers_slice();
 
-        let max_chunk_words = WEIGHT_CHUNK_MAX_BYTES / 4;
-        let mut chunk_words_list: Vec<Vec<u32>> = vec![Vec::new()];
+        let mut chunk_bytes_list: Vec<Vec<u8>> = vec![Vec::new()];
         let mut bias_f32: Vec<f32> = vec![0.0f32; 4];
 
         let mut push_matrix =
             |mat: &QuantMatrix, bias: Option<&[f32]>| -> Result<GpuMatrixSlice, String> {
-                let n_pairs = mat.n_cols / 2;
-                let need_words = mat
-                    .n_rows
-                    .checked_mul(n_pairs)
-                    .ok_or_else(|| "VulkanMatrixOverflow".to_string())?;
-                if need_words > max_chunk_words {
+                let kind = QuantShaderKind::from_ggml_type(mat.ggml_type)?;
+                let aligned_bytes = (mat.len + 3) & !3;
+                if aligned_bytes > WEIGHT_CHUNK_MAX_BYTES {
                     return Err(format!(
                         "VulkanMatrixTooLarge: {} B > {} B chunk limit",
-                        need_words * 4,
-                        WEIGHT_CHUNK_MAX_BYTES
+                        aligned_bytes, WEIGHT_CHUNK_MAX_BYTES
                     ));
                 }
-                if !chunk_words_list.last().unwrap().is_empty()
-                    && chunk_words_list.last().unwrap().len() + need_words > max_chunk_words
+                if !chunk_bytes_list.last().unwrap().is_empty()
+                    && chunk_bytes_list.last().unwrap().len() + aligned_bytes
+                        > WEIGHT_CHUNK_MAX_BYTES
                 {
-                    chunk_words_list.push(Vec::new());
+                    chunk_bytes_list.push(Vec::new());
                 }
-                let chunk_idx = chunk_words_list.len() - 1;
-                let cur = chunk_words_list.last_mut().unwrap();
-                let w_base_pairs = cur.len() as u32;
-                cur.resize(cur.len() + need_words, 0u32);
-                pack_quant_matrix_f16x2(raw, mat, &mut cur[w_base_pairs as usize..])?;
+                let chunk_idx = chunk_bytes_list.len() - 1;
+                let cur = chunk_bytes_list.last_mut().unwrap();
+                let w_base_bytes = cur.len() as u32;
+                cur.extend_from_slice(&raw[mat.off..mat.off + mat.len]);
+                cur.resize(w_base_bytes as usize + aligned_bytes, 0u8);
 
                 let bias_offset = bias.map(|b_sl| {
                     let off = bias_f32.len() as u32;
@@ -1640,10 +1911,11 @@ impl VulkanQwenBackend {
                     off
                 });
                 Ok(GpuMatrixSlice {
+                    kind,
                     chunk_idx,
-                    w_base_pairs,
+                    w_base_bytes,
                     n_rows: mat.n_rows as u32,
-                    n_pairs: n_pairs as u32,
+                    n_cols: mat.n_cols as u32,
                     bias_offset,
                 })
             };
@@ -1662,22 +1934,20 @@ impl VulkanQwenBackend {
         }
         let out_mat = push_matrix(model.out_mat_ref(), None)?;
 
-        let mut weight_chunks = Vec::with_capacity(chunk_words_list.len());
+        let mut weight_chunks = Vec::with_capacity(chunk_bytes_list.len());
         let mut weight_bytes = 0usize;
-        for words in &chunk_words_list {
-            let byte_sl =
-                unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
+        for byte_sl in &chunk_bytes_list {
             weight_bytes += byte_sl.len();
             weight_chunks.push(ctx.upload_static_bytes(byte_sl)?);
         }
-        drop(chunk_words_list);
+        drop(chunk_bytes_list);
 
         let bias_bytes = unsafe {
             core::slice::from_raw_parts(bias_f32.as_ptr() as *const u8, bias_f32.len() * 4)
         };
         let bias_buf = ctx.upload_static_bytes(bias_bytes)?;
 
-        // Even-aligned float slots inside mapped `act_buf` (sized for `PREFILL_BATCH_SIZE` tokens)
+        // Float slots inside mapped `act_buf` (sized for `PREFILL_BATCH_SIZE` tokens)
         let bmax = PREFILL_BATCH_SIZE;
         let align2 = |v: usize| -> usize { (v + 1) & !1 };
         let mut cur_f = 0usize;
@@ -1698,82 +1968,8 @@ impl VulkanQwenBackend {
         let off_logits = alloc_slot(c.vocab_size);
 
         let act_buf = ctx.alloc_buffer(cur_f * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true)?;
-
-        let n_sets = weight_chunks.len() as u32;
-        let pool_sz = VkDescriptorPoolSize {
-            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: n_sets * 4,
-        };
-        let dp_ci = VkDescriptorPoolCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            p_next: null(),
-            flags: 0,
-            max_sets: n_sets,
-            pool_size_count: 1,
-            p_pool_sizes: &pool_sz,
-        };
-        let mut desc_pool: VkDescriptorPool = 0;
-        let rc_dp =
-            unsafe { (ctx.fns.create_descriptor_pool)(ctx.device, &dp_ci, null(), &mut desc_pool) };
-        if rc_dp != VK_SUCCESS {
-            return Err(format!("vkCreateDescriptorPool rc={rc_dp}"));
-        }
-        let layouts = vec![ctx.ds_layout; weight_chunks.len()];
-        let ds_ai = VkDescriptorSetAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            p_next: null(),
-            descriptor_pool: desc_pool,
-            descriptor_set_count: n_sets,
-            _pad: 0,
-            p_set_layouts: layouts.as_ptr(),
-        };
-        let mut desc_sets = vec![0u64; weight_chunks.len()];
-        let rc_ds = unsafe {
-            (ctx.fns.allocate_descriptor_sets)(ctx.device, &ds_ai, desc_sets.as_mut_ptr())
-        };
-        if rc_ds != VK_SUCCESS {
-            return Err(format!("vkAllocateDescriptorSets rc={rc_ds}"));
-        }
-
-        for (i, &ds) in desc_sets.iter().enumerate() {
-            let infos = [
-                VkDescriptorBufferInfo {
-                    buffer: weight_chunks[i].buf,
-                    offset: 0,
-                    range: VK_WHOLE_SIZE,
-                },
-                VkDescriptorBufferInfo {
-                    buffer: act_buf.buf,
-                    offset: 0,
-                    range: VK_WHOLE_SIZE,
-                },
-                VkDescriptorBufferInfo {
-                    buffer: act_buf.buf,
-                    offset: 0,
-                    range: VK_WHOLE_SIZE,
-                },
-                VkDescriptorBufferInfo {
-                    buffer: bias_buf.buf,
-                    offset: 0,
-                    range: VK_WHOLE_SIZE,
-                },
-            ];
-            let writes: [VkWriteDescriptorSet; 4] = core::array::from_fn(|b| VkWriteDescriptorSet {
-                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                p_next: null(),
-                dst_set: ds,
-                dst_binding: b as u32,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                p_image_info: null(),
-                p_buffer_info: &infos[b],
-                p_texel_buffer_view: null(),
-            });
-            unsafe {
-                (ctx.fns.update_descriptor_sets)(ctx.device, 4, writes.as_ptr(), 0, null());
-            }
-        }
+        let (desc_pool, desc_sets) =
+            ctx.create_chunk_descriptor_sets(&weight_chunks, &act_buf, &bias_buf)?;
 
         Ok(Self {
             ctx,
@@ -1833,27 +2029,31 @@ impl VulkanQwenBackend {
         let off_xn = self.off_xn;
         self.act_slice_mut(off_xn, xn.len()).copy_from_slice(xn);
         let ls = &self.layers[layer];
-        let mk_pc = |ms: &GpuMatrixSlice, y_off: u32| GemvPushConstants {
-            n_pairs: ms.n_pairs,
-            w_base_pairs: ms.w_base_pairs,
-            x_base_pairs: off_xn / 2,
+        let mk_pc = |ms: &GpuMatrixSlice, y_off: u32| QuantGemvPushConstants {
+            n_cols: ms.n_cols,
+            w_base_bytes: ms.w_base_bytes,
+            x_offset: off_xn,
             y_offset: y_off,
             bias_offset: ms.bias_offset.unwrap_or(0),
             mode: if ms.bias_offset.is_some() { 2 } else { 0 },
             n_rows: ms.n_rows,
         };
-        let pc_q = mk_pc(&ls.wq, self.off_q);
-        let pc_k = mk_pc(&ls.wk, self.off_k);
-        let pc_v = mk_pc(&ls.wv, self.off_v);
-        let ds_q = self.desc_sets[ls.wq.chunk_idx];
-        let ds_k = self.desc_sets[ls.wk.chunk_idx];
-        let ds_v = self.desc_sets[ls.wv.chunk_idx];
+        let (wq, wk, wv) = (ls.wq, ls.wk, ls.wv);
+        let pc_q = mk_pc(&wq, self.off_q);
+        let pc_k = mk_pc(&wk, self.off_k);
+        let pc_v = mk_pc(&wv, self.off_v);
+        let ds_q = self.desc_sets[wq.chunk_idx];
+        let ds_k = self.desc_sets[wk.chunk_idx];
+        let ds_v = self.desc_sets[wv.chunk_idx];
         let m_u32 = batch_m as u32;
 
         self.ctx.record_and_submit_sync(|cb| {
-            self.ctx.cmd_dispatch_gemv(cb, ds_q, &pc_q, m_u32);
-            self.ctx.cmd_dispatch_gemv(cb, ds_k, &pc_k, m_u32);
-            self.ctx.cmd_dispatch_gemv(cb, ds_v, &pc_v, m_u32);
+            self.ctx
+                .cmd_dispatch_quant_gemv(cb, wq.kind, ds_q, &pc_q, m_u32);
+            self.ctx
+                .cmd_dispatch_quant_gemv(cb, wk.kind, ds_k, &pc_k, m_u32);
+            self.ctx
+                .cmd_dispatch_quant_gemv(cb, wv.kind, ds_v, &pc_v, m_u32);
         })?;
 
         q_out.copy_from_slice(self.act_slice(self.off_q, q_out.len()));
@@ -1875,18 +2075,20 @@ impl VulkanQwenBackend {
             .copy_from_slice(attn_out);
         let wo = self.layers[layer].wo;
         let ds = self.desc_sets[wo.chunk_idx];
-        let pc = GemvPushConstants {
-            n_pairs: wo.n_pairs,
-            w_base_pairs: wo.w_base_pairs,
-            x_base_pairs: off_attn / 2,
+        let pc = QuantGemvPushConstants {
+            n_cols: wo.n_cols,
+            w_base_bytes: wo.w_base_bytes,
+            x_offset: off_attn,
             y_offset: self.off_x,
             bias_offset: 0,
             mode: 1,
             n_rows: wo.n_rows,
         };
         let m_u32 = batch_m as u32;
-        self.ctx
-            .record_and_submit_sync(|cb| self.ctx.cmd_dispatch_gemv(cb, ds, &pc, m_u32))?;
+        self.ctx.record_and_submit_sync(|cb| {
+            self.ctx
+                .cmd_dispatch_quant_gemv(cb, wo.kind, ds, &pc, m_u32)
+        })?;
         x_out.copy_from_slice(self.act_slice(self.off_x, x_out.len()));
         Ok(())
     }
@@ -1902,22 +2104,23 @@ impl VulkanQwenBackend {
         let off_xn = self.off_xn;
         self.act_slice_mut(off_xn, xn.len()).copy_from_slice(xn);
         let ls = &self.layers[layer];
-        let n_ff = ls.wgate.n_rows;
+        let (wgate, wup, wdown) = (ls.wgate, ls.wup, ls.wdown);
+        let n_ff = wgate.n_rows;
         let m_u32 = batch_m as u32;
         let total_ff = n_ff * m_u32;
-        let pc_gate = GemvPushConstants {
-            n_pairs: ls.wgate.n_pairs,
-            w_base_pairs: ls.wgate.w_base_pairs,
-            x_base_pairs: off_xn / 2,
+        let pc_gate = QuantGemvPushConstants {
+            n_cols: wgate.n_cols,
+            w_base_bytes: wgate.w_base_bytes,
+            x_offset: off_xn,
             y_offset: self.off_gate,
             bias_offset: 0,
             mode: 0,
             n_rows: n_ff,
         };
-        let pc_up = GemvPushConstants {
-            n_pairs: ls.wup.n_pairs,
-            w_base_pairs: ls.wup.w_base_pairs,
-            x_base_pairs: off_xn / 2,
+        let pc_up = QuantGemvPushConstants {
+            n_cols: wup.n_cols,
+            w_base_bytes: wup.w_base_bytes,
+            x_offset: off_xn,
             y_offset: self.off_up,
             bias_offset: 0,
             mode: 0,
@@ -1929,51 +2132,29 @@ impl VulkanQwenBackend {
             up_offset: self.off_up,
             out_offset: self.off_ffn,
         };
-        let pc_down = GemvPushConstants {
-            n_pairs: ls.wdown.n_pairs,
-            w_base_pairs: ls.wdown.w_base_pairs,
-            x_base_pairs: self.off_ffn / 2,
+        let pc_down = QuantGemvPushConstants {
+            n_cols: wdown.n_cols,
+            w_base_bytes: wdown.w_base_bytes,
+            x_offset: self.off_ffn,
             y_offset: self.off_x,
             bias_offset: 0,
             mode: 1,
-            n_rows: ls.wdown.n_rows,
+            n_rows: wdown.n_rows,
         };
-        let ds_gate = self.desc_sets[ls.wgate.chunk_idx];
-        let ds_up = self.desc_sets[ls.wup.chunk_idx];
-        let ds_down = self.desc_sets[ls.wdown.chunk_idx];
+        let ds_gate = self.desc_sets[wgate.chunk_idx];
+        let ds_up = self.desc_sets[wup.chunk_idx];
+        let ds_down = self.desc_sets[wdown.chunk_idx];
 
         self.ctx.record_and_submit_sync(|cb| {
-            self.ctx.cmd_dispatch_gemv(cb, ds_gate, &pc_gate, m_u32);
-            self.ctx.cmd_dispatch_gemv(cb, ds_up, &pc_up, m_u32);
+            self.ctx
+                .cmd_dispatch_quant_gemv(cb, wgate.kind, ds_gate, &pc_gate, m_u32);
+            self.ctx
+                .cmd_dispatch_quant_gemv(cb, wup.kind, ds_up, &pc_up, m_u32);
             self.ctx.cmd_compute_barrier(cb);
-            unsafe {
-                (self.ctx.fns.cmd_bind_pipeline)(
-                    cb,
-                    VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.ctx.pipe_swiglu,
-                );
-                (self.ctx.fns.cmd_bind_descriptor_sets)(
-                    cb,
-                    VK_PIPELINE_BIND_POINT_COMPUTE,
-                    self.ctx.pipe_layout,
-                    0,
-                    1,
-                    &ds_gate,
-                    0,
-                    null(),
-                );
-                (self.ctx.fns.cmd_push_constants)(
-                    cb,
-                    self.ctx.pipe_layout,
-                    VK_SHADER_STAGE_COMPUTE_BIT,
-                    0,
-                    core::mem::size_of::<SwigluPushConstants>() as u32,
-                    &pc_sw as *const SwigluPushConstants as *const c_void,
-                );
-                (self.ctx.fns.cmd_dispatch)(cb, total_ff.div_ceil(GEMV_WORKGROUP_SIZE), 1, 1);
-            }
+            self.ctx.cmd_dispatch_swiglu(cb, ds_gate, &pc_sw);
             self.ctx.cmd_compute_barrier(cb);
-            self.ctx.cmd_dispatch_gemv(cb, ds_down, &pc_down, m_u32);
+            self.ctx
+                .cmd_dispatch_quant_gemv(cb, wdown.kind, ds_down, &pc_down, m_u32);
         })?;
         x_out.copy_from_slice(self.act_slice(self.off_x, x_out.len()));
         Ok(())
@@ -1985,17 +2166,18 @@ impl VulkanQwenBackend {
         self.act_slice_mut(off_xn, xn.len()).copy_from_slice(xn);
         let om = self.out_mat;
         let ds = self.desc_sets[om.chunk_idx];
-        let pc = GemvPushConstants {
-            n_pairs: om.n_pairs,
-            w_base_pairs: om.w_base_pairs,
-            x_base_pairs: off_xn / 2,
+        let pc = QuantGemvPushConstants {
+            n_cols: om.n_cols,
+            w_base_bytes: om.w_base_bytes,
+            x_offset: off_xn,
             y_offset: self.off_logits,
             bias_offset: 0,
             mode: 0,
             n_rows: om.n_rows,
         };
-        self.ctx
-            .record_and_submit_sync(|cb| self.ctx.cmd_dispatch_gemv(cb, ds, &pc, 1))?;
+        self.ctx.record_and_submit_sync(|cb| {
+            self.ctx.cmd_dispatch_quant_gemv(cb, om.kind, ds, &pc, 1)
+        })?;
         logits_out.copy_from_slice(self.act_slice(self.off_logits, logits_out.len()));
         Ok(())
     }
@@ -2019,8 +2201,9 @@ impl Drop for VulkanQwenBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::{GgufFile, QwenBpeTokenizer};
-    use crate::qwen_engine::{f16_to_f32, NeuralKvBranch};
+    use crate::gguf::{GgmlType, GgufFile, QwenBpeTokenizer};
+    use crate::quant_k::{dequant_row_ggml, row_byte_stride};
+    use crate::qwen_engine::{f16_to_f32, f32_to_f16_bits_pub, NeuralKvBranch};
     use crate::slab::SlabStore;
     use std::path::PathBuf;
 
@@ -2260,5 +2443,217 @@ mod tests {
         assert!(cos > 0.9985, "cos={cos}");
         assert!(cpu_toks.len() >= 12, "expected >=12 tokens, got {}", cpu_toks.len());
         assert_eq!(cpu_toks, vk_toks, "greedy token mismatch on Vulkan GPU");
+    }
+
+    #[test]
+    fn vulkan_all_10_quant_spirv_shaders_match_cpu_ggml_reference() {
+        for kind in QuantShaderKind::ALL {
+            let spv = build_quant_gemv_spirv(kind);
+            assert_eq!(spv[0], 0x0723_0203, "bad magic for {:?}", kind);
+            assert_eq!(spv[1], 0x0001_0000, "bad version for {:?}", kind);
+        }
+        let Ok(devs) = VulkanComputeContext::probe_devices() else {
+            return;
+        };
+        if devs.is_empty() {
+            return;
+        }
+        let ctx = VulkanComputeContext::open(None).expect("open Vulkan context");
+
+        let cases: &[(GgmlType, usize, usize)] = &[
+            (GgmlType::Q8_0, 37, 32),   // 34 B/row (2 mod 4 stride!)
+            (GgmlType::Q8_0, 19, 128),  // 136 B/row
+            (GgmlType::Q4K, 33, 512),   // 288 B/row (2 super-blocks)
+            (GgmlType::Q5K, 29, 512),   // 352 B/row
+            (GgmlType::Q6K, 31, 256),   // 210 B/row (2 mod 4 stride!)
+            (GgmlType::Q6K, 17, 512),   // 420 B/row
+            (GgmlType::Q5_0, 35, 32),   // 22 B/row (2 mod 4 stride!)
+            (GgmlType::Q5_1, 35, 96),   // 72 B/row
+            (GgmlType::Iq4Nl, 35, 32),  // 18 B/row (2 mod 4 stride!)
+            (GgmlType::Bf16, 23, 65),   // 130 B/row (odd cols, 2 mod 4 stride!)
+            (GgmlType::F16, 23, 65),    // 130 B/row (odd cols, 2 mod 4 stride!)
+            (GgmlType::F32, 23, 65),    // 260 B/row
+        ];
+
+        let mut seed = 0x517C_C1B7_2722_0A95u64;
+        let mut rng = || -> u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+
+        for &(ty, n_rows, n_cols) in cases {
+            let kind = QuantShaderKind::from_ggml_type(ty).unwrap();
+            let row_b = row_byte_stride(ty, n_cols).unwrap();
+            let pad_prefix = 12usize; // non-zero 4-byte aligned w_base_bytes
+            let mut raw = vec![0xAAu8; pad_prefix + n_rows * row_b + 8];
+            {
+                let w_sl = &mut raw[pad_prefix..pad_prefix + n_rows * row_b];
+
+                // Fill deterministic quantized blocks with valid finite f16/bf16/f32 scales & weights
+                let (blk_elems, blk_bytes) = ty.block_layout().unwrap();
+                let n_blks = n_cols / blk_elems;
+                for r in 0..n_rows {
+                    let row = &mut w_sl[r * row_b..(r + 1) * row_b];
+                    for b in 0..n_blks {
+                        let blk = &mut row[b * blk_bytes..(b + 1) * blk_bytes];
+                        let sc = (((r * 7 + b * 5) % 11) as f32 - 5.0) * 0.125;
+                        let mn = (((r * 3 + b * 9) % 9) as f32 - 4.0) * 0.0625;
+                        let h_sc = f32_to_f16_bits_pub(sc).to_le_bytes();
+                        let h_mn = f32_to_f16_bits_pub(mn).to_le_bytes();
+                        for byte in blk.iter_mut() {
+                            *byte = if r == 1 && b == 0 {
+                                0x80 // i8::MIN (-128) edge case
+                            } else if r == 2 && b == 0 {
+                                0xFF
+                            } else {
+                                ((rng() >> 24) & 0xFF) as u8
+                            };
+                        }
+                        match ty {
+                            GgmlType::Q8_0 | GgmlType::Q5_0 | GgmlType::Iq4Nl | GgmlType::F16 => {
+                                blk[0..2].copy_from_slice(&h_sc);
+                            }
+                            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q5_1 => {
+                                blk[0..2].copy_from_slice(&h_sc);
+                                blk[2..4].copy_from_slice(&h_mn);
+                            }
+                            GgmlType::Q6K => {
+                                blk[208..210].copy_from_slice(&h_sc);
+                            }
+                            GgmlType::Bf16 => {
+                                let bits = (sc.to_bits() >> 16) as u16;
+                                blk[0..2].copy_from_slice(&bits.to_le_bytes());
+                            }
+                            GgmlType::F32 => {
+                                blk[0..4].copy_from_slice(&sc.to_le_bytes());
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+            let w_sl = &raw[pad_prefix..pad_prefix + n_rows * row_b];
+
+            let batch_m = 3usize;
+            let x: Vec<f32> = (0..batch_m * n_cols)
+                .map(|i| (((i * 19 + 7) % 61) as f32 - 30.0) * 0.05)
+                .collect();
+            let bias: Vec<f32> = (0..n_rows).map(|r| (r as f32) * 0.25 - 1.5).collect();
+
+            let w_buf = ctx.upload_static_bytes(&raw).unwrap();
+            let b_bytes =
+                unsafe { core::slice::from_raw_parts(bias.as_ptr() as *const u8, bias.len() * 4) };
+            let mut b_buf = ctx.upload_static_bytes(b_bytes).unwrap();
+            let mut act_buf = ctx
+                .alloc_buffer(
+                    (batch_m * n_cols + batch_m * n_rows * 2) * 4,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    true,
+                )
+                .unwrap();
+            unsafe {
+                core::slice::from_raw_parts_mut(act_buf.mapped as *mut f32, x.len())
+                    .copy_from_slice(&x);
+            }
+            let chunks = [w_buf];
+            let (dp, dsets) = ctx
+                .create_chunk_descriptor_sets(&chunks, &act_buf, &b_buf)
+                .unwrap();
+            let y_off = (batch_m * n_cols) as u32;
+
+            // Mode 2 (fused bias) across batch_m = 3 tokens
+            let pc_m2 = QuantGemvPushConstants {
+                n_cols: n_cols as u32,
+                w_base_bytes: pad_prefix as u32,
+                x_offset: 0,
+                y_offset: y_off,
+                bias_offset: 0,
+                mode: 2,
+                n_rows: n_rows as u32,
+            };
+            ctx.record_and_submit_sync(|cb| {
+                ctx.cmd_dispatch_quant_gemv(cb, kind, dsets[0], &pc_m2, batch_m as u32);
+            })
+            .unwrap();
+
+            let gpu_y = unsafe {
+                core::slice::from_raw_parts(
+                    (act_buf.mapped as *const f32).add(y_off as usize),
+                    batch_m * n_rows,
+                )
+            };
+            let mut row_f32 = vec![0.0f32; n_cols];
+            let mut max_abs = 0.0f32;
+            let mut max_rel = 0.0f32;
+            for t in 0..batch_m {
+                let xt = &x[t * n_cols..(t + 1) * n_cols];
+                for r in 0..n_rows {
+                    dequant_row_ggml(ty, &w_sl[r * row_b..(r + 1) * row_b], &mut row_f32).unwrap();
+                    let mut acc64 = bias[r] as f64;
+                    let mut l1_mag = (bias[r].abs()) as f64;
+                    for c in 0..n_cols {
+                        let prod = (row_f32[c] as f64) * (xt[c] as f64);
+                        acc64 += prod;
+                        l1_mag += prod.abs();
+                    }
+                    let expected = acc64 as f32;
+                    let got = gpu_y[t * n_rows + r];
+                    let diff = (expected - got).abs();
+                    let rel = diff / (l1_mag.max(1.0) as f32);
+                    max_abs = max_abs.max(diff);
+                    max_rel = max_rel.max(rel);
+                    assert!(
+                        rel < 2e-6,
+                        "Vulkan quant {:?} ({n_rows}x{n_cols}) t={t} r={r}: got={got} exp={expected} l1={l1_mag:.1} rel={rel:.3e}",
+                        ty
+                    );
+                }
+            }
+            println!(
+                "  {:?} ({n_rows}x{n_cols}): max_abs={max_abs:.3e}, max_rel_l1={max_rel:.3e}",
+                ty
+            );
+
+            // Also verify Mode 4 (weighted store `0.5`) + Mode 3 (weighted accumulate `+ 0.25`) = `0.75 * W * x0`
+            let y_moe_off = y_off + (batch_m * n_rows) as u32;
+            let pc_m4 = QuantGemvPushConstants {
+                bias_offset: 0.5f32.to_bits(),
+                mode: 4,
+                y_offset: y_moe_off,
+                ..pc_m2
+            };
+            let pc_m3 = QuantGemvPushConstants {
+                bias_offset: 0.25f32.to_bits(),
+                mode: 3,
+                y_offset: y_moe_off,
+                ..pc_m2
+            };
+            ctx.record_and_submit_sync(|cb| {
+                ctx.cmd_dispatch_quant_gemv(cb, kind, dsets[0], &pc_m4, 1);
+                ctx.cmd_compute_barrier(cb);
+                ctx.cmd_dispatch_quant_gemv(cb, kind, dsets[0], &pc_m3, 1);
+            })
+            .unwrap();
+            let gpu_moe = unsafe {
+                core::slice::from_raw_parts(
+                    (act_buf.mapped as *const f32).add(y_moe_off as usize),
+                    n_rows,
+                )
+            };
+            for r in 0..n_rows {
+                let base_no_bias = gpu_y[r] - bias[r];
+                let target = 0.75 * base_no_bias;
+                let diff = (gpu_moe[r] - target).abs();
+                let tol = 5e-4f32.max(target.abs() * 2e-6);
+                assert!(diff <= tol, "Vulkan MoE mode 3/4 {:?} diff={diff:.3e} tol={tol:.3e}", ty);
+            }
+
+            ctx.destroy_descriptor_pool_raw(dp);
+            ctx.free_buffer(&mut act_buf);
+            ctx.free_buffer(&mut b_buf);
+            let mut chunks_mut = chunks;
+            ctx.free_buffer(&mut chunks_mut[0]);
+        }
+        println!("All 10 Vulkan 1.0 quantized GGML SPIR-V shaders matched CPU reference (< 5e-4)!");
     }
 }

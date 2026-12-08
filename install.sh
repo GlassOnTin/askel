@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 GlassOnTin
-# Minimal checksum-verified binary installer for Askel (Linux x86_64 & aarch64).
+# Minimal checksum-verified binary installer for Askel (Linux x86_64/aarch64 & macOS Apple Silicon).
 # Installs `askel` and verified WASIp2 tools with zero Rust compiler required on the host.
 set -eu
 
@@ -60,21 +60,35 @@ EOF
 done
 
 OS_NAME="$(uname -s)"
-if [ "${OS_NAME}" != "Linux" ]; then
-    echo "error: Askel requires Linux (detected ${OS_NAME})" >&2
-    exit 1
-fi
-
 RAW_ARCH="${ARCH_OVERRIDE:-$(uname -m)}"
-case "${RAW_ARCH}" in
-    x86_64|amd64)
-        TARGET="x86_64-unknown-linux-gnu"
+case "${OS_NAME}" in
+    Linux)
+        case "${RAW_ARCH}" in
+            x86_64|amd64)
+                TARGET="x86_64-unknown-linux-gnu"
+                ;;
+            aarch64|arm64)
+                TARGET="aarch64-unknown-linux-gnu"
+                ;;
+            *)
+                echo "error: unsupported Linux CPU architecture '${RAW_ARCH}' (expected x86_64 or aarch64)" >&2
+                exit 1
+                ;;
+        esac
         ;;
-    aarch64|arm64)
-        TARGET="aarch64-unknown-linux-gnu"
+    Darwin)
+        case "${RAW_ARCH}" in
+            arm64|aarch64)
+                TARGET="aarch64-apple-darwin"
+                ;;
+            *)
+                echo "error: unsupported macOS CPU architecture '${RAW_ARCH}' (expected arm64 / Apple Silicon)" >&2
+                exit 1
+                ;;
+        esac
         ;;
     *)
-        echo "error: unsupported CPU architecture '${RAW_ARCH}' (expected x86_64 or aarch64)" >&2
+        echo "error: unsupported OS '${OS_NAME}' (expected Linux or Darwin; on Windows use the .zip release bundle)" >&2
         exit 1
         ;;
 esac

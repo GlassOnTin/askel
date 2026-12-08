@@ -29,10 +29,10 @@ use crate::slab::{SlabId, SlabKind, SlabStore};
 const KV_PAGE_TOKENS: usize = 16;
 
 #[derive(Debug, Clone, Copy)]
-struct TensorView {
-    off: usize,
-    len: usize,
-    ggml_type: GgmlType,
+pub(crate) struct TensorView {
+    pub(crate) off: usize,
+    pub(crate) len: usize,
+    pub(crate) ggml_type: GgmlType,
 }
 
 impl TensorView {
@@ -42,68 +42,68 @@ impl TensorView {
     }
 }
 
-struct HcMixerViews {
+pub(crate) struct HcMixerViews {
     norm: Vec<f32>,              // [hc * n_embd] F32
-    down: Option<TensorView>,    // None when hc_mult == 1 standard RMSNorm
-    up: Option<TensorView>,
-    inject: Option<TensorView>,
+    pub(crate) down: Option<TensorView>, // None when hc_mult == 1 standard RMSNorm
+    pub(crate) up: Option<TensorView>,
+    pub(crate) inject: Option<TensorView>,
 }
 
-struct DenseFfnViews {
-    gate: TensorView,
-    up: TensorView,
-    down: TensorView,
-    n_ff: usize,
+pub(crate) struct DenseFfnViews {
+    pub(crate) gate: TensorView,
+    pub(crate) up: TensorView,
+    pub(crate) down: TensorView,
+    pub(crate) n_ff: usize,
 }
 
-enum FfnViews {
+pub(crate) enum FfnViews {
     Moe(MoeViews),
     Dense(DenseFfnViews),
 }
 
-struct MoeViews {
-    gate_inp: TensorView,        // [2560, 512] F32
-    gate_exps: TensorView,       // [2560, 640, 512] Q4_K / Q5_K
-    up_exps: TensorView,         // [2560, 640, 512] Q4_K / Q5_K
-    down_exps: TensorView,       // [640, 2560, 512] Q5_1 / Q8_0
-    shexp_gate_inp: Vec<f32>,    // [2560] F32
-    shexp_gate: TensorView,      // [2560, 640]
-    shexp_up: TensorView,        // [2560, 640]
-    shexp_down: TensorView,      // [640, 2560]
+pub(crate) struct MoeViews {
+    pub(crate) gate_inp: TensorView,   // [2560, 512] F32
+    pub(crate) gate_exps: TensorView,  // [2560, 640, 512] Q4_K / Q5_K
+    pub(crate) up_exps: TensorView,    // [2560, 640, 512] Q4_K / Q5_K
+    pub(crate) down_exps: TensorView,  // [640, 2560, 512] Q5_1 / Q8_0
+    shexp_gate_inp: Vec<f32>,          // [2560] F32
+    pub(crate) shexp_gate: TensorView, // [2560, 640]
+    pub(crate) shexp_up: TensorView,   // [2560, 640]
+    pub(crate) shexp_down: TensorView, // [640, 2560]
 }
 
-struct SsmViews {
-    attn_qkv: TensorView,        // [2560, 10240]
-    attn_gate: TensorView,       // [2560, 6144]
-    ssm_conv1d: Vec<f32>,        // [4, 10240] F32
-    ssm_a: Vec<f32>,             // [48] F32 (already -exp(A_log))
-    ssm_dt_bias: Vec<f32>,       // [48] F32
-    ssm_alpha: TensorView,       // [2560, 48] F32
-    ssm_beta: TensorView,        // [2560, 48] F32
-    ssm_norm: Vec<f32>,          // [128] F32
-    ssm_out: TensorView,         // [6144, 2560]
+pub(crate) struct SsmViews {
+    pub(crate) attn_qkv: TensorView,  // [2560, 10240]
+    pub(crate) attn_gate: TensorView, // [2560, 6144]
+    ssm_conv1d: Vec<f32>,             // [4, 10240] F32
+    ssm_a: Vec<f32>,                  // [48] F32 (already -exp(A_log))
+    ssm_dt_bias: Vec<f32>,            // [48] F32
+    pub(crate) ssm_alpha: TensorView, // [2560, 48] F32
+    pub(crate) ssm_beta: TensorView,  // [2560, 48] F32
+    ssm_norm: Vec<f32>,               // [128] F32
+    pub(crate) ssm_out: TensorView,   // [6144, 2560]
 }
 
-struct FullAttnViews {
-    attn_q: TensorView,          // [n_embd, 2 * q_dim] (interleaved [Q|Gate] per head)
-    attn_k: TensorView,
-    attn_v: TensorView,
+pub(crate) struct FullAttnViews {
+    pub(crate) attn_q: TensorView, // [n_embd, 2 * q_dim] (interleaved [Q|Gate] per head)
+    pub(crate) attn_k: TensorView,
+    pub(crate) attn_v: TensorView,
     attn_q_norm: Vec<f32>,
     attn_k_norm: Vec<f32>,
-    attn_output: TensorView,
-    indexer_q_proj: Option<TensorView>,
-    indexer_k_proj: Option<TensorView>,
+    pub(crate) attn_output: TensorView,
+    pub(crate) indexer_q_proj: Option<TensorView>,
+    pub(crate) indexer_k_proj: Option<TensorView>,
     indexer_q_norm: Vec<f32>,
     indexer_k_norm: Vec<f32>,
     compress_ratio: usize,
 }
 
-struct PleConfig {
+pub(crate) struct PleConfig {
     layer_idx: usize,
     ngram_size: usize,
     heads_per_ngram: usize,
-    n_heads: usize,
-    head_dim: usize,
+    pub(crate) n_heads: usize,
+    pub(crate) head_dim: usize,
     conv_kernel: usize,
     eos_token_id: u32,
     multipliers: Vec<u64>,
@@ -112,32 +112,32 @@ struct PleConfig {
     table_gguf: Arc<GgufFile>,
     table: TensorView,
     row_bytes: usize,
-    ple_key: TensorView,
-    ple_value: TensorView,
+    pub(crate) ple_key: TensorView,
+    pub(crate) ple_value: TensorView,
     ple_norm_key: Vec<f32>,
     ple_norm_query: Vec<f32>,
     ple_norm_conv: Vec<f32>,
     ple_conv1d: Vec<f32>,
 }
 
-enum MixerKind {
+pub(crate) enum MixerKind {
     Ssm { ssm_slot: usize, views: SsmViews },
     FullAttn { kv_slot: usize, views: FullAttnViews },
 }
 
-struct LayerBlock {
+pub(crate) struct LayerBlock {
     index: usize,
-    hc_attn: HcMixerViews,
-    mixer: MixerKind,
-    hc_ffn: HcMixerViews,
-    ffn: FfnViews,
+    pub(crate) hc_attn: HcMixerViews,
+    pub(crate) mixer: MixerKind,
+    pub(crate) hc_ffn: HcMixerViews,
+    pub(crate) ffn: FfnViews,
 }
 
-struct MtpHeadViews {
+pub(crate) struct MtpHeadViews {
     enorm: Vec<f32>,
     hnorm: Vec<f32>,
-    eh_proj: TensorView,
-    block: LayerBlock,
+    pub(crate) eh_proj: TensorView,
+    pub(crate) block: LayerBlock,
 }
 
 /// Telemetry returned by a full trunk + LM-head + optional MTP token step.
@@ -171,11 +171,12 @@ pub struct Qwen4FullModel {
     pub evict_cold_pages: bool,
     token_embd: TensorView,
     token_embd_row_bytes: usize,
-    output_hc: HcMixerViews,
-    output_weight: TensorView,
-    ple: Option<PleConfig>,
-    layers: Vec<LayerBlock>,
-    mtp: Option<MtpHeadViews>,
+    pub(crate) output_hc: HcMixerViews,
+    pub(crate) output_weight: TensorView,
+    pub(crate) ple: Option<PleConfig>,
+    pub(crate) layers: Vec<LayerBlock>,
+    pub(crate) mtp: Option<MtpHeadViews>,
+    vulkan: Option<std::sync::Mutex<crate::vulkan_qwen4::VulkanQwen4Backend>>,
 }
 
 // ===========================================================================
@@ -997,7 +998,34 @@ impl Qwen4FullModel {
             ple,
             layers,
             mtp,
+            vulkan: None,
         })
+    }
+
+    /// Attach a cross-vendor Vulkan 1.0 quantized compute backend (`1.00×` GGUF trunk footprint,
+    /// `0` FP16 weight expansion) for `Qwen4` MoE / hybrid `qwen4exp`.
+    pub fn attach_vulkan(
+        &mut self,
+        prefer_device_idx: Option<usize>,
+    ) -> Result<crate::vulkan_compute::VulkanDeviceInfo, String> {
+        let ctx = crate::vulkan_compute::VulkanComputeContext::open(prefer_device_idx)?;
+        let info = ctx.info.clone();
+        let backend = crate::vulkan_qwen4::VulkanQwen4Backend::upload_from_model(ctx, self)?;
+        self.evict_cold_pages = false;
+        self.vulkan = Some(std::sync::Mutex::new(backend));
+        Ok(info)
+    }
+
+    pub fn vulkan_device_info(&self) -> Option<crate::vulkan_compute::VulkanDeviceInfo> {
+        self.vulkan
+            .as_ref()
+            .and_then(|m| m.lock().ok().map(|g| g.ctx.info.clone()))
+    }
+
+    pub fn vulkan_weight_bytes(&self) -> Option<usize> {
+        self.vulkan
+            .as_ref()
+            .and_then(|m| m.lock().ok().map(|g| g.weight_bytes))
     }
 
     pub fn lookup_token_embd(&self, token_id: u32) -> Result<Vec<f32>, String> {
@@ -1032,13 +1060,31 @@ impl Qwen4FullModel {
         };
 
         let mut lo = vec![0.0f32; self.hc_low_rank];
-        gemv_ggml(down.ggml_type, down.bytes(raw), self.hc_low_rank, hc_dim, &xn, &mut lo, self.threads)?;
-        for v in &mut lo {
-            *v = silu(*v * inv_hc);
-        }
-
         let mut gate = vec![0.0f32; hc_dim];
-        gemv_ggml(up.ggml_type, up.bytes(raw), hc_dim, self.hc_low_rank, &lo, &mut gate, self.threads)?;
+        let mut inject_opt = hc.inject.map(|_| vec![0.0f32; mult]);
+        if let Some(ref vk_mu) = self.vulkan {
+            let mut vk = vk_mu
+                .lock()
+                .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+            if let (Some(inj), Some(iv)) = (hc.inject, inject_opt.as_mut()) {
+                vk.dispatch_gemv_multi(&xn, &mut [(down.off, &mut lo), (inj.off, iv)])?;
+            } else {
+                vk.dispatch_gemv_multi(&xn, &mut [(down.off, &mut lo)])?;
+            }
+            for v in &mut lo {
+                *v = silu(*v * inv_hc);
+            }
+            vk.dispatch_gemv_multi(&lo, &mut [(up.off, &mut gate)])?;
+        } else {
+            gemv_ggml(down.ggml_type, down.bytes(raw), self.hc_low_rank, hc_dim, &xn, &mut lo, self.threads)?;
+            for v in &mut lo {
+                *v = silu(*v * inv_hc);
+            }
+            gemv_ggml(up.ggml_type, up.bytes(raw), hc_dim, self.hc_low_rank, &lo, &mut gate, self.threads)?;
+            if let (Some(inj), Some(iv)) = (hc.inject, inject_opt.as_mut()) {
+                gemv_ggml(inj.ggml_type, inj.bytes(raw), mult, hc_dim, &xn, iv, 1)?;
+            }
+        }
 
         let mut mixed = vec![0.0f32; n_embd];
         for c in 0..mult {
@@ -1051,15 +1097,7 @@ impl Qwen4FullModel {
             *v *= inv_hc;
         }
 
-        let inject = if let Some(inj) = hc.inject {
-            let mut iv = vec![0.0f32; mult];
-            gemv_ggml(inj.ggml_type, inj.bytes(raw), mult, hc_dim, &xn, &mut iv, 1)?;
-            Some(iv)
-        } else {
-            None
-        };
-
-        Ok((mixed, inject))
+        Ok((mixed, inject_opt))
     }
 
     /// Exact `blk.1` Per-Layer N-Gram Hash Embedding (`build_ple` in `qwen4exp.cpp`).
@@ -1119,8 +1157,21 @@ impl Qwen4FullModel {
         let ple_dim = emb.len();
         let mut key_raw = vec![0.0f32; hc_dim];
         let mut val_raw = vec![0.0f32; n_embd];
-        gemv_ggml(ple.ple_key.ggml_type, ple.ple_key.bytes(raw), hc_dim, ple_dim, &emb, &mut key_raw, self.threads)?;
-        gemv_ggml(ple.ple_value.ggml_type, ple.ple_value.bytes(raw), n_embd, ple_dim, &emb, &mut val_raw, self.threads)?;
+        if let Some(ref vk_mu) = self.vulkan {
+            let mut vk = vk_mu
+                .lock()
+                .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+            vk.dispatch_gemv_multi(
+                &emb,
+                &mut [
+                    (ple.ple_key.off, &mut key_raw),
+                    (ple.ple_value.off, &mut val_raw),
+                ],
+            )?;
+        } else {
+            gemv_ggml(ple.ple_key.ggml_type, ple.ple_key.bytes(raw), hc_dim, ple_dim, &emb, &mut key_raw, self.threads)?;
+            gemv_ggml(ple.ple_value.ggml_type, ple.ple_value.bytes(raw), n_embd, ple_dim, &emb, &mut val_raw, self.threads)?;
+        }
 
         let mut key = vec![0.0f32; hc_dim];
         let mut query = vec![0.0f32; hc_dim];
@@ -1182,6 +1233,12 @@ impl Qwen4FullModel {
         match ffn {
             FfnViews::Moe(moe) => self.run_sparse_moe(moe, cur, out),
             FfnViews::Dense(d) => {
+                if let Some(ref vk_mu) = self.vulkan {
+                    let mut vk = vk_mu
+                        .lock()
+                        .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+                    return vk.dispatch_dense_ffn(cur, d.gate.off, d.up.off, d.down.off, d.n_ff, out);
+                }
                 let raw = self.gguf.raw_bytes();
                 let n_embd = self.cfg.n_embd;
                 let mut g = vec![0.0f32; d.n_ff];
@@ -1205,7 +1262,14 @@ impl Qwen4FullModel {
         let top_k = self.cfg.expert_used_count;
 
         let mut router = vec![0.0f32; n_exp];
-        gemv_ggml(moe.gate_inp.ggml_type, moe.gate_inp.bytes(raw), n_exp, n_embd, cur, &mut router, 1)?;
+        if let Some(ref vk_mu) = self.vulkan {
+            let mut vk = vk_mu
+                .lock()
+                .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+            vk.dispatch_gemv_multi(cur, &mut [(moe.gate_inp.off, &mut router)])?;
+        } else {
+            gemv_ggml(moe.gate_inp.ggml_type, moe.gate_inp.bytes(raw), n_exp, n_embd, cur, &mut router, 1)?;
+        }
         let mut mx = f32::NEG_INFINITY;
         for &v in &router {
             if v > mx {
@@ -1236,6 +1300,40 @@ impl Qwen4FullModel {
         let g_exp_b = n_ff * row_byte_stride(moe.gate_exps.ggml_type, n_embd)?;
         let u_exp_b = n_ff * row_byte_stride(moe.up_exps.ggml_type, n_embd)?;
         let d_exp_b = n_embd * row_byte_stride(moe.down_exps.ggml_type, n_ff)?;
+
+        if let Some(ref vk_mu) = self.vulkan {
+            let mut sh_dot = 0.0f32;
+            for i in 0..n_embd {
+                sh_dot += moe.shexp_gate_inp[i] * cur[i];
+            }
+            let sh_scale = sigmoid(sh_dot);
+            let routed: Vec<(usize, usize, usize, f32)> = indexed
+                .iter()
+                .map(|&(e_idx, weight)| {
+                    (
+                        moe.gate_exps.off + e_idx * g_exp_b,
+                        moe.up_exps.off + e_idx * u_exp_b,
+                        moe.down_exps.off + e_idx * d_exp_b,
+                        weight,
+                    )
+                })
+                .collect();
+            let mut vk = vk_mu
+                .lock()
+                .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+            return vk.dispatch_sparse_moe(
+                cur,
+                &routed,
+                n_ff,
+                moe.shexp_gate.off,
+                moe.shexp_up.off,
+                moe.shexp_down.off,
+                sh_scale,
+                self.cfg.n_ff_shexp,
+                out,
+            );
+        }
+
         let g_all = moe.gate_exps.bytes(raw);
         let u_all = moe.up_exps.bytes(raw);
         let d_all = moe.down_exps.bytes(raw);
@@ -1301,10 +1399,25 @@ impl Qwen4FullModel {
         let mut alpha = vec![0.0f32; c.ssm_time_step_rank];
         let mut beta = vec![0.0f32; c.ssm_time_step_rank];
 
-        gemv_ggml(v.attn_qkv.ggml_type, v.attn_qkv.bytes(raw), qkv_dim, c.n_embd, cur, &mut qkv, self.threads)?;
-        gemv_ggml(v.attn_gate.ggml_type, v.attn_gate.bytes(raw), c.ssm_inner_size, c.n_embd, cur, &mut z_gate, self.threads)?;
-        gemv_ggml(v.ssm_alpha.ggml_type, v.ssm_alpha.bytes(raw), c.ssm_time_step_rank, c.n_embd, cur, &mut alpha, 1)?;
-        gemv_ggml(v.ssm_beta.ggml_type, v.ssm_beta.bytes(raw), c.ssm_time_step_rank, c.n_embd, cur, &mut beta, 1)?;
+        if let Some(ref vk_mu) = self.vulkan {
+            let mut vk = vk_mu
+                .lock()
+                .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+            vk.dispatch_gemv_multi(
+                cur,
+                &mut [
+                    (v.attn_qkv.off, &mut qkv),
+                    (v.attn_gate.off, &mut z_gate),
+                    (v.ssm_alpha.off, &mut alpha),
+                    (v.ssm_beta.off, &mut beta),
+                ],
+            )?;
+        } else {
+            gemv_ggml(v.attn_qkv.ggml_type, v.attn_qkv.bytes(raw), qkv_dim, c.n_embd, cur, &mut qkv, self.threads)?;
+            gemv_ggml(v.attn_gate.ggml_type, v.attn_gate.bytes(raw), c.ssm_inner_size, c.n_embd, cur, &mut z_gate, self.threads)?;
+            gemv_ggml(v.ssm_alpha.ggml_type, v.ssm_alpha.bytes(raw), c.ssm_time_step_rank, c.n_embd, cur, &mut alpha, 1)?;
+            gemv_ggml(v.ssm_beta.ggml_type, v.ssm_beta.bytes(raw), c.ssm_time_step_rank, c.n_embd, cur, &mut beta, 1)?;
+        }
 
         branch.ensure_ssm_mutable(ssm_slot)?;
         let conv_k = c.ssm_conv_kernel;
@@ -1363,7 +1476,14 @@ impl Qwen4FullModel {
         }
 
         let mut out = vec![0.0f32; c.n_embd];
-        gemv_ggml(v.ssm_out.ggml_type, v.ssm_out.bytes(raw), c.n_embd, c.ssm_inner_size, &y_inner, &mut out, self.threads)?;
+        if let Some(ref vk_mu) = self.vulkan {
+            let mut vk = vk_mu
+                .lock()
+                .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+            vk.dispatch_gemv_multi(&y_inner, &mut [(v.ssm_out.off, &mut out)])?;
+        } else {
+            gemv_ggml(v.ssm_out.ggml_type, v.ssm_out.bytes(raw), c.n_embd, c.ssm_inner_size, &y_inner, &mut out, self.threads)?;
+        }
         if self.evict_cold_pages {
             self.gguf.evict_range(v.attn_qkv.off, v.attn_qkv.len);
             self.gguf.evict_range(v.attn_gate.off, v.attn_gate.len);
@@ -1383,22 +1503,71 @@ impl Qwen4FullModel {
         let raw = self.gguf.raw_bytes();
         let c = &self.cfg;
 
+        // Batch all input projections (`attn_q`, `attn_k`, `attn_v`, plus optional QSA `indexer_k` / `indexer_q`)
+        let q_dim = c.n_head * c.head_dim;       // 6144
+        let kv_dim = c.n_head_kv * c.head_dim;   // 512
+        let mut q_and_gate = vec![0.0f32; q_dim * 2];
+        let mut k = vec![0.0f32; kv_dim];
+        let mut val = vec![0.0f32; kv_dim];
+        let idx_dim = self.indexer_head_size;
+        let n_idx_h = self.indexer_n_head;
+        let mut k_raw = if v.compress_ratio > 0 {
+            vec![0.0f32; idx_dim]
+        } else {
+            Vec::new()
+        };
+        let mut iq = if v.compress_ratio > 0 {
+            vec![0.0f32; n_idx_h * idx_dim]
+        } else {
+            Vec::new()
+        };
+
+        if let Some(ref vk_mu) = self.vulkan {
+            let mut vk = vk_mu
+                .lock()
+                .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+            if v.compress_ratio > 0 {
+                let (Some(iq_v), Some(ik_v)) = (v.indexer_q_proj, v.indexer_k_proj) else {
+                    return Err("QSA compress_ratio > 0 without indexer weights".into());
+                };
+                vk.dispatch_gemv_multi(
+                    cur,
+                    &mut [
+                        (ik_v.off, &mut k_raw),
+                        (iq_v.off, &mut iq),
+                        (v.attn_q.off, &mut q_and_gate),
+                        (v.attn_k.off, &mut k),
+                        (v.attn_v.off, &mut val),
+                    ],
+                )?;
+            } else {
+                vk.dispatch_gemv_multi(
+                    cur,
+                    &mut [
+                        (v.attn_q.off, &mut q_and_gate),
+                        (v.attn_k.off, &mut k),
+                        (v.attn_v.off, &mut val),
+                    ],
+                )?;
+            }
+        } else {
+            if v.compress_ratio > 0 {
+                let (Some(iq_v), Some(ik_v)) = (v.indexer_q_proj, v.indexer_k_proj) else {
+                    return Err("QSA compress_ratio > 0 without indexer weights".into());
+                };
+                gemv_ggml(ik_v.ggml_type, ik_v.bytes(raw), idx_dim, c.n_embd, cur, &mut k_raw, 1)?;
+                gemv_ggml(iq_v.ggml_type, iq_v.bytes(raw), n_idx_h * idx_dim, c.n_embd, cur, &mut iq, 1)?;
+            }
+            gemv_ggml(v.attn_q.ggml_type, v.attn_q.bytes(raw), q_dim * 2, c.n_embd, cur, &mut q_and_gate, self.threads)?;
+            gemv_ggml(v.attn_k.ggml_type, v.attn_k.bytes(raw), kv_dim, c.n_embd, cur, &mut k, 1)?;
+            gemv_ggml(v.attn_v.ggml_type, v.attn_v.bytes(raw), kv_dim, c.n_embd, cur, &mut val, 1)?;
+        }
+
         // 1. Sparse Attention Indexer (`QSA`) selection mask when `compress_ratio > 0`
         let mut blocks_scored = 0usize;
         let allowed_mask: Option<Vec<bool>> = if v.compress_ratio > 0 {
-            let (Some(iq_v), Some(ik_v)) = (v.indexer_q_proj, v.indexer_k_proj) else {
-                return Err("QSA compress_ratio > 0 without indexer weights".into());
-            };
-            let idx_dim = self.indexer_head_size; // 128
-            let n_idx_h = self.indexer_n_head;    // 4
-            let kpool = v.compress_ratio;         // 4
-
-            let mut k_raw = vec![0.0f32; idx_dim];
-            gemv_ggml(ik_v.ggml_type, ik_v.bytes(raw), idx_dim, c.n_embd, cur, &mut k_raw, 1)?;
+            let kpool = v.compress_ratio;
             branch.append_indexer_k(kv_slot, k_raw, kpool, &v.indexer_k_norm, c.rms_eps, c.rope_dim, c.rope_freq_base);
-
-            let mut iq = vec![0.0f32; n_idx_h * idx_dim];
-            gemv_ggml(iq_v.ggml_type, iq_v.bytes(raw), n_idx_h * idx_dim, c.n_embd, cur, &mut iq, 1)?;
             let mut tmp = vec![0.0f32; idx_dim];
             for h in 0..n_idx_h {
                 rms_norm(&iq[h * idx_dim..(h + 1) * idx_dim], &v.indexer_q_norm, c.rms_eps, &mut tmp);
@@ -1412,7 +1581,6 @@ impl Qwen4FullModel {
             blocks_scored = n_pool;
 
             let mut allow = vec![false; total_toks];
-            // Always keep incomplete tail tokens (`n_pool * kpool .. total_toks`)
             for t in (n_pool * kpool)..total_toks {
                 allow[t] = true;
             }
@@ -1432,17 +1600,6 @@ impl Qwen4FullModel {
         } else {
             None
         };
-
-        // 2. Q/Gate, K, V projections + Q/K RMSNorm + partial RoPE
-        let q_dim = c.n_head * c.head_dim;       // 6144
-        let kv_dim = c.n_head_kv * c.head_dim;   // 512
-        let mut q_and_gate = vec![0.0f32; q_dim * 2];
-        let mut k = vec![0.0f32; kv_dim];
-        let mut val = vec![0.0f32; kv_dim];
-
-        gemv_ggml(v.attn_q.ggml_type, v.attn_q.bytes(raw), q_dim * 2, c.n_embd, cur, &mut q_and_gate, self.threads)?;
-        gemv_ggml(v.attn_k.ggml_type, v.attn_k.bytes(raw), kv_dim, c.n_embd, cur, &mut k, 1)?;
-        gemv_ggml(v.attn_v.ggml_type, v.attn_v.bytes(raw), kv_dim, c.n_embd, cur, &mut val, 1)?;
 
         let mut q = vec![0.0f32; q_dim];
         let mut gate = vec![0.0f32; q_dim];
@@ -1485,7 +1642,14 @@ impl Qwen4FullModel {
         }
 
         let mut out = vec![0.0f32; c.n_embd];
-        gemv_ggml(v.attn_output.ggml_type, v.attn_output.bytes(raw), c.n_embd, q_dim, &attn_out, &mut out, self.threads)?;
+        if let Some(ref vk_mu) = self.vulkan {
+            let mut vk = vk_mu
+                .lock()
+                .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+            vk.dispatch_gemv_multi(&attn_out, &mut [(v.attn_output.off, &mut out)])?;
+        } else {
+            gemv_ggml(v.attn_output.ggml_type, v.attn_output.bytes(raw), c.n_embd, q_dim, &attn_out, &mut out, self.threads)?;
+        }
         if self.evict_cold_pages {
             self.gguf.evict_range(v.attn_q.off, v.attn_q.len);
             self.gguf.evict_range(v.attn_output.off, v.attn_output.len);
@@ -1599,15 +1763,22 @@ impl Qwen4FullModel {
         let t_lm = Instant::now();
         let (final_embd, _) = self.run_hc_mix(&res_hc, &self.output_hc)?;
         let mut logits = vec![0.0f32; self.cfg.vocab_size];
-        gemv_ggml(
-            self.output_weight.ggml_type,
-            self.output_weight.bytes(self.gguf.raw_bytes()),
-            self.cfg.vocab_size,
-            n_embd,
-            &final_embd,
-            &mut logits,
-            self.threads,
-        )?;
+        if let Some(ref vk_mu) = self.vulkan {
+            let mut vk = vk_mu
+                .lock()
+                .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+            vk.dispatch_gemv_multi(&final_embd, &mut [(self.output_weight.off, &mut logits)])?;
+        } else {
+            gemv_ggml(
+                self.output_weight.ggml_type,
+                self.output_weight.bytes(self.gguf.raw_bytes()),
+                self.cfg.vocab_size,
+                n_embd,
+                &final_embd,
+                &mut logits,
+                self.threads,
+            )?;
+        }
         let lm_head_ms = t_lm.elapsed().as_secs_f64() * 1000.0;
         peak_rss = peak_rss.max(current_vm_rss_mib());
 
@@ -1639,15 +1810,23 @@ impl Qwen4FullModel {
                 eh_cat[..n_embd].copy_from_slice(&e_norm);
                 for c in 0..hc {
                     eh_cat[n_embd..].copy_from_slice(&h_norm[c * n_embd..(c + 1) * n_embd]);
-                    gemv_ggml(
-                        mtp.eh_proj.ggml_type,
-                        mtp.eh_proj.bytes(self.gguf.raw_bytes()),
-                        n_embd,
-                        2 * n_embd,
-                        &eh_cat,
-                        &mut mtp_res_hc[c * n_embd..(c + 1) * n_embd],
-                        self.threads,
-                    )?;
+                    let dst = &mut mtp_res_hc[c * n_embd..(c + 1) * n_embd];
+                    if let Some(ref vk_mu) = self.vulkan {
+                        let mut vk = vk_mu
+                            .lock()
+                            .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+                        vk.dispatch_gemv_multi(&eh_cat, &mut [(mtp.eh_proj.off, dst)])?;
+                    } else {
+                        gemv_ggml(
+                            mtp.eh_proj.ggml_type,
+                            mtp.eh_proj.bytes(self.gguf.raw_bytes()),
+                            n_embd,
+                            2 * n_embd,
+                            &eh_cat,
+                            dst,
+                            self.threads,
+                        )?;
+                    }
                 }
 
                 let (mtp_cur, mtp_inj_a) = self.run_hc_mix(&mtp_res_hc, &mtp.block.hc_attn)?;
@@ -1665,15 +1844,25 @@ impl Qwen4FullModel {
 
                 let (mtp_final, _) = self.run_hc_mix(&mtp_res_hc, &self.output_hc)?;
                 let mut mtp_logits = vec![0.0f32; self.cfg.vocab_size];
-                gemv_ggml(
-                    self.output_weight.ggml_type,
-                    self.output_weight.bytes(self.gguf.raw_bytes()),
-                    self.cfg.vocab_size,
-                    n_embd,
-                    &mtp_final,
-                    &mut mtp_logits,
-                    self.threads,
-                )?;
+                if let Some(ref vk_mu) = self.vulkan {
+                    let mut vk = vk_mu
+                        .lock()
+                        .map_err(|_| "VulkanQwen4Backend mutex poisoned".to_string())?;
+                    vk.dispatch_gemv_multi(
+                        &mtp_final,
+                        &mut [(self.output_weight.off, &mut mtp_logits)],
+                    )?;
+                } else {
+                    gemv_ggml(
+                        self.output_weight.ggml_type,
+                        self.output_weight.bytes(self.gguf.raw_bytes()),
+                        self.cfg.vocab_size,
+                        n_embd,
+                        &mtp_final,
+                        &mut mtp_logits,
+                        self.threads,
+                    )?;
+                }
                 mtp_top1_token = argmax_f32(&mtp_logits);
                 mtp_top1_logit = mtp_logits[mtp_top1_token as usize];
                 mtp_ms = t_mtp.elapsed().as_secs_f64() * 1000.0;

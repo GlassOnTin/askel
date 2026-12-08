@@ -229,7 +229,7 @@ pub fn build_passive_setting_summary(tool_store: Option<&WasmToolStore>) -> Stri
 }
 
 /// Passive (`0` subprocesses, `< 0.1 ms`) forge-tier probe: reports `"rustc+kernel"` when a
-/// `wasm32-wasip2` `rustc` sysroot exists on disk, or `"zero-rustc-kernel (pipe:/stream:/shader:/html:/svg:; 0 rustc)"`
+/// `wasm32-wasip2` `rustc` sysroot exists on disk, or `"zero-rustc-kernel (fn:/pipe:/stream:/shader:/html:/svg:; 0 rustc)"`
 /// on compiler-free machines (or when `ASKEL_WASM_RUSTC` points to a missing/non-wasip2 toolchain).
 pub fn passive_forge_tier_label() -> &'static str {
     if let Ok(explicit) = crate::askel_env("WASM_RUSTC") {
@@ -245,7 +245,7 @@ pub fn passive_forge_tier_label() -> &'static str {
                 return "rustc+kernel";
             }
         }
-        return "zero-rustc-kernel (pipe:/stream:/shader:/html:/svg:; 0 rustc)";
+        return "zero-rustc-kernel (fn:/pipe:/stream:/shader:/html:/svg:; 0 rustc)";
     }
     let rustup_home = env::var("RUSTUP_HOME")
         .ok()
@@ -253,6 +253,7 @@ pub fn passive_forge_tier_label() -> &'static str {
         .map(std::path::PathBuf::from)
         .or_else(|| {
             env::var("HOME")
+                .or_else(|_| env::var("USERPROFILE"))
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .map(|h| std::path::PathBuf::from(h).join(".rustup"))
@@ -261,7 +262,9 @@ pub fn passive_forge_tier_label() -> &'static str {
         if let Ok(rd) = fs::read_dir(rh.join("toolchains")) {
             for ent in rd.flatten() {
                 let d = ent.path();
-                if d.join("lib/rustlib/wasm32-wasip2").is_dir() && d.join("bin/rustc").is_file() {
+                if d.join("lib/rustlib/wasm32-wasip2").is_dir()
+                    && (d.join("bin/rustc").is_file() || d.join("bin/rustc.exe").is_file())
+                {
                     return "rustc+kernel";
                 }
             }
@@ -272,7 +275,7 @@ pub fn passive_forge_tier_label() -> &'static str {
     {
         return "rustc+kernel";
     }
-    "zero-rustc-kernel (pipe:/stream:/shader:/html:/svg:; 0 rustc)"
+    "zero-rustc-kernel (fn:/pipe:/stream:/shader:/html:/svg:; 0 rustc)"
 }
 
 fn append_inventory_line(
@@ -312,7 +315,7 @@ fn passive_disk_tool_inventory() -> Option<(usize, Vec<crate::wasm_cas::CasBlobI
             return None;
         }
         std::path::PathBuf::from(t).join("askel/tools")
-    } else if let Ok(home) = env::var("HOME") {
+    } else if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
         let t = home.trim();
         if t.is_empty() {
             return None;

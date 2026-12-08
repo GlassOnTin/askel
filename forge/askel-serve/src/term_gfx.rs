@@ -1,3 +1,4 @@
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 //! Native Terminal Graphics Renderer & Interactive Touch/Mouse `/gfx` Loop (`V44`).
 //!
 //! Renders `0`-network / `0`-filesystem `WASIp2` `P6` framebuffers and declarative `ui` surfaces
@@ -1131,6 +1132,7 @@ fn read_tty_fd0_unbuffered(dst: &mut [u8]) -> io::Result<usize> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        use std::io::Read as _;
         io::stdin().read(dst)
     }
 }

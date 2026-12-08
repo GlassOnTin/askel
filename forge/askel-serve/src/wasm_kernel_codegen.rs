@@ -562,6 +562,9 @@ pub fn compile_zero_rustc_wasip2(source: &str) -> Result<(Vec<u8>, f64), String>
     if crate::wasm_static_codegen::is_zero_rustc_markup_source(source) {
         return crate::wasm_static_codegen::compile_zero_rustc_markup_wasip2(source);
     }
+    if crate::wasm_imperative_codegen::is_zero_rustc_imperative_source(source) {
+        return crate::wasm_imperative_codegen::compile_zero_rustc_imperative_wasip2(source);
+    }
     let t0 = Instant::now();
     let ir = parse_kernel_ir(source)?;
     let mode = match &ir {

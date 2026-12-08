@@ -14,8 +14,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,8 +26,13 @@ use std::time::{Duration, Instant};
 /// Sentinel error returned when a contained `bwrap` test run is interrupted via `cancel_flag`.
 pub const TURN_CANCELLED_ERR: &str = "TurnCancelled";
 
-/// Linux x86_64/aarch64 `O_NOFOLLOW` flag (`0o400000` = `0x20000`).
-const O_NOFOLLOW_LINUX: i32 = 0x20000;
+/// Platform `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` flag.
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW_OS: i32 = 0x20000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW_OS: i32 = 0x0100;
+#[cfg(windows)]
+const O_NOFOLLOW_OS: u32 = 0x0020_0000;
 
 /// Maximum combined stdout + stderr bytes captured from a contained test run (`64 KiB`).
 pub const MAX_CONTAINED_OUTPUT_BYTES: usize = 64 * 1024;
@@ -178,7 +185,7 @@ pub fn read_workspace_file_nofollow(workspace_root: &Path, rel_path: &str) -> Re
     let full = resolve_workspace_path_no_symlinks(workspace_root, rel_path)?;
     let mut f = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW_LINUX)
+        .custom_flags(O_NOFOLLOW_OS)
         .open(&full)
         .map_err(|e| format!("open_nofollow {}: {e}", full.display()))?;
     let mut out = String::new();
@@ -211,7 +218,7 @@ pub fn write_workspace_file_nofollow(
         .write(true)
         .create(true)
         .truncate(true)
-        .custom_flags(O_NOFOLLOW_LINUX)
+        .custom_flags(O_NOFOLLOW_OS)
         .open(&full)
         .map_err(|e| format!("write_nofollow {}: {e}", full.display()))?;
     f.write_all(content)
@@ -387,9 +394,16 @@ fn resolve_user_session_bus() -> Option<UserSessionBus> {
     let (sock_path, xdg_runtime_dir) = if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         (format!("{xdg}/bus"), Some(xdg))
     } else {
-        let uid = std::fs::metadata("/proc/self").ok()?.uid();
-        let xdg = format!("/run/user/{uid}");
-        (format!("{xdg}/bus"), Some(xdg))
+        #[cfg(unix)]
+        {
+            let uid = std::fs::metadata("/proc/self").ok()?.uid();
+            let xdg = format!("/run/user/{uid}");
+            (format!("{xdg}/bus"), Some(xdg))
+        }
+        #[cfg(not(unix))]
+        {
+            return None;
+        }
     };
     std::fs::metadata(&sock_path).ok()?;
     Some(UserSessionBus {
@@ -429,6 +443,7 @@ impl UserSessionBus {
 
 /// Count active threads owned by the current UID across `/proc/<pid>/status` so `prlimit --nproc`
 /// sets a safe bounded headroom (`cur_uid_threads + 256`) instead of starving `bwrap` on busy hosts.
+#[cfg(unix)]
 fn current_uid_thread_count() -> usize {
     let my_uid = match fs::metadata("/proc/self") {
         Ok(m) => m.uid(),
@@ -460,6 +475,11 @@ fn current_uid_thread_count() -> usize {
         }
     }
     total
+}
+
+#[cfg(not(unix))]
+fn current_uid_thread_count() -> usize {
+    0
 }
 
 /// RAII guard cleaning up the per-invocation empty read-only shadow directory and any empty
@@ -556,12 +576,15 @@ fn run_contained_cargo_test_inner(
     allow_systemd: bool,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<ContainedCargoTestOutcome, String> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     let t0 = Instant::now();
     let ws_canon = fs::canonicalize(workspace_root)
         .map_err(|e| format!("canonicalize workspace {}: {e}", workspace_root.display()))?;
-    let home = std::env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| "HOME/USERPROFILE env var not set".to_string())?;
     let rustup_dir = std::env::var("RUSTUP_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -590,8 +613,15 @@ fn run_contained_cargo_test_inner(
     let _ = fs::remove_dir_all(&ro_empty_dir);
     fs::create_dir_all(&ro_empty_dir)
         .map_err(|e| format!("mkdir {}: {e}", ro_empty_dir.display()))?;
+    #[cfg(unix)]
     fs::set_permissions(&ro_empty_dir, fs::Permissions::from_mode(0o555))
         .map_err(|e| format!("chmod 0555 {}: {e}", ro_empty_dir.display()))?;
+    #[cfg(not(unix))]
+    if let Ok(m) = fs::metadata(&ro_empty_dir) {
+        let mut p = m.permissions();
+        p.set_readonly(true);
+        let _ = fs::set_permissions(&ro_empty_dir, p);
+    }
     let mut mount_guard = BwrapMountGuard {
         ro_empty_dir: ro_empty_dir.clone(),
         cleanup_empty_stubs: Vec::new(),

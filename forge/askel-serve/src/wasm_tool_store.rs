@@ -15,9 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::ops::Deref;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -132,7 +130,7 @@ pub fn default_tools_dir() -> PathBuf {
             return PathBuf::from(t).join("askel/tools");
         }
     }
-    if let Ok(home) = env::var("HOME") {
+    if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
         let t = home.trim();
         if !t.is_empty() {
             return PathBuf::from(t).join(".local/share/askel/tools");
@@ -387,22 +385,7 @@ impl WasmToolStore {
                 .map_err(|_| format!("{} must be 32 bytes (64 hex chars)", key_path.display()))?;
             (seed, AuthorKeypair::from_seed(seed))
         } else {
-            let mut seed = [0u8; 32];
-            let mut f = fs::File::open("/dev/urandom")
-                .map_err(|e| format!("open /dev/urandom for owner.key: {e}"))?;
-            f.read_exact(&mut seed)
-                .map_err(|e| format!("read /dev/urandom for owner.key: {e}"))?;
-            let kp = AuthorKeypair::from_seed(seed);
-            let mut hex = String::with_capacity(64);
-            for b in seed {
-                hex.push_str(&format!("{b:02x}"));
-            }
-            fs::write(&key_path, &hex)
-                .map_err(|e| format!("write {}: {e}", key_path.display()))?;
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-            fs::write(&pub_path, kp.public_key_hex())
-                .map_err(|e| format!("write {}: {e}", pub_path.display()))?;
-            (seed, kp)
+            crate::wasm_guest_shims::generate_and_persist_owner_seed(&key_path, &pub_path)?
         };
         let aot_mac_key = crate::wasm_guest_shims::derive_aot_mac_key(&owner_seed);
 

@@ -27,10 +27,32 @@ const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
 const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryA(filename: *const c_char) -> *mut c_void;
+    fn GetProcAddress(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn FreeLibrary(handle: *mut c_void) -> c_int;
+}
+
+#[cfg(windows)]
+unsafe fn dlopen(filename: *const c_char, _flags: c_int) -> *mut c_void {
+    unsafe { LoadLibraryA(filename) }
+}
+#[cfg(windows)]
+unsafe fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+    unsafe { GetProcAddress(handle, symbol) }
+}
+#[cfg(windows)]
+unsafe fn dlclose(handle: *mut c_void) -> c_int {
+    unsafe { FreeLibrary(handle) }
 }
 
 type FnCuInit = unsafe extern "C" fn(c_uint) -> CUresult;
@@ -152,10 +174,13 @@ pub struct CudaApi {
 
 impl CudaApi {
     pub fn load() -> Result<Self, String> {
+        #[cfg(windows)]
+        let soname = CString::new("nvcuda.dll").unwrap();
+        #[cfg(not(windows))]
         let soname = CString::new("libcuda.so.1").unwrap();
         let lib = unsafe { dlopen(soname.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
         if lib.is_null() {
-            return Err("dlopen(\"libcuda.so.1\") failed".into());
+            return Err("dlopen(\"libcuda.so.1\" / \"nvcuda.dll\") failed".into());
         }
         unsafe {
             Ok(Self {

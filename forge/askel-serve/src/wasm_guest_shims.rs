@@ -408,6 +408,7 @@ pub fn discover_wasm_rustc() -> Result<WasmToolchain, String> {
         .map(PathBuf::from)
         .or_else(|| {
             env::var("HOME")
+                .or_else(|_| env::var("USERPROFILE"))
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .map(|h| PathBuf::from(h).join(".rustup"))
@@ -438,7 +439,11 @@ pub fn discover_wasm_rustc() -> Result<WasmToolchain, String> {
             });
             for d in dirs {
                 if d.join("lib/rustlib/wasm32-wasip2").is_dir() {
-                    let rustc = d.join("bin/rustc");
+                    let rustc = if d.join("bin/rustc.exe").is_file() {
+                        d.join("bin/rustc.exe")
+                    } else {
+                        d.join("bin/rustc")
+                    };
                     if rustc.is_file() {
                         return Ok(WasmToolchain {
                             rustc: fs::canonicalize(&rustc).unwrap_or(rustc),
@@ -569,101 +574,154 @@ pub fn compile_rust_to_wasip2_contained(
     fs::write(&src_path, effective_source)
         .map_err(|e| format!("write {}: {e}", src_path.display()))?;
 
-    let mut bwrap_args: Vec<String> = vec![
-        "--unshare-all".into(),
-        "--die-with-parent".into(),
-        "--new-session".into(),
-        "--clearenv".into(),
-        "--setenv".into(),
-        "PATH".into(),
-        "/usr/bin:/bin".into(),
-        "--setenv".into(),
-        "HOME".into(),
-        "/work".into(),
-        "--setenv".into(),
-        "TMPDIR".into(),
-        "/work".into(),
-        "--proc".into(),
-        "/proc".into(),
-        "--dev".into(),
-        "/dev".into(),
-        "--tmpfs".into(),
-        "/tmp".into(),
-    ];
+    let has_linux_bwrap = cfg!(target_os = "linux") && Path::new("/usr/bin/bwrap").is_file();
+    let (containment, mut cmd) = if has_linux_bwrap {
+        let mut bwrap_args: Vec<String> = vec![
+            "--unshare-all".into(),
+            "--die-with-parent".into(),
+            "--new-session".into(),
+            "--clearenv".into(),
+            "--setenv".into(),
+            "PATH".into(),
+            "/usr/bin:/bin".into(),
+            "--setenv".into(),
+            "HOME".into(),
+            "/work".into(),
+            "--setenv".into(),
+            "TMPDIR".into(),
+            "/work".into(),
+            "--proc".into(),
+            "/proc".into(),
+            "--dev".into(),
+            "/dev".into(),
+            "--tmpfs".into(),
+            "/tmp".into(),
+        ];
 
-    for ro in ["/usr", "/lib", "/lib64", "/bin", "/etc/alternatives"] {
-        if Path::new(ro).exists() {
-            bwrap_args.push("--ro-bind".into());
-            bwrap_args.push(ro.into());
-            bwrap_args.push(ro.into());
+        for ro in ["/usr", "/lib", "/lib64", "/bin", "/etc/alternatives"] {
+            if Path::new(ro).exists() {
+                bwrap_args.push("--ro-bind".into());
+                bwrap_args.push(ro.into());
+                bwrap_args.push(ro.into());
+            }
         }
-    }
 
-    let sysroot_str = tc.sysroot.to_string_lossy().to_string();
-    bwrap_args.push("--ro-bind".into());
-    bwrap_args.push(sysroot_str.clone());
-    bwrap_args.push(sysroot_str.clone());
+        let sysroot_str = tc.sysroot.to_string_lossy().to_string();
+        bwrap_args.push("--ro-bind".into());
+        bwrap_args.push(sysroot_str.clone());
+        bwrap_args.push(sysroot_str.clone());
 
-    if let Some(rustc_dir) = tc.rustc.parent() {
-        if !rustc_dir.starts_with(&tc.sysroot) && !rustc_dir.starts_with("/usr") {
-            let rd = rustc_dir.to_string_lossy().to_string();
-            bwrap_args.push("--ro-bind".into());
-            bwrap_args.push(rd.clone());
-            bwrap_args.push(rd);
+        if let Some(rustc_dir) = tc.rustc.parent() {
+            if !rustc_dir.starts_with(&tc.sysroot) && !rustc_dir.starts_with("/usr") {
+                let rd = rustc_dir.to_string_lossy().to_string();
+                bwrap_args.push("--ro-bind".into());
+                bwrap_args.push(rd.clone());
+                bwrap_args.push(rd);
+            }
         }
-    }
 
-    bwrap_args.push("--bind".into());
-    bwrap_args.push(work_dir.to_string_lossy().to_string());
-    bwrap_args.push("/work".into());
-    bwrap_args.push("--chdir".into());
-    bwrap_args.push("/work".into());
-    bwrap_args.push("--".into());
+        bwrap_args.push("--bind".into());
+        bwrap_args.push(work_dir.to_string_lossy().to_string());
+        bwrap_args.push("/work".into());
+        bwrap_args.push("--chdir".into());
+        bwrap_args.push("/work".into());
+        bwrap_args.push("--".into());
 
-    bwrap_args.push(tc.rustc.to_string_lossy().to_string());
-    bwrap_args.push("--edition=2024".into());
-    bwrap_args.push("--target=wasm32-wasip2".into());
-    bwrap_args.push("--sysroot".into());
-    bwrap_args.push(sysroot_str);
-    bwrap_args.push("-C".into());
-    bwrap_args.push("opt-level=3".into());
-    bwrap_args.push("-C".into());
-    bwrap_args.push("target-feature=+simd128".into());
-    bwrap_args.push("-C".into());
-    bwrap_args.push("strip=symbols".into());
-    bwrap_args.push("/work/tool.rs".into());
-    bwrap_args.push("-o".into());
-    bwrap_args.push("/work/tool.wasm".into());
+        bwrap_args.push(tc.rustc.to_string_lossy().to_string());
+        bwrap_args.push("--edition=2024".into());
+        bwrap_args.push("--target=wasm32-wasip2".into());
+        bwrap_args.push("--sysroot".into());
+        bwrap_args.push(sysroot_str);
+        bwrap_args.push("-C".into());
+        bwrap_args.push("opt-level=3".into());
+        bwrap_args.push("-C".into());
+        bwrap_args.push("target-feature=+simd128".into());
+        bwrap_args.push("-C".into());
+        bwrap_args.push("strip=symbols".into());
+        bwrap_args.push("/work/tool.rs".into());
+        bwrap_args.push("-o".into());
+        bwrap_args.push("/work/tool.wasm".into());
 
-    let use_systemd = systemd_user_scope_available();
-    let containment = if use_systemd {
-        "systemd-run(MemoryMax=4G)+bwrap(unshare-all)".to_string()
+        let use_systemd = systemd_user_scope_available();
+        let label = if use_systemd {
+            "systemd-run(MemoryMax=4G)+bwrap(unshare-all)".to_string()
+        } else {
+            "bwrap(unshare-all)".to_string()
+        };
+        let c = if use_systemd {
+            let mut c = Command::new("systemd-run");
+            if env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+                if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
+                    let bus = PathBuf::from(xdg).join("bus");
+                    if bus.exists() {
+                        c.env(
+                            "DBUS_SESSION_BUS_ADDRESS",
+                            format!("unix:path={}", bus.display()),
+                        );
+                    }
+                }
+            }
+            c.args(["--user", "--scope", "-p", "MemoryMax=4G", "--quiet", "--", "bwrap"]);
+            c.args(&bwrap_args);
+            c
+        } else {
+            let mut c = Command::new("bwrap");
+            c.args(&bwrap_args);
+            c
+        };
+        (label, c)
     } else {
-        "bwrap(unshare-all)".to_string()
+        // Cross-platform (macOS, Windows, or bwrap-less Linux container) fallback:
+        // Reject compile-time host file/env macros (`0` proc-macro crates are ever linked).
+        for forbidden in [
+            "include!",
+            "include_bytes!",
+            "include_str!",
+            "env!",
+            "option_env!",
+            "#[path",
+        ] {
+            if rust_source.contains(forbidden) {
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(format!(
+                    "CompileMacroRejected: '{forbidden}' is forbidden without Linux bwrap namespace isolation"
+                ));
+            }
+        }
+        let mut c = Command::new(&tc.rustc);
+        c.env_clear();
+        if let Some(p) = env::var_os("PATH") {
+            c.env("PATH", p);
+        }
+        if let Some(sr) = env::var_os("SystemRoot") {
+            c.env("SystemRoot", sr);
+        }
+        c.env("HOME", &work_dir);
+        c.env("TMPDIR", &work_dir);
+        c.env("TEMP", &work_dir);
+        c.env("TMP", &work_dir);
+        c.current_dir(&work_dir);
+        c.args([
+            "--edition=2024",
+            "--target=wasm32-wasip2",
+            "--sysroot",
+        ]);
+        c.arg(&tc.sysroot);
+        c.args([
+            "-C",
+            "opt-level=3",
+            "-C",
+            "target-feature=+simd128",
+            "-C",
+            "strip=symbols",
+        ]);
+        c.arg(&src_path);
+        c.arg("-o");
+        c.arg(&out_path);
+        ("env-cleared-rustc(0-proc-macro,0-include)".to_string(), c)
     };
 
     let t0 = Instant::now();
-    let mut cmd = if use_systemd {
-        let mut c = Command::new("systemd-run");
-        if env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-            if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
-                let bus = PathBuf::from(xdg).join("bus");
-                if bus.exists() {
-                    c.env(
-                        "DBUS_SESSION_BUS_ADDRESS",
-                        format!("unix:path={}", bus.display()),
-                    );
-                }
-            }
-        }
-        c.args(["--user", "--scope", "-p", "MemoryMax=4G", "--quiet", "--", "bwrap"]);
-        c.args(&bwrap_args);
-        c
-    } else {
-        let mut c = Command::new("bwrap");
-        c.args(&bwrap_args);
-        c
-    };
 
     let child = cmd
         .stdin(Stdio::null())
@@ -782,7 +840,7 @@ askel tool - manage, forge, compose, verify, and package W^X WASIp2 functional b
 Usage:
   askel tool list                           list registered WASIp2 tools, versions, signatures, hashes, and test counts
   askel tool find <query>                   search tools by arrow type (e.g. \"pcm -> csv\", \"-> p6\") or keyword
-  askel tool forge <name> <src|@file.rs>    forge a zero-rustc kernel (stream:/pipe:/shader:) or Rust WASIp2 block
+  askel tool forge <name> <src|@file>       forge a zero-rustc kernel (fn:/stream:/pipe:/shader:/html:/svg:) or Rust WASIp2 block
   askel tool sdk                            print Rust WASIp2 guest SDK (askel_blobs, askel_tools, askel_hw) & examples
   askel tool run <name> [flags]             execute a tool standalone at 0 MiB VRAM (--input, --input-file, -o, --hw)
   askel tool pipe <t1> <t2> [t3...] [flags] statically type-check and run a multi-stage WASIp2 pipeline
@@ -837,6 +895,12 @@ Tier A - Zero-rustc in-process WASIp2 kernels (~1 ms compile, ~5-8 KiB .wasm, 0 
      - Variables: `x`, `y`, `w`, `h` (pixels), `u`, `v` (normalized `0.0..1.0`), `t` (seconds from optional JSON stdin `{\"state\":{\"t\":...}}`).
      - Output: Netpbm `P6\\n# state: {\"t\":0.0000}\\n<W> <H>\\n255\\n<RGB bytes>` (use a comment-aware P6 parser).
      - IMPORTANT: `r`, `g`, `b` evaluate directly to `0..255` byte channels (use `r=255.0*u`, NOT `r=u`).
+  4. `html: <!doctype html>...` or `@page.html` / `svg: <svg...>` or `@icon.svg`
+     - Compiles raw HTML/SVG templates (`{{stdin}}`, `{{stdin_html}}`, `{{stdin_len}}`) directly to pure WASIp2 (`0` rustc).
+  5. `fn: [in=<port>] [out=<port>] <imperative body>`  (Turing-complete zero-`rustc` WASIp2 compiler)
+     - Statements: `let x = <expr>;`, `x = <expr>;` (`+=`, `-=`, `*=`, `&=`, `|=`, `^=`), `if`/`else`, `while`, `break;`, `continue;`, `return <expr>;`, `fn f(a, b) { ... }` (supports recursion).
+     - Built-ins: `in_len()`, `in_u8(i)`, `in_u16le(i)`, `in_i16le(i)`, `in_u16be(i)`, `in_u32le(i)`, `in_u32be(i)`, `in_int(k)`; `mem_u8(i)`/`set_u8(i,v)`, `mem_i64(i)`/`set_i64(i,v)` (`256 KiB` scratch); `out_u8(v)`, `out_u16le(v)`, `out_u32le(v)`, `out_int(v)`, `out_hex(v,digits)`, `out_str(\"...\")`, `out_in(off,len)`, `out_mem(off,len)`, `out_rx(off,len)`.
+     - Capabilities (imported only when called): `hw_info()`, `hw_xfer(tx_off, tx_len, rx_len)`, `tool_call_in(\"tool\", off, len)`, `tool_call_mem(\"tool\", off, len)`, `blob_len(\"64hex\")`, `blob_read(\"64hex\", off, max_len)` + `rx_len()`/`rx_u8(i)`.
 
 Tier B - Custom Rust WASIp2 (`@path/to/tool.rs`, ~50-150 KiB .wasm compiled offline in `bwrap` via `rustc --target=wasm32-wasip2`):
   - Run `askel tool sdk` to see auto-injected `askel_blobs`, `askel_tools`, and `askel_hw` guest APIs.
@@ -863,6 +927,7 @@ Options:
   --compute                  raise sandbox budget to compute tier (500M fuel, 128 MiB RAM)
   --hw <spec>                grant explicit hardware bus capability:
                                hw:replay:<trace.hwjsonl> | hw:serial[:/dev/ttyUSB0@115200] | hw:usb[:vid:pid]
+                               hw:i2c[:bus[:0xADDR]] | hw:spi[:bus.cs[@hz[:modeN]]] | hw:usb-iso[:vid:pid]
                                hw:pcm[:rate[:ch]] | hw:mic | hw:gpio[:N] | hw:hidraw[:N] | hw:cdrom
   --record <trace.hwjsonl>   record canonical `.hwjsonl` (`info`/`xfer`/`pcm_write`) traffic alongside `--hw <spec>`
 
@@ -1491,10 +1556,10 @@ pub fn read_authenticated_aot_cwasm(
     if lmeta.file_type().is_symlink() || !lmeta.is_file() {
         return None;
     }
-    let mut raw = Vec::with_capacity(lmeta.len() as usize);
     #[cfg(target_os = "linux")]
-    {
+    let raw = {
         use std::os::unix::fs::OpenOptionsExt;
+        let mut buf = Vec::with_capacity(lmeta.len() as usize);
         let mut f = fs::OpenOptions::new()
             .read(true)
             .custom_flags(AOT_O_NOFOLLOW)
@@ -1503,12 +1568,11 @@ pub fn read_authenticated_aot_cwasm(
         if !f.metadata().ok()?.is_file() {
             return None;
         }
-        f.read_to_end(&mut raw).ok()?;
-    }
+        f.read_to_end(&mut buf).ok()?;
+        buf
+    };
     #[cfg(not(target_os = "linux"))]
-    {
-        raw = fs::read(&path).ok()?;
-    }
+    let raw = fs::read(&path).ok()?;
     if raw.len() <= AOT_CACHE_HDR_LEN || raw[..8] != AOT_CACHE_MAGIC {
         return None;
     }
@@ -1559,6 +1623,60 @@ pub fn write_authenticated_aot_cwasm(
     } else {
         let _ = fs::remove_file(&tmp);
     }
+}
+
+/// Generate a cryptographic 256-bit ML-DSA-65 owner seed (`/dev/urandom` on Unix,
+/// `BCryptGenRandom` on Windows) and persist `owner.key` (`0600`) + `owner.pub`.
+pub fn generate_and_persist_owner_seed(
+    key_path: &Path,
+    pub_path: &Path,
+) -> Result<([u8; 32], askel_runtime::sigil::AuthorKeypair), String> {
+    let mut seed = [0u8; 32];
+    #[cfg(unix)]
+    {
+        let mut f = fs::File::open("/dev/urandom")
+            .map_err(|e| format!("open /dev/urandom for owner.key: {e}"))?;
+        f.read_exact(&mut seed)
+            .map_err(|e| format!("read /dev/urandom for owner.key: {e}"))?;
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                alg: *mut core::ffi::c_void,
+                buf: *mut u8,
+                len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let rc = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                seed.as_mut_ptr(),
+                seed.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("BCryptGenRandom failed for owner.key: status=0x{rc:08x}"));
+        }
+    }
+    let kp = askel_runtime::sigil::AuthorKeypair::from_seed(seed);
+    let mut hex = String::with_capacity(64);
+    for b in seed {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    fs::write(key_path, &hex).map_err(|e| format!("write {}: {e}", key_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(key_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::write(pub_path, kp.public_key_hex())
+        .map_err(|e| format!("write {}: {e}", pub_path.display()))?;
+    Ok((seed, kp))
 }
 
 /// Fast-path `< 0.2 ms` check for `WasmToolStore::open`: returns `true` when all Starter Orchestra

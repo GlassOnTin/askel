@@ -4,9 +4,39 @@
 //! Used by `SlabStore` for batched asynchronous NVMe slab writes (`IORING_OP_WRITE` +
 //! `IORING_OP_FSYNC`) and cold-restart NVMe slab reads (`IORING_OP_READ`).
 
-use std::os::fd::RawFd;
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, RawFd};
+#[cfg(target_os = "linux")]
 use std::ptr;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{fence, AtomicU32, Ordering};
+
+#[cfg(not(target_os = "linux"))]
+pub struct IoUring {
+    pub sqes_submitted: u64,
+    pub cqes_completed: u64,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl IoUring {
+    pub fn new(_entries: u32) -> Result<Self, String> {
+        Err("io_uring is Linux-only (using std::fs fallback)".into())
+    }
+
+    pub fn write_file_and_fsync(&mut self, _file: &std::fs::File, _data: &[u8]) -> Result<(), String> {
+        Err("io_uring is Linux-only".into())
+    }
+
+    pub fn read_file_exact(&mut self, _file: &std::fs::File, _total_len: usize) -> Result<Vec<u8>, String> {
+        Err("io_uring is Linux-only".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_imp {
+    use super::*;
 
 const SYS_IO_URING_SETUP: i64 = 425;
 const SYS_IO_URING_ENTER: i64 = 426;
@@ -384,6 +414,14 @@ impl IoUring {
         }
         Ok(buf)
     }
+
+    pub fn write_file_and_fsync(&mut self, file: &std::fs::File, data: &[u8]) -> Result<(), String> {
+        self.write_all_and_fsync(file.as_raw_fd(), data)
+    }
+
+    pub fn read_file_exact(&mut self, file: &std::fs::File, total_len: usize) -> Result<Vec<u8>, String> {
+        self.read_exact(file.as_raw_fd(), total_len)
+    }
 }
 
 impl Drop for IoUring {
@@ -397,7 +435,12 @@ impl Drop for IoUring {
     }
 }
 
-#[cfg(test)]
+} // mod linux_imp
+
+#[cfg(target_os = "linux")]
+pub use linux_imp::IoUring;
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::fs::OpenOptions;

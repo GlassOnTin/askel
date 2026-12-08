@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 GlassOnTin
 #
-# Package a precompiled Askel Linux release tarball + SHA256SUMS.txt entry.
+# Package a precompiled Askel Linux/macOS release tarball + SHA256SUMS.txt entry.
 # Usage: ./host/package-release.sh <target> <version> <out_dir> [bin_dir]
 set -euo pipefail
 
@@ -72,10 +72,18 @@ if [ -f "${REPO_ROOT}/NOTICE" ]; then
 fi
 
 TARBALL="${OUT_DIR}/${PKG_NAME}.tar.gz"
-tar -C "${STAGE_ROOT}" --owner=0 --group=0 --numeric-owner -czf "${TARBALL}" "${PKG_NAME}"
+if tar --version 2>/dev/null | grep -qi "gnu"; then
+    tar -C "${STAGE_ROOT}" --owner=0 --group=0 --numeric-owner -czf "${TARBALL}" "${PKG_NAME}"
+else
+    tar -C "${STAGE_ROOT}" -czf "${TARBALL}" "${PKG_NAME}"
+fi
 
 SHA_FILE="${OUT_DIR}/SHA256SUMS.txt"
-HASH="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+if command -v sha256sum >/dev/null 2>&1; then
+    HASH="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+else
+    HASH="$(shasum -a 256 "${TARBALL}" | awk '{print $1}')"
+fi
 BASE="$(basename "${TARBALL}")"
 
 if [ -f "${SHA_FILE}" ]; then

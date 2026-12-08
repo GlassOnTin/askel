@@ -1,6 +1,7 @@
 //! Hardware bus target specifier parser (`hw:*`), sysfs/device node resolvers, and isolated
 //! kernel PTY helper for [`crate::hw_bus`].
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports, unused_variables))]
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 

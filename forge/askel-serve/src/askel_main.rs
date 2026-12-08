@@ -144,7 +144,7 @@ fn print_main_help() {
          \x20 --auto, --auto-model        auto-select best Qwen model & backend (GPU sm_120 vs CPU) for this host\n\
          \x20 --gpu                       use NVIDIA CUDA qwen4exp backend (auto 3-GPU/2-GPU/1-GPU) instead of 0 MiB VRAM CPU\n\
          \x20 --gpus <list>               explicit NVIDIA GPU ordinals (e.g. 0, 0,2, or 0,1,2; implies --gpu)\n\
-         \x20 --vulkan                    use cross-vendor Vulkan 1.0 compute backend (AMD RADV / Intel ANV) for dense Qwen models\n\
+         \x20 --vulkan                    use cross-vendor Vulkan 1.0 compute backend (AMD RADV / Intel ANV / MoltenVK) for dense & MoE Qwen models\n\
          \x20 --vulkan-device <idx>       explicit Vulkan physical device index (implies --vulkan)\n\
          \x20 --model <#|alias|path>      model index (#1), alias (0.5b, 1.5b, 8b, qwen4, qwen4-q8, 125b), or path\n\
          \x20 --ple <path>                explicit PLE / Engram companion GGUF path (overrides ASKEL_PLE)\n\
@@ -499,8 +499,9 @@ fn pinned_toolchain_channel(root: &Path) -> Option<String> {
 
 fn probe_rustc_version(channel: Option<&str>) -> Option<String> {
     let mut candidates = Vec::new();
-    if let Ok(home) = env::var("HOME") {
+    if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
         candidates.push(format!("{home}/.cargo/bin/rustc"));
+        candidates.push(format!("{home}/.cargo/bin/rustc.exe"));
     }
     candidates.push("rustc".to_string());
     for bin in candidates {
@@ -795,33 +796,36 @@ fn resolve_startup_model_and_backend(cfg: &CliConfig) -> Result<(DiscoveredModel
         if vk_devs.is_empty() {
             return Err("Vulkan backend requested (--vulkan), but 0 compute-capable Vulkan physical devices were detected.".into());
         }
-        if let Some(want) = cfg.vulkan_device {
-            if !vk_devs.iter().any(|d| d.index == want) {
-                return Err(format!(
-                    "Vulkan device index {want} not found (available indices: {:?})",
-                    vk_devs.iter().map(|d| d.index).collect::<Vec<_>>()
-                ));
-            }
-        }
+        let vk_vram_mib = match cfg.vulkan_device {
+            Some(want) => vk_devs
+                .iter()
+                .find(|d| d.index == want)
+                .map(|d| d.vram_mib)
+                .ok_or_else(|| {
+                    format!(
+                        "Vulkan device index {want} not found (available indices: {:?})",
+                        vk_devs.iter().map(|d| d.index).collect::<Vec<_>>()
+                    )
+                })?,
+            None => vk_devs[0].vram_mib,
+        };
         if cfg.explicit_model.is_some() {
             let m = discover_any_model(false, cfg.explicit_model.as_deref())?;
-            if m.is_gpu_compatible() {
-                return Err(format!(
-                    "Vulkan backend (--vulkan) supports dense Qwen2.5/Qwen3 GGUF models; '{}' ({}) uses qwen4exp MoE/hybrid tensors (use --gpu for NVIDIA CUDA or omit --vulkan for CPU).",
-                    m.display_name, m.arch
-                ));
-            }
             return Ok((m, false));
         }
-        let dense: Vec<DiscoveredModel> = discover_all_models()
+        let candidates: Vec<DiscoveredModel> = discover_all_models()
             .into_iter()
-            .filter(|m| m.is_cpu_runnable() && !m.is_gpu_compatible())
+            .filter(|m| {
+                m.is_cpu_runnable()
+                    && (vk_vram_mib == 0
+                        || (m.file_bytes / (1024 * 1024)) <= vk_vram_mib.saturating_sub(256))
+            })
             .collect();
         let hw = detect_host_profile(cfg);
-        if let Some(m) = select_best_model_for_hardware(&dense, false, &hw) {
+        if let Some(m) = select_best_model_for_hardware(&candidates, false, &hw) {
             return Ok((m, false));
         }
-        return Err("No local dense Qwen2.5/Qwen3 GGUF model found for --vulkan (run `askel pull qwen2.5-1.5b`).".into());
+        return Err("No local Qwen GGUF model fitting Vulkan device memory found for --vulkan (run `askel pull qwen2.5-1.5b`).".into());
     }
     let hw = detect_host_profile(cfg);
     let env_model = askel_serve::askel_env("MODEL")

@@ -229,7 +229,10 @@ pub fn select_best_model(
 /// 3. `$HOME/models` (including 1 level of subdirectories)
 /// 4. `/tmp/crucible-v26-quants` (lowest-priority local dev fallback)
 pub fn default_model_search_dirs() -> Vec<(PathBuf, &'static str, bool)> {
-    let home = env::var("HOME").ok().filter(|s| !s.trim().is_empty());
+    let home = env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let xdg_cache = env::var("XDG_CACHE_HOME")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -279,7 +282,7 @@ pub fn default_state_dir() -> PathBuf {
             return PathBuf::from(state).join("askel/sessions");
         }
     }
-    if let Ok(home) = env::var("HOME") {
+    if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
         if !home.trim().is_empty() {
             return PathBuf::from(home).join(".local/state/askel/sessions");
         }

@@ -132,9 +132,104 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS.txt
 
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain and wasm32-wasip2
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustup target add wasm32-wasip2 aarch64-apple-darwin
+
+      - name: Build verified WASIp2 tools and macOS release binaries
+        run: |
+          for entry in \
+            "agent-orchestrator:askel/wasm-tools/agent-orchestrator/Cargo.toml" \
+            "code-outline:askel/wasm-tools/code-outline/Cargo.toml" \
+            "svg-render:askel/wasm-tools/svg-render/Cargo.toml" \
+            "statement-parse:askel/wasm-statement/Cargo.toml"; do
+            tool="${entry%%:*}"
+            manifest="${entry#*:}"
+            dir="$(dirname "${manifest}")"
+            RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build" \
+              cargo build --manifest-path "${manifest}" \
+              --target wasm32-wasip2 --release --locked
+            cp "${dir}/target/wasm32-wasip2/release/${tool}.wasm" "artifacts/${tool}.wasm"
+          done
+          RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build" \
+            cargo build --release --locked --target aarch64-apple-darwin \
+            -p askel-runtime -p askel-serve
+
+      - name: Package macOS tarball and verify install.sh + tour
+        run: |
+          VER="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          fi
+          chmod +x host/package-release.sh install.sh
+          ./host/package-release.sh aarch64-apple-darwin "${VER}" dist \
+            target/aarch64-apple-darwin/release
+          TMP_HOME="$(mktemp -d)"
+          ./install.sh --from-tarball "dist/askel-${VER}-aarch64-apple-darwin.tar.gz" \
+            --sha256-file dist/SHA256SUMS.txt --prefix "${TMP_HOME}/.local"
+          "${TMP_HOME}/.local/bin/askel" tour --no-gfx
+          rm -rf "${TMP_HOME}"
+
+      - name: Upload macOS release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-aarch64-apple-darwin
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain and wasm32-wasip2
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustup target add wasm32-wasip2
+
+      - name: Build verified WASIp2 tools and Windows release binary
+        shell: pwsh
+        run: |
+          $tools = @(
+            @{ Name = "agent-orchestrator"; Manifest = "askel/wasm-tools/agent-orchestrator/Cargo.toml"; Dir = "askel/wasm-tools/agent-orchestrator" },
+            @{ Name = "code-outline"; Manifest = "askel/wasm-tools/code-outline/Cargo.toml"; Dir = "askel/wasm-tools/code-outline" },
+            @{ Name = "svg-render"; Manifest = "askel/wasm-tools/svg-render/Cargo.toml"; Dir = "askel/wasm-tools/svg-render" },
+            @{ Name = "statement-parse"; Manifest = "askel/wasm-statement/Cargo.toml"; Dir = "askel/wasm-statement" }
+          )
+          foreach ($t in $tools) {
+            cargo build --manifest-path $t.Manifest --target wasm32-wasip2 --release --locked
+            Copy-Item "$($t.Dir)/target/wasm32-wasip2/release/$($t.Name).wasm" "artifacts/$($t.Name).wasm" -Force
+          }
+          cargo build --release --locked --bin askel
+          $ver = if ($env:GITHUB_EVENT_NAME -eq "workflow_dispatch") { "${{ inputs.version }}" } else { $env:GITHUB_REF_NAME }
+          $pkg = "askel-$ver-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path "dist/$pkg/bin", "dist/$pkg/share/askel/artifacts" | Out-Null
+          Copy-Item "target/release/askel.exe" "dist/$pkg/bin/askel.exe"
+          Copy-Item "artifacts/*.wasm" "dist/$pkg/share/askel/artifacts/"
+          Copy-Item "LICENSE", "NOTICE" "dist/$pkg/"
+          & "dist/$pkg/bin/askel.exe" tour --no-gfx
+          Compress-Archive -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip" -Force
+
+      - name: Upload Windows release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-x86_64-pc-windows-msvc
+          path: dist/*.zip
+
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build-tarballs
+    needs: [build-tarballs, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -144,11 +239,11 @@ jobs:
         with:
           path: artifacts-in
 
-      - name: Merge tarballs and SHA256SUMS.txt
+      - name: Merge release archives and SHA256SUMS.txt
         run: |
           mkdir -p release-out
-          find artifacts-in -name '*.tar.gz' -exec cp {} release-out/ \;
-          (cd release-out && sha256sum *.tar.gz | sort -k2 > SHA256SUMS.txt)
+          find artifacts-in \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release-out/ \;
+          (cd release-out && sha256sum *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt)
           cat release-out/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -156,5 +251,6 @@ jobs:
         with:
           files: |
             release-out/*.tar.gz
+            release-out/*.zip
             release-out/SHA256SUMS.txt
           generate_release_notes: true

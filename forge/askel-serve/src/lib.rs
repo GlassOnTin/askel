@@ -32,6 +32,7 @@ pub mod tour_doctor;
 pub mod wasm_cartridge;
 pub mod wasm_cas;
 pub mod wasm_guest_shims;
+pub mod wasm_imperative_codegen;
 pub mod wasm_io_pipe;
 pub(crate) mod wasm_kernel_codegen;
 pub mod wasm_laws;

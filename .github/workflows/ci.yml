@@ -57,7 +57,7 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/askel-bwrap-test --selfcheck
 
-      - name: Run V45-V64 CPU-safe verification checks
+      - name: Run V45-V65 CPU-safe verification checks
         run: |
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v45-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v46-verify
@@ -79,6 +79,7 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v62-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v63-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v64-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v65-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
           CUDA_VISIBLE_DEVICES="" ./target/release/askel doctor
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tour --no-gfx
@@ -114,3 +115,62 @@ jobs:
             echo "ERROR: hardcoded user home path found"
             exit 1
           fi
+
+  verify-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+
+      - name: Build and verify on native ARM64 Linux (optional bubblewrap absent)
+        run: |
+          RUSTFLAGS="-D warnings" cargo build --release --locked --bin askel --bin askel-v65-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel doctor
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel tour --no-gfx
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v65-verify
+
+  verify-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+
+      - name: Build and verify on Apple Silicon macOS (aarch64-apple-darwin)
+        run: |
+          RUSTFLAGS="-D warnings" cargo build --release --locked --bin askel
+          ./target/release/askel --version
+          ./target/release/askel doctor
+          ./target/release/askel tour --no-gfx
+          ./target/release/askel tool forge mac_fn "fn: in=utf8 out=utf8 out_int(in_int(0) + in_int(1));" --test-in "19 23" --test-expect "42"
+
+  verify-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+
+      - name: Build and verify on Windows x86_64
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-D warnings"
+          cargo build --release --locked --bin askel
+          ./target/release/askel.exe --version
+          ./target/release/askel.exe doctor
+          ./target/release/askel.exe tour --no-gfx
+          ./target/release/askel.exe tool forge win_fn "fn: in=utf8 out=utf8 out_int(in_int(0) * in_int(1));" --test-in "6 7" --test-expect "42"

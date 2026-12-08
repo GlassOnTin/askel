@@ -56,7 +56,7 @@ $ askel pack scope -o scope.ask
 packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, payload_sha256=7d3d114bcda2, 0 ambient hw grants)
 ```
 
-Run `askel tool forge --help` for the built-in `stream:`, `pipe:`, `shader:` (`0..255` RGB byte scale), `html:`, and `svg:` DSL reference, and `askel tool sdk` for the auto-injected Rust `WASIp2` guest APIs (`askel_blobs`, `askel_tools`, `askel_hw`) and `CAS` commands (`askel tool blob-put -q <file>`, `askel tool blobs`).
+Run `askel tool forge --help` for the built-in `fn:` (Turing-complete imperative compiler), `stream:`, `pipe:`, `shader:` (`0..255` RGB byte scale), `html:`, and `svg:` zero-`rustc` DSL reference, and `askel tool sdk` for the auto-injected Rust `WASIp2` guest APIs (`askel_blobs`, `askel_tools`, `askel_hw`) and `CAS` commands (`askel tool blob-put -q <file>`, `askel tool blobs`).
 
 ## Why WebAssembly
 
@@ -72,10 +72,10 @@ Run `askel tool forge --help` for the built-in `stream:`, `pipe:`, `shader:` (`0
 
 ## Install
 
-Linux (`x86_64` and `aarch64`), from source:
+Linux (`x86_64` and `aarch64`), macOS (`aarch64` Apple Silicon), and Windows (`x86_64`), from source:
 
 ```sh
-# Install git, bubblewrap, and rustup first.
+# Install git and rustup first (plus optional bubblewrap on Linux for namespace-contained cargo test).
 git clone https://github.com/GlassOnTin/askel.git
 cd askel
 cargo build --release --bin askel
@@ -87,7 +87,7 @@ askel pull qwen2.5-1.5b   # or: askel pull qwen4
 askel --auto
 ```
 
-To deploy without a Rust compiler on target hosts (`askel` ships a 9-tool `WASIp2` Starter Orchestra and compiles `pipe:`, `stream:`, `shader:`, `html:`, and `svg:` `.wasm` components in-process with `0` `rustc`; host `rustc` `wasm32-wasip2` is only needed for custom general-purpose Rust `.wasm` tools), package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` (SHA-256 verified before extraction).
+To deploy without a Rust compiler on target hosts (`askel` ships a 9-tool `WASIp2` Starter Orchestra and compiles `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, and `svg:` `.wasm` components in-process with `0` `rustc`; host `rustc` `wasm32-wasip2` is only needed for custom crate-style Rust `.wasm` tools), package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` on Linux and macOS (or the `.zip` archive on Windows).
 
 ## Pros and cons vs. a conventional OS + agent
 
@@ -102,9 +102,8 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 
 **Cons**
 
-- Linux only (`x86_64` and `aarch64`, plus `bubblewrap`), with no macOS or Windows port; `aarch64` is verified under `qemu-aarch64` rather than benchmarked on physical ARM silicon.
-- Full `Qwen4` MoE and `K=2 MTP` CUDA-graph pipelines require NVIDIA `sm_80` to `sm_120` GPUs (physically benchmarked on `sm_120` RTX 5090), while cross-vendor Vulkan compute (`--vulkan`, verified on AMD Radeon `RADV`) covers single-GPU dense `Qwen2.5` and `Qwen3` models; Apple Metal is unsupported.
-- Local reasoning scales with your RAM and VRAM, general-purpose Rust `.wasm` tools beyond `pipe:`/`stream:`/`shader:`/`html:`/`svg:` invoke `rustc` (`wasm32-wasip2`), and tools do not wrap mutable desktop apps or host shell scripts.
+- Local reasoning scales with your RAM and VRAM; multi-GPU tensor parallelism and `K=2 MTP` CUDA-graph kernels target NVIDIA `sm_80` to `sm_120` (`--vulkan` runs single-GPU quantized dense and `Qwen4` MoE models on Vulkan 1.0+ and MoltenVK).
+- Tools are pure `WASIp2` components rather than wrappers around mutable desktop GUI apps or ambient host shell scripts, and direct `/dev` hardware bus bindings (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) require Linux.
 
 ## Proofs, trust, and license
 
@@ -112,4 +111,4 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 - **Cartridge trust:** `askel unpack <file.ask>` verifies `ML-DSA-65` + SHA-256 integrity (`PayloadTampered` on any byte flip), rejects unknown external keys by default (`UntrustedAuthor` unless `--trust-pubkey <64hex>` or `--trust-author` is passed), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access (`--hw <spec>` remains explicit at runtime).
 - **License boundary:** The Askel host runtime is `AGPL-3.0-or-later`. Independent `.wasm` tools and `.ask` cartridges that you build and exchange over standard `WASIp2` / stdio interfaces carry your own chosen license.
 
-Copyright (C) 2026 GlassOnTin. Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V64](forge/verification/), [NOTICE](NOTICE), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V65](forge/verification/), [NOTICE](NOTICE), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
