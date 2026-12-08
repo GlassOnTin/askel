@@ -1415,6 +1415,24 @@ pub fn execute_resident_tool_call_cancellable(
                 quickcheck,
             ) {
                 Ok(f) => {
+                    if let Some((_, _, ref rgb)) = f.selftest_ppm {
+                        if let Some(warn) =
+                            crate::wasm_guest_shims::detect_near_black_shader_warning(
+                                rust_source,
+                                rgb,
+                            )
+                        {
+                            if f.upgraded_from.is_some() {
+                                let _ = store.rollback_tool(name);
+                            } else {
+                                let _ = store.remove_tool(name, false);
+                            }
+                            return SingleToolOutcome::msg(
+                                call.name.clone(),
+                                format!("ERROR: {warn}"),
+                            );
+                        }
+                    }
                     let prev_note = match f.upgraded_from.as_deref() {
                         Some(p) => format!(", upgraded_from={}", &p[..p.len().min(12)]),
                         None => String::new(),
@@ -1972,5 +1990,65 @@ mod tests {
             env::remove_var("ASKEL_UNLIMITED_SVG");
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forge_wasm_tool_rejects_near_black_unit_scale_shader() {
+        let root = std::env::temp_dir().join(format!(
+            "askel-near-black-shader-ws-{}",
+            std::process::id()
+        ));
+        let store_dir = std::env::temp_dir().join(format!(
+            "askel-near-black-shader-store-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&store_dir);
+        fs::create_dir_all(&root).unwrap();
+        let store = WasmToolStore::open(store_dir.clone()).unwrap();
+        let imm = crate::sandbox_exec::interactive_immutable_rel_paths();
+
+        let bad = execute_resident_tool_call(
+            &ParsedToolCall {
+                id: "s1".into(),
+                name: "forge_wasm_tool".into(),
+                input: json!({
+                    "name": "sunset_sh",
+                    "description": "sunset shader",
+                    "rust_source": "shader: 16x16 r=0.9*u; g=0.4*v; b=0.2",
+                    "test_input": "",
+                    "expected_output_substr": "P6"
+                }),
+            },
+            &root,
+            &imm,
+            WorkspaceTaint::Clean,
+            Some(&store),
+        );
+        assert!(bad.forged_tool.is_none(), "expected rejection: {}", bad.output);
+        assert!(bad.output.contains("0..255 byte scale"), "{}", bad.output);
+
+        let good = execute_resident_tool_call(
+            &ParsedToolCall {
+                id: "s2".into(),
+                name: "forge_wasm_tool".into(),
+                input: json!({
+                    "name": "sunset_sh",
+                    "description": "sunset shader",
+                    "rust_source": "shader: 16x16 r=230.0*u; g=100.0*v; b=50.0",
+                    "test_input": "",
+                    "expected_output_substr": "P6"
+                }),
+            },
+            &root,
+            &imm,
+            WorkspaceTaint::Clean,
+            Some(&store),
+        );
+        assert_eq!(good.forged_tool.as_deref(), Some("sunset_sh"), "{}", good.output);
+        assert!(good.output.contains("(v1,"), "{}", good.output);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&store_dir);
     }
 }

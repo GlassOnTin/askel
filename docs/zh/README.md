@@ -16,9 +16,9 @@
   <a href="../../README.md">English</a> · <b>简体中文</b> · <a href="../es/README.md">Español</a> · <a href="../fr/README.md">Français</a> · <a href="../de/README.md">Deutsch</a> · <a href="../pt/README.md">Português</a> · <a href="../ru/README.md">Русский</a> · <a href="../ja/README.md">日本語</a> · <a href="../ko/README.md">한국어</a> · <a href="../ar/README.md">العربية</a> · <a href="../hi/README.md">हिन्दी</a> · <a href="../bn/README.md">বাংলা</a>
 </p>
 
-![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
+![Askel recorded session: starting from everyday plain-English prompts, forging and visually checking small WebAssembly tools, then scaling up to self-hosted WASIp2 web studios](../../assets/askel-hero.webp)
 
-> **记录的步骤如下:** **(1)** 裸 TTY 从 9 Starter Orchestra `WASIp2` 工具（`0` 自定义工具）开始。**(2)** 铸造 RF 与音频信号链（`rf_smooth` 在 `0.88 ms` 内，使用 `0` `rustc`、`rf_metrics`、`rf_scope`）以及其独立的网络工作室（`askel_ui` v1，`0` 主机 HTML）。**(3)** 在 `127.0.0.1` 上实时运行 `askel_ui` v1：将 `660 Hz` 切换至 `1378.1 Hz`（`BIN 32`），并在已验证的调用树和 13 工具拓扑中平移。**(4)** 返回 TTY：铸造双体 RK4 轨道模拟器（`orbit_sim`、`orbit_view`），复用 `rf_smooth`、`num_stats`、`svg_render`，将 `askel_ui` 升级至 v2，并打包 `askel_studio.ask`。**(5)** 实时 `askel_ui` v2 同时运行两种仪器（`WIDE` 到 `CLOSE` 弹弓），复用的基元以琥珀色标记（`SHARED ×2`、`SHARED ×3`）。**(6)** 另外两个模型（`DeepSeek-V4.1` 与 `GLM-5.3`）各自独立地从同一提示铸造自己的 `WASIp2` 网络工作室。
+> **记录的步骤如下：** **(1)** 在 `$ askel` 中的每日提示：汇总每日咖啡支出（`4.50, 3.80, 5.20, 4.10, 4.90` → `22.50` 总计，`4.50`/天），绘制日落天空渐变并由 Askel 自渲染自检（`sunset_gradient`, `-1645` 草稿令牌折叠），以及为嘈杂传感器读数构建可复用的移动平均滤波器（`smooth_filter`）。 **(2)** 从小工具扩展到完整浏览器工作室（`askel ui --root askel_ui`, `0` 主机 HTML）并签名 `.ask` cartridge。 **(3)** 在 `127.0.0.1` 上的实时网页工作室 v1：将射频和音频分析器从 `660 Hz` 切换到 `1378.1 Hz`（`BIN 32`），并在已验证的调用树中平移。 **(4)** 升级到 v2 工作室，添加双体 RK4 重力弹弓（`WIDE` 到 `CLOSE` 近飞），并在信号链中共享已验证的基元（`SHARED ×2`, `SHARED ×3` 用琥珀标记）。 **(5)** 另外两个模型（`DeepSeek-V4.1` 与 `GLM-5.3`）各自独立打造自己的 `WASIp2` 网页工作室。
 
 *Askel* 来自古诺尔斯语 *Áskell*，是 *Haskell* 的词根，也来源于芬兰语 *askel*，意为“一步”。
 
@@ -50,13 +50,18 @@ Askel 从硬件底层开始：本地模型、写时复制内存树、原始硬�
 
 ```text
 askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
-workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
-> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
-  -> forge_wasm_tool(plasma_demo)
-  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
-  -> invoke_wasm_tool(plasma_demo)
-The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
-(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+workspace: demo · 3366 tok · 1.06 s · type a prompt or /help
+demo> Summarize my daily coffee expenses: 4.50, 3.80, 5.20, 4.10, 4.90.
+  -> invoke_wasm_tool(num_stats)
+Your daily coffee expenses over the 5 days: Total 22.50, Average 4.50 per day (range 3.80-5.20, RMS 4.53).
+(165 tok · 198.5 tok/s · 1 tool step(s))
+demo> Draw a warm sunset sky gradient and describe its colors in one sentence.
+  -> forge_wasm_tool(sunset_gradient)
+  -> forge_wasm_tool(sunset_gradient)
+  -> cow_fold: sunset_gradient (attempts=2, -1645 tokens evicted)
+  -> invoke_wasm_tool(sunset_gradient)
+The gradient flows from a deep twilight indigo through rich violet and soft magenta into a warm coral-pink, ending in a glowing golden-orange horizon that evokes the last light of day.
+(1309 tok · 197.8 tok/s · 3 tool step(s) · 2 visual frame(s), 400 ViT tok)
 ```
 
 独立 CLI 工具锻造、静态箭头类型检查以及 `.ask` 卡带签名：

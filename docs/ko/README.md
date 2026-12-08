@@ -16,9 +16,9 @@ Haskell처럼 함수형 LLM을 위한 최소 런타임. 하드웨어에 상주�
   <a href="../../README.md">English</a> · <a href="../zh/README.md">简体中文</a> · <a href="../es/README.md">Español</a> · <a href="../fr/README.md">Français</a> · <a href="../de/README.md">Deutsch</a> · <a href="../pt/README.md">Português</a> · <a href="../ru/README.md">Русский</a> · <a href="../ja/README.md">日本語</a> · <b>한국어</b> · <a href="../ar/README.md">العربية</a> · <a href="../hi/README.md">हिन्दी</a> · <a href="../bn/README.md">বাংলা</a>
 </p>
 
-![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
+![Askel recorded session: starting from everyday plain-English prompts, forging and visually checking small WebAssembly tools, then scaling up to self-hosted WASIp2 web studios](../../assets/askel-hero.webp)
 
-> **위 기록 단계:** **(1)** 9 Starter Orchestra `WASIp2` 도구(`0` 사용자 도구)로 시작하는 베어 TTY. **(2)** `rf_smooth`를 `0.88 ms`에 `0` `rustc`, `rf_metrics`, `rf_scope`와 함께 연쇄하고 자체 웹 스튜디오(`askel_ui` v1, `0` 호스트 HTML)를 만든다. **(3)** `127.0.0.1`에서 실시간 `askel_ui` v1: `660 Hz`를 `1378.1 Hz`(`BIN 32`)로 전환하고 검증된 호출 트리와 13-tool 토폴로지를 팬한다. **(4)** TTY로 돌아가 `orbit_sim`, `orbit_view`를 이용해 두 몸체 RK4 궤도 시뮬레이터를 만들고 `rf_smooth`, `num_stats`, `svg_render`를 재사용, `askel_ui`를 v2로 업그레이드하고 `askel_studio.ask`를 패킹한다. **(5)** 실시간 `askel_ui` v2가 두 악기를(`WIDE`에서 `CLOSE` 슬링샷) 구동하며 재사용된 프리미티브를 호박색(`SHARED ×2`, `SHARED ×3`)으로 강조한다. **(6)** 두 다른 모델(`DeepSeek-V4.1`와 `GLM-5.3`)이 동일 프롬프트에서 각각 자체 `WASIp2` 웹 스튜디오를 독립적으로 만든다.
+> **기록된 단계:** **(1)** `$ askel`에서 매일 프롬프트 사용: 일일 커피 비용 요약 (`4.50, 3.80, 5.20, 4.10, 4.90` → 총 `22.50`, 하루 `4.50`), 일몰 하늘 그라디언트 그리기 (`sunset_gradient`, `-1645` 초안 토큰 접힘), 잡음 센서 데이터를 위한 이동 평균 필터 구축 (`smooth_filter`). **(2)** 작은 도구에서 전체 브라우저 스튜디오로 확장 (`askel ui --root askel_ui`, `0` 호스트 HTML) 및 서명된 `.ask` 카트리지 제작. **(3)** `127.0.0.1`에서 실시간 웹 스튜디오 v1 운영: RF와 오디오 분석기를 `660 Hz`에서 `1378.1 Hz`(`BIN 32`)로 전환하고 검증된 호출 트리를 팬닝. **(4)** v2 스튜디오 업그레이드: 두 물체 RK4 중력 슬링샷 (`WIDE`에서 `CLOSE` 플라이바이) 추가, 검증된 프리미티브를 `SHARED ×2`, `SHARED ×3`(앰버)로 신호 체인에 공유. **(5)** 두 다른 모델(`DeepSeek-V4.1`와 `GLM-5.3`)이 각각 독립적으로 `WASIp2` 웹 스튜디오를 구축.
 
 *Askel* 은 고대 노르드어 *Áskell*에서 유래했으며, 이는 *Haskell*의 어원이며 핀란드어 *askel*(걸음)과도 관련이 있습니다.
 
@@ -50,13 +50,18 @@ Askel 은 하드웨어 바닥과 가깝게 시작합니다: 로컬 모델, 복�
 
 ```text
 askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
-workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
-> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
-  -> forge_wasm_tool(plasma_demo)
-  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
-  -> invoke_wasm_tool(plasma_demo)
-The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
-(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+workspace: demo · 3366 tok · 1.06 s · type a prompt or /help
+demo> Summarize my daily coffee expenses: 4.50, 3.80, 5.20, 4.10, 4.90.
+  -> invoke_wasm_tool(num_stats)
+Your daily coffee expenses over the 5 days: Total 22.50, Average 4.50 per day (range 3.80-5.20, RMS 4.53).
+(165 tok · 198.5 tok/s · 1 tool step(s))
+demo> Draw a warm sunset sky gradient and describe its colors in one sentence.
+  -> forge_wasm_tool(sunset_gradient)
+  -> forge_wasm_tool(sunset_gradient)
+  -> cow_fold: sunset_gradient (attempts=2, -1645 tokens evicted)
+  -> invoke_wasm_tool(sunset_gradient)
+The gradient flows from a deep twilight indigo through rich violet and soft magenta into a warm coral-pink, ending in a glowing golden-orange horizon that evokes the last light of day.
+(1309 tok · 197.8 tok/s · 3 tool step(s) · 2 visual frame(s), 400 ViT tok)
 ```
 
 독립 실행형 CLI 도구 제작, 정적 화살표 타입 검사, `.ask` 카트리지 서명:

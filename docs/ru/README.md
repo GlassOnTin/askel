@@ -16,9 +16,9 @@
   <a href="../../README.md">English</a> · <a href="../zh/README.md">简体中文</a> · <a href="../es/README.md">Español</a> · <a href="../fr/README.md">Français</a> · <a href="../de/README.md">Deutsch</a> · <a href="../pt/README.md">Português</a> · <b>Русский</b> · <a href="../ja/README.md">日本語</a> · <a href="../ko/README.md">한국어</a> · <a href="../ar/README.md">العربية</a> · <a href="../hi/README.md">हिन्दी</a> · <a href="../bn/README.md">বাংলা</a>
 </p>
 
-![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
+![Askel recorded session: starting from everyday plain-English prompts, forging and visually checking small WebAssembly tools, then scaling up to self-hosted WASIp2 web studios](../../assets/askel-hero.webp)
 
-> **Записанные шаги:** **(1)** Bare TTY запускает 9-струнный оркестр `WASIp2` с `0` пользовательскими инструментами. **(2)** Формируется RF- и аудиосигнальная цепочка (`rf_smooth` за `0.88 ms` без `rustc`, `rf_metrics`, `rf_scope`) и собственная веб-студия (`askel_ui` v1, `0` хост-HTML). **(3)** Живой `askel_ui` v1 на `127.0.0.1`: переключение с `660 Hz` на `1378.1 Hz` (`BIN 32`) и навигация по проверенному дереву вызовов и топологии из 13 инструментов. **(4)** В TTY создаётся двухтельный RK4-симулятор орбит (`orbit_sim`, `orbit_view`), переиспользующий `rf_smooth`, `num_stats` и `svg_render`, обновляется `askel_ui` до v2 и упаковывается `askel_studio.ask`. **(5)** Живой `askel_ui` v2 управляет обоими инструментами (`WIDE` к `CLOSE` сленгшот), переиспользованные примитивы подсвечены янтарём (`SHARED ×2`, `SHARED ×3`). **(6)** Две другие модели (`DeepSeek-V4.1` и `GLM-5.3`) независимо создают свои `WASIp2` веб-студии из того же запроса.
+> **Записанные шаги выше:** **(1)** Ежедневные подсказки в `$ askel`: суммирование расходов на кофе (`4.50, 3.80, 5.20, 4.10, 4.90` → `22.50` всего, `4.50` в день), рисование градиента закатного неба, который Askel рендерит и проверяет сам (`sunset_gradient`, `-1645` черновых токенов свернуты), и создание переиспользуемого скользящего среднего фильтра для шумных датчиков (`smooth_filter`). **(2)** Масштабирование от небольших утилит к полноценной браузерной студии (`askel ui --root askel_ui`, `0` хост-HTML) и подписанному `.ask`-картриджу. **(3)** Живая веб-студия v1 на `127.0.0.1`: переключение RF и аудио-анализатора с `660 Hz` на `1378.1 Hz` (`BIN 32`) и перемещение по проверенному дереву вызовов. **(4)** Обновлённая студия v2 с двухтельным гравитационным слингом RK4 (`WIDE` → `CLOSE` пролет) и общими проверенными примитивами (`SHARED ×2`, `SHARED ×3` в янтаре) в сигнальной цепочке. **(5)** Две другие модели (`DeepSeek-V4.1` и `GLM-5.3`) независимо создают свои `WASIp2` веб-студии.
 
 *Askel* происходит от древнескандинавского *Áskell*, корня *Haskell*, и финского *askel* - шаг.
 
@@ -50,13 +50,18 @@ Askel начинается близко к железу: локальная мо
 
 ```text
 askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
-workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
-> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
-  -> forge_wasm_tool(plasma_demo)
-  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
-  -> invoke_wasm_tool(plasma_demo)
-The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
-(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+workspace: demo · 3366 tok · 1.06 s · type a prompt or /help
+demo> Summarize my daily coffee expenses: 4.50, 3.80, 5.20, 4.10, 4.90.
+  -> invoke_wasm_tool(num_stats)
+Your daily coffee expenses over the 5 days: Total 22.50, Average 4.50 per day (range 3.80-5.20, RMS 4.53).
+(165 tok · 198.5 tok/s · 1 tool step(s))
+demo> Draw a warm sunset sky gradient and describe its colors in one sentence.
+  -> forge_wasm_tool(sunset_gradient)
+  -> forge_wasm_tool(sunset_gradient)
+  -> cow_fold: sunset_gradient (attempts=2, -1645 tokens evicted)
+  -> invoke_wasm_tool(sunset_gradient)
+The gradient flows from a deep twilight indigo through rich violet and soft magenta into a warm coral-pink, ending in a glowing golden-orange horizon that evokes the last light of day.
+(1309 tok · 197.8 tok/s · 3 tool step(s) · 2 visual frame(s), 400 ViT tok)
 ```
 
 Отдельный CLI-инструмент, проверка статических типов стрелок и подпись `.ask`-картриджа:

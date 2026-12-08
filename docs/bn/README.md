@@ -16,9 +16,9 @@ Haskell এর মতো, ফাংশনাল LLM গুলোর জন্য
   <a href="../../README.md">English</a> · <a href="../zh/README.md">简体中文</a> · <a href="../es/README.md">Español</a> · <a href="../fr/README.md">Français</a> · <a href="../de/README.md">Deutsch</a> · <a href="../pt/README.md">Português</a> · <a href="../ru/README.md">Русский</a> · <a href="../ja/README.md">日本語</a> · <a href="../ko/README.md">한국어</a> · <a href="../ar/README.md">العربية</a> · <a href="../hi/README.md">हिन्दी</a> · <b>বাংলা</b>
 </p>
 
-![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
+![Askel recorded session: starting from everyday plain-English prompts, forging and visually checking small WebAssembly tools, then scaling up to self-hosted WASIp2 web studios](../../assets/askel-hero.webp)
 
-> **Recorded steps above:** **(1)** ৯টি স্টার্টার অর্কেস্ট্রা `WASIp2` টুলস (`0` কাস্টম টুল) দিয়ে বেয়ার TTY শুরু করা। **(2)** `rf_smooth` ব্যবহার করে `0.88 ms` সময়ে `0` `rustc`, `rf_metrics`, `rf_scope` সহ একটি RF ও অডিও সিগন্যাল চেইন গঠন করা, এবং তার নিজস্ব ওয়েব স্টুডিও (`askel_ui` v1, `0` হোস্ট HTML) যুক্ত করা। **(3)** `127.0.0.1`-এ লাইভ `askel_ui` v1: `660 Hz` থেকে `1378.1 Hz` (`BIN 32`) তে সুইচ করা এবং যাচাইকৃত কল ট্রি ও ১৩-টুল টপোলজি জুড়ে প্যান করা। **(4)** TTY-তে ফিরে এসে `orbit_sim`, `orbit_view` ব্যবহার করে দুই-দেহ RK4 অরবিটাল সিমুলেটর গঠন করা, `rf_smooth`, `num_stats`, এবং `svg_render` পুনরায় ব্যবহার করা, `askel_ui`-কে v2-তে আপগ্রেড করা, এবং `askel_studio.ask` প্যাক করা। **(5)** লাইভ `askel_ui` v2 উভয় যন্ত্র (`WIDE` থেকে `CLOSE` স্লিংশট) চালাচ্ছে, যেখানে পুনরায় ব্যবহৃত প্রিমিটিভগুলো অ্যাম্বার রঙে হাইলাইট করা হয়েছে (`SHARED ×2`, `SHARED ×3`)। **(6)** দুটি অন্য মডেল (`DeepSeek-V4.1` এবং `GLM-5.3`) একই প্রম্পট থেকে স্বাধীনভাবে তাদের নিজস্ব `WASIp2` ওয়েব স্টুডিও গঠন করছে।
+> **রেকর্ড করা ধাপগুলো উপরে:** **(1)** `$ askel`-এ দৈনন্দিন প্রম্পট: দৈনিক কফি খরচের সারাংশ (`4.50, 3.80, 5.20, 4.10, 4.90` → `22.50` মোট, `4.50`/দিন), সূর্যাস্ত আকাশের গ্রেডিয়েন্ট আঁকা যা Askel রেন্ডার করে নিজে ভিজ্যুয়ালি চেক করে (`sunset_gradient`, `-1645` ড্রাফট টোকেন ফোল্ডেড), এবং শোরগোলপূর্ণ সেন্সর রিডিংয়ের জন্য পুনঃব্যবহারযোগ্য মুভিং-এভারেজ ফিল্টার তৈরি (`smooth_filter`)। **(2)** ছোট টুল থেকে পূর্ণ ব্রাউজার স্টুডিওতে স্কেল আপ (`askel ui --root askel_ui`, `0` হোস্ট HTML) এবং সাইন করা `.ask` কার্ট্রিজ। **(3)** `127.0.0.1`-এ লাইভ ওয়েব স্টুডিও v1: RF ও অডিও অ্যানালাইজারকে `660 Hz` থেকে `1378.1 Hz`-এ পরিবর্তন (`BIN 32`) এবং ভেরিফাইড কল ট্রি জুড়ে প্যানিং। **(4)** v2 স্টুডিও আপগ্রেডে দুই-দেহ RK4 গ্র্যাভিটি স্লিংশট যোগ (`WIDE` থেকে `CLOSE` ফ্লাইবাই) যা ভেরিফাইড প্রিমিটিভ শেয়ার করে (`SHARED ×2`, `SHARED ×3` অ্যাম্বার-এ) সিগন্যাল চেইনের সাথে। **(5)** দুটি অন্য মডেল (`DeepSeek-V4.1` এবং `GLM-5.3`) স্বতন্ত্রভাবে তাদের নিজস্ব `WASIp2` ওয়েব স্টুডিও গঠন করছে।
 
 *Askel* শব্দটি পুরনো নর্স *Áskell* থেকে এসেছে, যা *Haskell* এর মূল, এবং ফিনিশ *askel*, অর্থাৎ “ধাপ”।
 
@@ -50,13 +50,18 @@ Askel হার্ডওয়্যার ফ্লোরের কাছাক
 
 ```text
 askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
-workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
-> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
-  -> forge_wasm_tool(plasma_demo)
-  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
-  -> invoke_wasm_tool(plasma_demo)
-The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
-(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+workspace: demo · 3366 tok · 1.06 s · type a prompt or /help
+demo> Summarize my daily coffee expenses: 4.50, 3.80, 5.20, 4.10, 4.90.
+  -> invoke_wasm_tool(num_stats)
+Your daily coffee expenses over the 5 days: Total 22.50, Average 4.50 per day (range 3.80-5.20, RMS 4.53).
+(165 tok · 198.5 tok/s · 1 tool step(s))
+demo> Draw a warm sunset sky gradient and describe its colors in one sentence.
+  -> forge_wasm_tool(sunset_gradient)
+  -> forge_wasm_tool(sunset_gradient)
+  -> cow_fold: sunset_gradient (attempts=2, -1645 tokens evicted)
+  -> invoke_wasm_tool(sunset_gradient)
+The gradient flows from a deep twilight indigo through rich violet and soft magenta into a warm coral-pink, ending in a glowing golden-orange horizon that evokes the last light of day.
+(1309 tok · 197.8 tok/s · 3 tool step(s) · 2 visual frame(s), 400 ViT tok)
 ```
 
 স্ট্যান্ডঅলোন CLI টুল ফোর্জিং, স্ট্যাটিক অ্যারো টাইপ-চেকিং, এবং `.ask` কার্ট্রিজ সাইনিং:

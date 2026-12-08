@@ -16,9 +16,9 @@ Haskell のように、関数型 LLM 用の最小ランタイム。ハードウ�
   <a href="../../README.md">English</a> · <a href="../zh/README.md">简体中文</a> · <a href="../es/README.md">Español</a> · <a href="../fr/README.md">Français</a> · <a href="../de/README.md">Deutsch</a> · <a href="../pt/README.md">Português</a> · <a href="../ru/README.md">Русский</a> · <b>日本語</b> · <a href="../ko/README.md">한국어</a> · <a href="../ar/README.md">العربية</a> · <a href="../hi/README.md">हिन्दी</a> · <a href="../bn/README.md">বাংলা</a>
 </p>
 
-![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
+![Askel recorded session: starting from everyday plain-English prompts, forging and visually checking small WebAssembly tools, then scaling up to self-hosted WASIp2 web studios](../../assets/askel-hero.webp)
 
-> **記録された手順:** **(1)** 9 Starter Orchestra `WASIp2` ツール（`0` カスタムツール）でベアTTYを開始。 **(2)** RF とオーディオ信号チェーンを構築（`rf_smooth` が `0.88 ms`、`0` `rustc`、`rf_metrics`、`rf_scope`）し、独自のウェブスタジオ（`askel_ui` v1、`0` ホストHTML）を作成。 **(3)** `127.0.0.1` 上でライブ `askel_ui` v1：`660 Hz` を `1378.1 Hz`（`BIN 32`）に切り替え、検証済みコールツリーと13ツールトポロジーをパン。 **(4)** TTY に戻り、二体 RK4 軌道シミュレータ（`orbit_sim`、`orbit_view`）を構築し、`rf_smooth`、`num_stats`、`svg_render` を再利用、`askel_ui` を v2 にアップグレードし、`askel_studio.ask` をパック。 **(5)** ライブ `askel_ui` v2 が両方の楽器を実行（`WIDE` から `CLOSE` スリングショット）し、再利用されたプリミティブが琥珀色でハイライト（`SHARED ×2`、`SHARED ×3`）。 **(6)** 他の二つのモデル（`DeepSeek-V4.1` と `GLM-5.3`）が同じプロンプトから独自の `WASIp2` ウェブスタジオをそれぞれ構築。
+> **記録された手順:** **(1)** `$ askel` の日常プロンプトで、コーヒー代を集計（`4.50, 3.80, 5.20, 4.10, 4.90` → 合計 `22.50`、1日あたり `4.50`）、夕焼け空のグラデーションを描き（`sunset_gradient`, `-1645` トークン折りたたみ）、ノイズの多いセンサーデータ用に移動平均フィルタを作成（`smooth_filter`）。 **(2)** 小さなツールからフルブラウザスタジオへ拡張（`askel ui --root askel_ui`, `0` ホスト HTML）し、署名付き `.ask` カートリッジを生成。 **(3)** `127.0.0.1` 上のライブウェブスタジオ v1 で、RF と音声解析を `660 Hz` から `1378.1 Hz`（`BIN 32`）へ切り替え、検証済みコールツリーをパニング。 **(4)** v2 スタジオにアップグレードし、二体 RK4 重力スリングショット（`WIDE` から `CLOSE` フライバイ）を追加、検証済みプリミティブを `SHARED ×2`, `SHARED ×3`（アンバー）で信号チェーンと共有。 **(5)** さらに別のモデル `DeepSeek-V4.1` と `GLM-5.3` が独自に `WASIp2` ウェブスタジオを構築。
 
 *Askel* は古ノルド語の *Áskell*（Haskell の語源）とフィンランド語の *askel*（ステップ）に由来します。
 
@@ -50,13 +50,18 @@ Askel はハードウェア層に近いところから始まります。ロー�
 
 ```text
 askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
-workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
-> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
-  -> forge_wasm_tool(plasma_demo)
-  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
-  -> invoke_wasm_tool(plasma_demo)
-The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
-(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+workspace: demo · 3366 tok · 1.06 s · type a prompt or /help
+demo> Summarize my daily coffee expenses: 4.50, 3.80, 5.20, 4.10, 4.90.
+  -> invoke_wasm_tool(num_stats)
+Your daily coffee expenses over the 5 days: Total 22.50, Average 4.50 per day (range 3.80-5.20, RMS 4.53).
+(165 tok · 198.5 tok/s · 1 tool step(s))
+demo> Draw a warm sunset sky gradient and describe its colors in one sentence.
+  -> forge_wasm_tool(sunset_gradient)
+  -> forge_wasm_tool(sunset_gradient)
+  -> cow_fold: sunset_gradient (attempts=2, -1645 tokens evicted)
+  -> invoke_wasm_tool(sunset_gradient)
+The gradient flows from a deep twilight indigo through rich violet and soft magenta into a warm coral-pink, ending in a glowing golden-orange horizon that evokes the last light of day.
+(1309 tok · 197.8 tok/s · 3 tool step(s) · 2 visual frame(s), 400 ViT tok)
 ```
 
 スタンドアロン CLI ツールの鍛造、静的型チェック、`.ask` カートリッジ署名:

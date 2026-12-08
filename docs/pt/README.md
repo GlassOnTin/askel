@@ -16,9 +16,9 @@ Como Haskell, para LLMs funcionais. Runtime mínimo para modelos de linguagem re
   <a href="../../README.md">English</a> · <a href="../zh/README.md">简体中文</a> · <a href="../es/README.md">Español</a> · <a href="../fr/README.md">Français</a> · <a href="../de/README.md">Deutsch</a> · <b>Português</b> · <a href="../ru/README.md">Русский</a> · <a href="../ja/README.md">日本語</a> · <a href="../ko/README.md">한국어</a> · <a href="../ar/README.md">العربية</a> · <a href="../hi/README.md">हिन्दी</a> · <a href="../bn/README.md">বাংলা</a>
 </p>
 
-![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
+![Askel recorded session: starting from everyday plain-English prompts, forging and visually checking small WebAssembly tools, then scaling up to self-hosted WASIp2 web studios](../../assets/askel-hero.webp)
 
-> **Passos registrados acima:** **(1)** TTY simples iniciando com a orquestra 9 Starter `WASIp2` (`0` ferramentas personalizadas). **(2)** Forjando uma cadeia de sinal RF e áudio (`rf_smooth` em `0.88 ms` com `0` `rustc`, `rf_metrics`, `rf_scope`) e seu estúdio web próprio (`askel_ui` v1, `0` HTML host). **(3)** `askel_ui` v1 ao vivo em `127.0.0.1`: mudando de `660 Hz` para `1378.1 Hz` (`BIN 32`) e navegando pela árvore de chamadas verificada e topologia de 13 ferramentas. **(4)** De volta ao TTY: simulador orbital RK4 de dois corpos (`orbit_sim`, `orbit_view`) reutilizando `rf_smooth`, `num_stats` e `svg_render`, atualizando `askel_ui` para v2 e empacotando `askel_studio.ask`. **(5)** `askel_ui` v2 ao vivo operando ambos os instrumentos (`WIDE` a `CLOSE` slingshot) com primitivas reutilizadas destacadas em âmbar (`SHARED ×2`, `SHARED ×3`). **(6)** Dois outros modelos (`DeepSeek-V4.1` e `GLM-5.3`) forjando independentemente seus próprios estúdios web `WASIp2` a partir do mesmo prompt.
+> **Passos registrados acima:** **(1)** Prompt diários em `$ askel`: resumindo despesas de café (`4.50, 3.80, 5.20, 4.10, 4.90` → `22.50` total, `4.50`/dia), desenhando um gradiente de céu ao pôr-sol que Askel renderiza e verifica visualmente (`sunset_gradient`, `-1645` tokens de rascunho dobrados), e construindo um filtro de média móvel reutilizável para leituras ruidosas de sensores (`smooth_filter`). **(2)** Escalando de pequenas ferramentas para um estúdio completo no navegador (`askel ui --root askel_ui`, `0` HTML host) e um cartucho `.ask` assinado. **(3)** Estúdio web ao vivo v1 em `127.0.0.1`: trocando o analisador RF e de áudio de `660 Hz` para `1378.1 Hz` (`BIN 32`) e percorrendo a árvore de chamadas verificada. **(4)** Estúdio v2 aprimorado adicionando um sling-shot gravitacional RK4 de dois corpos (`WIDE` para `CLOSE` flyby) que compartilha primitivas verificadas (`SHARED ×2`, `SHARED ×3` em âmbar) com a cadeia de sinal. **(5)** Dois outros modelos (`DeepSeek-V4.1` e `GLM-5.3`) forjando independentemente seus próprios estúdios web `WASIp2`.
 
 *Askel* vem do nórdico antigo *Áskell*, raiz de *Haskell*, e do finlandês *askel*, que significa passo.
 
@@ -50,13 +50,18 @@ Sessão interativa em uma única GPU:
 
 ```text
 askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
-workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
-> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
-  -> forge_wasm_tool(plasma_demo)
-  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
-  -> invoke_wasm_tool(plasma_demo)
-The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
-(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+workspace: demo · 3366 tok · 1.06 s · type a prompt or /help
+demo> Summarize my daily coffee expenses: 4.50, 3.80, 5.20, 4.10, 4.90.
+  -> invoke_wasm_tool(num_stats)
+Your daily coffee expenses over the 5 days: Total 22.50, Average 4.50 per day (range 3.80-5.20, RMS 4.53).
+(165 tok · 198.5 tok/s · 1 tool step(s))
+demo> Draw a warm sunset sky gradient and describe its colors in one sentence.
+  -> forge_wasm_tool(sunset_gradient)
+  -> forge_wasm_tool(sunset_gradient)
+  -> cow_fold: sunset_gradient (attempts=2, -1645 tokens evicted)
+  -> invoke_wasm_tool(sunset_gradient)
+The gradient flows from a deep twilight indigo through rich violet and soft magenta into a warm coral-pink, ending in a glowing golden-orange horizon that evokes the last light of day.
+(1309 tok · 197.8 tok/s · 3 tool step(s) · 2 visual frame(s), 400 ViT tok)
 ```
 
 Ferramenta CLI autônoma forjando, verificação estática de tipos de seta e assinatura de cartucho `.ask`:
