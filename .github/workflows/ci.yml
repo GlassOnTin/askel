@@ -104,6 +104,7 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v63-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v64-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v65-verify
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v66-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
           CUDA_VISIBLE_DEVICES="" ./target/release/askel doctor
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tour --no-gfx

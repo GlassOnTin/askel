@@ -409,7 +409,7 @@ pub fn run_tool_cli_subcommand(
                     if !is_hw_bus_spec(spec) {
                         return Err(format!("invalid --hw spec '{spec}'"));
                     }
-                    let base = open_linux_hw_bus(spec);
+                    let base = crate::hw_bus::open_linux_hw_bus_with_origin(spec, true);
                     if let Some(rec_path) = record_trace {
                         Some(RecordingHwBus::wrap(base, rec_path)?
                             as std::sync::Arc<dyn askel_runtime::sandbox::HwBusCapability>)

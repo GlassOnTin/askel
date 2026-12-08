@@ -646,17 +646,30 @@ pub fn build_interactive_system_prompt(
         .iter()
         .map(|(n, d)| (n.as_str(), d.as_str()))
         .collect();
-    if let Some(orch) = orchestrator {
-        if let Ok((prompt, _)) = orch.init_interactive(&refs) {
-            return prompt;
+    let mut base = if let Some(orch) = orchestrator {
+        orch.init_interactive(&refs).ok().map(|(p, _)| p)
+    } else {
+        None
+    }
+    .or_else(|| {
+        WasmTurnOrchestrator::load_default()
+            .ok()
+            .and_then(|orch| orch.init_interactive(&refs).ok().map(|(p, _)| p))
+    })
+    .unwrap_or_else(|| crate::cli_ux::INTERACTIVE_CHAT_SYSTEM_PROMPT.to_string());
+
+    let tty_on = crate::hw_tty::is_tty_seat_granted();
+    let gui_on = crate::hw_tty::is_gui_seat_granted();
+    if tty_on || gui_on {
+        base.push_str("\n[Human-Seat Capabilities Granted]\n");
+        if tty_on {
+            base.push_str("- `hw:tty`: interactive Linux PTY terminal seat (`invoke_wasm_tool` with `hw: \"hw:tty\"`). A `WASIp2` tool using `hw_xfer` can send shell commands/keystrokes (e.g. `adb devices\\n`) or `{\"op\":\"screen\"}` / `{\"op\":\"screenshot\"}` (returns a `P6` frame for visual attention).\n");
+        }
+        if gui_on {
+            base.push_str("- `hw:gui`: Linux desktop GUI seat (`invoke_wasm_tool` with `hw: \"hw:gui\"`). A `WASIp2` tool using `hw_xfer` can send `{\"op\":\"screenshot\"}` (`P6` screen capture), `{\"op\":\"tree\"}` (AT-SPI controls + windows), `{\"op\":\"click\",\"x\":X,\"y\":Y}`, `{\"op\":\"key\",\"key\":\"Return\"}`, or `{\"op\":\"type\",\"text\":\"...\"}`.\n");
         }
     }
-    if let Ok(orch) = WasmTurnOrchestrator::load_default() {
-        if let Ok((prompt, _)) = orch.init_interactive(&refs) {
-            return prompt;
-        }
-    }
-    crate::cli_ux::INTERACTIVE_CHAT_SYSTEM_PROMPT.to_string()
+    base
 }
 
 /// Format a concise 1-line trace describing a batch of executed tool calls.
@@ -854,8 +867,46 @@ fn invoke_shared_wasm_tool(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let opt_hw = call
+        .input
+        .get("hw")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let mut hw_bus = None;
+    if let Some(hw_spec) = opt_hw {
+        if !is_hw_bus_spec(hw_spec) {
+            return SingleToolOutcome::msg(
+                call_label.to_string(),
+                format!("ERROR: invalid hw bus spec '{hw_spec}'"),
+            );
+        }
+        if taint != WorkspaceTaint::Clean {
+            return SingleToolOutcome::msg(
+                call_label.to_string(),
+                format!(
+                    "ERROR: TaintEscalationDenied: UntrustedExternal workspace cannot access hardware bus '{hw_spec}'"
+                ),
+            );
+        }
+        if let Err(e) = crate::hw_tty::check_model_hw_seat_grant(hw_spec) {
+            return SingleToolOutcome::msg(call_label.to_string(), format!("ERROR: {e}"));
+        }
+        if hw_spec.len() > 10 && hw_spec[..10].eq_ignore_ascii_case("hw:replay:") {
+            match resolve_workspace_path_no_symlinks(workspace_root, &hw_spec[10..]) {
+                Ok(abs_trace) => {
+                    hw_bus = Some(crate::hw_trace::ReplayHwBus::open_or_error_bus(&abs_trace));
+                }
+                Err(e) => {
+                    return SingleToolOutcome::msg(call_label.to_string(), format!("ERROR: {e}"));
+                }
+            }
+        } else {
+            hw_bus = Some(open_linux_hw_bus(hw_spec));
+        }
+    }
+
     let stdin_bytes = if let Some(rel) = opt_path {
         if is_hw_bus_spec(rel) {
             if taint != WorkspaceTaint::Clean {
@@ -865,6 +916,9 @@ fn invoke_shared_wasm_tool(
                         "ERROR: TaintEscalationDenied: UntrustedExternal workspace cannot access hardware bus '{rel}'"
                     ),
                 );
+            }
+            if let Err(e) = crate::hw_tty::check_model_hw_seat_grant(rel) {
+                return SingleToolOutcome::msg(call_label.to_string(), format!("ERROR: {e}"));
             }
             if rel.len() > 10 && rel[..10].eq_ignore_ascii_case("hw:replay:") {
                 let trace_rel = &rel[10..];
@@ -911,7 +965,22 @@ fn invoke_shared_wasm_tool(
         raw_input.as_bytes().to_vec()
     };
 
-    match store.invoke_tool_with_hw_bus(tool_name, &stdin_bytes, hw_bus) {
+    let exec_res = if hw_bus.is_some() {
+        store.invoke_tool_with_options(
+            tool_name,
+            &[],
+            &stdin_bytes,
+            askel_runtime::sandbox::WasmResourceLimits {
+                max_fuel: 100_000_000,
+                max_memory_mib: 64,
+                max_wall_ms: 5_000,
+            },
+            hw_bus,
+        )
+    } else {
+        store.invoke_tool_with_hw_bus(tool_name, &stdin_bytes, None)
+    };
+    match exec_res {
         Ok(res) if res.ok => {
             let mut visual_p6 = None;
             let formatted_out = if let Some(ppm) = parse_ppm_p6(&res.stdout_bytes) {
@@ -1009,6 +1078,9 @@ pub fn execute_resident_tool_call_cancellable(
                             "ERROR: TaintEscalationDenied: UntrustedExternal workspace cannot access hardware bus '{path}'"
                         ),
                     );
+                }
+                if let Err(e) = crate::hw_tty::check_model_hw_seat_grant(path) {
+                    return SingleToolOutcome::msg(call.name.clone(), format!("ERROR: {e}"));
                 }
                 let bus_h = if path.len() > 10 && path[..10].eq_ignore_ascii_case("hw:replay:") {
                     match resolve_workspace_path_no_symlinks(workspace_root, &path[10..]) {

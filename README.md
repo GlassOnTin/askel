@@ -121,15 +121,15 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 - Pure, content-addressed tools with enforced capabilities, regression proofs, direct `WASIp2`-to-`WASIp2` composition, and hash rollback.
 - Complex systems assemble from small verified parts, so active context stays flat as systems grow.
 - Copy-on-write state tree rewinds world state and model memory together.
-- Hardware and pixel feedback let the model check its own work against reality, and finished tools run standalone without the model.
+- Hardware and pixel feedback let the model check its own work against reality, finished tools run standalone without the model, and explicit human-seat grants (`--allow-tty` / `hw:tty` and `--allow-gui` / `hw:gui`) let `WASIp2` tools drive Linux terminals and desktop UIs like a human user.
 
 **Cons**
 
 - Local reasoning scales with your RAM and VRAM.
 - Multi-GPU tensor parallelism and `K=2 MTP` CUDA-graph kernels target NVIDIA `sm_80` to `sm_120`.
 - `--vulkan` runs single-GPU quantized dense and `Qwen4` MoE models on Vulkan 1.0+ and MoltenVK.
-- Tools are pure `WASIp2` components rather than wrappers around mutable desktop GUI apps or ambient host shell scripts.
-- Direct `/dev` hardware bus bindings (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) require Linux.
+- Tools have zero ambient host shell or desktop access unless you explicitly grant `hw:tty` (`--allow-tty`) or `hw:gui` (`--allow-gui`).
+- Direct `/dev` hardware bus bindings (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) and human-seat buses (`hw:tty`, `hw:gui`) require Linux.
 
 ## Languages
 
@@ -143,4 +143,4 @@ To improve a phrasing or start a new language without a local Rust build, open t
 - **Cartridge trust:** `askel unpack <file.ask>` verifies `ML-DSA-65` + SHA-256 integrity, rejects unknown external keys by default (`UntrustedAuthor`; pass `--trust-pubkey <64hex>`), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access. Hardware access remains explicit at runtime.
 - **License boundary:** The Askel host runtime is `AGPL-3.0-or-later`. Independent `.wasm` tools and `.ask` cartridges that you build and exchange over standard `WASIp2` / stdio interfaces carry your own chosen license.
 
-Copyright (C) 2026 GlassOnTin. Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V65](forge/verification/), [NOTICE](NOTICE), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V66](forge/verification/), [NOTICE](NOTICE), and [LICENSE](LICENSE) (AGPL-3.0-or-later).

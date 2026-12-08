@@ -910,6 +910,7 @@ pub enum UiSubcommand {
 pub enum SlashCommand {
     Help,
     Lang(Option<String>),
+    Seat(Option<String>),
     Open { dir: PathBuf, untrusted: bool },
     Switch(String),
     Fork(String),
@@ -958,6 +959,15 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
             [code] => Some(SlashCommand::Lang(Some((*code).to_string()))),
             _ => Some(SlashCommand::Unknown(
                 "usage: /lang [code | auto]".into(),
+            )),
+        },
+        "/seat" => match rest.as_slice() {
+            [] | ["status"] => Some(SlashCommand::Seat(None)),
+            [mode] if matches!(*mode, "tty" | "gui" | "all" | "off" | "reset") => {
+                Some(SlashCommand::Seat(Some((*mode).to_string())))
+            }
+            _ => Some(SlashCommand::Unknown(
+                "usage: /seat [status | tty | gui | all | off | reset]".into(),
             )),
         },
         "/quit" | "/exit" => Some(SlashCommand::Quit),

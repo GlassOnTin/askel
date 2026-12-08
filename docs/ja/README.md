@@ -1,6 +1,6 @@
 # Askel
 
-Haskell のように、関数型 LLM 用です。ハードウェア上に常駐する言語モデル向けの最小ランタイムです。
+Haskell のように、関数型 LLM 用の最小ランタイム。ハードウェア上に常駐する言語モデル向け。
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
@@ -18,33 +18,33 @@ Haskell のように、関数型 LLM 用です。ハードウェア上に常駐�
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
-*Askel* は古ノルド語の *Áskell*（*Haskell* の語源）とフィンランド語の *askel*（ステップ）に由来します。
+*Askel* は古ノルド語の *Áskell*（Haskell の語源）とフィンランド語の *askel*（ステップ）に由来します。
 
 Askel はハードウェア層に近いところから始まります。ローカルモデル、コピーオンライトのメモリツリー、ローハードウェアバス、WebAssembly サンドボックスです。欲しいものを記述すると、モデルが小さな WebAssembly ツールを書き、テストし、動作するシステムに組み立てます。
 
-プログラミングの知識は不要です。深いエンジニアリングは必要なときに利用できます。
+プログラミングの知識は不要です。深いエンジニアリングは必要に応じて利用できます。
 
 インターフェースはモデルです。検証済みツールが成果物です。
 
 ## 複雑なエンジニアリングへのスケーリング
 
-大規模コードベースは、モデルが一度に何千行もの可変コードを保持しなければならないと失敗します。Askel は言語モデル向けの関数型プログラミング言語のように構築されます。
+大規模コードベースは、モデルが一度に数千行の可変コードを保持しなければならないと失敗します。Askel は言語モデル向けの関数型プログラミング言語のように構築されます。
 
 各ツールは小さく、ステートレスで、検証済みの関数です。パケットコーデック、FFT、FEM ソルバー、パーサ、レンダラ、楽器コントローラなどが該当します。
 
-ツールはコンパクトな `in -> out` ポートシグネチャでコンテンツアドレス化されます。`askel tool find` で一覧確認し、`pipe` で組み合わせます。回帰テストと QuickCheck の性質チェックにより、過去のテストや代数法則を破るアップグレードは拒否されます。任意のバージョンはハッシュでロールバック可能です。
+ツールはコンパクトな `in -> out` ポートシグネチャでコンテンツアドレス化されます。`askel tool find` で一覧確認し、`pipe` で組み合わせます。回帰テストと QuickCheck の性質チェックにより、既存テストや代数法則を破るアップグレードは拒否されます。任意のバージョンはハッシュでロールバック可能です。
 
-検証が完了したツールの内部はアクティブコンテキストから除外されます。モデルはコンパクトなインターフェースとツールインベントリだけを記憶し、信頼できる部品から上位レイヤを組み立て、プロンプトの肥大化を防ぎます。
+検証が完了すると、ツール内部はアクティブコンテキストから離れます。モデルはコンパクトなインターフェースとツール在庫を記憶し、信頼できる部品だけで上位レイヤを組み立て、プロンプトの肥大化を防ぎます。
 
-競合設計はコピーオンライトの状態分岐で動作します。不要になった分岐は状態とモデルの記憶をきれいに破棄します。残存する分岐は証明を引き継ぎます。
+競合設計はコピーオンライトの状態分岐で動作します。不要な分岐は状態とモデルの記憶をきれいに破棄します。残存する分岐は証明を引き継ぎます。
 
-ハードウェアからの応答や画面ピクセルはモデルの注意にフィードバックされ、出力を検証・修正できます。完成したツールはインポートして単体で実行でき、モデルがロードされていなくても動作します。署名済み単一ファイルの `.ask` カートリッジにパックしたり、音声やマイク入力などのライブ I/O パイプとして接続したりできます。
+ハードウェアからの応答や画面ピクセルはモデルの注意にフィードバックされ、出力を検証・修正できます。完成したツールはインポートして単体で実行でき、モデルをロードせずに動作し、署名済みの単一ファイル `.ask` カートリッジにパックしたり、音声やマイク入力などのライブパイプとして接続できます。
 
-このように、自然言語のリクエストがデバイスドライバ、物理シミュレーション、信号チェーン、あるいはフル楽器スタックへと成長します。小さな証明が組み合わさります。
+このように、単純な言語要求がデバイスドライバ、物理シミュレーション、信号チェーン、あるいはフル楽器スタックへと成長します。小さな証明が組み合わさります。
 
 ## 実際の使用例
 
-単一 GPU でのインタラクティブセッション:
+単一 GPU での対話セッション:
 
 ```text
 askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
@@ -57,7 +57,7 @@ The frame rendered as a smooth, slowly shifting gradient of deep blues and purpl
 (256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
 ```
 
-スタンドアロン CLI ツールでの鍛造、静的型チェック、`.ask` カートリッジ署名:
+スタンドアロン CLI ツールの鍛造、静的型チェック、`.ask` カートリッジ署名:
 
 ```text
 $ askel tool find "pcm -> csv"
@@ -70,7 +70,7 @@ $ askel pack scope -o scope.ask
 packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, payload_sha256=7d3d114bcda2, 0 ambient hw grants)
 ```
 
-組み込みの `fn:`, `stream:`, `pipe:`, `shader:`, `html:`, `svg:` ゼロ `rustc` DSL 参照は `askel tool forge --help` で確認できます。自動注入された Rust `WASIp2` ゲスト API（`askel_blobs`, `askel_tools`, `askel_hw`）と `CAS` コマンドは `askel tool sdk` で取得できます。
+組み込みの `fn:`, `stream:`, `pipe:`, `shader:`, `html:`, `svg:` ゼロ `rustc` DSL リファレンスは `askel tool forge --help` で確認できます。自動注入される Rust `WASIp2` ゲスト API（`askel_blobs`, `askel_tools`, `askel_hw`）と `CAS` コマンドは `askel tool sdk` で取得できます。
 
 ツールが UI を提供する場合は次のように実行します:
 
@@ -82,11 +82,11 @@ askel ui --root <tool>
 
 `WASIp2` は、関数型ツールが実ハードウェア上で動作するための契約です。
 
-**純粋性の強制** ツールはメモリ、ファイルシステム、ネットワーク、ハードウェアへの ambient アクセスを持ちません。呼び出しは `askel:hw/bus`（生 I/O）や `askel:blobs/cas`（読み取り専用重みテーブル）など、明示的に渡された能力だけを受け取ります。ツールは純粋関数として振る舞い、ロールバック時にホスト状態を汚染できません。
+**純粋性の強制** ツールは環境メモリ、ファイルシステム、ネットワーク、ハードウェアへのアクセスを持ちません。呼び出しは `askel:hw/bus`（生 I/O）や `askel:blobs/cas`（読み取り専用重みテーブル）など、明示的に渡された能力だけを受け取ります。ツールは純粋関数として振る舞い、ロールバック時にホスト状態を汚染できません。
 
-**決定的な境界** 書き込み-xor-実行コードは燃料とメモリ上限がハードに設定されます。不正なコードはミリ秒単位でトラップし、構造化されたフィードバックとして報告されます。
+**決定的な境界** 書き込み-xor-実行コードは燃料とメモリ上限がハードに設定されます。悪質なコードはミリ秒単位で構造化されたフィードバックとしてトラップし、マシンをハングさせません。
 
-**マイクロ秒レベルの合成** 検証済みツールは `askel:tools/compose` を介して直接呼び出し合い、トークン生成を介した中間データ転送が不要です。純粋ツールは自動的に `(epoch, sha256, input)` メモ化されます。
+**マイクロ秒レベルの合成** 検証済みツールは `askel:tools/compose` を介して直接呼び合い、トークン生成を経由しません。純粋ツールは自動的に `(epoch, sha256, input)` メモ化されます。
 
 **ベアメタル移植性** 同一の `.wasm` バイナリは、現在は薄い Linux スーパーバイザ上で、将来はベアメタルカーネル上でも動作します。
 
@@ -108,39 +108,39 @@ askel pull qwen2.5-1.5b   # or: askel pull qwen4
 askel --auto
 ```
 
-ターゲットホストに Rust コンパイラが無い環境へデプロイする場合は、`./host/package-release.sh` で tarball を作成するか、Linux/macOS では `./install.sh`、Windows では `.zip` アーカイブでタグ付き GitHub Release をインストールしてください。
+ターゲットホストに Rust コンパイラが無くても展開できるよう、`./host/package-release.sh` で tarball を作成するか、Linux/macOS では `./install.sh`、Windows では `.zip` アーカイブで GitHub のタグ付きリリースをインストールしてください。
 
-Askel は 9 ツールからなる `WASIp2` スタータオーケストラを提供し、`fn:`, `pipe:`, `stream:`, `shader:`, `html:`, `svg:` の `.wasm` コンポーネントをプロセス内で `0` `rustc` でコンパイルします。カスタムクレート形式の Rust `.wasm` ツールを作る場合のみ、ホスト側の `rustc` `wasm32-wasip2` が必要です。
+Askel は 9 ツールの `WASIp2` スタータオーケストラを提供し、`fn:`, `pipe:`, `stream:`, `shader:`, `html:`, `svg:` の `.wasm` コンポーネントをプロセス内で `0` `rustc` でコンパイルします。カスタムクレート形式の Rust `.wasm` ツールを作る場合のみ、ホスト側の `rustc` `wasm32-wasip2` が必要です。
 
 ## 従来の OS + エージェントとの比較
 
 従来の OS はエージェントに何千もの事前インストール済みアプリ、ドライバ、可変ファイル、フルシェル権限を与えます。Askel はハードウェア層でほぼ空の状態から始まり、必要に応じて純粋な WebAssembly ツールを構築します。
 
-**利点**
+**メリット**
 
-- 純粋でコンテンツアドレス化されたツール。能力が強制され、回帰証明と直接 `WASIp2`-to-`WASIp2` 合成、ハッシュロールバックが可能。
-- 小さな検証済み部品から複雑システムを組み立てられ、コンテキストは平坦なまま拡張できる。
+- 純粋でコンテンツアドレス化されたツール。能力が強制され、回帰証明と直接的な `WASIp2`-to-`WASIp2` 合成、ハッシュロールバックが可能。
+- 小さな検証済み部品から複雑システムを組み立てられ、システムが大きくなってもアクティブコンテキストは平坦なまま。
 - コピーオンライト状態ツリーが世界状態とモデルメモリを同時に巻き戻す。
-- ハードウェアとピクセルのフィードバックによりモデルが自らの出力を現実と照合でき、完成ツールはスタンドアロンで実行可能。
+- ハードウェアとピクセルのフィードバックによりモデルが自らの出力を現実と照合でき、完成ツールはスタンドアロンで実行可能。`--allow-tty`/`hw:tty`、`--allow-gui`/`hw:gui` による明示的なヒューマンシート権限で `WASIp2` ツールが Linux ターミナルやデスクトップ UI を人間ユーザーのように操作できる。
 
-**欠点**
+**デメリット**
 
-- ローカル推論は RAM と VRAM に依存します。
-- マルチ GPU テンソル並列と `K=2 MTP` CUDA-graph カーネルは NVIDIA `sm_80`〜`sm_120` が対象。
-- `--vulkan` は単一 GPU で量子化された密集モデルと `Qwen4` MoE モデルを Vulkan 1.0+ と MoltenVK 上で動作させます。
-- ツールは純粋 `WASIp2` コンポーネントであり、可変デスクトップ GUI アプリや ambient ホストシェルスクリプトのラッパーではありません。
-- `/dev` ハードウェアバスへの直接バインディング（`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`）は Linux が必要です。
+- ローカルでの推論は使用可能な RAM と VRAM に依存します。
+- マルチ GPU テンソル並列と `K=2 MTP` CUDA グラフカーネルは NVIDIA `sm_80` から `sm_120` を対象とします。
+- `--vulkan` は単一 GPU で量子化された密集モデルと `Qwen4` MoE モデルを Vulkan 1.0+ と MoltenVK 上で実行します。
+- ツールは明示的に `hw:tty`（`--allow-tty`）や `hw:gui`（`--allow-gui`）を付与しない限り、ホストシェルやデスクトップへのアクセス権を持ちません。
+- `/dev` ハードウェアバスバインディング（`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`）やヒューマンシートバス（`hw:tty`, `hw:gui`）は Linux が必要です。
 
 ## 言語対応
 
-CLI、インタラクティブセッション、ループバック UI インデックス、README は 12 言語で利用可能です。英語、中国語（簡体字）、スペイン語、ヒンディー語、アラビア語（RTL UI レイアウト）、ポルトガル語、ベンガル語、ロシア語、日本語、韓国語、フランス語、ドイツ語が含まれます。デフォルトは `ASKEL_LANG` / `LC_ALL` / `LANG` に従い、CLI の `--lang <code>` やセッション内の `/lang <code>` で切り替えられます。
+CLI、対話セッション、ループバック UI インデックス、README は 12 言語で利用可能です：英語、中国語（簡体字）、スペイン語、ヒンディー語、アラビア語（RTL UI レイアウト対応）、ポルトガル語、ベンガル語、ロシア語、日本語、韓国語、フランス語、ドイツ語。デフォルトは `ASKEL_LANG` / `LC_ALL` / `LANG` に従い、CLI では `--lang <code>`、セッション内では `/lang <code>` で指定できます。
 
-表現の改善や新言語の追加をローカルの Rust ビルドなしで行う場合は、[翻訳ページ](../translate.html) を開いてください。編集は直接 GitHub のプルリクエストエディタに送られます。詳細は [Languages and translation](../i18n.md) を参照してください。
+表現の改善やローカル Rust ビルドなしで新言語を始めたい場合は、[translation page](../translate.html) を開いてください。編集は直接 GitHub のプルリクエストエディタに送られます。詳細は [Languages and translation](../i18n.md) を参照してください。
 
 ## 証明、信頼、ライセンス
 
-- **ツール証明の内容**：すべての登録ツールは決定的な入出力回帰ケース、オプションの `QuickCheck` 性質法則（`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`）とカウンター例縮小、静的 `0`-net/`0`-FS WASI インポート検証、燃料上限、NIST FIPS 204 `ML-DSA-65` ポスト量子署名を保持します。これにより回帰やパニック、能力漏洩を検出しますが、完全な形式的仕様等価性は保証しません。
-- **カートリッジの信頼性**：`askel unpack <file.ask>` は `ML-DSA-65` + SHA-256 の整合性を検証し、デフォルトで未知の外部鍵（`UntrustedAuthor`）を拒否します（`--trust-pubkey <64hex>` で許可）。すべてのバンドルテストを `hw_bus = None` で再生し、ambient ハードウェアアクセスは付与しません。ハードウェアアクセスは実行時に明示的に要求されます。
-- **ライセンス境界**：Askel のホストランタイムは `AGPL-3.0-or-later` です。独立した `.wasm` ツールや `.ask` カートリッジは、標準 `WASIp2` / stdio インターフェースを通じて構築・交換する場合、作者が選択したライセンスが適用されます。
+- **ツール証明の内容**：登録されたすべてのツールは決定的な入出力回帰ケース、オプションの `QuickCheck` 性質法則（`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`）とカウンタ例縮小、静的 `0`-net/`0`-FS WASI インポート検証、燃料上限、NIST FIPS 204 `ML-DSA-65` ポスト量子署名を持ちます。これにより回帰やパニック、能力漏洩を検出しますが、完全な形式的仕様等価性を証明するわけではありません。
+- **カートリッジの信頼性**：`askel unpack <file.ask>` は `ML-DSA-65` + SHA-256 の整合性を検証し、既定で外部キーは拒否します（`UntrustedAuthor`；`--trust-pubkey <64hex>` で許可）。同梱テストはすべて `hw_bus = None` で再生され、環境への暗黙的なハードウェアアクセスは付与されません。ハードウェアアクセスは実行時に明示的に要求されます。
+- **ライセンス境界**：Askel のホストランタイムは `AGPL-3.0-or-later` です。独立した `.wasm` ツールや `.ask` カートリッジは、標準 `WASIp2` / stdio インターフェースを介して交換する場合、作者が選択したライセンスが適用されます。
 
-Copyright (C) 2026 GlassOnTin. Read [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verification V1-V65](../../forge/verification/), [NOTICE](../../NOTICE), and [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Read [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE), and [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

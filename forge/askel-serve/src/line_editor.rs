@@ -18,6 +18,7 @@ pub const MAX_HISTORY_ENTRIES: usize = 1000;
 pub const SLASH_COMMANDS: &[&str] = &[
     "/help",
     "/lang",
+    "/seat",
     "/status",
     "/list",
     "/models",

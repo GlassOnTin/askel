@@ -199,9 +199,34 @@ pub struct LinuxRawPacketBus {
 
 /// Open a capability-scoped hardware bus handle for `spec` (caller must enforce `Clean` taint).
 pub fn open_linux_hw_bus(spec: &str) -> Arc<dyn HwBusCapability> {
+    open_linux_hw_bus_with_origin(spec, false)
+}
+
+/// Open a capability-scoped hardware bus handle, recording whether `--hw <spec>` came directly
+/// from an explicit human CLI flag (`explicit_cli_grant = true`).
+pub fn open_linux_hw_bus_with_origin(
+    spec: &str,
+    explicit_cli_grant: bool,
+) -> Arc<dyn HwBusCapability> {
     let parsed = parse_hw_bus_spec(spec).unwrap_or(ParsedBusSpec::SgIo { dev_hint: None });
-    if let ParsedBusSpec::Replay { path } = parsed {
-        return crate::hw_trace::ReplayHwBus::open_or_error_bus(&path);
+    match parsed {
+        ParsedBusSpec::Replay { path } => return crate::hw_trace::ReplayHwBus::open_or_error_bus(&path),
+        ParsedBusSpec::Tty { cols, rows } => {
+            return crate::hw_tty::LinuxTtySeatBus::open_shared_or_new(
+                spec,
+                cols,
+                rows,
+                explicit_cli_grant,
+            );
+        }
+        ParsedBusSpec::Gui { display } => {
+            return Arc::new(crate::hw_gui::LinuxGuiSeatBus::new(
+                spec,
+                display,
+                explicit_cli_grant,
+            ));
+        }
+        _ => {}
     }
     let mut pcm_rate = 44_100u32;
     let mut pcm_ch = 2u8;
@@ -243,7 +268,9 @@ pub fn open_linux_hw_bus(spec: &str) -> Arc<dyn HwBusCapability> {
             resolve_spi_device_node(bus_idx, cs_idx),
             BusKind::Spi { bus_idx, cs_idx, speed_hz, mode, configured: AtomicBool::new(false) },
         ),
-        ParsedBusSpec::Replay { .. } => unreachable!(),
+        ParsedBusSpec::Replay { .. }
+        | ParsedBusSpec::Tty { .. }
+        | ParsedBusSpec::Gui { .. } => unreachable!(),
     };
 
     Arc::new(LinuxRawPacketBus {

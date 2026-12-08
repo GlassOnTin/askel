@@ -1,6 +1,6 @@
 # Askel
 
-Wie Haskell, für funktionale LLMs. Minimaler Runtime für hardwareresidentierte Sprachmodelle.
+Wie Haskell, aber für funktionale LLMs. Minimaler Runtime für hardwareresidentierte Sprachmodelle.
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
@@ -22,23 +22,23 @@ Wie Haskell, für funktionale LLMs. Minimaler Runtime für hardwareresidentierte
 
 Askel beginnt nahe am Hardware-Boden: ein lokales Modell, ein Copy-on-Write-Speicherbaum, ein roher Hardware-Bus und eine WebAssembly-Sandbox. Du beschreibst, was du willst. Das Modell schreibt kleine WebAssembly-Werkzeuge, testet sie und komponiert sie zu funktionierenden Systemen.
 
-Programmierkenntnisse sind nicht nötig. Tiefgreifende Ingenieurskunst bleibt verfügbar, wenn du sie brauchst.
+Programmierkenntnisse sind nicht nötig. Tiefgehende Ingenieurarbeit bleibt verfügbar, wenn du sie brauchst.
 
-Das Modell ist die Schnittstelle. Verifizierte Werkzeuge sind das Produkt.
+Das Modell ist die Schnittstelle. Verifizierte Werkzeuge sind das Ergebnis.
 
-## Skalierung zu komplexer Ingenieurskunst
+## Skalierung zu komplexer Ingenieurarbeit
 
-Große Codebasen scheitern, wenn ein Modell gleichzeitig tausende veränderbare Zeilen im Kontext halten muss. Askel baut wie eine funktionale Programmiersprache für ein Sprachmodell.
+Große Codebasen scheitern, wenn ein Modell tausende veränderbare Zeilen gleichzeitig im Kontext halten muss. Askel baut wie eine funktionale Programmiersprache für ein Sprachmodell.
 
-Jedes Werkzeug ist eine kleine, zustandslose, verifizierte Funktion: ein Paket-Codec, ein FFT, ein FEM-Solver, ein Parser, ein Renderer, ein Instrumenten-Controller.
+Jedes Werkzeug ist eine kleine, zustandslose, verifizierte Funktion: ein Paket-Codec, ein FFT, ein FEM-Löser, ein Parser, ein Renderer, ein Instrumenten-Controller.
 
-Werkzeuge sind inhaltsadressiert mit kompakten `in -> out`-Port-Signaturen. Mit `askel tool find` kannst du sie inspizieren und mit `pipe` komponieren. Regressionstests und QuickCheck-Eigenschafts-Ratchets lehnen Upgrades ab, die frühere Tests oder algebraische Gesetze brechen. Jede Version kann per Hash zurückgerollt werden.
+Werkzeuge sind content-addressed mit kompakten `in -> out` Port-Signaturen. Mit `askel tool find` kannst du sie inspizieren und mit `pipe` komponieren. Regressionstests und QuickCheck-Eigenschafts-Ratchets lehnen Upgrades ab, die frühere Tests oder algebraische Gesetze brechen. Jede Version kann per Hash zurückgerollt werden.
 
-Einmal verifiziert, verlassen die Interna eines Werkzeugs den aktiven Kontext. Das Modell merkt sich die kompakte Schnittstelle und den Werkzeug-Inventar und komponiert höhere Schichten aus vertrauenswürdigen Teilen, ohne den Prompt zu vergrößern.
+Nach der Verifizierung verlassen die Interna eines Werkzeugs den aktiven Kontext. Das Modell merkt sich die kompakte Schnittstelle und den Werkzeug-Inventar und komponiert höhere Schichten aus vertrauenswürdigen Teilen, ohne den Prompt zu vergrößern.
 
-Konkurrenzdesigns laufen auf Copy-on-Write-Zustandszweigen. Tote Zweige verwerfen sowohl ihren Zustand als auch das Gedächtnis des Modells darüber sauber. Überlebende Zweige tragen ihre Beweise weiter.
+Konkurrenzdesigns laufen auf Copy-on-Write-Zustandszweigen. Tote Zweige verwerfen sowohl ihren Zustand als auch das Gedächtnis des Modells sauber. Überlebende Zweige tragen ihre Beweise weiter.
 
-Hardware-Antworten und gerenderte Bildschirm-Pixel fließen zurück in die Aufmerksamkeit des Modells, sodass es seine eigene Ausgabe prüfen und korrigieren kann. Fertige Werkzeuge können importiert, eigenständig ohne geladenes Modell ausgeführt, in signierte Ein-Datei-`.ask`-Cartridges gepackt oder als Live-Ein- und Ausgangspipes wie Stimme und Ohren angeschlossen werden.
+Hardware-Antworten und gerenderte Bildschirmpixel fließen zurück in die Aufmerksamkeit des Modells, sodass es seine eigene Ausgabe prüfen und korrigieren kann. Fertige Werkzeuge können importiert, eigenständig ohne geladenes Modell ausgeführt, in signierte Einzeldatei-`.ask`-Kassetten gepackt oder als Live-Ein- und Ausgangspipes wie Stimme und Ohren angeschlossen werden.
 
 So wächst eine reine Sprachaufforderung zu einem Gerätetreiber, einer physikalischen Simulation, einer Signalkette oder einem kompletten Instrumenten-Stack. Kleine Beweise, komponiert.
 
@@ -57,7 +57,7 @@ The frame rendered as a smooth, slowly shifting gradient of deep blues and purpl
 (256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
 ```
 
-Standalone-CLI-Werkzeug, statische Pfeil-Typprüfung und `.ask`-Cartridge-Signierung:
+Eigenständiges CLI-Werkzeug, das statische Arrow-Typprüfung und `.ask`-Kassetten-Signatur erzeugt:
 
 ```text
 $ askel tool find "pcm -> csv"
@@ -70,7 +70,7 @@ $ askel pack scope -o scope.ask
 packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, payload_sha256=7d3d114bcda2, 0 ambient hw grants)
 ```
 
-Führe `askel tool forge --help` aus, um die eingebaute `fn:`, `stream:`, `pipe:`, `shader:`, `html:`, und `svg:`-Zero-`rustc`-DSL-Referenz zu sehen. Mit `askel tool sdk` bekommst du die automatisch injizierten Rust `WASIp2`-Gast-APIs (`askel_blobs`, `askel_tools`, `askel_hw`) und `CAS`-Befehle.
+Rufe `askel tool forge --help` auf, um die eingebaute `fn:`, `stream:`, `pipe:`, `shader:`, `html:` und `svg:` Null-`rustc` DSL-Referenz zu sehen. Mit `askel tool sdk` bekommst du die automatisch injizierten Rust `WASIp2` Gast-APIs (`askel_blobs`, `askel_tools`, `askel_hw`) und `CAS`-Befehle.
 
 Falls ein Werkzeug eine UI bereitstellt, starte es mit:
 
@@ -82,11 +82,11 @@ askel ui --root <tool>
 
 `WASIp2` ist der Vertrag, der funktionale Werkzeuge auf echter Hardware haltbar macht.
 
-**Durchgesetzte Reinheit.** Werkzeuge haben keinen ambienten Speicher, Dateisystem, Netzwerk oder Hardware-Zugriff. Ein Aufruf erhält nur die explizit übergebenen Fähigkeiten, z. B. `askel:hw/bus` für rohen I/O oder `askel:blobs/cas` für schreibgeschützte Gewichtstabellen. Werkzeuge verhalten sich wie reine Funktionen und können den Host-Zustand bei Rollbacks nicht verschmutzen.
+**Erzwungene Reinheit.** Werkzeuge haben keinen ambienten Speicher, kein Dateisystem, kein Netzwerk und keinen Hardware-Zugriff. Ein Aufruf erhält nur die explizit übergebenen Fähigkeiten, z. B. `askel:hw/bus` für rohen I/O oder `askel:blobs/cas` für schreibgeschützte Gewichtstabellen. Werkzeuge verhalten sich wie reine Funktionen und können den Host-Zustand bei Rollbacks nicht verschmutzen.
 
-**Deterministische Grenzen.** Write-xor-execute-Maschinencode läuft mit harten Fuel- und Speicher-Limits. Schlechter Code löst in Millisekunden strukturierte Fehlermeldungen aus, anstatt die Maschine zu blockieren.
+**Deterministische Grenzen.** Write-xor-execute Maschinencode läuft mit harten Fuel- und Speicher-Limits. Schlechter Code löst in Millisekunden strukturierte Fehlermeldungen aus, anstatt die Maschine zu blockieren.
 
-**Mikrosekunden-Komposition.** Verifizierte Werkzeuge rufen sich direkt über `askel:tools/compose` auf, ohne Zwischendaten über Token-Generierung zu leiten. Reine Werkzeuge nutzen automatische `(epoch, sha256, input)`-Memoisierung.
+**Mikrosekunden-Komposition.** Verifizierte Werkzeuge rufen sich direkt über `askel:tools/compose` auf, ohne Zwischendaten über Token-Generierung zu leiten. Reine Werkzeuge nutzen automatische `(epoch, sha256, input)` Memoisierung.
 
 **Bare-Metal-Portabilität.** Die gleiche `.wasm`-Binärdatei läuft heute über einen dünnen Linux-Supervisor und morgen über einen Bare-Metal-Kernel.
 
@@ -108,39 +108,39 @@ askel pull qwen2.5-1.5b   # or: askel pull qwen4
 askel --auto
 ```
 
-Um ohne Rust-Compiler auf Zielhosts zu deployen, packe ein Tar-Archiv mit `./host/package-release.sh` oder installiere ein getagtes GitHub-Release via `./install.sh` unter Linux und macOS bzw. das `.zip`-Archiv unter Windows.
+Um ohne Rust-Compiler auf Zielhosts zu deployen, packe ein Tarball mit `./host/package-release.sh` oder installiere ein getagtes GitHub-Release via `./install.sh` unter Linux und macOS, bzw. das `.zip`-Archiv unter Windows.
 
-Askel liefert ein 9-Werkzeug `WASIp2` Starter-Orchester und kompiliert `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, und `svg:` `.wasm`-Komponenten im Prozess mit `0` `rustc`. Der Host-`rustc` `wasm32-wasip2` wird nur für benutzerdefinierte Crate-Style Rust `.wasm`-Werkzeuge benötigt.
+Askel liefert ein 9-Werkzeug `WASIp2` Starter-Orchester und kompiliert `fn:`, `pipe:`, `stream:`, `shader:`, `html:` und `svg:` `.wasm`-Komponenten im Prozess mit `0` `rustc`. Der Host-`rustc` `wasm32-wasip2` wird nur für benutzerdefinierte Crate-Style Rust `.wasm`-Werkzeuge benötigt.
 
 ## Vor- und Nachteile gegenüber einem konventionellen OS + Agent
 
-Ein konventionelles OS stellt einem Agent Tausende vorinstallierter Apps, Treiber, veränderbarer Dateien und volle Shell-Berechtigungen zur Verfügung. Askel beginnt fast leer auf dem Hardware-Boden und baut bei Bedarf reine WebAssembly-Werkzeuge.
+Ein konventionelles OS stellt einem Agenten tausende vorinstallierte Apps, Treiber, veränderbare Dateien und volle Shell-Berechtigungen bereit. Askel beginnt fast leer auf dem Hardware-Boden und baut bei Bedarf reine WebAssembly-Werkzeuge.
 
 **Vorteile**
 
-- Reine, inhaltsadressierte Werkzeuge mit durchgesetzten Fähigkeiten, Regression-Beweisen, direkter `WASIp2`-zu-`WASIp2`-Komposition und Hash-Rollback.
+- Reine, content-addressed Werkzeuge mit erzwungenen Fähigkeiten, Regression-Beweisen, direkter `WASIp2`-zu-`WASIp2`-Komposition und Hash-Rollback.
 - Komplexe Systeme setzen sich aus kleinen verifizierten Teilen zusammen, sodass der aktive Kontext flach bleibt, während Systeme wachsen.
 - Copy-on-Write-Zustandsbaum spult Welt- und Modell-Speicher gemeinsam zurück.
-- Hardware- und Pixel-Feedback lässt das Modell seine eigene Arbeit gegen die Realität prüfen, und fertige Werkzeuge laufen eigenständig ohne das Modell.
+- Hardware- und Pixel-Feedback lässt das Modell seine eigene Arbeit gegen die Realität prüfen; fertige Werkzeuge laufen eigenständig ohne Modell; explizite Human-Seat-Grants (`--allow-tty` / `hw:tty` und `--allow-gui` / `hw:gui`) ermöglichen `WASIp2`-Werkzeugen Linux-Terminals und Desktop-UIs wie einem Menschen zu steuern.
 
 **Nachteile**
 
-- Lokales Denken skaliert mit deinem RAM und VRAM.
+- Lokales Denken skaliert nur mit deinem RAM und VRAM.
 - Multi-GPU-Tensor-Parallelismus und `K=2 MTP` CUDA-Graph-Kernels zielen auf NVIDIA `sm_80` bis `sm_120`.
-- `--vulkan` führt single-GPU-quantisierte dense und `Qwen4` MoE-Modelle auf Vulkan 1.0+ und MoltenVK aus.
-- Werkzeuge sind reine `WASIp2`-Komponenten statt Wrapper um mutable Desktop-GUI-Apps oder ambienten Host-Shell-Skripte.
-- Direkte `/dev`-Hardware-Bus-Bindungen (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) erfordern Linux.
+- `--vulkan` führt single-GPU-quantisierte dense und `Qwen4` MoE Modelle auf Vulkan 1.0+ und MoltenVK aus.
+- Werkzeuge haben keinen ambienten Host-Shell- oder Desktop-Zugriff, es sei denn, du gewährst explizit `hw:tty` (`--allow-tty`) oder `hw:gui` (`--allow-gui`).
+- Direkte `/dev`-Hardware-Bus-Bindungen (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) und Human-Seat-Buses (`hw:tty`, `hw:gui`) erfordern Linux.
 
 ## Sprachen
 
 Die CLI, interaktive Sitzung, Loopback-UI-Index und das README sind in 12 Sprachen verfügbar: Englisch, Chinesisch (vereinfacht), Spanisch, Hindi, Arabisch (mit RTL-UI-Layout), Portugiesisch, Bengalisch, Russisch, Japanisch, Koreanisch, Französisch und Deutsch. Askel folgt standardmäßig `ASKEL_LANG` / `LC_ALL` / `LANG` oder nimmt `--lang <code>` auf der CLI und `/lang <code>` innerhalb einer Sitzung.
 
-Um eine Formulierung zu verbessern oder eine neue Sprache ohne lokales Rust-Build zu starten, öffne die [Übersetzungsseite](../translate.html); Änderungen werden direkt an den Pull-Request-Editor von GitHub übergeben. Siehe [Sprachen und Übersetzung](../i18n.md) für Details.
+Um eine Formulierung zu verbessern oder eine neue Sprache ohne lokales Rust-Build zu starten, öffne die [Übersetzungsseite](../translate.html); Änderungen werden direkt an den GitHub-Pull-Request-Editor übergeben. Siehe [Sprachen und Übersetzung](../i18n.md) für Details.
 
 ## Beweise, Vertrauen und Lizenz
 
-- **Was Werkzeug-Beweise prüfen:** Jedes registrierte Werkzeug trägt deterministische Eingabe-/Ausgabe-Regressionstests, optionale `QuickCheck`-Eigenschaftsgesetze (`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`) mit Gegenbeispiel-Verkleinerung, statische `0`-Net/`0`-FS-WASI-Import-Verifikation, begrenztes Fuel und NIST FIPS 204 `ML-DSA-65`-Post-Quantum-Signaturen. Diese Schranken fangen Regressionen, Panics und Fähigkeits-Lecks ab, statt vollständige formale Spezifikations-Äquivalenz zu beweisen.
-- **Cartridge-Vertrauen:** `askel unpack <file.ask>` verifiziert `ML-DSA-65` + SHA-256-Integrität, lehnt unbekannte externe Schlüssel standardmäßig ab (`UntrustedAuthor`; nutze `--trust-pubkey <64hex>`), spielt jeden gebündelten Test mit `hw_bus = None` nach und gewährt nie ambienten Hardware-Zugriff. Hardware-Zugriff bleibt zur Laufzeit explizit.
-- **Lizenzgrenze:** Die Askel-Host-Runtime ist `AGPL-3.0-or-later`. Unabhängige `.wasm`-Werkzeuge und `.ask`-Cartridges, die du baust und über standardisierte `WASIp2`/stdio-Schnittstellen austauschst, tragen deine eigene gewählte Lizenz.
+- **Was Werkzeug-Beweise prüfen:** Jeder registrierte Werkzeug enthält deterministische Eingabe-/Ausgabe-Regressionstests, optionale `QuickCheck`-Eigenschaftsgesetze (`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`) mit Gegenbeispiel-Verkleinerung, statische `0`-Net/`0`-FS WASI-Import-Verifikation, begrenztes Fuel und NIST FIPS 204 `ML-DSA-65` Post-Quantum-Signaturen. Diese Gates fangen Regressionen, Panics und Fähigkeits-Lecks ab, statt vollständige formale Spezifikations-Äquivalenz zu beweisen.
+- **Kassetten-Vertrauen:** `askel unpack <file.ask>` verifiziert `ML-DSA-65` + SHA-256-Integrität, lehnt unbekannte externe Schlüssel standardmäßig ab (`UntrustedAuthor`; nutze `--trust-pubkey <64hex>`), führt jeden gebündelten Test mit `hw_bus = None` aus und gewährt niemals ambienten Hardware-Zugriff. Hardware-Zugriff bleibt zur Laufzeit explizit.
+- **Lizenz-Grenze:** Die Askel-Host-Runtime ist `AGPL-3.0-or-later`. Unabhängige `.wasm`-Werkzeuge und `.ask`-Kassetten, die du baust und über Standard-`WASIp2`/stdio-Schnittstellen austauschst, tragen deine eigene gewählte Lizenz.
 
-Copyright (C) 2026 GlassOnTin. Lies [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verification V1-V65](../../forge/verification/), [NOTICE](../../NOTICE) und [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Siehe [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE) und [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

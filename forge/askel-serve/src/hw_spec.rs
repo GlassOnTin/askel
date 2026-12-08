@@ -47,6 +47,8 @@ pub(crate) enum ParsedBusSpec {
         speed_hz: u32,
         mode: u8,
     },
+    Tty { cols: u16, rows: u16 },
+    Gui { display: Option<String> },
     Replay { path: PathBuf },
 }
 
@@ -209,6 +211,13 @@ pub(crate) fn parse_hw_bus_spec(spec: &str) -> Option<ParsedBusSpec> {
         }
         "gpio" => return Some(ParsedBusSpec::Gpio { chip_idx: 0 }),
         "hidraw" => return Some(ParsedBusSpec::HidRaw { dev_idx: None }),
+        "tty" | "pty" => {
+            return Some(ParsedBusSpec::Tty {
+                cols: 100,
+                rows: 30,
+            })
+        }
+        "gui" | "cua" | "desktop" | "x11" => return Some(ParsedBusSpec::Gui { display: None }),
         _ => {}
     }
     if let Some(rest) = lower
@@ -328,6 +337,42 @@ pub(crate) fn parse_hw_bus_spec(spec: &str) -> Option<ParsedBusSpec> {
     }
     if let Some(rest) = lower.strip_prefix("spi:") {
         return parse_spi_spec_rest(rest);
+    }
+    if let Some(rest) = lower
+        .strip_prefix("tty:")
+        .or_else(|| lower.strip_prefix("pty:"))
+    {
+        let (c_s, r_s) = rest.split_once('x')?;
+        if is_digits(c_s, 3) && is_digits(r_s, 3) {
+            let cols: u16 = c_s.parse().ok()?;
+            let rows: u16 = r_s.parse().ok()?;
+            if (20..=240).contains(&cols) && (6..=120).contains(&rows) {
+                return Some(ParsedBusSpec::Tty { cols, rows });
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = lower
+        .strip_prefix("gui:")
+        .or_else(|| lower.strip_prefix("cua:"))
+        .or_else(|| lower.strip_prefix("desktop:"))
+        .or_else(|| lower.strip_prefix("x11:"))
+    {
+        let clean = rest.strip_prefix(':').unwrap_or(rest);
+        let (d_num, scr_opt) = match clean.split_once('.') {
+            Some((d, s)) => (d, Some(s)),
+            None => (clean, None),
+        };
+        if is_digits(d_num, 4) && scr_opt.map_or(true, |s| is_digits(s, 2)) {
+            let disp = match scr_opt {
+                Some(s) => format!(":{d_num}.{s}"),
+                None => format!(":{d_num}"),
+            };
+            return Some(ParsedBusSpec::Gui {
+                display: Some(disp),
+            });
+        }
+        return None;
     }
     if let Some(rest_orig) = body.get(7..).filter(|_| lower.starts_with("replay:")) {
         if !rest_orig.is_empty() {

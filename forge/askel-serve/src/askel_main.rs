@@ -156,6 +156,9 @@ fn print_main_help() {
          \x20 --state-dir <dir>           session directory (default: ~/.local/state/askel/sessions)\n\
          \x20 --pipe-in <tool[@hw:*]>     bind a WASIp2 input pipe for `/listen` (e.g. ears@hw:mic)\n\
          \x20 --pipe-out <tool[@hw:*]>    bind a WASIp2 output pipe on replies (e.g. voice@hw:pcm)\n\
+         \x20 --allow-tty                 grant interactive Linux PTY seat (`hw:tty`) to model tools\n\
+         \x20 --allow-gui                 grant Linux desktop GUI seat (`hw:gui` screen + input) to model tools\n\
+         \x20 --allow-seat                grant both Linux TTY (`hw:tty`) and GUI (`hw:gui`) human seats\n\
          \x20 --lang <code|auto>          {}\n\
          \x20 --no-save                   disable automatic NVMe session save/wake\n\
          \x20 -h, --help                  {}\n\
@@ -206,6 +209,7 @@ fn print_slash_help() {
          \x20 /pipe [in|out <tool> [hw:*]] bind WASIp2 input (`/listen`) or output I/O pipes (e.g. hw:mic / hw:pcm)\n\
          \x20 /gfx <tool> [proto] [path]  interactive terminal graphics (kitty|iterm2|sixel|blocks + touch)\n\
          \x20 /ui [tool [path] | stop]    serve interactive WASIp2 UI & /stream/<tool> video on 127.0.0.1\n\
+         \x20 /seat [tty|gui|all|off]     inspect or toggle opt-in Linux TTY (`hw:tty`) & GUI (`hw:gui`) seats\n\
          \x20 /lang [code|auto]           {}\n\
          \x20 /compact [keep_steps]       fold older tool dumps while keeping turns & WASIp2 tools\n\
          \x20 /clear | /reset             reset KV+SSM context in place (keeps /fork worktree & WASIp2 tools)\n\
@@ -218,6 +222,31 @@ fn print_slash_help() {
         i18n::tr("repl_help_quit"),
         i18n::tr("repl_help_keys"),
     );
+}
+
+fn handle_seat_request(mode: Option<&str>) -> bool {
+    let mut changed = true;
+    match mode {
+        None => changed = false,
+        Some("tty") => askel_serve::hw_tty::set_tty_seat_granted(true),
+        Some("gui") => askel_serve::hw_tty::set_gui_seat_granted(true),
+        Some("all") => {
+            askel_serve::hw_tty::set_tty_seat_granted(true);
+            askel_serve::hw_tty::set_gui_seat_granted(true);
+        }
+        Some("off") => {
+            askel_serve::hw_tty::set_tty_seat_granted(false);
+            askel_serve::hw_tty::set_gui_seat_granted(false);
+            askel_serve::hw_tty::LinuxTtySeatBus::reset_shared_seat();
+        }
+        Some("reset") => {
+            askel_serve::hw_tty::LinuxTtySeatBus::reset_shared_seat();
+            changed = false;
+        }
+        _ => changed = false,
+    }
+    println!("{}", askel_serve::hw_tty::format_seat_status());
+    changed
 }
 
 fn handle_lang_request(arg: Option<&str>) -> Result<(), String> {
@@ -1273,6 +1302,12 @@ impl CpuSession {
             SlashCommand::Quit => return Ok(Some(SessionOutcome::Quit)),
             SlashCommand::Help => print_slash_help(),
             SlashCommand::Lang(arg) => handle_lang_request(arg.as_deref())?,
+            SlashCommand::Seat(arg) => {
+                if handle_seat_request(arg.as_deref()) {
+                    let sys = self.interactive_system_prompt();
+                    self.mgr.refresh_active_system_prompt(&sys, &self.tok);
+                }
+            }
             SlashCommand::Unknown(msg) => eprintln!("{msg}"),
             SlashCommand::Models => {
                 let hw = HardwareProfile::detect(self.cubin_hint.is_some());
@@ -1932,6 +1967,13 @@ fn run_gpu_session(
             }
             SlashCommand::Lang(arg) => {
                 handle_lang_request(arg.as_deref())?;
+                Ok(None)
+            }
+            SlashCommand::Seat(arg) => {
+                if handle_seat_request(arg.as_deref()) {
+                    let sys = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
+                    mgr.refresh_active_system_prompt(&sys, &tok);
+                }
                 Ok(None)
             }
             SlashCommand::Unknown(msg) => {
@@ -2925,6 +2967,7 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
 
 pub(crate) fn run() -> Result<(), String> {
     i18n::init_from_env();
+    askel_serve::hw_tty::init_seat_grants_from_env();
     let raw_args: Vec<String> = env::args().skip(1).collect();
     // Pre-apply `--lang <code>` / `--lang=<code>` so `--lang ja --help` renders in the requested locale.
     let mut pre = 0usize;
@@ -3051,6 +3094,19 @@ pub(crate) fn run() -> Result<(), String> {
             "--pipe-out" if i + 1 < raw_args.len() => {
                 cfg.pipe_out = Some(raw_args[i + 1].clone());
                 i += 2;
+            }
+            "--allow-tty" => {
+                askel_serve::hw_tty::set_tty_seat_granted(true);
+                i += 1;
+            }
+            "--allow-gui" | "--allow-cua" => {
+                askel_serve::hw_tty::set_gui_seat_granted(true);
+                i += 1;
+            }
+            "--allow-seat" => {
+                askel_serve::hw_tty::set_tty_seat_granted(true);
+                askel_serve::hw_tty::set_gui_seat_granted(true);
+                i += 1;
             }
             "--lang" if i + 1 < raw_args.len() => {
                 i18n::try_set_language_pref(&raw_args[i + 1])?;
