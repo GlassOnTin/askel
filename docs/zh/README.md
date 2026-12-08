@@ -18,6 +18,8 @@
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
+> **记录的步骤如下:** **(1)** 裸 TTY 从 9 Starter Orchestra `WASIp2` 工具（`0` 自定义工具）开始。**(2)** 铸造 RF 与音频信号链（`rf_smooth` 在 `0.88 ms` 内，使用 `0` `rustc`、`rf_metrics`、`rf_scope`）以及其独立的网络工作室（`askel_ui` v1，`0` 主机 HTML）。**(3)** 在 `127.0.0.1` 上实时运行 `askel_ui` v1：将 `660 Hz` 切换至 `1378.1 Hz`（`BIN 32`），并在已验证的调用树和 13 工具拓扑中平移。**(4)** 返回 TTY：铸造双体 RK4 轨道模拟器（`orbit_sim`、`orbit_view`），复用 `rf_smooth`、`num_stats`、`svg_render`，将 `askel_ui` 升级至 v2，并打包 `askel_studio.ask`。**(5)** 实时 `askel_ui` v2 同时运行两种仪器（`WIDE` 到 `CLOSE` 弹弓），复用的基元以琥珀色标记（`SHARED ×2`、`SHARED ×3`）。**(6)** 另外两个模型（`DeepSeek-V4.1` 与 `GLM-5.3`）各自独立地从同一提示铸造自己的 `WASIp2` 网络工作室。
+
 *Askel* 来自古诺尔斯语 *Áskell*，是 *Haskell* 的词根，也来源于芬兰语 *askel*，意为“一步”。
 
 Askel 从硬件底层开始：本地模型、写时复制内存树、原始硬件总线以及 WebAssembly 沙箱。你描述需求，模型生成小型 WebAssembly 工具，测试并组合成可工作的系统。

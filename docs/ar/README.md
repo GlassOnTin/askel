@@ -20,6 +20,8 @@
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
+> **الخطوات المسجلة أعلاه:** **(1)** بدء TTY عاري بأدوات 9 Starter Orchestra `WASIp2` (`0` أدوات مخصصة). **(2)** صُنع سلسلة إشارة RF وصوتية (`rf_smooth` في `0.88 ms` مع `0` `rustc`, `rf_metrics`, `rf_scope`) بالإضافة إلى استوديو ويب خاص (`askel_ui` v1, `0` مضيف HTML). **(3)** `askel_ui` v1 مباشر على `127.0.0.1`: تحويل التردد من `660 Hz` إلى `1378.1 Hz` (`BIN 32`) والتنقل عبر شجرة الاستدعاءات المؤكدة وطوبولوجيا الـ13 أداة. **(4)** العودة إلى الـTTY: صُنع محاكي مداري RK4 ثنائي الجسم (`orbit_sim`, `orbit_view`) مع إعادة استخدام `rf_smooth`, `num_stats`, و `svg_render`، وترقية `askel_ui` إلى v2، وتعبئة `askel_studio.ask`. **(5)** `askel_ui` v2 مباشر يعمل على كلا الآلتين (`WIDE` إلى `CLOSE` slingshot) مع إبراز البُنى المعاد استخدامها باللون العنبر (`SHARED ×2`, `SHARED ×3`). **(6)** نموذجان آخران (`DeepSeek-V4.1` و `GLM-5.3`) يصنعان استوديوهات ويب `WASIp2` مستقلة من نفس الطلب.
+
 *Askel* مشتق من النوردية القديمة *Áskell*، جذر *Haskell*، والفنلندية *askel*، وتعني خطوة.
 
 يبدأ Askel قريبًا من طبقة العتاد: نموذج محلي، شجرة ذاكرة copy-on-write، ناقل عتادي خام، وصندوق رمل WebAssembly. تصف ما تريد. يكتب النموذج أدوات WebAssembly صغيرة، يختبرها، ويجمعها في أنظمة تعمل.

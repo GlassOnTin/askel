@@ -18,6 +18,8 @@
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
+> **Записанные шаги:** **(1)** Bare TTY запускает 9-струнный оркестр `WASIp2` с `0` пользовательскими инструментами. **(2)** Формируется RF- и аудиосигнальная цепочка (`rf_smooth` за `0.88 ms` без `rustc`, `rf_metrics`, `rf_scope`) и собственная веб-студия (`askel_ui` v1, `0` хост-HTML). **(3)** Живой `askel_ui` v1 на `127.0.0.1`: переключение с `660 Hz` на `1378.1 Hz` (`BIN 32`) и навигация по проверенному дереву вызовов и топологии из 13 инструментов. **(4)** В TTY создаётся двухтельный RK4-симулятор орбит (`orbit_sim`, `orbit_view`), переиспользующий `rf_smooth`, `num_stats` и `svg_render`, обновляется `askel_ui` до v2 и упаковывается `askel_studio.ask`. **(5)** Живой `askel_ui` v2 управляет обоими инструментами (`WIDE` к `CLOSE` сленгшот), переиспользованные примитивы подсвечены янтарём (`SHARED ×2`, `SHARED ×3`). **(6)** Две другие модели (`DeepSeek-V4.1` и `GLM-5.3`) независимо создают свои `WASIp2` веб-студии из того же запроса.
+
 *Askel* происходит от древнескандинавского *Áskell*, корня *Haskell*, и финского *askel* - шаг.
 
 Askel начинается близко к железу: локальная модель, дерево памяти copy-on-write, сырой шина-устройства и песочница WebAssembly. Вы описываете, что хотите. Модель пишет небольшие WebAssembly-инструменты, тестирует их и собирает в работающие системы.

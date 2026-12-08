@@ -18,6 +18,8 @@ Wie Haskell, aber für funktionale LLMs. Minimaler Runtime für hardwareresident
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
+> **Aufgezeichnete Schritte:** **(1)** Bare TTY startet mit dem 9-Starter-Orchester-Werkzeug `WASIp2` (`0` eigene Werkzeuge). **(2)** Erzeugt eine RF- und Audiosignalkette (`rf_smooth` in `0.88 ms` mit `0` `rustc`, `rf_metrics`, `rf_scope`) plus ein eigenes Web-Studio (`askel_ui` v1, `0` Host-HTML). **(3)** Live `askel_ui` v1 auf `127.0.0.1`: Wechsel von `660 Hz` zu `1378.1 Hz` (`BIN 32`) und Durchlaufen des verifizierten Aufrufbaums sowie der 13-Werkzeug-Topologie. **(4)** Zurück im TTY: Erzeugt einen zweikörper-RK4-Orbital-Simulator (`orbit_sim`, `orbit_view`) mit Wiederverwendung von `rf_smooth`, `num_stats` und `svg_render`, aktualisiert `askel_ui` auf v2 und packt `askel_studio.ask`. **(5)** Live `askel_ui` v2 betreibt beide Instrumente (`WIDE` zu `CLOSE` Slingshot) mit wiederverwendeten Primitiven in Amber (`SHARED ×2`, `SHARED ×3`). **(6)** Zwei weitere Modelle (`DeepSeek-V4.1` und `GLM-5.3`) erzeugen eigenständig ihre `WASIp2`-Web-Studios aus demselben Prompt.
+
 *Askel* stammt vom altnordischen *Áskell*, der Wurzel von *Haskell*, und vom finnischen *askel*, einem Schritt.
 
 Askel beginnt nahe am Hardware-Boden: ein lokales Modell, ein Copy-on-Write-Speicherbaum, ein roher Hardware-Bus und eine WebAssembly-Sandbox. Du beschreibst, was du willst. Das Modell schreibt kleine WebAssembly-Werkzeuge, testet sie und komponiert sie zu funktionierenden Systemen.

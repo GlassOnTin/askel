@@ -18,6 +18,8 @@ Haskell এর মতো, ফাংশনাল LLM গুলোর জন্য
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
+> **Recorded steps above:** **(1)** ৯টি স্টার্টার অর্কেস্ট্রা `WASIp2` টুলস (`0` কাস্টম টুল) দিয়ে বেয়ার TTY শুরু করা। **(2)** `rf_smooth` ব্যবহার করে `0.88 ms` সময়ে `0` `rustc`, `rf_metrics`, `rf_scope` সহ একটি RF ও অডিও সিগন্যাল চেইন গঠন করা, এবং তার নিজস্ব ওয়েব স্টুডিও (`askel_ui` v1, `0` হোস্ট HTML) যুক্ত করা। **(3)** `127.0.0.1`-এ লাইভ `askel_ui` v1: `660 Hz` থেকে `1378.1 Hz` (`BIN 32`) তে সুইচ করা এবং যাচাইকৃত কল ট্রি ও ১৩-টুল টপোলজি জুড়ে প্যান করা। **(4)** TTY-তে ফিরে এসে `orbit_sim`, `orbit_view` ব্যবহার করে দুই-দেহ RK4 অরবিটাল সিমুলেটর গঠন করা, `rf_smooth`, `num_stats`, এবং `svg_render` পুনরায় ব্যবহার করা, `askel_ui`-কে v2-তে আপগ্রেড করা, এবং `askel_studio.ask` প্যাক করা। **(5)** লাইভ `askel_ui` v2 উভয় যন্ত্র (`WIDE` থেকে `CLOSE` স্লিংশট) চালাচ্ছে, যেখানে পুনরায় ব্যবহৃত প্রিমিটিভগুলো অ্যাম্বার রঙে হাইলাইট করা হয়েছে (`SHARED ×2`, `SHARED ×3`)। **(6)** দুটি অন্য মডেল (`DeepSeek-V4.1` এবং `GLM-5.3`) একই প্রম্পট থেকে স্বাধীনভাবে তাদের নিজস্ব `WASIp2` ওয়েব স্টুডিও গঠন করছে।
+
 *Askel* শব্দটি পুরনো নর্স *Áskell* থেকে এসেছে, যা *Haskell* এর মূল, এবং ফিনিশ *askel*, অর্থাৎ “ধাপ”।
 
 Askel হার্ডওয়্যার ফ্লোরের কাছাকাছি শুরু হয়: একটি লোকাল মডেল, কপি-অন-রাইট মেমরি ট্রি, একটি র' হার্ডওয়্যার বাস, এবং একটি WebAssembly স্যান্ডবক্স। আপনি যা চান তা বর্ণনা করুন। মডেল ছোট WebAssembly টুল লিখে, সেগুলো পরীক্ষা করে, এবং কাজের সিস্টেমে সংযুক্ত করে।

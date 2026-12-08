@@ -18,6 +18,8 @@ Como Haskell, para LLMs funcionais. Runtime mínimo para modelos de linguagem re
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
+> **Passos registrados acima:** **(1)** TTY simples iniciando com a orquestra 9 Starter `WASIp2` (`0` ferramentas personalizadas). **(2)** Forjando uma cadeia de sinal RF e áudio (`rf_smooth` em `0.88 ms` com `0` `rustc`, `rf_metrics`, `rf_scope`) e seu estúdio web próprio (`askel_ui` v1, `0` HTML host). **(3)** `askel_ui` v1 ao vivo em `127.0.0.1`: mudando de `660 Hz` para `1378.1 Hz` (`BIN 32`) e navegando pela árvore de chamadas verificada e topologia de 13 ferramentas. **(4)** De volta ao TTY: simulador orbital RK4 de dois corpos (`orbit_sim`, `orbit_view`) reutilizando `rf_smooth`, `num_stats` e `svg_render`, atualizando `askel_ui` para v2 e empacotando `askel_studio.ask`. **(5)** `askel_ui` v2 ao vivo operando ambos os instrumentos (`WIDE` a `CLOSE` slingshot) com primitivas reutilizadas destacadas em âmbar (`SHARED ×2`, `SHARED ×3`). **(6)** Dois outros modelos (`DeepSeek-V4.1` e `GLM-5.3`) forjando independentemente seus próprios estúdios web `WASIp2` a partir do mesmo prompt.
+
 *Askel* vem do nórdico antigo *Áskell*, raiz de *Haskell*, e do finlandês *askel*, que significa passo.
 
 Askel começa próximo ao nível de hardware: um modelo local, uma árvore de memória copy-on-write, um barramento de hardware bruto e uma sandbox WebAssembly. Você descreve o que quer. O modelo escreve pequenas ferramentas WebAssembly, as testa e as compõe em sistemas funcionais.

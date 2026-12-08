@@ -18,6 +18,8 @@ Haskell처럼 함수형 LLM을 위한 최소 런타임. 하드웨어에 상주�
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
+> **위 기록 단계:** **(1)** 9 Starter Orchestra `WASIp2` 도구(`0` 사용자 도구)로 시작하는 베어 TTY. **(2)** `rf_smooth`를 `0.88 ms`에 `0` `rustc`, `rf_metrics`, `rf_scope`와 함께 연쇄하고 자체 웹 스튜디오(`askel_ui` v1, `0` 호스트 HTML)를 만든다. **(3)** `127.0.0.1`에서 실시간 `askel_ui` v1: `660 Hz`를 `1378.1 Hz`(`BIN 32`)로 전환하고 검증된 호출 트리와 13-tool 토폴로지를 팬한다. **(4)** TTY로 돌아가 `orbit_sim`, `orbit_view`를 이용해 두 몸체 RK4 궤도 시뮬레이터를 만들고 `rf_smooth`, `num_stats`, `svg_render`를 재사용, `askel_ui`를 v2로 업그레이드하고 `askel_studio.ask`를 패킹한다. **(5)** 실시간 `askel_ui` v2가 두 악기를(`WIDE`에서 `CLOSE` 슬링샷) 구동하며 재사용된 프리미티브를 호박색(`SHARED ×2`, `SHARED ×3`)으로 강조한다. **(6)** 두 다른 모델(`DeepSeek-V4.1`와 `GLM-5.3`)이 동일 프롬프트에서 각각 자체 `WASIp2` 웹 스튜디오를 독립적으로 만든다.
+
 *Askel* 은 고대 노르드어 *Áskell*에서 유래했으며, 이는 *Haskell*의 어원이며 핀란드어 *askel*(걸음)과도 관련이 있습니다.
 
 Askel 은 하드웨어 바닥과 가깝게 시작합니다: 로컬 모델, 복사-쓰기 메모리 트리, 원시 하드웨어 버스, 그리고 WebAssembly 샌드박스. 원하는 것을 설명하면 모델이 작은 WebAssembly 도구를 작성하고, 테스트하며, 이를 동작하는 시스템으로 조합합니다.

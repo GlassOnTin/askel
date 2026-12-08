@@ -18,6 +18,8 @@ Like Haskell, for functional LLMs. Minimal runtime for hardware-resident languag
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](assets/askel-hero.webp)
 
+> **Recorded steps above:** **(1)** Bare TTY starting with the 9 Starter Orchestra `WASIp2` tools (`0` custom tools). **(2)** Forging an RF and audio signal chain (`rf_smooth` in `0.88 ms` with `0` `rustc`, `rf_metrics`, `rf_scope`) plus its own web studio (`askel_ui` v1, `0` host HTML). **(3)** Live `askel_ui` v1 on `127.0.0.1`: switching `660 Hz` to `1378.1 Hz` (`BIN 32`) and panning across the verified call tree and 13-tool topology. **(4)** Back in the TTY: forging a two-body RK4 orbital simulator (`orbit_sim`, `orbit_view`) reusing `rf_smooth`, `num_stats`, and `svg_render`, upgrading `askel_ui` to v2, and packing `askel_studio.ask`. **(5)** Live `askel_ui` v2 running both instruments (`WIDE` to `CLOSE` slingshot) with reused primitives highlighted in amber (`SHARED ×2`, `SHARED ×3`). **(6)** Two other models (`DeepSeek-V4.1` and `GLM-5.3`) independently forging their own `WASIp2` web studios from the same prompt.
+
 *Askel* comes from Old Norse *Áskell*, the root of *Haskell*, and Finnish *askel*, a step.
 
 Askel starts close to the hardware floor: a local model, a copy-on-write memory tree, a raw hardware bus, and a WebAssembly sandbox. You describe what you want. The model writes small WebAssembly tools, tests them, and composes them into working systems.

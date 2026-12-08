@@ -18,6 +18,8 @@ Haskell की तरह, फ़ंक्शनल LLMs के लिए। ह�
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
+> **रिकॉर्ड किए गए चरण:** **(1)** 9 Starter Orchestra `WASIp2` टूल्स (`0` कस्टम टूल) के साथ बेस TTY शुरू करना। **(2)** `rf_smooth` को `0.88 ms` में `0` `rustc`, `rf_metrics`, `rf_scope` के साथ RF और ऑडियो सिग्नल चेन बनाना, साथ ही अपना वेब स्टूडियो (`askel_ui` v1, `0` होस्ट HTML)। **(3)** `127.0.0.1` पर लाइव `askel_ui` v1: `660 Hz` को `1378.1 Hz` (`BIN 32`) में बदलना और सत्यापित कॉल ट्री व 13-टूल टोपोलॉजी में पैन करना। **(4)** TTY में वापस: दो-बॉडी RK4 ऑर्बिटल सिम्युलेटर (`orbit_sim`, `orbit_view`) बनाना, `rf_smooth`, `num_stats`, `svg_render` को पुन: उपयोग करना, `askel_ui` को v2 में अपग्रेड करना, और `askel_studio.ask` पैक करना। **(5)** लाइव `askel_ui` v2 दोनों इंस्ट्रूमेंट्स (`WIDE` से `CLOSE` स्लिंगशॉट) चलाते हुए पुन: उपयोग किए गए प्रिमिटिव्स को एम्बर में हाइलाइट करना (`SHARED ×2`, `SHARED ×3`)। **(6)** दो अन्य मॉडल (`DeepSeek-V4.1` और `GLM-5.3`) स्वतंत्र रूप से उसी प्रॉम्प्ट से अपने `WASIp2` वेब स्टूडियो बनाते हैं।
+
 *Askel* पुरानी नॉर्स *Áskell* से आया है, जो *Haskell* की जड़ है, और फ़िनिश *askel* से, जिसका अर्थ “कदम” है।
 
 Askel हार्डवेयर के बहुत नीचे से शुरू होता है: एक स्थानीय मॉडल, कॉपी-ऑन-राइट मेमोरी ट्री, एक कच्चा हार्डवेयर बस, और एक WebAssembly सैंडबॉक्स। आप बताइए क्या चाहिए। मॉडल छोटे WebAssembly टूल लिखता है, उनका परीक्षण करता है, और उन्हें काम करने वाले सिस्टम में जोड़ता है।

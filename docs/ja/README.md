@@ -18,6 +18,8 @@ Haskell のように、関数型 LLM 用の最小ランタイム。ハードウ�
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
 
+> **記録された手順:** **(1)** 9 Starter Orchestra `WASIp2` ツール（`0` カスタムツール）でベアTTYを開始。 **(2)** RF とオーディオ信号チェーンを構築（`rf_smooth` が `0.88 ms`、`0` `rustc`、`rf_metrics`、`rf_scope`）し、独自のウェブスタジオ（`askel_ui` v1、`0` ホストHTML）を作成。 **(3)** `127.0.0.1` 上でライブ `askel_ui` v1：`660 Hz` を `1378.1 Hz`（`BIN 32`）に切り替え、検証済みコールツリーと13ツールトポロジーをパン。 **(4)** TTY に戻り、二体 RK4 軌道シミュレータ（`orbit_sim`、`orbit_view`）を構築し、`rf_smooth`、`num_stats`、`svg_render` を再利用、`askel_ui` を v2 にアップグレードし、`askel_studio.ask` をパック。 **(5)** ライブ `askel_ui` v2 が両方の楽器を実行（`WIDE` から `CLOSE` スリングショット）し、再利用されたプリミティブが琥珀色でハイライト（`SHARED ×2`、`SHARED ×3`）。 **(6)** 他の二つのモデル（`DeepSeek-V4.1` と `GLM-5.3`）が同じプロンプトから独自の `WASIp2` ウェブスタジオをそれぞれ構築。
+
 *Askel* は古ノルド語の *Áskell*（Haskell の語源）とフィンランド語の *askel*（ステップ）に由来します。
 
 Askel はハードウェア層に近いところから始まります。ローカルモデル、コピーオンライトのメモリツリー、ローハードウェアバス、WebAssembly サンドボックスです。欲しいものを記述すると、モデルが小さな WebAssembly ツールを書き、テストし、動作するシステムに組み立てます。
