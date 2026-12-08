@@ -1,0 +1,146 @@
+# Askel
+
+Haskell처럼 함수형 LLM을 위한 최소 런타임. 하드웨어에 상주하는 언어 모델을 위한 최소 런타임.
+
+<p align="center">
+  <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
+  <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-orange?style=flat-square" alt="License: AGPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
+  <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
+  <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
+  <a href="https://ko-fi.com/glassontin"><img src="https://img.shields.io/badge/Ko--fi-support-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
+</p>
+
+<p align="center">
+  <a href="../../README.md">English</a> · <a href="../zh/README.md">简体中文</a> · <a href="../es/README.md">Español</a> · <a href="../fr/README.md">Français</a> · <a href="../de/README.md">Deutsch</a> · <a href="../pt/README.md">Português</a> · <a href="../ru/README.md">Русский</a> · <a href="../ja/README.md">日本語</a> · <b>한국어</b> · <a href="../ar/README.md">العربية</a> · <a href="../hi/README.md">हिन्दी</a> · <a href="../bn/README.md">বাংলা</a>
+</p>
+
+![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
+
+*Askel*은 고대 노르드어 *Áskell*에서 유래했으며, 이는 *Haskell*의 어원이며 핀란드어 *askel*(걸음)과도 관련이 있습니다.
+
+Askel은 하드웨어 바닥에 가깝게 시작합니다: 로컬 모델, 복사-쓰기 메모리 트리, 원시 하드웨어 버스, 그리고 WebAssembly 샌드박스. 원하는 것을 기술하면 모델이 작은 WebAssembly 도구를 작성하고 테스트하며 이를 동작하는 시스템으로 조합합니다.
+
+코딩 지식은 필요하지 않습니다. 깊은 엔지니어링 기능은 필요할 때 언제든 사용할 수 있습니다.
+
+모델이 인터페이스이며, 검증된 도구가 결과물입니다.
+
+## 복잡한 엔지니어링으로 확장하기
+
+대규모 코드베이스는 모델이 한 번에 수천 줄의 가변 코드를 컨텍스트에 유지해야 할 때 실패합니다. Askel은 언어 모델을 위한 함수형 프로그래밍 언어처럼 동작합니다.
+
+각 도구는 작고 무상태이며 검증된 함수입니다: 패킷 코덱, FFT, FEM 솔버, 파서, 렌더러, 악기 컨트롤러 등.
+
+도구는 `in -> out` 포트 서명을 갖는 콘텐츠 주소화된 형태입니다. `askel tool find` 로 도구를 확인하고 `pipe` 로 조합합니다. 회귀 테스트와 QuickCheck 속성 검증은 이전 테스트나 대수 법칙을 깨는 업그레이드를 거부합니다. 모든 버전은 해시로 롤백할 수 있습니다.
+
+검증이 끝난 도구는 내부 구현을 활성 컨텍스트에서 제거합니다. 모델은 압축된 인터페이스와 도구 목록만 기억하고, 신뢰할 수 있는 부분을 조합해 상위 레이어를 구성하므로 프롬프트가 늘어나지 않습니다.
+
+경쟁 설계는 복사-쓰기 상태 브랜치를 사용합니다. 죽은 브랜치는 상태와 모델의 메모리를 모두 깨끗이 버립니다. 살아남은 브랜치는 증명을 이어갑니다.
+
+하드웨어 응답과 화면 픽셀은 모델의 어텐션에 피드백되어 자체 출력을 검증하고 수정할 수 있게 합니다. 완성된 도구는 모델 없이도 독립 실행이 가능하고, 서명된 단일 파일 `.ask` 카트리지를 만들거나 음성·청취와 같은 실시간 입출력 파이프로 연결할 수 있습니다.
+
+이렇게 순수 언어 요청이 디바이스 드라이버, 물리 시뮬레이션, 신호 체인, 혹은 전체 악기 스택으로 성장합니다. 작은 증명이 조합됩니다.
+
+## 실제 사용 예
+
+단일 GPU에서 인터랙티브 세션:
+
+```text
+askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
+workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
+> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
+  -> forge_wasm_tool(plasma_demo)
+  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
+  -> invoke_wasm_tool(plasma_demo)
+The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
+(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+```
+
+독립 실행형 CLI 도구 제작, 정적 화살표 타입 검사, `.ask` 카트리지 서명:
+
+```text
+$ askel tool find "pcm -> csv"
+  pcm_samples          :: pcm -> csv     v1   [pcm -> csv] Decode raw s16le PCM audio bytes into normalized [-1, 1] float samples
+$ askel tool forge ema_lp "stream: in=csv out=csv => 0.4*x + 0.6*y_prev" --test-in "0, 10, 10" --test-expect "0.0000,4.0000,6.4000" --quickcheck no_trap
+forged ema_lp -> v1 (1e779d08b807, 5531 B, compile=0.55 ms [in-process-wasip2-encoder (0 rustc)], aot=4.5 ms, tests=1, fuel=5677)
+$ askel tool forge scope "pipe: tone_pcm |> pcm_samples |> ema_lp |> plot_svg |> svg_render" --test-in "660,12,0.85" --test-expect "P6"
+forged scope -> v1 (58b2e8c5183f, 5981 B, compile=0.77 ms [in-process-wasip2-encoder (0 rustc)], aot=4.8 ms, tests=1, fuel=9212404)
+$ askel pack scope -o scope.ask
+packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, payload_sha256=7d3d114bcda2, 0 ambient hw grants)
+```
+
+내장된 `fn:`, `stream:`, `pipe:`, `shader:`, `html:`, `svg:` 제로-`rustc` DSL 레퍼런스를 보려면 `askel tool forge --help` 를 실행하세요. 자동 삽입된 Rust `WASIp2` 게스트 API(`askel_blobs`, `askel_tools`, `askel_hw`)와 `CAS` 명령을 보려면 `askel tool sdk` 를 실행하세요.
+
+도구가 UI를 제공한다면 다음과 같이 실행합니다:
+
+```sh
+askel ui --root <tool>
+```
+
+## 왜 WebAssembly인가
+
+`WASIp2`는 함수형 도구가 실제 하드웨어에서 동작하도록 하는 계약입니다.
+
+**순수성 강제.** 도구는 환경 메모리, 파일시스템, 네트워크, 하드웨어 접근 권한이 전혀 없습니다. 호출은 `askel:hw/bus`(원시 I/O)나 `askel:blobs/cas`(읽기 전용 가중치 테이블)와 같이 명시적으로 전달된 능력만 받습니다. 도구는 순수 함수처럼 동작하며 롤백 시 호스트 상태를 오염시킬 수 없습니다.
+
+**결정적 제한.** Write-xor-execute 머신 코드는 연료와 메모리 제한을 강제로 적용받습니다. 잘못된 코드는 밀리초 내에 구조화된 피드백으로 트랩됩니다.
+
+**마이크로초 수준 조합.** 검증된 도구는 `askel:tools/compose` 를 통해 직접 호출되며, 토큰 생성 과정을 거치지 않아 중간 데이터를 라우팅하지 않습니다. 순수 도구는 자동 `(epoch, sha256, input)` 메모이제이션을 사용합니다.
+
+**베어메탈 이식성.** 동일한 `.wasm` 바이너리는 오늘은 얇은 Linux 슈퍼바이저 위에서, 내일은 베어메탈 커널 위에서 실행됩니다.
+
+## 설치
+
+Linux(`x86_64`, `aarch64`), macOS(`aarch64` Apple Silicon), Windows(`x86_64`)에서 소스 빌드:
+
+```sh
+# Install git and rustup first.
+# Optional on Linux: bubblewrap for namespace-contained cargo test.
+git clone https://github.com/GlassOnTin/askel.git
+cd askel
+cargo build --release --bin askel
+export PATH="$PWD/target/release:$PATH"
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
+askel doctor              # check Tier 1-3 readiness on this machine
+askel models
+askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel --auto
+```
+
+대상 호스트에 Rust 컴파일러가 없을 경우 `./host/package-release.sh` 로 tarball을 만들거나, Linux·macOS에서는 `./install.sh` 로 GitHub Release 태그를, Windows에서는 `.zip` 아카이브를 이용해 배포하세요.
+
+Askel은 9개 도구로 구성된 `WASIp2` 스타터 오케스트라를 제공하며, `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, `svg:` `.wasm` 컴포넌트를 `0` `rustc` 로 인프로세스 컴파일합니다. 커스텀 크레이트 형태 Rust `.wasm` 도구를 만들 때만 호스트 `rustc` `wasm32-wasip2` 가 필요합니다.
+
+## 기존 OS + 에이전트와 비교한 장단점
+
+전통적인 OS는 에이전트에게 수천 개의 사전 설치 앱, 드라이버, 가변 파일 및 전체 쉘 권한을 제공합니다. Askel은 하드웨어 바닥에서 거의 빈 상태로 시작해 필요에 따라 순수 WebAssembly 도구를 구축합니다.
+
+**장점**
+
+- 순수하고 콘텐츠 주소화된 도구, 강제된 능력, 회귀 증명, 직접 `WASIp2`-to-`WASIp2` 조합, 해시 롤백 지원.
+- 작은 검증된 부품으로 복잡한 시스템을 조립하므로 컨텍스트가 평탄하게 유지됩니다.
+- 복사-쓰기 상태 트리가 세계 상태와 모델 메모리를 함께 되돌립니다.
+- 하드웨어·픽셀 피드백으로 모델이 자체 작업을 현실과 비교 검증하고, 완성된 도구는 모델 없이 독립 실행됩니다.
+
+**단점**
+
+- 로컬 추론은 RAM·VRAM 용량에 의존합니다.
+- 멀티-GPU 텐서 병렬 및 `K=2 MTP` CUDA-graph 커널은 NVIDIA `sm_80`~`sm_120`을 목표로 합니다.
+- `--vulkan` 은 단일 GPU 양자화 밀집 및 `Qwen4` MoE 모델을 Vulkan 1.0+ 및 MoltenVK에서 실행합니다.
+- 도구는 가변 데스크톱 GUI 앱이나 호스트 쉘 스크립트가 아니라 순수 `WASIp2` 컴포넌트입니다.
+- `/dev` 하드웨어 버스 바인딩(`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`)은 Linux에서만 지원됩니다.
+
+## 언어 지원
+
+CLI, 인터랙티브 세션, 루프백 UI 인덱스, README는 12개 언어로 제공됩니다: 영어, 중국어(간체), 스페인어, 힌디어, 아랍어(RTL UI 레이아웃), 포르투갈어, 벵골어, 러시아어, 일본어, 한국어, 프랑스어, 독일어. 기본적으로 `ASKEL_LANG` / `LC_ALL` / `LANG` 를 따르며, CLI에서는 `--lang <code>` 로, 세션 내부에서는 `/lang <code>` 로 지정할 수 있습니다.
+
+표현을 개선하거나 로컬 Rust 빌드 없이 새로운 언어를 시작하려면 [번역 페이지](../translate.html)를 열어 주세요. 편집 내용은 바로 GitHub 풀 리퀘스트 편집기로 전달됩니다. 자세한 내용은 [Languages and translation](../i18n.md)을 참고하세요.
+
+## 증명, 신뢰, 라이선스
+
+- **도구 증명이 확인하는 내용:** 모든 등록 도구는 결정적 입출력 회귀 사례, 선택적 `QuickCheck` 속성 법칙(`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`)과 반례 축소, 정적 `0`-net/`0`-FS WASI 임포트 검증, 연료 제한, NIST FIPS 204 `ML-DSA-65` 포스트-양자 서명을 포함합니다. 이러한 게이트는 회귀, 패닉, 능력 누수를 잡아내지만 전체 형식 사양 동등성을 증명하지는 않습니다.
+- **카트리지 신뢰:** `askel unpack <file.ask>` 은 `ML-DSA-65` + SHA-256 무결성을 검증하고, 기본적으로 외부 키(`UntrustedAuthor`)를 거부합니다(`--trust-pubkey <64hex>` 로 허용). 모든 번들 테스트를 `hw_bus = None` 으로 재생하고, 환경 하드웨어 접근을 절대 허용하지 않습니다. 하드웨어 접근은 런타임에 명시적으로 이루어집니다.
+- **라이선스 경계:** Askel 호스트 런타임은 `AGPL-3.0-or-later` 입니다. 사용자가 직접 빌드·배포하는 독립 `.wasm` 도구와 `.ask` 카트리지는 사용자가 선택한 라이선스를 가집니다.
+
+Copyright (C) 2026 GlassOnTin. Read [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verification V1-V65](../../forge/verification/), [NOTICE](../../NOTICE), and [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

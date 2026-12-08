@@ -9,6 +9,30 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Fast source-level i18n & multilingual README parity gates (Haven strategy:
+  # no Rust toolchain needed, fails in <10s on hardcoded UI strings, missing
+  # locale keys, stale docs/i18n/strings.json export, or README translation drift).
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for hardcoded UI/CLI strings
+        run: ./scripts/check-i18n-hardcoded.sh
+
+      - name: Check 12-locale catalog & placeholder coverage
+        run: python3 scripts/check-i18n-coverage.py
+
+      - name: Check translation export (docs/i18n/strings.json) is current
+        run: |
+          python3 scripts/i18n_export.py
+          git diff --exit-code -- docs/i18n/strings.json
+
+      - name: Check 12-language README parity and relative links
+        run: python3 scripts/check-readme-i18n.py
+
   verify:
     runs-on: ubuntu-latest
     steps:
@@ -87,6 +111,9 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/askel pull qwen3-8b --dry-run
           CUDA_VISIBLE_DEVICES="" ./target/release/askel hw
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tool find "pcm -> csv"
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel lang
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel --lang ja --help
+          CUDA_VISIBLE_DEVICES="" ASKEL_LANG=ar ./target/release/askel ui --check
 
       - name: Run V20 security hardening verification
         run: ./target/release/askel-runtime verify-v20

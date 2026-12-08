@@ -12,6 +12,10 @@ Like Haskell, for functional LLMs. Minimal runtime for hardware-resident languag
   <a href="https://ko-fi.com/glassontin"><img src="https://img.shields.io/badge/Ko--fi-support-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
 </p>
 
+<p align="center">
+  <b>English</b> · <a href="docs/zh/README.md">简体中文</a> · <a href="docs/es/README.md">Español</a> · <a href="docs/fr/README.md">Français</a> · <a href="docs/de/README.md">Deutsch</a> · <a href="docs/pt/README.md">Português</a> · <a href="docs/ru/README.md">Русский</a> · <a href="docs/ja/README.md">日本語</a> · <a href="docs/ko/README.md">한국어</a> · <a href="docs/ar/README.md">العربية</a> · <a href="docs/hi/README.md">हिन्दी</a> · <a href="docs/bn/README.md">বাংলা</a>
+</p>
+
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](assets/askel-hero.webp)
 
 *Askel* comes from Old Norse *Áskell*, the root of *Haskell*, and Finnish *askel*, a step.
@@ -126,6 +130,12 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 - `--vulkan` runs single-GPU quantized dense and `Qwen4` MoE models on Vulkan 1.0+ and MoltenVK.
 - Tools are pure `WASIp2` components rather than wrappers around mutable desktop GUI apps or ambient host shell scripts.
 - Direct `/dev` hardware bus bindings (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) require Linux.
+
+## Languages
+
+The CLI, interactive session, loopback UI index, and README are available in 12 languages: English, Chinese (Simplified), Spanish, Hindi, Arabic (with RTL UI layout), Portuguese, Bengali, Russian, Japanese, Korean, French, and German. Askel follows `ASKEL_LANG` / `LC_ALL` / `LANG` by default, or takes `--lang <code>` on the CLI and `/lang <code>` inside a session.
+
+To improve a phrasing or start a new language without a local Rust build, open the [translation page](docs/translate.html); edits hand off straight to GitHub's pull-request editor. See [Languages and translation](docs/i18n.md) for details.
 
 ## Proofs, trust, and license
 

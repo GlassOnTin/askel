@@ -1,0 +1,146 @@
+# Askel
+
+Como Haskell, para LLMs funcionales. Tiempo de ejecución mínimo para modelos de lenguaje residentes en hardware.
+
+<p align="center">
+  <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
+  <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-orange?style=flat-square" alt="License: AGPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
+  <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
+  <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
+  <a href="https://ko-fi.com/glassontin"><img src="https://img.shields.io/badge/Ko--fi-support-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
+</p>
+
+<p align="center">
+  <a href="../../README.md">English</a> · <a href="../zh/README.md">简体中文</a> · <b>Español</b> · <a href="../fr/README.md">Français</a> · <a href="../de/README.md">Deutsch</a> · <a href="../pt/README.md">Português</a> · <a href="../ru/README.md">Русский</a> · <a href="../ja/README.md">日本語</a> · <a href="../ko/README.md">한국어</a> · <a href="../ar/README.md">العربية</a> · <a href="../hi/README.md">हिन्दी</a> · <a href="../bn/README.md">বাংলা</a>
+</p>
+
+![Sesión grabada de Askel: comenzando desde un TTY vacío, forjando bloques de señal WASIp2 puros y de física orbital más su propio estudio web HTML sin host, actualizando de v1 a v2 con primitivas compartidas, y mostrando tres variaciones independientes de UI WASIp2](../../assets/askel-hero.webp)
+
+*Askel* proviene del nórdico antiguo *Áskell*, la raíz de *Haskell*, y del finlandés *askel*, que significa paso.
+
+Askel parte cerca del nivel de hardware: un modelo local, un árbol de memoria copy-on-write, un bus de hardware crudo y un sandbox WebAssembly. Describes lo que deseas. El modelo escribe pequeñas herramientas WebAssembly, las prueba y las compone en sistemas funcionales.
+
+No se requiere conocimiento de programación. La ingeniería profunda sigue disponible cuando la necesitas.
+
+El modelo es la interfaz. Las herramientas verificadas son el producto.
+
+## Escalado a ingeniería compleja
+
+Los grandes bases de código fallan cuando un modelo debe mantener miles de líneas mutables en contexto simultáneamente. Askel se construye como un lenguaje de programación funcional para un modelo de lenguaje.
+
+Cada herramienta es una función pequeña, sin estado y verificada: un códec de paquetes, una FFT, un solucionador FEM, un analizador, un renderizador, un controlador de instrumentos.
+
+Las herramientas están direccionadas por contenido con firmas de puerto compactas `in -> out`. Usa `askel tool find` para inspeccionarlas y `pipe` para componerlas. Las pruebas de regresión y los *ratchets* de propiedades QuickCheck rechazan actualizaciones que rompan pruebas anteriores o leyes algebraicas. Cualquier versión puede revertirse mediante su hash.
+
+Una vez verificada, la lógica interna de la herramienta sale del contexto activo. El modelo recuerda la interfaz compacta y el inventario de herramientas, y luego compone capas superiores a partir de partes confiables sin que el *prompt* se vuelva desordenado.
+
+Los diseños competidores se ejecutan en ramas de estado copy-on-write. Las ramas muertas descartan tanto su estado como la memoria del modelo de ellas de forma limpia. Las ramas supervivientes llevan sus pruebas hacia adelante.
+
+Las respuestas de hardware y los píxeles de pantalla renderizados retroalimentan la atención del modelo para que pueda comprobar y corregir su propia salida. Las herramientas terminadas pueden importarse, ejecutarse de forma independiente sin cargar el modelo, empaquetarse en cartuchos firmados de un solo archivo `.ask`, o conectarse como tuberías de entrada y salida en vivo, como voz y oídos.
+
+Así es como una solicitud en lenguaje natural se convierte en un controlador de dispositivo, una simulación física, una cadena de señal o una pila completa de instrumentos. Pequeñas pruebas, compuestas.
+
+## En la práctica
+
+Sesión interactiva en una sola GPU:
+
+```text
+askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
+workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
+> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
+  -> forge_wasm_tool(plasma_demo)
+  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
+  -> invoke_wasm_tool(plasma_demo)
+The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
+(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+```
+
+Herramienta CLI independiente forjando, verificación estática de tipos de flecha y firma de cartucho `.ask`:
+
+```text
+$ askel tool find "pcm -> csv"
+  pcm_samples          :: pcm -> csv     v1   [pcm -> csv] Decode raw s16le PCM audio bytes into normalized [-1, 1] float samples
+$ askel tool forge ema_lp "stream: in=csv out=csv => 0.4*x + 0.6*y_prev" --test-in "0, 10, 10" --test-expect "0.0000,4.0000,6.4000" --quickcheck no_trap
+forged ema_lp -> v1 (1e779d08b807, 5531 B, compile=0.55 ms [in-process-wasip2-encoder (0 rustc)], aot=4.5 ms, tests=1, fuel=5677)
+$ askel tool forge scope "pipe: tone_pcm |> pcm_samples |> ema_lp |> plot_svg |> svg_render" --test-in "660,12,0.85" --test-expect "P6"
+forged scope -> v1 (58b2e8c5183f, 5981 B, compile=0.77 ms [in-process-wasip2-encoder (0 rustc)], aot=4.8 ms, tests=1, fuel=9212404)
+$ askel pack scope -o scope.ask
+packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, payload_sha256=7d3d114bcda2, 0 ambient hw grants)
+```
+
+Ejecuta `askel tool forge --help` para la referencia DSL incorporada `fn:`, `stream:`, `pipe:`, `shader:`, `html:` y `svg:` sin `rustc`. Ejecuta `askel tool sdk` para obtener las APIs invitadas de Rust `WASIp2` (`askel_blobs`, `askel_tools`, `askel_hw`) y los comandos `CAS`.
+
+Si una herramienta expone una UI, ejecútala con:
+
+```sh
+askel ui --root <tool>
+```
+
+## Por qué WebAssembly
+
+`WASIp2` es el contrato que permite que las herramientas funcionales operen en hardware real.
+
+**Pureza obligatoria.** Las herramientas no tienen memoria, sistema de archivos, red ni acceso a hardware de forma implícita. Una llamada recibe solo las capacidades que se le pasan explícitamente, como `askel:hw/bus` para E/S cruda o `askel:blobs/cas` para tablas de pesos de solo lectura. Las herramientas se comportan como funciones puras y no pueden contaminar el estado del host entre retrocesos.
+
+**Límites determinísticos.** El código máquina *write-xor-execute* se ejecuta con límites duros de combustible y memoria. El código erróneo se detiene en milisegundos con retroalimentación estructurada en lugar de colgar la máquina.
+
+**Composición en microsegundos.** Las herramientas verificadas se llaman directamente mediante `askel:tools/compose` sin enrutar datos intermedios a través de la generación de tokens. Las herramientas puras usan memoización automática `(epoch, sha256, input)`.
+
+**Portabilidad bare-metal.** El mismo binario `.wasm` se ejecuta hoy bajo un supervisor Linux ligero y mañana en un kernel bare-metal.
+
+## Instalación
+
+Linux (`x86_64` y `aarch64`), macOS (`aarch64` Apple Silicon) y Windows (`x86_64`), desde el código fuente:
+
+```sh
+# Install git and rustup first.
+# Optional on Linux: bubblewrap for namespace-contained cargo test.
+git clone https://github.com/GlassOnTin/askel.git
+cd askel
+cargo build --release --bin askel
+export PATH="$PWD/target/release:$PATH"
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
+askel doctor              # check Tier 1-3 readiness on this machine
+askel models
+askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel --auto
+```
+
+Para desplegar sin un compilador Rust en los hosts objetivo, empaqueta un tarball con `./host/package-release.sh` o instala una versión etiquetada de GitHub Release mediante `./install.sh` en Linux y macOS, o el archivo `.zip` en Windows.
+
+Askel incluye una Orquesta Inicial `WASIp2` de 9 herramientas y compila los componentes `.wasm` `fn:`, `pipe:`, `stream:`, `shader:`, `html:` y `svg:` en proceso con `0` `rustc`. El `rustc` del host `wasm32-wasip2` solo es necesario para herramientas Rust `.wasm` de estilo crate personalizadas.
+
+## Ventajas y desventajas frente a un SO convencional + agente
+
+Un SO convencional brinda a un agente miles de aplicaciones preinstaladas, controladores, archivos mutables y permisos completos de shell. Askel comienza casi vacío en el nivel de hardware y construye herramientas WebAssembly puras según se necesiten.
+
+**Ventajas**
+
+- Herramientas puras, direccionadas por contenido, con capacidades obligatorias, pruebas de regresión, composición directa `WASIp2`-a-`WASIp2` y retroceso por hash.
+- Sistemas complejos se ensamblan a partir de pequeñas partes verificadas, por lo que el contexto activo permanece plano a medida que crecen.
+- El árbol de estado copy-on-write rebobina el estado del mundo y la memoria del modelo simultáneamente.
+- La retroalimentación de hardware y píxeles permite al modelo comprobar su propio trabajo contra la realidad, y las herramientas terminadas se ejecutan de forma independiente sin el modelo.
+
+**Desventajas**
+
+- El razonamiento local escala con tu RAM y VRAM.
+- El paralelismo tensorial multi-GPU y los kernels CUDA `K=2 MTP` apuntan a NVIDIA `sm_80` a `sm_120`.
+- `--vulkan` ejecuta modelos cuantizados densos y MoE `Qwen4` en una sola GPU sobre Vulkan 1.0+ y MoltenVK.
+- Las herramientas son componentes puros `WASIp2` en lugar de envoltorios alrededor de aplicaciones GUI de escritorio mutables o scripts de shell ambientales.
+- Los enlaces directos al bus de hardware `/dev` (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) requieren Linux.
+
+## Idiomas
+
+El CLI, la sesión interactiva, el índice UI de bucle y el README están disponibles en 12 idiomas: inglés, chino (simplificado), español, hindi, árabe (con diseño UI RTL), portugués, bengalí, ruso, japonés, coreano, francés y alemán. Askel sigue `ASKEL_LANG` / `LC_ALL` / `LANG` por defecto, o acepta `--lang <code>` en la CLI y `/lang <code>` dentro de una sesión.
+
+Para mejorar una redacción o iniciar un nuevo idioma sin una compilación local de Rust, abre la [página de traducción](../translate.html); las ediciones se envían directamente al editor de pull-request de GitHub. Consulta [Idiomas y traducción](../i18n.md) para más detalles.
+
+## Pruebas, confianza y licencia
+
+- **Qué verifican las pruebas de herramienta:** Cada herramienta registrada lleva casos de regresión determinísticos de entrada/salida, leyes de propiedades opcionales `QuickCheck` (`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`) con reducción de contraejemplos, verificación estática de importación WASI `0`-net/`0`-FS, combustible limitado y firmas post-cuánticas NIST FIPS 204 `ML-DSA-65`. Estas barreras capturan regresiones, pánicos y fugas de capacidades en lugar de probar equivalencia formal completa.
+- **Confianza en el cartucho:** `askel unpack <file.ask>` verifica integridad `ML-DSA-65` + SHA-256, rechaza claves externas desconocidas por defecto (`UntrustedAuthor`; pasa `--trust-pubkey <64hex>`), reproduce todas las pruebas incluidas con `hw_bus = None` y nunca concede acceso hardware ambientado. El acceso al hardware sigue siendo explícito en tiempo de ejecución.
+- **Límite de licencia:** El runtime host de Askel es `AGPL-3.0-or-later`. Las herramientas `.wasm` independientes y los cartuchos `.ask` que construyas e intercambies a través de interfaces estándar `WASIp2` / stdio llevan la licencia que tú elijas.
+
+Copyright (C) 2026 GlassOnTin. Lee [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verification V1-V65](../../forge/verification/), [NOTICE](../../NOTICE) y [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

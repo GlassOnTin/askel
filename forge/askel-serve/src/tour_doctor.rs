@@ -39,28 +39,31 @@ pub struct DoctorTierInputs<'a> {
 /// Format the 3-tier readiness summary (`Run-Tools`, `Run-Model`, `Forge-Rust`) appended by
 /// `askel doctor` so users see immediately what works now vs what is optional.
 pub fn format_doctor_readiness_tiers(inp: &DoctorTierInputs<'_>) -> String {
-    let mut out = String::from("\n  Readiness tiers:\n");
+    let mut out = format!("\n  {}\n", crate::i18n::tr("doctor_tiers_heading"));
+    let count_s = inp.starter_tool_count.to_string();
 
     // Tier 1: Run & Forge WASIp2 Tools (0 GGUF, 0 rustc)
     let tier1_ok = inp.starter_tool_count >= 9 && inp.has_wasm_orchestrator;
     if tier1_ok {
         out.push_str(&format!(
-            "    [READY]    Tier 1 · Run & Forge WASIp2 Tools (0 GGUF, 0 rustc): {} Starter Orchestra tools + pipe:/stream:/shader: + .ask cartridges (try: `askel tour`)\n",
-            inp.starter_tool_count
+            "    {}\n",
+            crate::i18n::tr_fmt("doctor_tier1_ready", &[("count", &count_s)])
         ));
     } else {
+        let orch_s = inp.has_wasm_orchestrator.to_string();
         out.push_str(&format!(
-            "    [DEGRADED] Tier 1 · Run & Forge WASIp2 Tools: starter_tools={}, orchestrator_wasm={}\n",
-            inp.starter_tool_count, inp.has_wasm_orchestrator
+            "    {}\n",
+            crate::i18n::tr_fmt(
+                "doctor_tier1_degraded",
+                &[("count", &count_s), ("orch", &orch_s)]
+            )
         ));
     }
 
     // Tier 2: Local Qwen Inference (CPU / GPU)
     match (inp.default_cpu_model, inp.default_gpu_model) {
         (None, None) => {
-            out.push_str(
-                "    [SETUP]    Tier 2 · Local Qwen Inference: no GGUF model cached yet (run `askel models` or `askel pull qwen2.5-1.5b`)\n",
-            );
+            out.push_str(&format!("    {}\n", crate::i18n::tr("doctor_tier2_setup")));
         }
         (cpu_opt, gpu_opt) => {
             let cpu_note = cpu_opt
@@ -74,7 +77,11 @@ pub fn format_doctor_readiness_tiers(inp: &DoctorTierInputs<'_>) -> String {
                 _ => "GPU=none (CPU mode active)".into(),
             };
             out.push_str(&format!(
-                "    [READY]    Tier 2 · Local Qwen Inference: {cpu_note}; {gpu_note} (try: `askel --auto`)\n"
+                "    {}\n",
+                crate::i18n::tr_fmt(
+                    "doctor_tier2_ready",
+                    &[("cpu", &cpu_note), ("gpu", &gpu_note)]
+                )
             ));
         }
     }
@@ -82,17 +89,17 @@ pub fn format_doctor_readiness_tiers(inp: &DoctorTierInputs<'_>) -> String {
     // Tier 3: Arbitrary Rust WASIp2 Forging (bwrap + rustc wasm32-wasip2)
     let has_wasip2_rustc = inp.forge_tier_label == "rustc+kernel";
     if inp.has_bwrap && has_wasip2_rustc {
-        out.push_str(
-            "    [READY]    Tier 3 · Arbitrary Rust Forging: offline bwrap + rustc (wasm32-wasip2) ready\n",
-        );
+        out.push_str(&format!("    {}\n", crate::i18n::tr("doctor_tier3_ready")));
     } else if !inp.has_bwrap {
-        out.push_str(
-            "    [OPTIONAL] Tier 3 · Arbitrary Rust Forging: /usr/bin/bwrap missing (Tier 1 zero-rustc kernels active; install `bubblewrap` for contained cargo/rustc)\n",
-        );
+        out.push_str(&format!(
+            "    {}\n",
+            crate::i18n::tr("doctor_tier3_no_bwrap")
+        ));
     } else {
-        out.push_str(
-            "    [OPTIONAL] Tier 3 · Arbitrary Rust Forging: rustc wasm32-wasip2 not installed (Tier 1 zero-rustc kernels active; `rustup target add wasm32-wasip2` for custom Rust)\n",
-        );
+        out.push_str(&format!(
+            "    {}\n",
+            crate::i18n::tr("doctor_tier3_no_rustc")
+        ));
     }
 
     out
@@ -108,9 +115,7 @@ pub fn run_zero_model_tour(version: &str, args: &[String]) -> Result<(), String>
             "--blocks" | "--ansi" => force_blocks = true,
             "--no-gfx" => no_gfx = true,
             "-h" | "--help" => {
-                println!(
-                    "usage: askel tour [--blocks | --no-gfx]\n  Runs a disposable 6-step WASIp2 + QuickCheck + .ask cartridge tour in < 2s (0 GGUF, 0 rustc, 0 MiB VRAM)."
-                );
+                println!("{}", crate::i18n::tr("tour_usage"));
                 return Ok(());
             }
             other => {
@@ -127,7 +132,10 @@ pub fn run_zero_model_tour(version: &str, args: &[String]) -> Result<(), String>
     fs::create_dir_all(&tour_root).map_err(|e| format!("mkdir tour dir: {e}"))?;
 
     let result = (|| -> Result<(), String> {
-        println!("askel {version} · tour (0 GGUF · 0 rustc required · 0 MiB VRAM · disposable sandbox)");
+        println!(
+            "{}",
+            crate::i18n::tr_fmt("tour_banner", &[("version", version)])
+        );
 
         // Step 1: Passive hardware & forge-tier setting scan (`0` `/dev/*` opens)
         let store = WasmToolStore::open(tour_root.join("tools"))?;
@@ -303,8 +311,10 @@ pub fn run_zero_model_tour(version: &str, args: &[String]) -> Result<(), String>
         }
 
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+        let ms_s = format!("{total_ms:.0}");
         println!(
-            "\nTour complete in {total_ms:.0} ms (0 GGUF, 0 MiB VRAM). Next:\n  askel doctor                  # check readiness tiers on this machine\n  askel tool list               # inspect Starter Orchestra WASIp2 tools\n  askel models                  # check hardware fit & Qwen GGUF presets\n  askel pull qwen2.5-1.5b       # download a compact CPU model (or `qwen4` for GPU)"
+            "\n{}",
+            crate::i18n::tr_fmt("tour_complete", &[("ms", &ms_s)])
         );
         Ok(())
     })();

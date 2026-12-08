@@ -17,6 +17,7 @@ pub const MAX_HISTORY_ENTRIES: usize = 1000;
 /// Built-in slash commands offered by `Tab` completion.
 pub const SLASH_COMMANDS: &[&str] = &[
     "/help",
+    "/lang",
     "/status",
     "/list",
     "/models",

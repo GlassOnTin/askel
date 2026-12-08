@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Translate Askel</title>
+  <link rel="stylesheet" href="i18n/translate.css" />
+</head>
+<body>
+<main style="max-width:960px;margin:0 auto;padding:1.5rem 1rem;font-family:system-ui,-apple-system,sans-serif;">
+<h1>Translate Askel</h1>
+
+<p class="tr-intro">
+  Help translate Askel into your language. Pick a language, edit or fill in the
+  strings (the English source is shown for each), then propose your changes as a
+  GitHub pull request: <strong>GitHub handles sign-in and forking for you</strong>,
+  so there is no account to create and no backend on this site. Contributions are
+  reviewed before they ship.
+</p>
+
+<div class="tr-controls">
+  <label>Language
+    <select id="tr-locale"></select>
+  </label>
+  <span id="tr-newlang" hidden>
+    ISO 639-1 code
+    <input id="tr-newcode" type="text" placeholder="e.g. it, tr, nl, pl, fi" size="12" list="tr-codes" />
+    <datalist id="tr-codes">
+      <option value="fi">Finnish</option>
+      <option value="is">Icelandic</option>
+      <option value="it">Italian</option>
+      <option value="tr">Turkish</option>
+      <option value="nl">Dutch</option>
+      <option value="pl">Polish</option>
+      <option value="uk">Ukrainian</option>
+      <option value="vi">Vietnamese</option>
+      <option value="id">Indonesian</option>
+      <option value="cs">Czech</option>
+      <option value="th">Thai</option>
+      <option value="fa">Persian</option>
+      <option value="sr">Serbian</option>
+    </datalist>
+  </span>
+</div>
+
+<div class="tr-progress" id="tr-progress" hidden>
+  <div class="tr-bar"><div class="tr-bar-fill" id="tr-bar-fill"></div></div>
+  <span id="tr-progress-label"></span>
+</div>
+
+<div class="tr-filters" id="tr-filters" hidden>
+  <input id="tr-search" type="search" placeholder="Search key, English text, or section…" />
+  <select id="tr-module"><option value="">All sections</option></select>
+  <label class="tr-check"><input type="checkbox" id="tr-untranslated" /> Only untranslated</label>
+</div>
+
+<div id="tr-status" class="tr-status">Loading strings…</div>
+<div id="tr-list" class="tr-list"></div>
+
+<div class="tr-actionbar" id="tr-actionbar" hidden>
+  <button id="tr-propose" disabled>Propose 0 changes</button>
+</div>
+
+<div class="tr-modal" id="tr-modal" hidden>
+  <div class="tr-modal-box">
+    <button class="tr-modal-close" id="tr-modal-close" aria-label="Close">×</button>
+    <h2>Propose your translation</h2>
+    <div class="tr-modal-help">
+      One JSON file for your language (<code>locales/&lt;code&gt;.json</code>):
+      <ol>
+        <li><strong>Copy</strong> the file contents below.</li>
+        <li>Click <strong>Open in GitHub editor</strong> (sign in if prompted).</li>
+        <li>Select all (<kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>A</kbd>) and paste.</li>
+        <li><strong>Commit changes</strong> -> <strong>Propose changes</strong>. GitHub forks the repo and opens a pull request for you.</li>
+      </ol>
+    </div>
+    <div id="tr-modal-body"></div>
+  </div>
+</div>
+</main>
+<script src="i18n/translate.js"></script>
+</body>
+</html>

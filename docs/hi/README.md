@@ -1,0 +1,146 @@
+# Askel
+
+हास्केल की तरह, फ़ंक्शनल LLMs के लिए। हार्डवेयर-रहित भाषा मॉडलों के लिए न्यूनतम रनटाइम।
+
+<p align="center">
+  <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
+  <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-orange?style=flat-square" alt="License: AGPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
+  <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
+  <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
+  <a href="https://ko-fi.com/glassontin"><img src="https://img.shields.io/badge/Ko--fi-support-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
+</p>
+
+<p align="center">
+  <a href="../../README.md">English</a> · <a href="../zh/README.md">简体中文</a> · <a href="../es/README.md">Español</a> · <a href="../fr/README.md">Français</a> · <a href="../de/README.md">Deutsch</a> · <a href="../pt/README.md">Português</a> · <a href="../ru/README.md">Русский</a> · <a href="../ja/README.md">日本語</a> · <a href="../ko/README.md">한국어</a> · <a href="../ar/README.md">العربية</a> · <b>हिन्दी</b> · <a href="../bn/README.md">বাংলা</a>
+</p>
+
+![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](../../assets/askel-hero.webp)
+
+*Askel* पुरानी नॉर्स *Áskell* से आया है, जो *Haskell* की जड़ है, और फ़िनिश *askel* से, जिसका अर्थ है कदम।
+
+Askel हार्डवेयर स्तर के बहुत करीब शुरू होता है: एक स्थानीय मॉडल, कॉपी-ऑन-राइट मेमोरी ट्री, एक कच्चा हार्डवेयर बस, और एक WebAssembly सैंडबॉक्स। आप बताइए क्या चाहिए। मॉडल छोटे WebAssembly टूल लिखता है, उनका परीक्षण करता है, और उन्हें कार्यशील सिस्टम में जोड़ता है।
+
+कोडिंग ज्ञान की आवश्यकता नहीं है। गहरी इंजीनियरिंग तब उपलब्ध रहती है जब आप चाहें।
+
+मॉडल ही इंटरफ़ेस है। सत्यापित टूल ही उत्पाद हैं।
+
+## जटिल इंजीनियरिंग के लिए स्केलिंग
+
+बड़े कोडबेस तब फेल हो जाते हैं जब मॉडल को एक साथ हजारों mutable लाइनों को कॉन्टेक्स्ट में रखना पड़ता है। Askel एक भाषा मॉडल के लिए फ़ंक्शनल प्रोग्रामिंग भाषा की तरह बनता है।
+
+हर टूल एक छोटा, stateless, सत्यापित फ़ंक्शन है: पैकेट कोडेक, FFT, FEM सॉल्वर, पार्सर, रेंडरर, इंस्ट्रूमेंट कंट्रोलर।
+
+टूल्स को कॉम्पैक्ट `in -> out` पोर्ट सिग्नेचर के साथ कंटेंट-एड्रेस किया जाता है। `askel tool find` से उन्हें देखें और `pipe` से जोड़ें। रिग्रेशन टेस्ट और QuickCheck प्रॉपर्टी रैचेट्स उन अपग्रेड को अस्वीकार करते हैं जो पिछले टेस्ट या बीजगणितीय नियम तोड़ते हैं। कोई भी संस्करण हैश द्वारा रोल-बैक किया जा सकता है।
+
+एक बार सत्यापित होने पर, टूल की आंतरिक बातें सक्रिय कॉन्टेक्स्ट से बाहर हो जाती हैं। मॉडल कॉम्पैक्ट इंटरफ़ेस और टूल इन्वेंट्री को याद रखता है, फिर भरोसेमंद भागों से उच्च स्तर बनाता है बिना प्रॉम्प्ट गंदा किए।
+
+प्रतिस्पर्धी डिज़ाइन कॉपी-ऑन-राइट स्टेट ब्रांच पर चलते हैं। मृत ब्रांच अपने स्टेट और मॉडल की स्मृति दोनों को साफ़-सुथरा हटाते हैं। जीवित ब्रांच अपने प्रमाण आगे ले जाते हैं।
+
+हार्डवेयर रिप्लाई और रेंडर किए गए स्क्रीन पिक्सेल मॉडल की अटेंशन में वापस आते हैं ताकि वह अपने आउटपुट की जाँच और सुधार कर सके। समाप्त टूल्स को इम्पोर्ट करके, मॉडल लोड किए बिना स्टैंडअलोन चलाया जा सकता है, साइन किए गए सिंगल-फ़ाइल `.ask` कार्ट्रिज में पैक किया जा सकता है, या आवाज़ और कान जैसी लाइव इनपुट-आउटपुट पाइप के रूप में जोड़ा जा सकता है।
+
+यही तरीका है जिससे साधारण भाषा अनुरोध एक डिवाइस ड्राइवर, भौतिकी सिमुलेशन, सिग्नल चेन, या पूर्ण इंस्ट्रूमेंट स्टैक में बदल जाता है। छोटे प्रमाण, संयोजित।
+
+## व्यवहार में
+
+एकल GPU पर इंटरैक्टिव सत्र:
+
+```text
+askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
+workspace: ws · 3393 tok · 1.06 s · type a prompt or /help
+> Forge a zero-rustc 160x80 P6 plasma shader named plasma_demo, invoke it at t=0.5 to inspect the frame, and describe its colors in one short sentence.
+  -> forge_wasm_tool(plasma_demo)
+  -> cow_fold: plasma_demo (attempts=1, -227 tokens evicted)
+  -> invoke_wasm_tool(plasma_demo)
+The frame rendered as a smooth, slowly shifting gradient of deep blues and purples with subtle hints of magenta and teal.
+(256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
+```
+
+स्टैंडअलोन CLI टूल फोर्जिंग, स्थैतिक एरो टाइप-चेकिंग, और `.ask` कार्ट्रिज साइनिंग:
+
+```text
+$ askel tool find "pcm -> csv"
+  pcm_samples          :: pcm -> csv     v1   [pcm -> csv] Decode raw s16le PCM audio bytes into normalized [-1, 1] float samples
+$ askel tool forge ema_lp "stream: in=csv out=csv => 0.4*x + 0.6*y_prev" --test-in "0, 10, 10" --test-expect "0.0000,4.0000,6.4000" --quickcheck no_trap
+forged ema_lp -> v1 (1e779d08b807, 5531 B, compile=0.55 ms [in-process-wasip2-encoder (0 rustc)], aot=4.5 ms, tests=1, fuel=5677)
+$ askel tool forge scope "pipe: tone_pcm |> pcm_samples |> ema_lp |> plot_svg |> svg_render" --test-in "660,12,0.85" --test-expect "P6"
+forged scope -> v1 (58b2e8c5183f, 5981 B, compile=0.77 ms [in-process-wasip2-encoder (0 rustc)], aot=4.8 ms, tests=1, fuel=9212404)
+$ askel pack scope -o scope.ask
+packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, payload_sha256=7d3d114bcda2, 0 ambient hw grants)
+```
+
+बिल्ट-इन `fn:`, `stream:`, `pipe:`, `shader:`, `html:`, और `svg:` ज़ीरो-`rustc` DSL रेफ़रेंस के लिए `askel tool forge --help` चलाएँ। ऑटो-इंजेक्टेड Rust `WASIp2` गेस्ट API (`askel_blobs`, `askel_tools`, `askel_hw`) और `CAS` कमांड के लिए `askel tool sdk` चलाएँ।
+
+यदि कोई टूल UI प्रदान करता है, तो इसे इस प्रकार चलाएँ:
+
+```sh
+askel ui --root <tool>
+```
+
+## क्यों WebAssembly
+
+`WASIp2` वह अनुबंध है जो फ़ंक्शनल टूलिंग को वास्तविक हार्डवेयर पर टिकाऊ बनाता है।
+
+**शुद्धता लागू।** टूल्स के पास शून्य ambient मेमोरी, फ़ाइल-सिस्टम, नेटवर्क, या हार्डवेयर एक्सेस होता है। कॉल केवल स्पष्ट रूप से पास की गई क्षमताओं को प्राप्त करता है, जैसे कच्चे I/O के लिए `askel:hw/bus` या रीड-ओनली वेट टेबल के लिए `askel:blobs/cas`। टूल्स शुद्ध फ़ंक्शन की तरह व्यवहार करते हैं और रोल-बैक के दौरान होस्ट स्टेट को दूषित नहीं कर सकते।
+
+**निर्धारित सीमाएँ।** Write-xor-execute मशीन कोड हार्ड फ़्यूल और मेमोरी लिमिट के साथ चलता है। बुरा कोड मिलिसेकंड में ट्रैप हो जाता है और संरचित फ़ीडबैक देता है, मशीन को हैंग नहीं करता।
+
+**माइक्रोसेकंड संयोजन।** सत्यापित टूल्स सीधे `askel:tools/compose` के माध्यम से एक-दूसरे को कॉल करते हैं, बिना टोकन जनरेशन के माध्यम से मध्यवर्ती डेटा रूटिंग के। शुद्ध टूल्स स्वचालित `(epoch, sha256, input)` मेमोइज़ेशन का उपयोग करते हैं।
+
+**बेयर-मेटल पोर्टेबिलिटी।** वही `.wasm` बाइनरी आज एक पतले Linux सुपरवाइज़र पर और कल एक बेयर-मेटल कर्नेल पर चलती है।
+
+## इंस्टॉल
+
+Linux (`x86_64` और `aarch64`), macOS (`aarch64` Apple Silicon), और Windows (`x86_64`) के लिए स्रोत से:
+
+```sh
+# Install git and rustup first.
+# Optional on Linux: bubblewrap for namespace-contained cargo test.
+git clone https://github.com/GlassOnTin/askel.git
+cd askel
+cargo build --release --bin askel
+export PATH="$PWD/target/release:$PATH"
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
+askel doctor              # check Tier 1-3 readiness on this machine
+askel models
+askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel --auto
+```
+
+टारबॉल को `./host/package-release.sh` से पैकेज करके या Linux और macOS पर `./install.sh` से टैग्ड GitHub रिलीज़ इंस्टॉल करके, या Windows पर `.zip` आर्काइव से बिना Rust कंपाइलर के डिप्लॉय किया जा सकता है।
+
+Askel एक 9-टूल `WASIp2` स्टार्टर ऑर्केस्ट्रा शिप करता है और `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, और `svg:` `.wasm` कंपोनेंट्स को प्रोसेस में `0` `rustc` के साथ कंपाइल करता है। कस्टम क्रेट-स्टाइल Rust `.wasm` टूल्स के लिए होस्ट `rustc` `wasm32-wasip2` केवल आवश्यक है।
+
+## पारंपरिक OS + एजेंट की तुलना में फायदे-नुकसान
+
+पारंपरिक OS एजेंट को हजारों प्री-इंस्टॉल्ड ऐप्स, ड्राइवर, mutable फ़ाइलें, और पूरी शेल परमिशन देता है। Askel हार्डवेयर फ़्लोर पर लगभग खाली शुरू होता है और आवश्यकता अनुसार शुद्ध WebAssembly टूल बनाता है।
+
+**फायदे**
+
+- शुद्ध, कंटेंट-एड्रेस्ड टूल्स, लागू क्षमताएँ, रिग्रेशन प्रूफ़, सीधे `WASIp2`-to-`WASIp2` संयोजन, और हैश रोल-बैक।
+- जटिल सिस्टम छोटे सत्यापित भागों से बनते हैं, इसलिए सक्रिय कॉन्टेक्स्ट सिस्टम बढ़ने पर भी सपाट रहता है।
+- कॉपी-ऑन-राइट स्टेट ट्री विश्व स्टेट और मॉडल मेमोरी को साथ-साथ रीवाइंड करता है।
+- हार्डवेयर और पिक्सेल फ़ीडबैक मॉडल को वास्तविकता के विरुद्ध अपने काम की जाँच करने देते हैं, और समाप्त टूल्स मॉडल के बिना स्टैंडअलोन चलते हैं।
+
+**नुकसान**
+
+- स्थानीय तर्कशक्ति आपके RAM और VRAM पर निर्भर करती है।
+- मल्टी-GPU टेंसर पैरेललिज़्म और `K=2 MTP` CUDA-ग्राफ कर्नेल NVIDIA `sm_80` से `sm_120` तक लक्ष्यित हैं।
+- `--vulkan` एकल-GPU क्वांटाइज़्ड डेंस और `Qwen4` MoE मॉडल को Vulkan 1.0+ और MoltenVK पर चलाता है।
+- टूल्स शुद्ध `WASIp2` कंपोनेंट हैं, न कि mutable डेस्कटॉप GUI ऐप्स या ambient होस्ट शेल स्क्रिप्ट्स के रैपर।
+- सीधे `/dev` हार्डवेयर बस बाइंडिंग (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) को Linux की आवश्यकता होती है।
+
+## भाषाएँ
+
+CLI, इंटरैक्टिव सत्र, लूपबैक UI इंडेक्स, और README 12 भाषाओं में उपलब्ध हैं: अंग्रेज़ी, चीनी (सरलीकृत), स्पेनिश, हिन्दी, अरबी (RTL UI लेआउट के साथ), पुर्तगाली, बांग्ला, रूसी, जापानी, कोरियाई, फ्रेंच, और जर्मन। Askel डिफ़ॉल्ट रूप से `ASKEL_LANG` / `LC_ALL` / `LANG` का पालन करता है, या CLI पर `--lang <code>` और सत्र के भीतर `/lang <code>` ले सकता है।
+
+किसी वाक्य को सुधारने या स्थानीय Rust बिल्ड के बिना नई भाषा शुरू करने के लिए, [अनुवाद पेज](../translate.html) खोलें; संपादन सीधे GitHub के पुल-रिक्वेस्ट एडिटर को भेजे जाते हैं। विवरण के लिए देखें [Languages and translation](../i18n.md)।
+
+## प्रमाण, भरोसा, और लाइसेंस
+
+- **टूल प्रमाण क्या जांचते हैं:** प्रत्येक पंजीकृत टूल निर्धारक इनपुट/आउटपुट रिग्रेशन केस, वैकल्पिक `QuickCheck` प्रॉपर्टी नियम (`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`) के साथ काउंटर-एक्ज़ाम्पल सिकुड़ना, स्थैतिक `0`-net/`0`-FS WASI इम्पोर्ट वेरिफिकेशन, सीमित फ़्यूल, और NIST FIPS 204 `ML-DSA-65` पोस्ट-क्वांटम सिग्नेचर। ये गेट्स रिग्रेशन, पैनिक, और क्षमता लीक को पकड़ते हैं, न कि पूर्ण औपचारिक विशिष्टता समानता को सिद्ध करते हैं।
+- **कार्ट्रिज भरोसा:** `askel unpack <file.ask>` `ML-DSA-65` + SHA-256 इंटेग्रिटी को सत्यापित करता है, डिफ़ॉल्ट रूप से अज्ञात बाहरी कुंजियों को अस्वीकार करता है (`UntrustedAuthor`; `--trust-pubkey <64hex>` से पास करें), हर बंडल टेस्ट को `hw_bus = None` के साथ पुनः चलाता है, और कभी भी ambient हार्डवेयर एक्सेस नहीं देता। हार्डवेयर एक्सेस रन-टाइम पर स्पष्ट रहता है।
+- **लाइसेंस सीमा:** Askel होस्ट रनटाइम `AGPL-3.0-or-later` है। स्वतंत्र `.wasm` टूल्स और `.ask` कार्ट्रिज जिन्हें आप बनाते और मानक `WASIp2` / stdio इंटरफ़ेस के माध्यम से आदान-प्रदान करते हैं, आपके चुने हुए लाइसेंस के तहत होते हैं।
+
+Copyright (C) 2026 GlassOnTin. पढ़ें [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verification V1-V65](../../forge/verification/), [NOTICE](../../NOTICE), और [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

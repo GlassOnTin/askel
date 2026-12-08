@@ -41,6 +41,7 @@ use askel_serve::context_mgmt::resolve_auto_compact_threshold;
 use askel_serve::cpu_mux::CpuWorkspaceManager;
 use askel_serve::hw_bus::is_hw_bus_spec;
 use askel_serve::hw_setting::build_detailed_hw_scan_report;
+use askel_serve::i18n;
 use askel_serve::line_editor::{default_history_path, LineEditor, ReadOutcome};
 use askel_serve::model_catalog::{
     auto_select_model_and_backend, build_pull_plan, execute_pull_plan,
@@ -119,28 +120,29 @@ impl Default for CliConfig {
 
 fn print_main_help() {
     println!(
-        "askel {VERSION} - resident tensor workspace runtime\n\
+        "{}\n\
          \n\
-         Usage:\n\
-         \x20 askel [dir]                 open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)\n\
-         \x20 askel tour [--no-gfx|--blocks] zero-model capability tour (--blocks renders ANSI art; use `askel tool list` for inventory)\n\
-         \x20 askel models [--all]        inspect hardware fit, local models (#1..#N), and Qwen presets\n\
-         \x20 askel pull <preset|url>     download a curated Qwen GGUF (supports multi-shard & --dry-run)\n\
-         \x20 askel tool <subcmd...>      list, find, forge, sdk, pipe, run, inspect, verify, rollback, rm, blob-put, blobs, import\n\
-         \x20 askel pack <tool...>        export a signed single-file .ask stack cartridge (with CAS + proofs)\n\
-         \x20 askel unpack <file.ask>     verify and import a signed .ask cartridge (0 rustc, 0 MiB VRAM)\n\
-         \x20 askel cartridge <inspect..> inspect, pack, or unpack signed .ask stack cartridges\n\
-         \x20 askel verify [tool|ask]     re-verify ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox proofs on demand\n\
-         \x20 askel hw                    passive /sys hardware capability scan (0 /dev opens)\n\
-         \x20 askel trace <img.png|ppm>   trace raster image into editable SVG at 0 MiB VRAM (Unlimited-SVG)\n\
-         \x20 askel ui [--root <tool>]    serve self-hosted WASIp2 web interface on 127.0.0.1 (0 host HTML chrome)\n\
-         \x20 askel gfx <tool> [args]     run a shared WASIp2 graphical app in terminal (0 MiB VRAM)\n\
-         \x20 askel demo [--auto]         guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)\n\
-         \x20 askel test [dir]            run contained bwrap `cargo test --offline` (no model needed)\n\
-         \x20 askel ask <prompt...>       stream a single answer against the current workspace\n\
-         \x20 askel doctor                check bwrap, rustc, containment, wasm, models, and GPUs\n\
+         {}\n\
+         \x20 askel [dir]                 {}\n\
+         \x20 askel tour [--no-gfx|--blocks] {}\n\
+         \x20 askel models [--all]        {}\n\
+         \x20 askel pull <preset|url>     {}\n\
+         \x20 askel tool <subcmd...>      {}\n\
+         \x20 askel pack <tool...>        {}\n\
+         \x20 askel unpack <file.ask>     {}\n\
+         \x20 askel cartridge <inspect..> {}\n\
+         \x20 askel verify [tool|ask]     {}\n\
+         \x20 askel hw                    {}\n\
+         \x20 askel trace <img.png|ppm>   {}\n\
+         \x20 askel ui [--root <tool>]    {}\n\
+         \x20 askel gfx <tool> [args]     {}\n\
+         \x20 askel demo [--auto]         {}\n\
+         \x20 askel test [dir]            {}\n\
+         \x20 askel ask <prompt...>       {}\n\
+         \x20 askel doctor                {}\n\
+         \x20 askel lang [code|auto]      {}\n\
          \n\
-         Options:\n\
+         {}\n\
          \x20 --auto, --auto-model        auto-select best Qwen model & backend (GPU sm_120 vs CPU) for this host\n\
          \x20 --gpu                       use NVIDIA CUDA qwen4exp backend (auto 3-GPU/2-GPU/1-GPU) instead of 0 MiB VRAM CPU\n\
          \x20 --gpus <list>               explicit NVIDIA GPU ordinals (e.g. 0, 0,2, or 0,1,2; implies --gpu)\n\
@@ -154,15 +156,40 @@ fn print_main_help() {
          \x20 --state-dir <dir>           session directory (default: ~/.local/state/askel/sessions)\n\
          \x20 --pipe-in <tool[@hw:*]>     bind a WASIp2 input pipe for `/listen` (e.g. ears@hw:mic)\n\
          \x20 --pipe-out <tool[@hw:*]>    bind a WASIp2 output pipe on replies (e.g. voice@hw:pcm)\n\
+         \x20 --lang <code|auto>          {}\n\
          \x20 --no-save                   disable automatic NVMe session save/wake\n\
-         \x20 -h, --help                  show help\n\
-         \x20 -V, --version               show version"
+         \x20 -h, --help                  {}\n\
+         \x20 -V, --version               {}",
+        i18n::tr_fmt("cli_help_tagline", &[("version", VERSION)]),
+        i18n::tr("cli_help_usage_heading"),
+        i18n::tr("cli_help_cmd_open"),
+        i18n::tr("cli_help_cmd_tour"),
+        i18n::tr("cli_help_cmd_models"),
+        i18n::tr("cli_help_cmd_pull"),
+        i18n::tr("cli_help_cmd_tool"),
+        i18n::tr("cli_help_cmd_pack"),
+        i18n::tr("cli_help_cmd_unpack"),
+        i18n::tr("cli_help_cmd_cartridge"),
+        i18n::tr("cli_help_cmd_verify"),
+        i18n::tr("cli_help_cmd_hw"),
+        i18n::tr("cli_help_cmd_trace"),
+        i18n::tr("cli_help_cmd_ui"),
+        i18n::tr("cli_help_cmd_gfx"),
+        i18n::tr("cli_help_cmd_demo"),
+        i18n::tr("cli_help_cmd_test"),
+        i18n::tr("cli_help_cmd_ask"),
+        i18n::tr("cli_help_cmd_doctor"),
+        i18n::tr("cli_help_cmd_lang"),
+        i18n::tr("cli_help_options_heading"),
+        i18n::tr("cli_help_opt_lang"),
+        i18n::tr("cli_help_opt_help"),
+        i18n::tr("cli_help_opt_version"),
     );
 }
 
 fn print_slash_help() {
     println!(
-        "Commands (plain text streams directly to ask with resident WASIp2 tools):\n\
+        "{}\n\
          \x20 /models | /model <#|name>   inspect hardware fit or live-swap Qwen model (keeps ledgers & tools)\n\
          \x20 /open <dir> [--untrusted]   open another workspace (parks current to DDR5)\n\
          \x20 /switch <name>              instant DDR5 workspace switch\n\
@@ -179,13 +206,39 @@ fn print_slash_help() {
          \x20 /pipe [in|out <tool> [hw:*]] bind WASIp2 input (`/listen`) or output I/O pipes (e.g. hw:mic / hw:pcm)\n\
          \x20 /gfx <tool> [proto] [path]  interactive terminal graphics (kitty|iterm2|sixel|blocks + touch)\n\
          \x20 /ui [tool [path] | stop]    serve interactive WASIp2 UI & /stream/<tool> video on 127.0.0.1\n\
+         \x20 /lang [code|auto]           {}\n\
          \x20 /compact [keep_steps]       fold older tool dumps while keeping turns & WASIp2 tools\n\
          \x20 /clear | /reset             reset KV+SSM context in place (keeps /fork worktree & WASIp2 tools)\n\
          \x20 /drop [name]                release workspace and prune unpromoted worktree\n\
          \x20 /fix <task>                 run contained WASIp2 coding agent (--gpu)\n\
-         \x20 /quit                       auto-save sessions and exit\n\
-         Keys: Up/Down history · Ctrl-R reverse search · Tab complete · Left/Right/Home/End/Ctrl-A/E/U/K/W/L"
+         \x20 /quit                       {}\n\
+         {}",
+        i18n::tr("repl_help_heading"),
+        i18n::tr("repl_help_lang"),
+        i18n::tr("repl_help_quit"),
+        i18n::tr("repl_help_keys"),
     );
+}
+
+fn handle_lang_request(arg: Option<&str>) -> Result<(), String> {
+    match arg {
+        None | Some("list") => {
+            print!("{}", i18n::format_locales_list());
+            Ok(())
+        }
+        Some(pref) => {
+            let code = i18n::try_set_language_pref(pref)?;
+            let info = i18n::active_locale_info();
+            println!(
+                "{}",
+                i18n::tr_fmt(
+                    "cli_lang_switched",
+                    &[("code", code), ("name", info.native_name)]
+                )
+            );
+            Ok(())
+        }
+    }
 }
 
 fn print_tool_event(trace: &str) {
@@ -212,7 +265,7 @@ fn format_auto_compact_label(is_gpu: bool) -> String {
 
 fn handle_tools_subcommand(store: Option<&WasmToolStore>, sub: &ToolsSubcommand) {
     let Some(store) = store else {
-        println!("shared WASIp2 tool store unavailable");
+        println!("{}", i18n::tr("repl_tool_store_unavailable"));
         return;
     };
     match sub {
@@ -422,7 +475,7 @@ fn handle_gfx_command(
     active_ws_root: Option<&Path>,
 ) {
     let Some(store) = store else {
-        eprintln!("shared WASIp2 tool store unavailable");
+        eprintln!("{}", i18n::tr("repl_tool_store_unavailable"));
         return;
     };
     let parsed_proto = match proto_opt {
@@ -537,7 +590,10 @@ fn probe_systemd_scope_available() -> bool {
 }
 
 fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
-    println!("askel {VERSION} · doctor (0 MiB VRAM)");
+    println!(
+        "{}",
+        i18n::tr_fmt("doctor_banner", &[("version", VERSION)])
+    );
 
     let repo_root = discover_repo_root();
     let pin = repo_root
@@ -1140,8 +1196,9 @@ impl CpuSession {
             );
         }
         println!(
-            "workspace: {ws_name}{branch} · {toks} tok · {:.2} s{wake_tag} · type a prompt or /help",
-            elapsed_ms / 1000.0
+            "workspace: {ws_name}{branch} · {toks} tok · {:.2} s{wake_tag} · {}",
+            elapsed_ms / 1000.0,
+            i18n::tr("repl_prompt_hint"),
         );
     }
 
@@ -1215,6 +1272,7 @@ impl CpuSession {
         match cmd {
             SlashCommand::Quit => return Ok(Some(SessionOutcome::Quit)),
             SlashCommand::Help => print_slash_help(),
+            SlashCommand::Lang(arg) => handle_lang_request(arg.as_deref())?,
             SlashCommand::Unknown(msg) => eprintln!("{msg}"),
             SlashCommand::Models => {
                 let hw = HardwareProfile::detect(self.cubin_hint.is_some());
@@ -1306,13 +1364,13 @@ impl CpuSession {
                     .active_name()
                     .and_then(|n| self.mgr.get(n))
                     .map(|w| w.workspace_root.clone())
-                    .ok_or_else(|| "no active workspace".to_string())?;
+                    .ok_or_else(|| i18n::tr("repl_no_active_workspace").to_string())?;
                 run_contained_test_dir(&ws_root, &[])?;
             }
             SlashCommand::Diff => {
                 let d = self.mgr.diff_workspace(None)?;
                 if d.is_clean() {
-                    println!("clean (0 modified files)");
+                    println!("{}", i18n::tr("repl_diff_clean"));
                 } else {
                     println!(
                         "{} dirty file(s):\n{}",
@@ -1821,8 +1879,9 @@ fn run_gpu_session(
         if engine.has_mtp() { " · K=2 MTP" } else { "" }
     );
     println!(
-        "workspace: {ws_name}{branch} · {toks} tok · {:.2} s{wake_tag} · type a prompt or /help",
-        ms / 1000.0
+        "workspace: {ws_name}{branch} · {toks} tok · {:.2} s{wake_tag} · {}",
+        ms / 1000.0,
+        i18n::tr("repl_prompt_hint"),
     );
 
     let mut io_pipes =
@@ -1869,6 +1928,10 @@ fn run_gpu_session(
             SlashCommand::Quit => Ok(Some(SessionOutcome::Quit)),
             SlashCommand::Help => {
                 print_slash_help();
+                Ok(None)
+            }
+            SlashCommand::Lang(arg) => {
+                handle_lang_request(arg.as_deref())?;
                 Ok(None)
             }
             SlashCommand::Unknown(msg) => {
@@ -1938,7 +2001,7 @@ fn run_gpu_session(
             SlashCommand::Fork(label) => {
                 let parent = mgr
                     .active_name()
-                    .ok_or_else(|| "no active workspace".to_string())?
+                    .ok_or_else(|| i18n::tr("repl_no_active_workspace").to_string())?
                     .to_string();
                 let m = mgr.fork_sub_branch(&parent, &label, &mut engine, &mut pools)?;
                 println!(
@@ -1952,14 +2015,14 @@ fn run_gpu_session(
                     .active_name()
                     .and_then(|n| mgr.get(n))
                     .map(|w| w.workspace_root.clone())
-                    .ok_or_else(|| "no active workspace".to_string())?;
+                    .ok_or_else(|| i18n::tr("repl_no_active_workspace").to_string())?;
                 run_contained_test_dir(&root, &[])?;
                 Ok(None)
             }
             SlashCommand::Diff => {
                 let d = mgr.diff_workspace(None)?;
                 if d.is_clean() {
-                    println!("clean (0 modified files)");
+                    println!("{}", i18n::tr("repl_diff_clean"));
                 } else {
                     println!("{} dirty file(s):\n{}", d.total_dirty(), d.unified_diff);
                 }
@@ -2861,7 +2924,25 @@ fn run_single_ask(cfg: &CliConfig, ws_dir: &Path, prompt: &str) -> Result<(), St
 // ---------------------------------------------------------------------------
 
 pub(crate) fn run() -> Result<(), String> {
+    i18n::init_from_env();
     let raw_args: Vec<String> = env::args().skip(1).collect();
+    // Pre-apply `--lang <code>` / `--lang=<code>` so `--lang ja --help` renders in the requested locale.
+    let mut pre = 0usize;
+    while pre < raw_args.len() {
+        if raw_args[pre] == "--" {
+            break;
+        }
+        if raw_args[pre] == "--lang" && pre + 1 < raw_args.len() {
+            i18n::try_set_language_pref(&raw_args[pre + 1])?;
+            pre += 2;
+            continue;
+        }
+        if let Some(val) = raw_args[pre].strip_prefix("--lang=") {
+            i18n::try_set_language_pref(val)?;
+        }
+        pre += 1;
+    }
+
     let mut cfg = CliConfig::default();
     let mut pos: Vec<String> = Vec::new();
     let mut passthrough: Vec<String> = Vec::new();
@@ -2971,6 +3052,15 @@ pub(crate) fn run() -> Result<(), String> {
                 cfg.pipe_out = Some(raw_args[i + 1].clone());
                 i += 2;
             }
+            "--lang" if i + 1 < raw_args.len() => {
+                i18n::try_set_language_pref(&raw_args[i + 1])?;
+                i += 2;
+            }
+            _ if raw_args[i].starts_with("--lang=") => {
+                let val = raw_args[i].trim_start_matches("--lang=");
+                i18n::try_set_language_pref(val)?;
+                i += 1;
+            }
             _ => {
                 pos.push(raw_args[i].clone());
                 i += 1;
@@ -2989,6 +3079,7 @@ pub(crate) fn run() -> Result<(), String> {
                             | "hw"
                             | "ui"
                             | "gfx"
+                            | "lang"
                             | "help"
                     )
                 {
@@ -3198,6 +3289,13 @@ pub(crate) fn run() -> Result<(), String> {
             run_contained_test_dir(&dir, &extra_ref)
         }
         Some("tour") => askel_serve::tour_doctor::run_zero_model_tour(VERSION, &pos[1..]),
+        Some("lang") | Some("locale") => {
+            if sub_has_help {
+                println!("usage: askel lang [code | auto | list]");
+                return Ok(());
+            }
+            handle_lang_request(pos.get(1).map(String::as_str))
+        }
         Some("demo") => {
             if sub_has_help {
                 println!("usage: askel demo [--auto]");

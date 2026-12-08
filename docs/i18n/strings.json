@@ -1,0 +1,1379 @@
+{
+ "locales": [
+  "ar",
+  "bn",
+  "de",
+  "es",
+  "fr",
+  "hi",
+  "ja",
+  "ko",
+  "pt",
+  "ru",
+  "zh"
+ ],
+ "modules": [
+  {
+   "module": "CLI Help",
+   "path": "locales/en.json",
+   "strings": [
+    {
+     "name": "cli_help_cmd_ask",
+     "en": "stream a single answer against the current workspace",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "تدفق إجابة واحدة مقابل مساحة العمل الحالية",
+      "bn": "বর্তমান ওয়ার্কস্পেসের বিরুদ্ধে একক উত্তর স্ট্রিম করুন",
+      "de": "eine einzelne Antwort im aktuellen Arbeitsbereich streamen",
+      "es": "transmitir una única respuesta contra el espacio de trabajo actual",
+      "fr": "diffuser une réponse unique dans l'espace de travail actuel",
+      "hi": "वर्तमान कार्यस्थल के विरुद्ध एकल उत्तर को स्ट्रीम करें",
+      "ja": "現在のワークスペースに対して単一の回答をストリームする",
+      "ko": "현재 작업공간에 대해 단일 답변을 스트리밍합니다",
+      "pt": "transmitir uma única resposta no workspace atual",
+      "ru": "получить один ответ в текущем рабочем пространстве",
+      "zh": "对当前工作区进行单次答案流式输出"
+     }
+    },
+    {
+     "name": "cli_help_cmd_cartridge",
+     "en": "inspect, pack, or unpack signed .ask stack cartridges",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "فحص أو تعبئة أو فك تعبئة خرطوشات .ask الموقعة",
+      "bn": "সই করা .ask স্ট্যাক কার্ট্রিজ পরিদর্শন, প্যাক বা আনপ্যাক করুন",
+      "de": "signierte .ask-Stack-Cartridges inspizieren, packen oder entpacken",
+      "es": "inspeccionar, empaquetar o desempaquetar cartuchos .ask firmados",
+      "fr": "inspecter, empaqueter ou désémpaqueter des cartouches .ask signées",
+      "hi": "हस्ताक्षरित .ask स्टैक कार्ट्रिज को निरीक्षण, पैक या अनपैक करें",
+      "ja": "署名済み .ask スタックカートリッジを検査、パック、またはアンパックする",
+      "ko": ".ask 스택 카트리지를 검사, 패키징 또는 언패키징합니다",
+      "pt": "inspecionar, empacotar ou desempacotar cartuchos .ask assinados",
+      "ru": "просмотреть, упаковать или распаковать подписанные .ask-стековые картриджи",
+      "zh": "检查、打包或解包已签名的 .ask 堆栈卡带"
+     }
+    },
+    {
+     "name": "cli_help_cmd_demo",
+     "en": "guided disposable tour (open, switch, ask, fork, bwrap test, rollback, promote)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "جولة إرشادية مؤقتة (فتح، تبديل، سؤال، تفرع، اختبار bwrap، استعادة، ترقية)",
+      "bn": "নির্দেশিত একবার ব্যবহারযোগ্য ট্যুর (open, switch, ask, fork, bwrap test, rollback, promote)",
+      "de": "geführte Einweg-Tour (open, switch, ask, fork, bwrap-Test, rollback, promote)",
+      "es": "tour guiado desechable (open, switch, ask, fork, bwrap test, rollback, promote)",
+      "fr": "tour guidé jetable (open, switch, ask, fork, test bwrap, rollback, promote)",
+      "hi": "मार्गदर्शित अस्थायी टूर (open, switch, ask, fork, bwrap test, rollback, promote)",
+      "ja": "ガイド付き使い捨てツアー（open、switch、ask、fork、bwrap test、rollback、promote）",
+      "ko": "가이드형 일회성 투어 (open, switch, ask, fork, bwrap test, rollback, promote)",
+      "pt": "tour guiado descartável (open, switch, ask, fork, teste bwrap, rollback, promote)",
+      "ru": "пошаговый одноразовый тур (open, switch, ask, fork, bwrap test, rollback, promote)",
+      "zh": "引导式一次性演示（打开、切换、提问、分叉、bwrap 测试、回滚、提升）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_doctor",
+     "en": "check bwrap, rustc, containment, wasm, models, and GPUs",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "تحقق من bwrap، rustc، الحاوية، wasm، النماذج، ووحدات معالجة الرسوميات",
+      "bn": "bwrap, rustc, কন্টেইনমেন্ট, wasm, মডেল এবং GPU পরীক্ষা করুন",
+      "de": "bwrap, rustc, Containment, wasm, Modelle und GPUs prüfen",
+      "es": "verificar bwrap, rustc, contención, wasm, modelos y GPUs",
+      "fr": "vérifier bwrap, rustc, confinement, wasm, modèles et GPU",
+      "hi": "bwrap, rustc, कंटेनमेंट, wasm, मॉडल और GPU की जाँच करें",
+      "ja": "bwrap、rustc、コンテインメント、wasm、モデル、GPU をチェックする",
+      "ko": "bwrap, rustc, 격리, wasm, 모델, GPU 상태를 확인합니다",
+      "pt": "verificar bwrap, rustc, contenção, wasm, modelos e GPUs",
+      "ru": "проверить bwrap, rustc, изоляцию, wasm, модели и GPU",
+      "zh": "检查 bwrap、rustc、容器、wasm、模型和 GPU"
+     }
+    },
+    {
+     "name": "cli_help_cmd_gfx",
+     "en": "run a shared WASIp2 graphical app in terminal (0 MiB VRAM)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "تشغيل تطبيق رسومي WASIp2 مشترك في الطرفية (0 ميجابايت VRAM)",
+      "bn": "টার্মিনালে শেয়ার্ড WASIp2 গ্রাফিক্যাল অ্যাপ চালান (0 MiB VRAM)",
+      "de": "gemeinsame WASIp2-Grafikanwendung im Terminal ausführen (0 MiB VRAM)",
+      "es": "ejecutar una aplicación gráfica WASIp2 compartida en la terminal (0 MiB VRAM)",
+      "fr": "exécuter une application graphique WASIp2 partagée dans le terminal (0 MiB VRAM)",
+      "hi": "टर्मिनल में साझा WASIp2 ग्राफिकल ऐप चलाएँ (0 MiB VRAM)",
+      "ja": "端末内で共有 WASIp2 グラフィカルアプリを実行する（0 MiB VRAM）",
+      "ko": "터미널에서 공유 WASIp2 그래픽 앱을 실행합니다 (0 MiB VRAM)",
+      "pt": "executar um aplicativo gráfico WASIp2 compartilhado no terminal (0 MiB VRAM)",
+      "ru": "запустить совместное графическое приложение WASIp2 в терминале (0 MiB VRAM)",
+      "zh": "在终端运行共享的 WASIp2 图形应用（0 MiB VRAM）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_hw",
+     "en": "passive /sys hardware capability scan (0 /dev opens)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "مسح قدرة الأجهزة عبر /sys بشكل سلبي (0 فتحات /dev)",
+      "bn": "প্যাসিভ /sys হার্ডওয়্যার সক্ষমতা স্ক্যান (0 /dev ওপেন)",
+      "de": "passiver /sys-Hardware-Fähigkeitsscan (0 /dev-Öffnungen)",
+      "es": "escaneo pasivo de capacidad de hardware /sys (0 aperturas de /dev)",
+      "fr": "analyse passive des capacités matérielles /sys (0 ouvertures /dev)",
+      "hi": "निष्क्रिय /sys हार्डवेयर क्षमता स्कैन (0 /dev खुले)",
+      "ja": "受動的な /sys ハードウェア機能スキャン（0 /dev オープン）",
+      "ko": "수동 /sys 하드웨어 기능 스캔 (0 /dev 열림)",
+      "pt": "varredura passiva de capacidade de hardware /sys (0 aberturas de /dev)",
+      "ru": "пассивное сканирование возможностей оборудования /sys (0 открытых /dev)",
+      "zh": "被动 /sys 硬件能力扫描（0 次 /dev 打开）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_lang",
+     "en": "list or switch interface language (12 locales; auto-detects ASKEL_LANG / LANG)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "قائمة أو تبديل لغة الواجهة (12 لغة؛ يكتشف تلقائيًا ASKEL_LANG / LANG)",
+      "bn": "ইন্টারফেস ভাষা তালিকা বা পরিবর্তন করুন (12 লোকেল; ASKEL_LANG / LANG স্বয়ংক্রিয়ভাবে সনাক্ত করে)",
+      "de": "Schnittstellensprache auflisten oder wechseln (12 Locale; erkennt ASKEL_LANG / LANG automatisch)",
+      "es": "listar o cambiar el idioma de la interfaz (12 locales; detecta automáticamente ASKEL_LANG / LANG)",
+      "fr": "lister ou changer la langue de l'interface (12 locales ; détection automatique de ASKEL_LANG / LANG)",
+      "hi": "इंटरफ़ेस भाषा सूचीबद्ध या बदलें (12 स्थानीय; auto-detects ASKEL_LANG / LANG)",
+      "ja": "インターフェース言語を一覧表示または切替（12 ロケール；ASKEL_LANG / LANG を自動検出）",
+      "ko": "인터페이스 언어를 나열하거나 전환합니다 (12개 로케일; ASKEL_LANG / LANG 자동 감지)",
+      "pt": "listar ou mudar o idioma da interface (12 localidades; detecta automaticamente ASKEL_LANG / LANG)",
+      "ru": "вывести список или переключить язык интерфейса (12 локалей; автоопределение ASKEL_LANG / LANG)",
+      "zh": "列出或切换界面语言（12 种语言；自动检测 ASKEL_LANG / LANG）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_models",
+     "en": "inspect hardware fit, local models (#1..#N), and Qwen presets",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "فحص توافق الأجهزة، النماذج المحلية (#1..#N)، وإعدادات Qwen المسبقة",
+      "bn": "হার্ডওয়্যার ফিট, লোকাল মডেল (#1..#N) এবং Qwen প্রিসেট পরিদর্শন করুন",
+      "de": "Hardware-Fit, lokale Modelle (#1..#N) und Qwen-Voreinstellungen inspizieren",
+      "es": "inspeccionar ajuste de hardware, modelos locales (#1..#N) y preajustes Qwen",
+      "fr": "inspecter l'adéquation matérielle, les modèles locaux (#1..#N) et les préréglages Qwen",
+      "hi": "हार्डवेयर फिट, स्थानीय मॉडल (#1..#N) और Qwen प्रीसेट देखें",
+      "ja": "ハードウェア適合性、ローカルモデル（#1..#N）、および Qwen プリセットを検査する",
+      "ko": "하드웨어 적합도, 로컬 모델(#1..#N), Qwen 프리셋을 검사합니다",
+      "pt": "inspecionar adequação de hardware, modelos locais (#1..#N) e predefinições Qwen",
+      "ru": "просмотреть соответствие оборудования, локальные модели (#1..#N) и пресеты Qwen",
+      "zh": "检查硬件匹配、本地模型（#1..#N）以及 Qwen 预设"
+     }
+    },
+    {
+     "name": "cli_help_cmd_open",
+     "en": "open workspace interactively (0 MiB VRAM CPU default; --auto picks best for hw)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "فتح مساحة العمل تفاعليًا (0 ميجابايت VRAM CPU افتراضي؛ --auto يختار الأنسب للجهاز)",
+      "bn": "ইন্টারেক্টিভভাবে ওয়ার্কস্পেস খুলুন (0 MiB VRAM CPU ডিফল্ট; --auto হার্ডওয়্যারের জন্য সর্বোত্তম বেছে নেয়)",
+      "de": "Arbeitsbereich interaktiv öffnen (0 MiB VRAM, CPU-Standard; --auto wählt das Beste für die HW)",
+      "es": "abrir espacio de trabajo interactivamente (0 MiB VRAM, CPU por defecto; --auto elige lo mejor para el hardware)",
+      "fr": "ouvrir l'espace de travail de façon interactive (0 MiB VRAM, CPU par défaut ; --auto choisit le meilleur pour le matériel)",
+      "hi": "इंटरैक्टिव रूप से कार्यस्थल खोलें (0 MiB VRAM CPU डिफ़ॉल्ट; --auto हार्डवेयर के लिये सर्वोत्तम चुनता है)",
+      "ja": "対話的にワークスペースを開く（0 MiB VRAM CPU デフォルト；--auto がハードウェアに最適なものを選択）",
+      "ko": "작업공간을 대화형으로 엽니다 (0 MiB VRAM CPU 기본; --auto 가 하드웨어에 가장 적합한 옵션을 선택)",
+      "pt": "abrir workspace interativamente (0 MiB VRAM, CPU padrão; --auto escolhe o melhor para o hardware)",
+      "ru": "интерактивно открыть рабочее пространство (по умолчанию 0 MiB VRAM, CPU; --auto выбирает лучшее для оборудования)",
+      "zh": "交互式打开工作区（默认 0 MiB VRAM CPU；--auto 自动选择最佳硬件）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_pack",
+     "en": "export a signed single-file .ask stack cartridge (with CAS + proofs)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "تصدير خرطوشة .ask موقعة بملف واحد (مع CAS + إثباتات)",
+      "bn": "সই করা একক-ফাইল .ask স্ট্যাক কার্ট্রিজ এক্সপোর্ট করুন (CAS + প্রুফ সহ)",
+      "de": "ein signiertes Einzeldatei-.ask-Stack-Cartridge exportieren (mit CAS + Proofs)",
+      "es": "exportar un cartucho .ask de un solo archivo firmado (con CAS + pruebas)",
+      "fr": "exporter une cartouche .ask empilée à fichier unique signée (avec CAS + preuves)",
+      "hi": "हस्ताक्षरित एकल-फ़ाइल .ask स्टैक कार्ट्रिज निर्यात करें (CAS + प्रमाणों के साथ)",
+      "ja": "署名済み単一ファイル .ask スタックカートリッジをエクスポートする（CAS + 証明付き）",
+      "ko": "서명된 단일 파일 .ask 스택 카트리지를 내보냅니다 (CAS + 증명 포함)",
+      "pt": "exportar um cartucho de pilha .ask de arquivo único assinado (com CAS + provas)",
+      "ru": "экспортировать подписанный однофайловый .ask-стековый картридж (с CAS + доказательствами)",
+      "zh": "导出已签名的单文件 .ask 堆栈卡带（含 CAS + 证明）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_pull",
+     "en": "download a curated Qwen GGUF (supports multi-shard & --dry-run)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "تنزيل Qwen GGUF منسق (يدعم التجزئة المتعددة و--dry-run)",
+      "bn": "একটি কিউরেটেড Qwen GGUF ডাউনলোড করুন (মাল্টি-শার্ড ও --dry-run সমর্থন করে)",
+      "de": "kuratiertes Qwen-GGUF herunterladen (unterstützt Multi-Shard & --dry-run)",
+      "es": "descargar un GGUF Qwen curado (compatible con multi-shard y --dry-run)",
+      "fr": "télécharger un GGUF Qwen sélectionné (prend en charge le multi-fragment & --dry-run)",
+      "hi": "क्यूरेटेड Qwen GGUF डाउनलोड करें (बहु-शार्ड और --dry-run का समर्थन करता है)",
+      "ja": "キュレーションされた Qwen GGUF をダウンロードする（マルチシャード & --dry-run 対応）",
+      "ko": "큐엔(Qwen) GGUF를 다운로드합니다 (멀티 샤드 및 --dry-run 지원)",
+      "pt": "baixar um Qwen GGUF curado (suporta multi-fragmento e --dry-run)",
+      "ru": "скачать отобранный Qwen GGUF (поддерживает мульти-шард и --dry-run)",
+      "zh": "下载精选的 Qwen GGUF（支持多分片及 --dry-run）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_test",
+     "en": "run contained bwrap `cargo test --offline` (no model needed)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "تشغيل اختبار bwrap المحتوى `cargo test --offline` (بدون نموذج مطلوب)",
+      "bn": "কন্টেইন্ড bwrap `cargo test --offline` চালান (মডেল দরকার নেই)",
+      "de": "eingebetteten bwrap-`cargo test --offline` ausführen (kein Modell nötig)",
+      "es": "ejecutar `cargo test --offline` contenido en bwrap (no se necesita modelo)",
+      "fr": "exécuter le bwrap contenu `cargo test --offline` (pas de modèle requis)",
+      "hi": "निहित bwrap `cargo test --offline` चलाएँ (कोई मॉडल आवश्यक नहीं)",
+      "ja": "bwrap 内で `cargo test --offline` を実行する（モデル不要）",
+      "ko": "격리된 bwrap `cargo test --offline`을 실행합니다 (모델 불필요)",
+      "pt": "executar teste bwrap contido `cargo test --offline` (sem modelo necessário)",
+      "ru": "запустить изолированный bwrap `cargo test --offline` (модель не требуется)",
+      "zh": "在受限的 bwrap 环境中运行 `cargo test --offline`（无需模型）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_tool",
+     "en": "list, find, forge, sdk, pipe, run, inspect, verify, rollback, rm, blob-put, blobs, import",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "قائمة، بحث، صُنع، sdk، أنابيب، تشغيل، فحص، تحقق، استعادة، حذف، blob-put، blobs، استيراد",
+      "bn": "list, find, forge, sdk, pipe, run, inspect, verify, rollback, rm, blob-put, blobs, import",
+      "de": "auflisten, finden, schmieden, SDK, pipe, ausführen, inspizieren, verifizieren, rollback, rm, blob-put, blobs, importieren",
+      "es": "listar, buscar, forjar, sdk, pipe, run, inspect, verify, rollback, rm, blob-put, blobs, import",
+      "fr": "lister, trouver, forger, sdk, pipe, exécuter, inspecter, vérifier, rollback, rm, blob-put, blobs, importer",
+      "hi": "सूची, खोज, फ़ोर्ज, sdk, pipe, run, inspect, verify, rollback, rm, blob-put, blobs, import",
+      "ja": "list、find、forge、sdk、pipe、run、inspect、verify、rollback、rm、blob-put、blobs、import",
+      "ko": "목록, 검색, 제작, SDK, 파이프, 실행, 검사, 검증, 롤백, 삭제, blob-put, blobs, 가져오기",
+      "pt": "listar, buscar, forjar, sdk, pipe, run, inspect, verify, rollback, rm, blob-put, blobs, import",
+      "ru": "list, find, forge, sdk, pipe, run, inspect, verify, rollback, rm, blob-put, blobs, import",
+      "zh": "列出、查找、锻造、sdk、管道、运行、检查、验证、回滚、删除、blob-put、blobs、导入"
+     }
+    },
+    {
+     "name": "cli_help_cmd_tour",
+     "en": "zero-model capability tour (--blocks renders ANSI art; use `askel tool list` for inventory)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "جولة قدرة بلا نموذج (--blocks يرسم فن ANSI؛ استخدم `askel tool list` للجرد)",
+      "bn": "শূন্য-মডেল সক্ষমতা ট্যুর (--blocks ANSI আর্ট রেন্ডার করে; ইনভেন্টরির জন্য `askel tool list` ব্যবহার করুন)",
+      "de": "Zero-Model-Fähigkeitstour (--blocks rendert ANSI-Kunst; `askel tool list` für Inventar)",
+      "es": "tour de capacidad sin modelo (--blocks genera arte ANSI; use `askel tool list` para inventario)",
+      "fr": "tour de capacité zéro-modèle (--blocks rend de l'art ANSI ; utilisez `askel tool list` pour l'inventaire)",
+      "hi": "शून्य-मॉडल क्षमता टूर (--blocks ANSI कला रेंडर करता है; इन्वेंट्री के लिये `askel tool list` उपयोग करें)",
+      "ja": "ゼロモデル機能ツアー（--blocks で ANSI アートを描画；在庫は `askel tool list` で確認）",
+      "ko": "무모델 기능 투어 (--blocks 로 ANSI 아트 렌더링; `askel tool list` 로 인벤토리 확인)",
+      "pt": "tour de capacidade zero-modelo (--blocks renderiza arte ANSI; use `askel tool list` para inventário)",
+      "ru": "тур без модели (--blocks рендерит ANSI-арт; используйте `askel tool list` для инвентаря)",
+      "zh": "零模型能力演示（--blocks 渲染 ANSI 艺术；使用 `askel tool list` 查看清单）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_trace",
+     "en": "trace raster image into editable SVG at 0 MiB VRAM (Unlimited-SVG)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "تتبع صورة نقطية إلى SVG قابل للتحرير عند 0 ميجابايت VRAM (Unlimited-SVG)",
+      "bn": "রাস্টার ইমেজকে সম্পাদনাযোগ্য SVG-তে ট্রেস করুন 0 MiB VRAM-এ (Unlimited-SVG)",
+      "de": "Rasterbild in editierbares SVG bei 0 MiB VRAM nachverfolgen (Unlimited-SVG)",
+      "es": "trazar imagen raster a SVG editable con 0 MiB VRAM (Unlimited-SVG)",
+      "fr": "tracer une image raster en SVG éditable à 0 MiB VRAM (Unlimited-SVG)",
+      "hi": "रास्टर छवि को संपादन योग्य SVG में ट्रेस करें (0 MiB VRAM, Unlimited-SVG)",
+      "ja": "ラスタ画像を編集可能な SVG にトレース（0 MiB VRAM、Unlimited-SVG）",
+      "ko": "래스터 이미지를 편집 가능한 SVG로 변환합니다 (0 MiB VRAM, Unlimited-SVG)",
+      "pt": "rastrear imagem raster em SVG editável com 0 MiB VRAM (Unlimited-SVG)",
+      "ru": "трассировать растровое изображение в редактируемый SVG при 0 MiB VRAM (Unlimited-SVG)",
+      "zh": "将光栅图像追踪为可编辑 SVG（0 MiB VRAM，Unlimited-SVG）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_ui",
+     "en": "serve self-hosted WASIp2 web interface on 127.0.0.1 (0 host HTML chrome)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "استضافة واجهة ويب WASIp2 محلية على 127.0.0.1 (0 مستضيف HTML كروم)",
+      "bn": "127.0.0.1-এ স্ব-হোস্টেড WASIp2 ওয়েব ইন্টারফেস সার্ভ করুন (0 হোস্ট HTML ক্রোম)",
+      "de": "selbstgehostete WASIp2-Weboberfläche auf 127.0.0.1 bereitstellen (0 Host-HTML-Chrome)",
+      "es": "servir interfaz web WASIp2 auto-alojada en 127.0.0.1 (0 host HTML chrome)",
+      "fr": "servir l'interface web WASIp2 auto-hébergée sur 127.0.0.1 (0 hôte HTML chrome)",
+      "hi": "127.0.0.1 पर स्वयं-होस्टेड WASIp2 वेब इंटरफ़ेस सर्व करें (0 host HTML chrome)",
+      "ja": "127.0.0.1 上で自己ホスト型 WASIp2 Web インターフェースを提供（0 ホスト HTML Chrome）",
+      "ko": "127.0.0.1에서 자체 호스팅 WASIp2 웹 인터페이스를 제공합니다 (0 호스트 HTML 크롬)",
+      "pt": "servir interface web WASIp2 auto-hospedada em 127.0.0.1 (0 host HTML chrome)",
+      "ru": "развернуть самохостинг веб-интерфейса WASIp2 на 127.0.0.1 (0 host HTML chrome)",
+      "zh": "在 127.0.0.1 上提供自托管的 WASIp2 Web 界面（0 主机 HTML Chrome）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_unpack",
+     "en": "verify and import a signed .ask cartridge (0 rustc, 0 MiB VRAM)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "تحقق واستورد خرطوشة .ask موقعة (0 rustc، 0 ميجابايت VRAM)",
+      "bn": "সই করা .ask কার্ট্রিজ যাচাই ও ইম্পোর্ট করুন (0 rustc, 0 MiB VRAM)",
+      "de": "signiertes .ask-Cartridge verifizieren und importieren (0 rustc, 0 MiB VRAM)",
+      "es": "verificar e importar un cartucho .ask firmado (0 rustc, 0 MiB VRAM)",
+      "fr": "vérifier et importer une cartouche .ask signée (0 rustc, 0 MiB VRAM)",
+      "hi": "हस्ताक्षरित .ask कार्ट्रिज को सत्यापित और आयात करें (0 rustc, 0 MiB VRAM)",
+      "ja": "署名済み .ask カートリッジを検証してインポートする（0 rustc、0 MiB VRAM）",
+      "ko": "서명된 .ask 카트리지를 검증하고 가져옵니다 (0 rustc, 0 MiB VRAM)",
+      "pt": "verificar e importar um cartucho .ask assinado (0 rustc, 0 MiB VRAM)",
+      "ru": "проверить и импортировать подписанный .ask-картридж (0 rustc, 0 MiB VRAM)",
+      "zh": "验证并导入已签名的 .ask 卡带（0 rustc，0 MiB VRAM）"
+     }
+    },
+    {
+     "name": "cli_help_cmd_verify",
+     "en": "re-verify ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox proofs on demand",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "إعادة التحقق من ML-DSA-65 + SHA-256 + 0-net/0-FS + إثباتات الحاوية عند الطلب",
+      "bn": "অনুরোধে ML-DSA-65 + SHA-256 + 0-net/0-FS + স্যান্ডবক্স প্রুফ পুনরায় যাচাই করুন",
+      "de": "ML-DSA-65 + SHA-256 + 0-net/0-FS + Sandbox-Proofs bei Bedarf erneut prüfen",
+      "es": "re-verificar ML-DSA-65 + SHA-256 + 0-net/0-FS + pruebas de sandbox bajo demanda",
+      "fr": "revérifier ML-DSA-65 + SHA-256 + 0-net/0-FS + preuves sandbox à la demande",
+      "hi": "आवश्यकतानुसार ML-DSA-65 + SHA-256 + 0-net/0-FS + सैंडबॉक्स प्रमाणों को पुनः-सत्यापित करें",
+      "ja": "ML-DSA-65 + SHA-256 + 0-net/0-FS + サンドボックス証明をオンデマンドで再検証する",
+      "ko": "요청 시 ML-DSA-65 + SHA-256 + 0-net/0-FS + 샌드박스 증명을 재검증합니다",
+      "pt": "re-verificar provas ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox sob demanda",
+      "ru": "повторно проверить ML-DSA-65 + SHA-256 + 0-net/0-FS + sandbox-доказательства по запросу",
+      "zh": "按需重新验证 ML-DSA-65 + SHA-256 + 0-net/0-FS + 沙箱证明"
+     }
+    },
+    {
+     "name": "cli_help_opt_help",
+     "en": "show help",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "إظهار المساعدة",
+      "bn": "সহায়তা দেখান",
+      "de": "Hilfe anzeigen",
+      "es": "mostrar ayuda",
+      "fr": "afficher l'aide",
+      "hi": "सहायता दिखाएँ",
+      "ja": "ヘルプを表示",
+      "ko": "도움말 표시",
+      "pt": "exibir ajuda",
+      "ru": "показать справку",
+      "zh": "显示帮助"
+     }
+    },
+    {
+     "name": "cli_help_opt_lang",
+     "en": "override interface language (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh, or auto)",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "تجاوز لغة الواجهة (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh أو auto)",
+      "bn": "ইন্টারফেস ভাষা ওভাররাইড করুন (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh, অথবা auto)",
+      "de": "Schnittstellensprache überschreiben (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh oder auto)",
+      "es": "sobrescribir idioma de la interfaz (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh o auto)",
+      "fr": "remplacer la langue de l'interface (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh ou auto)",
+      "hi": "इंटरफ़ेस भाषा अधिलेखित करें (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh, या auto)",
+      "ja": "インターフェース言語を上書きする（en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh, または auto）",
+      "ko": "인터페이스 언어를 강제 지정합니다 (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh, 또는 auto)",
+      "pt": "sobrescrever idioma da interface (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh ou auto)",
+      "ru": "переопределить язык интерфейса (en, ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh или auto)",
+      "zh": "覆盖界面语言（en、ar、bn、de、es、fr、hi、ja、ko、pt、ru、zh，或 auto）"
+     }
+    },
+    {
+     "name": "cli_help_opt_version",
+     "en": "show version",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "إظهار الإصدار",
+      "bn": "সংস্করণ দেখান",
+      "de": "Version anzeigen",
+      "es": "mostrar versión",
+      "fr": "afficher la version",
+      "hi": "संस्करण दिखाएँ",
+      "ja": "バージョン情報を表示",
+      "ko": "버전 표시",
+      "pt": "exibir versão",
+      "ru": "показать версию",
+      "zh": "显示版本"
+     }
+    },
+    {
+     "name": "cli_help_options_heading",
+     "en": "Options:",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "الخيارات:",
+      "bn": "অপশন:",
+      "de": "Optionen:",
+      "es": "Opciones:",
+      "fr": "Options :",
+      "hi": "विकल्प:",
+      "ja": "オプション:",
+      "ko": "옵션:",
+      "pt": "Opções:",
+      "ru": "Опции:",
+      "zh": "选项："
+     }
+    },
+    {
+     "name": "cli_help_tagline",
+     "en": "askel {version} - resident tensor workspace runtime",
+     "comment": "CLI Help",
+     "args": [
+      "{version}"
+     ],
+     "t": {
+      "ar": "askel {version} - وقت تشغيل مساحة عمل موتر سكنية",
+      "bn": "askel {version} - রেসিডেন্ট টেনসর ওয়ার্কস্পেস রানটাইম",
+      "de": "askel {version} – residenter Tensor-Arbeitsbereich-Runtime",
+      "es": "askel {version} - tiempo de ejecución de espacio de trabajo tensor residente",
+      "fr": "askel {version} - runtime d'espace de travail tensoriel résident",
+      "hi": "askel {version} - निवासी टेन्सर कार्यस्थल रनटाइम",
+      "ja": "askel {version} - 常駐テンソルワークスペースランタイム",
+      "ko": "askel {version} - 상주 텐서 작업공간 런타임",
+      "pt": "askel {version} - runtime de workspace tensor residente",
+      "ru": "askel {version} – среда выполнения резидентного тензорного рабочего пространства",
+      "zh": "askel {version} - 常驻张量工作区运行时"
+     }
+    },
+    {
+     "name": "cli_help_usage_heading",
+     "en": "Usage:",
+     "comment": "CLI Help",
+     "args": [],
+     "t": {
+      "ar": "الاستخدام:",
+      "bn": "ব্যবহার:",
+      "de": "Aufruf:",
+      "es": "Uso:",
+      "fr": "Utilisation :",
+      "hi": "उपयोग:",
+      "ja": "使用法:",
+      "ko": "사용법:",
+      "pt": "Uso:",
+      "ru": "Использование:",
+      "zh": "用法："
+     }
+    }
+   ]
+  },
+  {
+   "module": "Language Switcher",
+   "path": "locales/en.json",
+   "strings": [
+    {
+     "name": "cli_lang_header",
+     "en": "Interface languages (active: {active}):",
+     "comment": "Language Switcher",
+     "args": [
+      "{active}"
+     ],
+     "t": {
+      "ar": "لغات الواجهة (النشطة: {active}):",
+      "bn": "ইন্টারফেস ভাষা (সক্রিয়: {active}):",
+      "de": "Schnittstellensprachen (aktiv: {active}):",
+      "es": "Idiomas de la interfaz (activo: {active}):",
+      "fr": "Langues d'interface (active : {active}) :",
+      "hi": "इंटरफ़ेस भाषाएँ (सक्रिय: {active}):",
+      "ja": "インターフェース言語（アクティブ: {active}）:",
+      "ko": "인터페이스 언어 (활성: {active}):",
+      "pt": "Idiomas da interface (ativo: {active}):",
+      "ru": "Языки интерфейса (активный: {active}):",
+      "zh": "界面语言（当前：{active}）："
+     }
+    },
+    {
+     "name": "cli_lang_switched",
+     "en": "language -> {code} ({name})",
+     "comment": "Language Switcher",
+     "args": [
+      "{code}",
+      "{name}"
+     ],
+     "t": {
+      "ar": "اللغة -> {code} ({name})",
+      "bn": "ভাষা -> {code} ({name})",
+      "de": "Sprache -> {code} ({name})",
+      "es": "idioma -> {code} ({name})",
+      "fr": "langue -> {code} ({name})",
+      "hi": "भाषा -> {code} ({name})",
+      "ja": "言語 -> {code}（{name}）",
+      "ko": "언어 -> {code} ({name})",
+      "pt": "idioma -> {code} ({name})",
+      "ru": "язык -> {code} ({name})",
+      "zh": "语言 -> {code}（{name}）"
+     }
+    }
+   ]
+  },
+  {
+   "module": "Interactive Session & REPL",
+   "path": "locales/en.json",
+   "strings": [
+    {
+     "name": "repl_diff_clean",
+     "en": "clean (0 modified files)",
+     "comment": "Interactive Session & REPL",
+     "args": [],
+     "t": {
+      "ar": "نظيف (0 ملفات معدلة)",
+      "bn": "পরিষ্কার (০টি পরিবর্তিত ফাইল)",
+      "de": "sauber (0 geänderte Dateien)",
+      "es": "limpio (0 archivos modificados)",
+      "fr": "propre (0 fichiers modifiés)",
+      "hi": "साफ (0 संशोधित फ़ाइलें)",
+      "ja": "クリーン（0 ファイル変更）",
+      "ko": "정리됨 (수정된 파일 0개)",
+      "pt": "limpo (0 arquivos modificados)",
+      "ru": "чисто (0 изменённых файлов)",
+      "zh": "干净（0 个已修改文件）"
+     }
+    },
+    {
+     "name": "repl_help_heading",
+     "en": "Commands (plain text streams directly to ask with resident WASIp2 tools):",
+     "comment": "Interactive Session & REPL",
+     "args": [],
+     "t": {
+      "ar": "الأوامر (تدفقات نصية صافية تُرسل مباشرةً إلى ask بأدوات WASIp2 السكنية):",
+      "bn": "কমান্ড (সরাসরি ask-এ রেসিডেন্ট WASIp2 টুলে প্লেইন টেক্সট স্ট্রিম):",
+      "de": "Befehle (Klartext-Streams direkt an ask mit residenten WASIp2-Tools):",
+      "es": "Comandos (flujos de texto plano enviados directamente a ask con herramientas WASIp2 residentes):",
+      "fr": "Commandes (flux texte brut directement vers ask avec les outils WASIp2 résidents) :",
+      "hi": "कमांड (सादा पाठ प्रवाह सीधे ask को निवासी WASIp2 टूल्स के साथ भेजें):",
+      "ja": "コマンド（プレーンテキストストリームを直接 ask に送信し、常駐 WASIp2 ツールを使用）:",
+      "ko": "명령 (플레인 텍스트 스트림을 WASIp2 도구에 직접 전달):",
+      "pt": "Comandos (fluxos de texto puro enviados diretamente ao ask com ferramentas WASIp2 residentes):",
+      "ru": "Команды (текстовые потоки напрямую к ask через резидентные WASIp2-инструменты):",
+      "zh": "命令（纯文本流直接发送给带常驻 WASIp2 工具的 ask）："
+     }
+    },
+    {
+     "name": "repl_help_keys",
+     "en": "Keys: Up/Down history · Ctrl-R reverse search · Tab complete · Left/Right/Home/End/Ctrl-A/E/U/K/W/L",
+     "comment": "Interactive Session & REPL",
+     "args": [],
+     "t": {
+      "ar": "المفاتيح: تاريخ Up/Down · Ctrl-R بحث عكسي · Tab إكمال · Left/Right/Home/End/Ctrl-A/E/U/K/W/L",
+      "bn": "কী: Up/Down ইতিহাস · Ctrl-R রিভার্স সার্চ · Tab অটোকমপ্লিট · Left/Right/Home/End/Ctrl-A/E/U/K/W/L",
+      "de": "Tasten: Auf/Ab-Verlauf · Strg-R Rückwärtssuche · Tab-Vervollständigung · Links/Rechts/Pos1/Ende/Strg-A/E/U/K/W/L",
+      "es": "Teclas: historial Arriba/Abajo · Ctrl-R búsqueda inversa · Tab completado · Izquierda/Derecha/Inicio/Fin/Ctrl-A/E/U/K/W/L",
+      "fr": "Touches : historique Haut/Bas · Ctrl-R recherche inverse · Tab complétion · Gauche/Droite/Accueil/Fin/Ctrl-A/E/U/K/W/L",
+      "hi": "कुंजियाँ: Up/Down इतिहास · Ctrl-R रिवर्स खोज · Tab पूर्णता · Left/Right/Home/End/Ctrl-A/E/U/K/W/L",
+      "ja": "キー: Up/Down 履歴 · Ctrl-R 逆検索 · Tab 補完 · Left/Right/Home/End/Ctrl-A/E/U/K/W/L",
+      "ko": "키: 위/아래 히스토리 · Ctrl-R 역검색 · Tab 자동완성 · 좌/우/Home/End/Ctrl-A/E/U/K/W/L",
+      "pt": "Teclas: histórico Up/Down · Ctrl-R busca reversa · Tab completa · Left/Right/Home/End/Ctrl-A/E/U/K/W/L",
+      "ru": "Клавиши: история Up/Down · Ctrl-R обратный поиск · Tab автодополнение · Left/Right/Home/End/Ctrl-A/E/U/K/W/L",
+      "zh": "快捷键：上下历史 · Ctrl-R 逆向搜索 · Tab 自动补全 · 左/右/Home/End/Ctrl-A/E/U/K/W/L"
+     }
+    },
+    {
+     "name": "repl_help_lang",
+     "en": "list or switch interface language (12 locales, live)",
+     "comment": "Interactive Session & REPL",
+     "args": [],
+     "t": {
+      "ar": "قائمة أو تبديل لغة الواجهة (12 لغة، مباشر)",
+      "bn": "ইন্টারফেস ভাষা তালিকা বা পরিবর্তন করুন (১২টি লোকেল, লাইভ)",
+      "de": "Schnittstellensprache auflisten oder wechseln (12 Locale, live)",
+      "es": "listar o cambiar el idioma de la interfaz (12 locales, en vivo)",
+      "fr": "lister ou changer la langue de l'interface (12 locales, en direct)",
+      "hi": "इंटरफ़ेस भाषा सूचीबद्ध या बदलें (12 स्थानीय, लाइव)",
+      "ja": "インターフェース言語を一覧表示または切替（12 ロケール、ライブ）",
+      "ko": "인터페이스 언어를 나열하거나 전환합니다 (12개 로케일, 실시간)",
+      "pt": "listar ou mudar o idioma da interface (12 localidades, ao vivo)",
+      "ru": "вывести список или переключить язык интерфейса (12 локалей, в реальном времени)",
+      "zh": "列出或切换界面语言（12 种语言，实时）"
+     }
+    },
+    {
+     "name": "repl_help_quit",
+     "en": "auto-save sessions and exit",
+     "comment": "Interactive Session & REPL",
+     "args": [],
+     "t": {
+      "ar": "حفظ الجلسات تلقائيًا والخروج",
+      "bn": "সেশন স্বয়ংসংরক্ষণ এবং প্রস্থান",
+      "de": "Sitzungen automatisch speichern und beenden",
+      "es": "guardar sesiones automáticamente y salir",
+      "fr": "sauvegarder automatiquement les sessions et quitter",
+      "hi": "सत्र स्वतः-सहेजें और बाहर निकलें",
+      "ja": "セッションを自動保存して終了",
+      "ko": "세션을 자동 저장하고 종료합니다",
+      "pt": "salvar sessões automaticamente e sair",
+      "ru": "автосохранить сессии и выйти",
+      "zh": "自动保存会话并退出"
+     }
+    },
+    {
+     "name": "repl_no_active_workspace",
+     "en": "no active workspace",
+     "comment": "Interactive Session & REPL",
+     "args": [],
+     "t": {
+      "ar": "لا مساحة عمل نشطة",
+      "bn": "কোনো সক্রিয় ওয়ার্কস্পেস নেই",
+      "de": "kein aktiver Arbeitsbereich",
+      "es": "no hay espacio de trabajo activo",
+      "fr": "aucun espace de travail actif",
+      "hi": "कोई सक्रिय कार्यस्थल नहीं",
+      "ja": "アクティブなワークスペースがありません",
+      "ko": "활성 작업공간이 없습니다",
+      "pt": "nenhum workspace ativo",
+      "ru": "нет активного рабочего пространства",
+      "zh": "没有活动的工作区"
+     }
+    },
+    {
+     "name": "repl_prompt_hint",
+     "en": "type a prompt or /help",
+     "comment": "Interactive Session & REPL",
+     "args": [],
+     "t": {
+      "ar": "اكتب موجهًا أو /help",
+      "bn": "একটি প্রম্পট বা /help টাইপ করুন",
+      "de": "Prompt eingeben oder /help",
+      "es": "escriba un mensaje o /help",
+      "fr": "saisissez une invite ou /help",
+      "hi": "प्रॉम्प्ट टाइप करें या /help",
+      "ja": "プロンプトまたは /help を入力",
+      "ko": "프롬프트를 입력하거나 /help",
+      "pt": "digite um prompt ou /help",
+      "ru": "введите запрос или /help",
+      "zh": "输入提示或 /help"
+     }
+    },
+    {
+     "name": "repl_tool_store_unavailable",
+     "en": "shared WASIp2 tool store unavailable",
+     "comment": "Interactive Session & REPL",
+     "args": [],
+     "t": {
+      "ar": "متجر أدوات WASIp2 المشترك غير متوفر",
+      "bn": "শেয়ার্ড WASIp2 টুল স্টোর অনুপলব্ধ",
+      "de": "gemeinsamer WASIp2-Tool-Store nicht verfügbar",
+      "es": "tienda de herramientas WASIp2 compartida no disponible",
+      "fr": "magasin d'outils WASIp2 partagé indisponible",
+      "hi": "साझा WASIp2 टूल स्टोर अनुपलब्ध",
+      "ja": "共有 WASIp2 ツールストアが利用できません",
+      "ko": "공유 WASIp2 도구 저장소를 사용할 수 없습니다",
+      "pt": "loja de ferramentas WASIp2 compartilhada indisponível",
+      "ru": "общий магазин WASIp2-инструментов недоступен",
+      "zh": "共享 WASIp2 工具库不可用"
+     }
+    },
+    {
+     "name": "repl_unknown_command",
+     "en": "unknown command '{cmd}' (type /help)",
+     "comment": "Interactive Session & REPL",
+     "args": [
+      "{cmd}"
+     ],
+     "t": {
+      "ar": "أمر غير معروف '{cmd}' (اكتب /help)",
+      "bn": "অজানা কমান্ড '{cmd}' (type /help)",
+      "de": "unbekannter Befehl „{cmd}“ (geben Sie /help ein)",
+      "es": "comando desconocido '{cmd}' (escriba /help)",
+      "fr": "commande inconnue '{cmd}' (tapez /help)",
+      "hi": "अज्ञात कमांड '{cmd}' (type /help)",
+      "ja": "不明なコマンド '{cmd}'（/help と入力）",
+      "ko": "알 수 없는 명령 '{cmd}' ( /help 입력)",
+      "pt": "comando desconhecido '{cmd}' (digite /help)",
+      "ru": "неизвестная команда «{cmd}» (введите /help)",
+      "zh": "未知命令 “{cmd}”（输入 /help）"
+     }
+    }
+   ]
+  },
+  {
+   "module": "Model Onboarding Hints",
+   "path": "locales/en.json",
+   "strings": [
+    {
+     "name": "onboard_missing_cpu_model",
+     "en": "No compatible CPU GGUF model (qwen2/qwen3) found.\nDrop a Qwen2.5 or Qwen3 GGUF (e.g. qwen2.5-1.5b-q4_k_m.gguf) into ~/.cache/askel/models/.\nOr specify one directly via --model <path> or ASKEL_MODEL=<path>.\nNote: `askel test` and `askel doctor` work immediately with no model.",
+     "comment": "Model Onboarding Hints",
+     "args": [],
+     "t": {
+      "ar": "لم يُعثر على نموذج GGUF متوافق مع CPU (qwen2/qwen3).\nضع نموذج Qwen2.5 أو Qwen3 GGUF (مثال: qwen2.5-1.5b-q4_k_m.gguf) في ‎~/.cache/askel/models/.\nأو حدّد واحدًا مباشرةً عبر ‎--model <path> أو ASKEL_MODEL=<path>.\nملاحظة: `askel test` و `askel doctor` يعملان فورًا دون نموذج.",
+      "bn": "কোনো সামঞ্জস্যপূর্ণ CPU GGUF মডেল (qwen2/qwen3) পাওয়া যায়নি।\nএকটি Qwen2.5 বা Qwen3 GGUF (যেমন qwen2.5-1.5b-q4_k_m.gguf) ~/.cache/askel/models/ তে রাখুন।\nঅথবা সরাসরি --model <path> অথবা ASKEL_MODEL=<path> দিয়ে নির্দিষ্ট করুন।\nদ্রষ্টব্য: `askel test` এবং `askel doctor` মডেল ছাড়াই তৎক্ষণাৎ কাজ করে।",
+      "de": "Kein kompatibles CPU-GGUF-Modell (qwen2/qwen3) gefunden.\nLegen Sie ein Qwen2.5- oder Qwen3-GGUF (z. B. qwen2.5-1.5b-q4_k_m.gguf) in ~/.cache/askel/models/ ab.\nOder geben Sie eines direkt mit --model <Pfad> oder ASKEL_MODEL=<Pfad> an.\nHinweis: `askel test` und `askel doctor` funktionieren sofort ohne Modell.",
+      "es": "No se encontró un modelo GGUF compatible con CPU (qwen2/qwen3).\nColoque un GGUF Qwen2.5 o Qwen3 (p. ej., qwen2.5-1.5b-q4_k_m.gguf) en ~/.cache/askel/models/.\nO especifique uno directamente con --model <ruta> o ASKEL_MODEL=<ruta>.\nNota: `askel test` y `askel doctor` funcionan inmediatamente sin modelo.",
+      "fr": "Pas de modèle GGUF CPU compatible (qwen2/qwen3) trouvé.\nDéposez un GGUF Qwen2.5 ou Qwen3 (p. ex. qwen2.5-1.5b-q4_k_m.gguf) dans ~/.cache/askel/models/.\nOu spécifiez-en un directement via --model <path> ou ASKEL_MODEL=<path>.\nNote : `askel test` et `askel doctor` fonctionnent immédiatement sans modèle.",
+      "hi": "कोई संगत CPU GGUF मॉडल (qwen2/qwen3) नहीं मिला।\nएक Qwen2.5 या Qwen3 GGUF (उदा. qwen2.5-1.5b-q4_k_m.gguf) को ~/.cache/askel/models/ में रखें।\nया सीधे --model <path> या ASKEL_MODEL=<path> द्वारा निर्दिष्ट करें।\nध्यान दें: `askel test` और `askel doctor` बिना मॉडल के तुरंत काम करते हैं।",
+      "ja": "互換性のある CPU 用 GGUF モデル（qwen2/qwen3）が見つかりません。\nQwen2.5 または Qwen3 の GGUF（例: qwen2.5-1.5b-q4_k_m.gguf）を ~/.cache/askel/models/ に配置してください。\nまたは --model <path> または ASKEL_MODEL=<path> で直接指定してください。\n注意: `askel test` と `askel doctor` はモデルがなくてもすぐに動作します。",
+      "ko": "호환 가능한 CPU GGUF 모델(qwen2/qwen3)을 찾을 수 없습니다.\nqwen2.5 또는 Qwen3 GGUF(e.g. qwen2.5-1.5b-q4_k_m.gguf)를 ~/.cache/askel/models/에 넣어 주세요.\n또는 --model <path> 혹은 ASKEL_MODEL=<path> 로 직접 지정할 수 있습니다.\n참고: `askel test`와 `askel doctor`는 모델 없이 바로 작동합니다.",
+      "pt": "Nenhum modelo GGUF compatível para CPU (qwen2/qwen3) encontrado.\nColoque um GGUF Qwen2.5 ou Qwen3 (ex.: qwen2.5-1.5b-q4_k_m.gguf) em ~/.cache/askel/models/.\nOu especifique diretamente via --model <caminho> ou ASKEL_MODEL=<caminho>.\nObservação: `askel test` e `askel doctor` funcionam imediatamente sem modelo.",
+      "ru": "Совместимая CPU-модель GGUF (qwen2/qwen3) не найдена.\nСкопируйте GGUF Qwen2.5 или Qwen3 (например, qwen2.5-1.5b-q4_k_m.gguf) в ~/.cache/askel/models/.\nЛибо укажите её напрямую через --model <path> или ASKEL_MODEL=<path>.\nПримечание: `askel test` и `askel doctor` работают сразу без модели.",
+      "zh": "未找到兼容的 CPU GGUF 模型（qwen2/qwen3）。\n请将 Qwen2.5 或 Qwen3 GGUF（例如 qwen2.5-1.5b-q4_k_m.gguf）放入 ~/.cache/askel/models/。\n或通过 --model <path> 或 ASKEL_MODEL=<path> 直接指定。\n注意：`askel test` 与 `askel doctor` 在没有模型的情况下也能立即运行。"
+     }
+    },
+    {
+     "name": "onboard_missing_gpu_model",
+     "en": "No compatible GPU GGUF model (qwen4exp) found.\nDrop a model into ~/.cache/askel/models/ or pass --model <path> (or ASKEL_MODEL).\nFor zero-GPU CPU mode, drop a Qwen2.5 or Qwen3 GGUF (Q4_K_M recommended) into ~/.cache/askel/models/.\nNote: `askel test` and `askel doctor` work immediately with no model.",
+     "comment": "Model Onboarding Hints",
+     "args": [],
+     "t": {
+      "ar": "لم يُعثر على نموذج GGUF متوافق مع GPU (qwen4exp).\nضع نموذجًا في ‎~/.cache/askel/models/ أو مرّر ‎--model <path> (أو ASKEL_MODEL).\nللوضع صفر-GPU على CPU، ضع نموذج Qwen2.5 أو Qwen3 GGUF (يفضل Q4_K_M) في ‎~/.cache/askel/models/.\nملاحظة: `askel test` و `askel doctor` يعملان فورًا دون نموذج.",
+      "bn": "কোনো সামঞ্জস্যপূর্ণ GPU GGUF মডেল (qwen4exp) পাওয়া যায়নি।\nএকটি মডেল ~/.cache/askel/models/ তে রাখুন অথবা --model <path> (বা ASKEL_MODEL) ব্যবহার করুন।\nশূন্য-GPU CPU মোডের জন্য, একটি Qwen2.5 বা Qwen3 GGUF (Q4_K_M সুপারিশ) ~/.cache/askel/models/ তে রাখুন।\nদ্রষ্টব্য: `askel test` এবং `askel doctor` মডেল ছাড়াই তৎক্ষণাৎ কাজ করে।",
+      "de": "Kein kompatibles GPU-GGUF-Modell (qwen4exp) gefunden.\nLegen Sie ein Modell in ~/.cache/askel/models/ ab oder übergeben Sie --model <Pfad> (oder ASKEL_MODEL).\nFür den Zero-GPU-CPU-Modus legen Sie ein Qwen2.5- oder Qwen3-GGUF (Q4_K_M empfohlen) in ~/.cache/askel/models/ ab.\nHinweis: `askel test` und `askel doctor` funktionieren sofort ohne Modell.",
+      "es": "No se encontró un modelo GGUF compatible con GPU (qwen4exp).\nColoque un modelo en ~/.cache/askel/models/ o pase --model <ruta> (o ASKEL_MODEL).\nPara modo CPU sin GPU, coloque un GGUF Qwen2.5 o Qwen3 (se recomienda Q4_K_M) en ~/.cache/askel/models/.\nNota: `askel test` y `askel doctor` funcionan inmediatamente sin modelo.",
+      "fr": "Pas de modèle GGUF GPU compatible (qwen4exp) trouvé.\nDéposez un modèle dans ~/.cache/askel/models/ ou passez --model <path> (ou ASKEL_MODEL).\nPour le mode CPU zéro-GPU, déposez un GGUF Qwen2.5 ou Qwen3 (Q4_K_M recommandé) dans ~/.cache/askel/models/.\nNote : `askel test` et `askel doctor` fonctionnent immédiatement sans modèle.",
+      "hi": "कोई संगत GPU GGUF मॉडल (qwen4exp) नहीं मिला।\nएक मॉडल को ~/.cache/askel/models/ में रखें या --model <path> (या ASKEL_MODEL) पास करें।\nशून्य-GPU CPU मोड के लिये, Qwen2.5 या Qwen3 GGUF (Q4_K_M अनुशंसित) को ~/.cache/askel/models/ में रखें।\nध्यान दें: `askel test` और `askel doctor` बिना मॉडल के तुरंत काम करते हैं।",
+      "ja": "互換性のある GPU 用 GGUF モデル（qwen4exp）が見つかりません。\nモデルを ~/.cache/askel/models/ に配置するか、--model <path>（または ASKEL_MODEL）で指定してください。\nGPU が無い CPU モードの場合は、Qwen2.5 または Qwen3 の GGUF（Q4_K_M 推奨）を ~/.cache/askel/models/ に配置してください。\n注意: `askel test` と `askel doctor` はモデルがなくてもすぐに動作します。",
+      "ko": "호환 가능한 GPU GGUF 모델(qwen4exp)을 찾을 수 없습니다.\n모델을 ~/.cache/askel/models/에 넣거나 --model <path>(또는 ASKEL_MODEL) 로 지정하세요.\nGPU 없이 CPU 전용 모드에서는 Qwen2.5 또는 Qwen3 GGUF(Q4_K_M 권장)를 ~/.cache/askel/models/에 넣어 주세요.\n참고: `askel test`와 `askel doctor`는 모델 없이 바로 작동합니다.",
+      "pt": "Nenhum modelo GGUF compatível para GPU (qwen4exp) encontrado.\nColoque um modelo em ~/.cache/askel/models/ ou passe --model <caminho> (ou ASKEL_MODEL).\nPara modo CPU sem GPU, coloque um GGUF Qwen2.5 ou Qwen3 (Q4_K_M recomendado) em ~/.cache/askel/models/.\nObservação: `askel test` e `askel doctor` funcionam imediatamente sem modelo.",
+      "ru": "Совместимая GPU-модель GGUF (qwen4exp) не найдена.\nСкопируйте модель в ~/.cache/askel/models/ или передайте --model <path> (или ASKEL_MODEL).\nДля режима без GPU, используйте GGUF Qwen2.5 или Qwen3 (рекомендовано Q4_K_M) в ~/.cache/askel/models/.\nПримечание: `askel test` и `askel doctor` работают сразу без модели.",
+      "zh": "未找到兼容的 GPU GGUF 模型（qwen4exp）。\n请将模型放入 ~/.cache/askel/models/，或使用 --model <path>（或 ASKEL_MODEL）指定。\n若使用零 GPU CPU 模式，请将 Qwen2.5 或 Qwen3 GGUF（推荐 Q4_K_M）放入 ~/.cache/askel/models/。\n注意：`askel test` 与 `askel doctor` 在没有模型的情况下也能立即运行。"
+     }
+    },
+    {
+     "name": "onboard_model_not_found",
+     "en": "model not found: {spec} (run `askel models` to list local and downloadable Qwen models)",
+     "comment": "Model Onboarding Hints",
+     "args": [
+      "{spec}"
+     ],
+     "t": {
+      "ar": "النموذج غير موجود: {spec} (شغّل `askel models` لسرد النماذج المحلية والقابلة للتنزيل من Qwen)",
+      "bn": "মডেল পাওয়া যায়নি: {spec} (`askel models` চালিয়ে লোকাল ও ডাউনলোডযোগ্য Qwen মডেল তালিকা দেখুন)",
+      "de": "Modell nicht gefunden: {spec} (führen Sie `askel models` aus, um lokale und herunterladbare Qwen-Modelle anzuzeigen)",
+      "es": "modelo no encontrado: {spec} (ejecute `askel models` para listar los modelos Qwen locales y descargables)",
+      "fr": "modèle introuvable : {spec} (exécutez `askel models` pour lister les modèles Qwen locaux et téléchargeables)",
+      "hi": "मॉडल नहीं मिला: {spec} (स्थानीय और डाउनलोड योग्य Qwen मॉडल देखने के लिये `askel models` चलाएँ)",
+      "ja": "モデルが見つかりません: {spec}（ローカルおよびダウンロード可能な Qwen モデルを一覧するには `askel models` を実行）",
+      "ko": "모델을 찾을 수 없습니다: {spec} (`askel models` 로 로컬 및 다운로드 가능한 Qwen 모델 목록 확인)",
+      "pt": "modelo não encontrado: {spec} (execute `askel models` para listar modelos Qwen locais e baixáveis)",
+      "ru": "модель не найдена: {spec} (выполните `askel models` для списка локальных и загружаемых моделей Qwen)",
+      "zh": "未找到模型：{spec}（运行 `askel models` 列出本地及可下载的 Qwen 模型）"
+     }
+    },
+    {
+     "name": "onboard_preset_not_installed",
+     "en": "model '{query}' is not installed locally.\nDownload it with: askel pull {preset}\nOr inspect installed models with: askel models",
+     "comment": "Model Onboarding Hints",
+     "args": [
+      "{preset}",
+      "{query}"
+     ],
+     "t": {
+      "ar": "النموذج '{query}' غير مثبت محليًا.\nنزّله عبر: askel pull {preset}\nأو افحص النماذج المثبتة عبر: askel models",
+      "bn": "মডেল '{query}' লোকালভাবে ইনস্টল করা নেই।\nডাউনলোড করুন: askel pull {preset}\nঅথবা ইনস্টল করা মডেলগুলো দেখুন: askel models",
+      "de": "Modell „{query}“ ist lokal nicht installiert.\nLaden Sie es herunter mit: askel pull {preset}\nOder inspizieren Sie installierte Modelle mit: askel models",
+      "es": "el modelo '{query}' no está instalado localmente.\nDescárguelo con: askel pull {preset}\nO inspeccione los modelos instalados con: askel models",
+      "fr": "le modèle '{query}' n'est pas installé localement.\nTéléchargez-le avec : askel pull {preset}\nOu inspectez les modèles installés avec : askel models",
+      "hi": "मॉडल '{query}' स्थानीय रूप से स्थापित नहीं है।\nइसे डाउनलोड करने के लिये: askel pull {preset}\nया स्थापित मॉडलों को देखने के लिये: askel models",
+      "ja": "モデル '{query}' はローカルにインストールされていません。\n次のコマンドでダウンロードしてください: askel pull {preset}\nまたは `askel models` でインストール済みモデルを確認してください",
+      "ko": "모델 '{query}'이(가) 로컬에 설치되지 않았습니다.\n다음으로 다운로드하세요: askel pull {preset}\n설치된 모델을 확인하려면: askel models",
+      "pt": "modelo '{query}' não está instalado localmente.\nBaixe-o com: askel pull {preset}\nOu inspecione os modelos instalados com: askel models",
+      "ru": "модель «{query}» не установлена локально.\nСкачайте её командой: askel pull {preset}\nИли просмотрите установленные модели: askel models",
+      "zh": "模型 “{query}” 未在本地安装。\n使用以下命令下载：askel pull {preset}\n或使用以下命令检查已安装模型：askel models"
+     }
+    }
+   ]
+  },
+  {
+   "module": "Doctor Readiness Tiers",
+   "path": "locales/en.json",
+   "strings": [
+    {
+     "name": "doctor_banner",
+     "en": "askel {version} · doctor (0 MiB VRAM)",
+     "comment": "Doctor Readiness Tiers",
+     "args": [
+      "{version}"
+     ],
+     "t": {
+      "ar": "askel {version} · doctor (0 ميجابايت VRAM)",
+      "bn": "askel {version} · doctor (0 MiB VRAM)",
+      "de": "askel {version} · doctor (0 MiB VRAM)",
+      "es": "askel {version} · doctor (0 MiB VRAM)",
+      "fr": "askel {version} · doctor (0 MiB VRAM)",
+      "hi": "askel {version} · doctor (0 MiB VRAM)",
+      "ja": "askel {version} · doctor（0 MiB VRAM）",
+      "ko": "askel {version} · doctor (0 MiB VRAM)",
+      "pt": "askel {version} · doctor (0 MiB VRAM)",
+      "ru": "askel {version} · doctor (0 MiB VRAM)",
+      "zh": "askel {version} · doctor（0 MiB VRAM）"
+     }
+    },
+    {
+     "name": "doctor_tier1_degraded",
+     "en": "[DEGRADED] Tier 1 · Run & Forge WASIp2 Tools: starter_tools={count}, orchestrator_wasm={orch}",
+     "comment": "Doctor Readiness Tiers",
+     "args": [
+      "{count}",
+      "{orch}"
+     ],
+     "t": {
+      "ar": "[DEGRADED] المستوى 1 · تشغيل وصنع أدوات WASIp2: starter_tools={count}, orchestrator_wasm={orch}",
+      "bn": "[DEGRADED] Tier 1 · Run & Forge WASIp2 Tools: starter_tools={count}, orchestrator_wasm={orch}",
+      "de": "[DEGRADED] Tier 1 · WASIp2-Tools ausführen & schmieden: starter_tools={count}, orchestrator_wasm={orch}",
+      "es": "[DEGRADED] Tier 1 · Ejecutar y forjar herramientas WASIp2: starter_tools={count}, orchestrator_wasm={orch}",
+      "fr": "[DEGRADED] Niveau 1 · Exécuter & Forger les outils WASIp2 : starter_tools={count}, orchestrator_wasm={orch}",
+      "hi": "[DEGRADED] Tier 1 · WASIp2 टूल चलाएँ और फ़ोर्ज करें: starter_tools={count}, orchestrator_wasm={orch}",
+      "ja": "[DEGRADED] Tier 1 · WASIp2 ツールの実行・鍛造: starter_tools={count}, orchestrator_wasm={orch}",
+      "ko": "[DEGRADED] Tier 1 · WASIp2 도구 실행 및 제작: starter_tools={count}, orchestrator_wasm={orch}",
+      "pt": "[DEGRADED] Tier 1 · Executar e Forjar Ferramentas WASIp2: starter_tools={count}, orchestrator_wasm={orch}",
+      "ru": "[DEGRADED] Tier 1 · Запуск и создание WASIp2-инструментов: starter_tools={count}, orchestrator_wasm={orch}",
+      "zh": "[DEGRADED] Tier 1 · 运行与锻造 WASIp2 工具：starter_tools={count}，orchestrator_wasm={orch}"
+     }
+    },
+    {
+     "name": "doctor_tier1_ready",
+     "en": "[READY]    Tier 1 · Run & Forge WASIp2 Tools (0 GGUF, 0 rustc): {count} Starter Orchestra tools + pipe:/stream:/shader: + .ask cartridges (try: `askel tour`)",
+     "comment": "Doctor Readiness Tiers",
+     "args": [
+      "{count}"
+     ],
+     "t": {
+      "ar": "[READY]    المستوى 1 · تشغيل وصنع أدوات WASIp2 (0 GGUF، 0 rustc): {count} أدوات Starter Orchestra + pipe:/stream:/shader: + خرطوشات .ask (جرب: `askel tour`)",
+      "bn": "[READY]    Tier 1 · Run & Forge WASIp2 Tools (0 GGUF, 0 rustc): {count} Starter Orchestra টুল + pipe:/stream:/shader: + .ask কার্ট্রিজ (চেষ্টা করুন: `askel tour`)",
+      "de": "[READY]    Tier 1 · WASIp2-Tools ausführen & schmieden (0 GGUF, 0 rustc): {count} Starter-Orchester-Tools + pipe:/stream:/shader: + .ask-Cartridges (Versuch: `askel tour`)",
+      "es": "[READY]    Tier 1 · Ejecutar y forjar herramientas WASIp2 (0 GGUF, 0 rustc): {count} herramientas Starter Orchestra + pipe:/stream:/shader: + cartuchos .ask (prueba: `askel tour`)",
+      "fr": "[READY]    Niveau 1 · Exécuter & Forger les outils WASIp2 (0 GGUF, 0 rustc) : {count} outils Starter Orchestra + pipe:/stream:/shader: + cartouches .ask (essayez : `askel tour`)",
+      "hi": "[READY]    Tier 1 · WASIp2 टूल चलाएँ और फ़ोर्ज करें (0 GGUF, 0 rustc): {count} Starter Orchestra टूल + pipe:/stream:/shader: + .ask कार्ट्रिज (कोशिश करें: `askel tour`)",
+      "ja": "[READY]    Tier 1 · WASIp2 ツールの実行・鍛造（0 GGUF、0 rustc）: {count} Starter Orchestra ツール + pipe:/stream:/shader: + .ask カートリッジ（例: `askel tour`）",
+      "ko": "[READY]    Tier 1 · WASIp2 도구 실행 및 제작 (0 GGUF, 0 rustc): {count} 스타터 오케스트라 도구 + pipe:/stream:/shader: + .ask 카트리지 (예: `askel tour`)",
+      "pt": "[READY]    Tier 1 · Executar e Forjar Ferramentas WASIp2 (0 GGUF, 0 rustc): {count} ferramentas Starter Orchestra + pipe:/stream:/shader: + cartuchos .ask (experimente: `askel tour`)",
+      "ru": "[READY]    Tier 1 · Запуск и создание WASIp2-инструментов (0 GGUF, 0 rustc): {count} стартовых Orchestra-инструментов + pipe:/stream:/shader: + .ask-картриджи (пример: `askel tour`)",
+      "zh": "[READY]    Tier 1 · 运行与锻造 WASIp2 工具（0 GGUF，0 rustc）：{count} 个 Starter Orchestra 工具 + pipe:/stream:/shader: + .ask 卡带（尝试：`askel tour`）"
+     }
+    },
+    {
+     "name": "doctor_tier2_ready",
+     "en": "[READY]    Tier 2 · Local Qwen Inference: {cpu}; {gpu} (try: `askel --auto`)",
+     "comment": "Doctor Readiness Tiers",
+     "args": [
+      "{cpu}",
+      "{gpu}"
+     ],
+     "t": {
+      "ar": "[READY]    المستوى 2 · استدلال Qwen محلي: {cpu}; {gpu} (جرب: `askel --auto`)",
+      "bn": "[READY]    Tier 2 · লোকাল Qwen ইনফারেন্স: {cpu}; {gpu} (চেষ্টা করুন: `askel --auto`)",
+      "de": "[READY]    Tier 2 · Lokale Qwen-Inference: {cpu}; {gpu} (Versuch: `askel --auto`)",
+      "es": "[READY]    Tier 2 · Inferencia Qwen local: {cpu}; {gpu} (prueba: `askel --auto`)",
+      "fr": "[READY]    Niveau 2 · Inférence Qwen locale : {cpu} ; {gpu} (essayez : `askel --auto`)",
+      "hi": "[READY]    Tier 2 · स्थानीय Qwen इनफ़रेंस: {cpu}; {gpu} (कोशिश करें: `askel --auto`)",
+      "ja": "[READY]    Tier 2 · ローカル Qwen 推論: {cpu}; {gpu}（例: `askel --auto`）",
+      "ko": "[READY]    Tier 2 · 로컬 Qwen 추론: {cpu}; {gpu} (예: `askel --auto`)",
+      "pt": "[READY]    Tier 2 · Inferência Qwen Local: {cpu}; {gpu} (experimente: `askel --auto`)",
+      "ru": "[READY]    Tier 2 · Локальная инференция Qwen: {cpu}; {gpu} (пример: `askel --auto`)",
+      "zh": "[READY]    Tier 2 · 本地 Qwen 推理：{cpu}；{gpu}（尝试：`askel --auto`）"
+     }
+    },
+    {
+     "name": "doctor_tier2_setup",
+     "en": "[SETUP]    Tier 2 · Local Qwen Inference: no GGUF model cached yet (run `askel models` or `askel pull qwen2.5-1.5b`)",
+     "comment": "Doctor Readiness Tiers",
+     "args": [],
+     "t": {
+      "ar": "[SETUP]    المستوى 2 · استدلال Qwen محلي: لا نموذج GGUF مخزن بعد (شغّل `askel models` أو `askel pull qwen2.5-1.5b`)",
+      "bn": "[SETUP]    Tier 2 · লোকাল Qwen ইনফারেন্স: এখনও কোনো GGUF মডেল ক্যাশে নেই (চালান `askel models` অথবা `askel pull qwen2.5-1.5b`)",
+      "de": "[SETUP]    Tier 2 · Lokale Qwen-Inference: noch kein GGUF-Modell zwischengespeichert (führen Sie `askel models` oder `askel pull qwen2.5-1.5b` aus)",
+      "es": "[SETUP]    Tier 2 · Inferencia Qwen local: aún no hay modelo GGUF en caché (ejecute `askel models` o `askel pull qwen2.5-1.5b`)",
+      "fr": "[SETUP]    Niveau 2 · Inférence Qwen locale : aucun modèle GGUF en cache (exécutez `askel models` ou `askel pull qwen2.5-1.5b`)",
+      "hi": "[SETUP]    Tier 2 · स्थानीय Qwen इनफ़रेंस: अभी तक कोई GGUF मॉडल कैश नहीं हुआ (चलाएँ `askel models` या `askel pull qwen2.5-1.5b`)",
+      "ja": "[SETUP]    Tier 2 · ローカル Qwen 推論: まだ GGUF モデルがキャッシュされていません（`askel models` または `askel pull qwen2.5-1.5b` を実行）",
+      "ko": "[SETUP]    Tier 2 · 로컬 Qwen 추론: 아직 캐시된 GGUF 모델이 없습니다 (`askel models` 또는 `askel pull qwen2.5-1.5b` 실행)",
+      "pt": "[SETUP]    Tier 2 · Inferência Qwen Local: ainda não há modelo GGUF em cache (execute `askel models` ou `askel pull qwen2.5-1.5b`)",
+      "ru": "[SETUP]    Tier 2 · Локальная инференция Qwen: пока нет кэшированных GGUF-моделей (выполните `askel models` или `askel pull qwen2.5-1.5b`)",
+      "zh": "[SETUP]    Tier 2 · 本地 Qwen 推理：尚未缓存 GGUF 模型（运行 `askel models` 或 `askel pull qwen2.5-1.5b`）"
+     }
+    },
+    {
+     "name": "doctor_tier3_no_bwrap",
+     "en": "[OPTIONAL] Tier 3 · Arbitrary Rust Forging: /usr/bin/bwrap missing (Tier 1 zero-rustc kernels active; install `bubblewrap` for contained cargo/rustc)",
+     "comment": "Doctor Readiness Tiers",
+     "args": [],
+     "t": {
+      "ar": "[OPTIONAL] المستوى 3 · صُنع Rust تعسفي: /usr/bin/bwrap مفقود (النواة الصفرية rustc في المستوى 1 نشطة؛ ثبّت `bubblewrap` لتشغيل cargo/rustc داخل حاوية)",
+      "bn": "[OPTIONAL] Tier 3 · যেকোনো Rust ফোর্জিং: /usr/bin/bwrap অনুপস্থিত (Tier 1 zero-rustc কার্নেল সক্রিয়; কন্টেইন্ড cargo/rustc এর জন্য `bubblewrap` ইনস্টল করুন)",
+      "de": "[OPTIONAL] Tier 3 · Beliebiges Rust-Schmieden: /usr/bin/bwrap fehlt (Tier 1-Null-rustc-Kernel aktiv; installieren Sie `bubblewrap` für eingebettetes cargo/rustc)",
+      "es": "[OPTIONAL] Tier 3 · Forja Rust arbitraria: falta /usr/bin/bwrap (Tier 1 con kernels cero-rustc activos; instale `bubblewrap` para cargo/rustc contenido)",
+      "fr": "[OPTIONAL] Niveau 3 · Forge Rust arbitraire : /usr/bin/bwrap manquant (Niveau 1 noyaux zero-rustc actifs ; installez `bubblewrap` pour cargo/rustc contenu)",
+      "hi": "[OPTIONAL] Tier 3 · मनमाना Rust फ़ोर्जिंग: /usr/bin/bwrap अनुपलब्ध (Tier 1 शून्य-rustc कर्नेल सक्रिय; कंटेनरित cargo/rustc के लिये `bubblewrap` स्थापित करें)",
+      "ja": "[OPTIONAL] Tier 3 · 任意の Rust 鍛造: /usr/bin/bwrap が見つかりません（Tier 1 の zero-rustc カーネルが有効；`bubblewrap` をインストールして cargo/rustc をコンテナ化）",
+      "ko": "[OPTIONAL] Tier 3 · 임의 Rust 제작: /usr/bin/bwrap 가 없습니다 (Tier 1 zero-rustc 커널 활성; 격리된 cargo/rustc 를 위해 `bubblewrap` 설치)",
+      "pt": "[OPTIONAL] Tier 3 · Forjamento Rust Arbitrário: /usr/bin/bwrap ausente (kernels Tier 1 sem rustc ativos; instale `bubblewrap` para cargo/rustc contidos)",
+      "ru": "[OPTIONAL] Tier 3 · Произвольная сборка Rust: /usr/bin/bwrap отсутствует (Tier 1 без rustc-ядер активен; установите `bubblewrap` для изолированного cargo/rustc)",
+      "zh": "[OPTIONAL] Tier 3 · 任意 Rust 锻造：缺少 /usr/bin/bwrap（Tier 1 零 rustc 内核已激活；安装 `bubblewrap` 以在受限环境中使用 cargo/rustc）"
+     }
+    },
+    {
+     "name": "doctor_tier3_no_rustc",
+     "en": "[OPTIONAL] Tier 3 · Arbitrary Rust Forging: rustc wasm32-wasip2 not installed (Tier 1 zero-rustc kernels active; `rustup target add wasm32-wasip2` for custom Rust)",
+     "comment": "Doctor Readiness Tiers",
+     "args": [],
+     "t": {
+      "ar": "[OPTIONAL] المستوى 3 · صُنع Rust تعسفي: rustc wasm32-wasip2 غير مثبت (النواة الصفرية rustc في المستوى 1 نشطة؛ `rustup target add wasm32-wasip2` لـ Rust مخصص)",
+      "bn": "[OPTIONAL] Tier 3 · যেকোনো Rust ফোর্জিং: rustc wasm32-wasip2 ইনস্টল করা নেই (Tier 1 zero-rustc কার্নেল সক্রিয়; কাস্টম Rust এর জন্য `rustup target add wasm32-wasip2` চালান)",
+      "de": "[OPTIONAL] Tier 3 · Beliebiges Rust-Schmieden: rustc wasm32-wasip2 nicht installiert (Tier 1-Null-rustc-Kernel aktiv; `rustup target add wasm32-wasip2` für benutzerdefiniertes Rust)",
+      "es": "[OPTIONAL] Tier 3 · Forja Rust arbitraria: rustc wasm32-wasip2 no instalado (Tier 1 con kernels cero-rustc activos; `rustup target add wasm32-wasip2` para Rust personalizado)",
+      "fr": "[OPTIONAL] Niveau 3 · Forge Rust arbitraire : rustc wasm32-wasip2 non installé (Niveau 1 noyaux zero-rustc actifs ; `rustup target add wasm32-wasip2` pour Rust personnalisé)",
+      "hi": "[OPTIONAL] Tier 3 · मनमाना Rust फ़ोर्जिंग: rustc wasm32-wasip2 स्थापित नहीं (Tier 1 शून्य-rustc कर्नेल सक्रिय; कस्टम Rust के लिये `rustup target add wasm32-wasip2` चलाएँ)",
+      "ja": "[OPTIONAL] Tier 3 · 任意の Rust 鍛造: rustc wasm32-wasip2 がインストールされていません（Tier 1 の zero-rustc カーネルが有効；`rustup target add wasm32-wasip2` でカスタム Rust を利用）",
+      "ko": "[OPTIONAL] Tier 3 · 임의 Rust 제작: rustc wasm32-wasip2 가 설치되지 않음 (Tier 1 zero-rustc 커널 활성; 커스텀 Rust 를 위해 `rustup target add wasm32-wasip2` 실행)",
+      "pt": "[OPTIONAL] Tier 3 · Forjamento Rust Arbitrário: rustc wasm32-wasip2 não instalado (kernels Tier 1 sem rustc ativos; `rustup target add wasm32-wasip2` para Rust customizado)",
+      "ru": "[OPTIONAL] Tier 3 · Произвольная сборка Rust: rustc wasm32-wasip2 не установлен (Tier 1 без rustc-ядер активен; `rustup target add wasm32-wasip2` для собственного Rust)",
+      "zh": "[OPTIONAL] Tier 3 · 任意 Rust 锻造：未安装 rustc wasm32-wasip2（Tier 1 零 rustc 内核已激活；使用 `rustup target add wasm32-wasip2` 添加自定义 Rust）"
+     }
+    },
+    {
+     "name": "doctor_tier3_ready",
+     "en": "[READY]    Tier 3 · Arbitrary Rust Forging: offline bwrap + rustc (wasm32-wasip2) ready",
+     "comment": "Doctor Readiness Tiers",
+     "args": [],
+     "t": {
+      "ar": "[READY]    المستوى 3 · صُنع Rust تعسفي: bwrap غير متصل + rustc (wasm32-wasip2) جاهزان",
+      "bn": "[READY]    Tier 3 · যেকোনো Rust ফোর্জিং: অফলাইন bwrap + rustc (wasm32-wasip2) প্রস্তুত",
+      "de": "[READY]    Tier 3 · Beliebiges Rust-Schmieden: offline bwrap + rustc (wasm32-wasip2) bereit",
+      "es": "[READY]    Tier 3 · Forja Rust arbitraria: bwrap offline + rustc (wasm32-wasip2) listo",
+      "fr": "[READY]    Niveau 3 · Forge Rust arbitraire : bwrap hors-ligne + rustc (wasm32-wasip2) prêt",
+      "hi": "[READY]    Tier 3 · मनमाना Rust फ़ोर्जिंग: ऑफ़लाइन bwrap + rustc (wasm32-wasip2) तैयार",
+      "ja": "[READY]    Tier 3 · 任意の Rust 鍛造: オフライン bwrap + rustc（wasm32-wasip2）準備完了",
+      "ko": "[READY]    Tier 3 · 임의 Rust 제작: 오프라인 bwrap + rustc (wasm32-wasip2) 준비 완료",
+      "pt": "[READY]    Tier 3 · Forjamento Rust Arbitrário: bwrap offline + rustc (wasm32-wasip2) pronto",
+      "ru": "[READY]    Tier 3 · Произвольная сборка Rust: офлайн bwrap + rustc (wasm32-wasip2) готовы",
+      "zh": "[READY]    Tier 3 · 任意 Rust 锻造：离线 bwrap + rustc（wasm32-wasip2）已就绪"
+     }
+    },
+    {
+     "name": "doctor_tiers_heading",
+     "en": "Readiness tiers:",
+     "comment": "Doctor Readiness Tiers",
+     "args": [],
+     "t": {
+      "ar": "مستويات الجاهزية:",
+      "bn": "রেডিনেস টিয়ার:",
+      "de": "Bereitschaftsstufen:",
+      "es": "Niveles de disponibilidad:",
+      "fr": "Niveaux de disponibilité :",
+      "hi": "तैयारी स्तर:",
+      "ja": "準備レベル:",
+      "ko": "준비 단계:",
+      "pt": "Níveis de prontidão:",
+      "ru": "Уровни готовности:",
+      "zh": "就绪层级："
+     }
+    }
+   ]
+  },
+  {
+   "module": "Zero-Model Capability Tour",
+   "path": "locales/en.json",
+   "strings": [
+    {
+     "name": "tour_banner",
+     "en": "askel {version} · tour (0 GGUF · 0 rustc required · 0 MiB VRAM · disposable sandbox)",
+     "comment": "Zero-Model Capability Tour",
+     "args": [
+      "{version}"
+     ],
+     "t": {
+      "ar": "askel {version} · جولة (0 GGUF · 0 rustc مطلوب · 0 ميجابايت VRAM · رملية مؤقتة)",
+      "bn": "askel {version} · ট্যুর (০ GGUF · ০ rustc প্রয়োজন নেই · ০ MiB VRAM · একবার ব্যবহারযোগ্য স্যান্ডবক্স)",
+      "de": "askel {version} · Tour (0 GGUF · 0 rustc erforderlich · 0 MiB VRAM · Einweg-Sandbox)",
+      "es": "askel {version} · tour (0 GGUF · 0 rustc requerido · 0 MiB VRAM · sandbox desechable)",
+      "fr": "askel {version} · tour (0 GGUF · 0 rustc requis · 0 MiB VRAM · bac à sable jetable)",
+      "hi": "askel {version} · tour (0 GGUF · 0 rustc आवश्यक · 0 MiB VRAM · अस्थायी सैंडबॉक्स)",
+      "ja": "askel {version} · tour（0 GGUF ・ 0 rustc 必要 ・ 0 MiB VRAM ・ 使い捨てサンドボックス）",
+      "ko": "askel {version} · tour (0 GGUF · 0 rustc 필요 · 0 MiB VRAM · 일회성 샌드박스)",
+      "pt": "askel {version} · tour (0 GGUF · 0 rustc requerido · 0 MiB VRAM · sandbox descartável)",
+      "ru": "askel {version} · тур (0 GGUF · 0 rustc требуется · 0 MiB VRAM · одноразовый песочница)",
+      "zh": "askel {version} · tour（0 GGUF · 0 rustc 必需 · 0 MiB VRAM · 一次性沙箱）"
+     }
+    },
+    {
+     "name": "tour_complete",
+     "en": "Tour complete in {ms} ms (0 GGUF, 0 MiB VRAM). Next:\n  askel doctor                  # check readiness tiers on this machine\n  askel tool list               # inspect Starter Orchestra WASIp2 tools\n  askel models                  # check hardware fit & Qwen GGUF presets\n  askel pull qwen2.5-1.5b       # download a compact CPU model (or `qwen4` for GPU)",
+     "comment": "Zero-Model Capability Tour",
+     "args": [
+      "{ms}"
+     ],
+     "t": {
+      "ar": "اكتملت الجولة في {ms} مللي ثانية (0 GGUF، 0 ميجابايت VRAM). التالي:\n  askel doctor                  # فحص مستويات الجاهزية على هذا الجهاز\n  askel tool list               # فحص أدوات Starter Orchestra WASIp2\n  askel models                  # فحص توافق الأجهزة وإعدادات Qwen GGUF\n  askel pull qwen2.5-1.5b       # تنزيل نموذج CPU مضغوط (أو `qwen4` لـ GPU)",
+      "bn": "ট্যুর সম্পন্ন হয়েছে {ms} ms-এ (০ GGUF, ০ MiB VRAM)। পরবর্তী:\n  askel doctor                  # এই মেশিনের রেডিনেস টিয়ার পরীক্ষা করুন\n  askel tool list               # Starter Orchestra WASIp2 টুল পরিদর্শন করুন\n  askel models                  # হার্ডওয়্যার ফিট ও Qwen GGUF প্রিসেট পরীক্ষা করুন\n  askel pull qwen2.5-1.5b       # একটি কমপ্যাক্ট CPU মডেল ডাউনলোড করুন (বা GPU এর জন্য `qwen4`)",
+      "de": "Tour in {ms} ms abgeschlossen (0 GGUF, 0 MiB VRAM). Weiter:\n  askel doctor                  # Bereitschaftsstufen auf diesem Rechner prüfen\n  askel tool list               # Starter-Orchester-WASIp2-Tools inspizieren\n  askel models                  # Hardware-Fit & Qwen-GGUF-Voreinstellungen prüfen\n  askel pull qwen2.5-1.5b       # kompaktes CPU-Modell herunterladen (oder `qwen4` für GPU)",
+      "es": "Tour completado en {ms} ms (0 GGUF, 0 MiB VRAM). Próximos pasos:\n  askel doctor                  # comprobar niveles de disponibilidad en esta máquina\n  askel tool list               # inspeccionar herramientas Starter Orchestra WASIp2\n  askel models                  # comprobar ajuste de hardware y preajustes Qwen GGUF\n  askel pull qwen2.5-1.5b       # descargar un modelo compacto para CPU (o `qwen4` para GPU)",
+      "fr": "Tour complet en {ms} ms (0 GGUF, 0 MiB VRAM). Suivant:\n  askel doctor                  # vérifier les niveaux de disponibilité sur cette machine\n  askel tool list               # inspecter les outils Starter Orchestra WASIp2\n  askel models                  # vérifier l'adéquation matérielle & les préréglages Qwen GGUF\n  askel pull qwen2.5-1.5b       # télécharger un modèle CPU compact (ou `qwen4` pour GPU)",
+      "hi": "टूर {ms} ms में पूरा हुआ (0 GGUF, 0 MiB VRAM)। अगला:\n  askel doctor                  # इस मशीन पर तैयारी स्तर जाँचें\n  askel tool list               # Starter Orchestra WASIp2 टूल्स देखें\n  askel models                  # हार्डवेयर फिट और Qwen GGUF प्रीसेट देखें\n  askel pull qwen2.5-1.5b       # एक छोटा CPU मॉडल डाउनलोड करें (या GPU के लिये `qwen4`)",
+      "ja": "ツアー完了: {ms} ms（0 GGUF、0 MiB VRAM）。次の操作:\n  askel doctor                  # このマシンの準備レベルを確認\n  askel tool list               # Starter Orchestra WASIp2 ツールを検査\n  askel models                  # ハードウェア適合性と Qwen GGUF プリセットを確認\n  askel pull qwen2.5-1.5b       # コンパクトな CPU モデルをダウンロード（GPU 用は `qwen4`）",
+      "ko": "투어가 {ms} ms 안에 완료되었습니다 (0 GGUF, 0 MiB VRAM). 다음을 수행하세요:\n  askel doctor                  # 이 머신의 준비 단계 확인\n  askel tool list               # 스타터 오케스트라 WASIp2 도구 검사\n  askel models                  # 하드웨어 적합도 및 Qwen GGUF 프리셋 확인\n  askel pull qwen2.5-1.5b       # 컴팩트 CPU 모델 다운로드 (GPU용은 `qwen4`)",
+      "pt": "Tour concluído em {ms} ms (0 GGUF, 0 MiB VRAM). Próximos passos:\n  askel doctor                  # verificar níveis de prontidão nesta máquina\n  askel tool list               # inspecionar ferramentas Starter Orchestra WASIp2\n  askel models                  # verificar adequação de hardware e predefinições Qwen GGUF\n  askel pull qwen2.5-1.5b       # baixar um modelo compacto para CPU (ou `qwen4` para GPU)",
+      "ru": "Тур завершён за {ms} ms (0 GGUF, 0 MiB VRAM). Далее:\n  askel doctor                  # проверить уровни готовности на этой машине\n  askel tool list               # осмотреть стартовые Orchestra-инструменты WASIp2\n  askel models                  # проверить соответствие оборудования и пресеты Qwen GGUF\n  askel pull qwen2.5-1.5b       # скачать компактную CPU-модель (или `qwen4` для GPU)",
+      "zh": "在 {ms} 毫秒内完成演示（0 GGUF，0 MiB VRAM）。接下来：\n  askel doctor                  # 检查本机的就绪层级\n  askel tool list               # 检查 Starter Orchestra WASIp2 工具\n  askel models                  # 检查硬件匹配与 Qwen GGUF 预设\n  askel pull qwen2.5-1.5b       # 下载紧凑的 CPU 模型（或 `qwen4` 用于 GPU）"
+     }
+    },
+    {
+     "name": "tour_usage",
+     "en": "usage: askel tour [--blocks | --no-gfx]\n  Runs a disposable 6-step WASIp2 + QuickCheck + .ask cartridge tour in < 2s (0 GGUF, 0 rustc, 0 MiB VRAM).",
+     "comment": "Zero-Model Capability Tour",
+     "args": [],
+     "t": {
+      "ar": "الاستخدام: askel tour [--blocks | --no-gfx]\n  تشغيل جولة مؤقتة من 6 خطوات WASIp2 + QuickCheck + خرطوشة .ask في أقل من 2 ثانية (0 GGUF، 0 rustc، 0 ميجابايت VRAM).",
+      "bn": "ব্যবহার: askel tour [--blocks | --no-gfx]\n  ২ সেকেন্ডের কম সময়ে (০ GGUF, ০ rustc, ০ MiB VRAM) একবার ব্যবহারযোগ্য ৬-ধাপের WASIp2 + QuickCheck + .ask কার্ট্রিজ ট্যুর চালায়।",
+      "de": "Aufruf: askel tour [--blocks | --no-gfx]\n  Führt eine Einweg-6-Schritte-WASIp2 + QuickCheck + .ask-Cartridge-Tour in < 2 s aus (0 GGUF, 0 rustc, 0 MiB VRAM).",
+      "es": "uso: askel tour [--blocks | --no-gfx]\n  Ejecuta un tour desechable de 6 pasos WASIp2 + QuickCheck + cartucho .ask en < 2 s (0 GGUF, 0 rustc, 0 MiB VRAM).",
+      "fr": "usage: askel tour [--blocks | --no-gfx]\n  Exécute un tour jetable en 6 étapes WASIp2 + QuickCheck + cartouche .ask en < 2s (0 GGUF, 0 rustc, 0 MiB VRAM).",
+      "hi": "उपयोग: askel tour [--blocks | --no-gfx]\n  < 2s में एक अस्थायी 6-स्टेप WASIp2 + QuickCheck + .ask कार्ट्रिज टूर चलाता है (0 GGUF, 0 rustc, 0 MiB VRAM)।",
+      "ja": "使用法: askel tour [--blocks | --no-gfx]\n  6ステップの使い捨て WASIp2 + QuickCheck + .ask カートリッジツアーを < 2s で実行（0 GGUF、0 rustc、0 MiB VRAM）。",
+      "ko": "usage: askel tour [--blocks | --no-gfx]\n  6단계 일회성 WASIp2 + QuickCheck + .ask 카트리지 투어를 2초 미만에 실행합니다 (0 GGUF, 0 rustc, 0 MiB VRAM).",
+      "pt": "uso: askel tour [--blocks | --no-gfx]\n  Executa um tour descartável de 6 passos WASIp2 + QuickCheck + cartucho .ask em < 2 s (0 GGUF, 0 rustc, 0 MiB VRAM).",
+      "ru": "использование: askel tour [--blocks | --no-gfx]\n  Выполняет одноразовый 6-шаговый тур WASIp2 + QuickCheck + .ask-картридж менее чем за 2 с (0 GGUF, 0 rustc, 0 MiB VRAM).",
+      "zh": "用法：askel tour [--blocks | --no-gfx]\n  在 <2 秒内运行一次性 6 步 WASIp2 + QuickCheck + .ask 卡带演示（0 GGUF，0 rustc，0 MiB VRAM）。"
+     }
+    }
+   ]
+  },
+  {
+   "module": "Loopback WASIp2 Web UI",
+   "path": "locales/en.json",
+   "strings": [
+    {
+     "name": "ui_action_default",
+     "en": "Action",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "إجراء",
+      "bn": "অ্যাকশন",
+      "de": "Aktion",
+      "es": "Acción",
+      "fr": "Action",
+      "hi": "क्रिया",
+      "ja": "アクション",
+      "ko": "동작",
+      "pt": "Ação",
+      "ru": "Действие",
+      "zh": "操作"
+     }
+    },
+    {
+     "name": "ui_back_tools",
+     "en": "← tools",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "← الأدوات",
+      "bn": "← টুলস",
+      "de": "← Werkzeuge",
+      "es": "← herramientas",
+      "fr": "← outils",
+      "hi": "← टूल्स",
+      "ja": "← ツール",
+      "ko": "← 도구",
+      "pt": "← ferramentas",
+      "ru": "← инструменты",
+      "zh": "← 工具"
+     }
+    },
+    {
+     "name": "ui_col_description",
+     "en": "Description",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "الوصف",
+      "bn": "বর্ণনা",
+      "de": "Beschreibung",
+      "es": "Descripción",
+      "fr": "Description",
+      "hi": "विवरण",
+      "ja": "説明",
+      "ko": "설명",
+      "pt": "Descrição",
+      "ru": "Описание",
+      "zh": "描述"
+     }
+    },
+    {
+     "name": "ui_col_sha256",
+     "en": "SHA-256",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "SHA-256",
+      "bn": "SHA-256",
+      "de": "SHA-256",
+      "es": "SHA-256",
+      "fr": "SHA-256",
+      "hi": "SHA-256",
+      "ja": "SHA-256",
+      "ko": "SHA-256",
+      "pt": "SHA-256",
+      "ru": "SHA-256",
+      "zh": "SHA-256"
+     }
+    },
+    {
+     "name": "ui_col_size",
+     "en": "Size",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "الحجم",
+      "bn": "আকার",
+      "de": "Größe",
+      "es": "Tamaño",
+      "fr": "Taille",
+      "hi": "आकार",
+      "ja": "サイズ",
+      "ko": "크기",
+      "pt": "Tamanho",
+      "ru": "Размер",
+      "zh": "大小"
+     }
+    },
+    {
+     "name": "ui_col_surface",
+     "en": "Surface",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "السطح",
+      "bn": "সারফেস",
+      "de": "Oberfläche",
+      "es": "Superficie",
+      "fr": "Surface",
+      "hi": "सतह",
+      "ja": "サーフェス",
+      "ko": "표면",
+      "pt": "Superfície",
+      "ru": "Поверхность",
+      "zh": "表面"
+     }
+    },
+    {
+     "name": "ui_col_tests",
+     "en": "Tests",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "الاختبارات",
+      "bn": "টেস্ট",
+      "de": "Tests",
+      "es": "Pruebas",
+      "fr": "Tests",
+      "hi": "परीक्षण",
+      "ja": "テスト",
+      "ko": "테스트",
+      "pt": "Testes",
+      "ru": "Тесты",
+      "zh": "测试"
+     }
+    },
+    {
+     "name": "ui_col_tool",
+     "en": "Tool",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "الأداة",
+      "bn": "টুল",
+      "de": "Werkzeug",
+      "es": "Herramienta",
+      "fr": "Outil",
+      "hi": "टूल",
+      "ja": "ツール",
+      "ko": "도구",
+      "pt": "Ferramenta",
+      "ru": "Инструмент",
+      "zh": "工具"
+     }
+    },
+    {
+     "name": "ui_col_ver",
+     "en": "Ver",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "الإصدار",
+      "bn": "সংস্করণ",
+      "de": "Ver",
+      "es": "Ver",
+      "fr": "Ver",
+      "hi": "संस्करण",
+      "ja": "バージョン",
+      "ko": "버전",
+      "pt": "Ver",
+      "ru": "Версия",
+      "zh": "版本"
+     }
+    },
+    {
+     "name": "ui_index_heading",
+     "en": "askel · WASIp2 loopback surfaces",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "askel · أسطح رد الحلقة WASIp2",
+      "bn": "askel · WASIp2 লুপব্যাক সারফেস",
+      "de": "askel · WASIp2-Loopback-Oberflächen",
+      "es": "askel · superficies de bucle WASIp2",
+      "fr": "askel · surfaces de bouclage WASIp2",
+      "hi": "askel · WASIp2 लूपबैक सतहें",
+      "ja": "askel · WASIp2 ループバックサーフェス",
+      "ko": "askel · WASIp2 루프백 표면",
+      "pt": "askel · superfícies de loopback WASIp2",
+      "ru": "askel · WASIp2-поверхности обратного цикла",
+      "zh": "askel · WASIp2 回环表面"
+     }
+    },
+    {
+     "name": "ui_index_subtitle",
+     "en": "(0 network / 0 filesystem WASI imports · W^X AOT)",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "(0 شبكة / 0 نظام ملفات استيرادات WASI · W^X AOT)",
+      "bn": "(০ নেটওয়ার্ক / ০ ফাইলসিস্টেম WASI ইম্পোর্ট · W^X AOT)",
+      "de": "(0 Netzwerk / 0 Dateisystem-WASI-Imports · W^X AOT)",
+      "es": "(0 importaciones de red / 0 de sistema de archivos WASI · W^X AOT)",
+      "fr": "(0 réseau / 0 système de fichiers importations WASI · W^X AOT)",
+      "hi": "(0 नेटवर्क / 0 फ़ाइल-सिस्टम WASI आयात · W^X AOT)",
+      "ja": "(0 ネットワーク / 0 ファイルシステム WASI インポート · W^X AOT)",
+      "ko": "(0 네트워크 / 0 파일시스템 WASI 임포트 · W^X AOT)",
+      "pt": "(0 rede / 0 sistema de arquivos importações WASI · W^X AOT)",
+      "ru": "(0 сетевых / 0 файловых WASI-импортов · W^X AOT)",
+      "zh": "（0 网络 / 0 文件系统 WASI 导入 · W^X AOT）"
+     }
+    },
+    {
+     "name": "ui_initializing",
+     "en": "initializing…",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "جارٍ التهيئة…",
+      "bn": "ইনিশিয়ালাইজ করা হচ্ছে…",
+      "de": "initialisiere…",
+      "es": "inicializando…",
+      "fr": "initialisation…",
+      "hi": "आरंभ किया जा रहा है…",
+      "ja": "初期化中…",
+      "ko": "초기화 중…",
+      "pt": "inicializando…",
+      "ru": "инициализация…",
+      "zh": "初始化中…"
+     }
+    },
+    {
+     "name": "ui_link_open",
+     "en": "open",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "فتح",
+      "bn": "খুলুন",
+      "de": "öffnen",
+      "es": "abrir",
+      "fr": "ouvrir",
+      "hi": "खोलें",
+      "ja": "開く",
+      "ko": "열기",
+      "pt": "abrir",
+      "ru": "открыть",
+      "zh": "打开"
+     }
+    },
+    {
+     "name": "ui_link_stream",
+     "en": "stream",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "تدفق",
+      "bn": "স্ট্রিম",
+      "de": "streamen",
+      "es": "transmitir",
+      "fr": "flux",
+      "hi": "स्ट्रीम",
+      "ja": "ストリーム",
+      "ko": "스트림",
+      "pt": "transmitir",
+      "ru": "стрим",
+      "zh": "流式"
+     }
+    },
+    {
+     "name": "ui_live_stream_label",
+     "en": "live multipart PNG stream:",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "تدفق PNG متعدد الأجزاء مباشر:",
+      "bn": "লাইভ মাল্টিপার্ট PNG স্ট্রিম:",
+      "de": "Live-Multipart-PNG-Stream:",
+      "es": "flujo multipart PNG en vivo:",
+      "fr": "flux PNG multipart en direct :",
+      "hi": "लाइव मल्टी-पार्ट PNG स्ट्रीम:",
+      "ja": "ライブマルチパート PNG ストリーム:",
+      "ko": "실시간 멀티파트 PNG 스트림:",
+      "pt": "fluxo PNG multipart ao vivo:",
+      "ru": "живой multipart PNG-стрим:",
+      "zh": "实时多部件 PNG 流："
+     }
+    },
+    {
+     "name": "ui_raw_placeholder",
+     "en": "Optional raw stdin or filter…",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "مدخل خام اختياري أو مرشح…",
+      "bn": "ঐচ্ছিক রaw stdin অথবা ফিল্টার…",
+      "de": "Optionales Roh-stdin oder Filter…",
+      "es": "Entrada cruda opcional o filtro…",
+      "fr": "Entrée brute stdin optionnelle ou filtre…",
+      "hi": "वैकल्पिक कच्चा stdin या फ़िल्टर…",
+      "ja": "任意の生 stdin またはフィルタ…",
+      "ko": "선택적 원시 stdin 또는 필터…",
+      "pt": "Entrada bruta opcional ou filtro…",
+      "ru": "Необязательный raw stdin или фильтр…",
+      "zh": "可选的原始 stdin 或过滤器…"
+     }
+    },
+    {
+     "name": "ui_run_button",
+     "en": "Run WASIp2 tool",
+     "comment": "Loopback WASIp2 Web UI",
+     "args": [],
+     "t": {
+      "ar": "تشغيل أداة WASIp2",
+      "bn": "WASIp2 টুল চালান",
+      "de": "WASIp2-Werkzeug ausführen",
+      "es": "Ejecutar herramienta WASIp2",
+      "fr": "Exécuter l'outil WASIp2",
+      "hi": "WASIp2 टूल चलाएँ",
+      "ja": "WASIp2 ツールを実行",
+      "ko": "WASIp2 도구 실행",
+      "pt": "Executar ferramenta WASIp2",
+      "ru": "Запустить WASIp2-инструмент",
+      "zh": "运行 WASIp2 工具"
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -323,17 +323,9 @@ fn collect_ggufs_in_dir(dir: &Path, source: &'static str, recurse: bool) -> Vec<
 /// Calm 4-line onboarding hint when no compatible GGUF is found locally.
 pub fn missing_model_hint(prefer_gpu: bool) -> String {
     if prefer_gpu {
-        "No compatible GPU GGUF model (qwen4exp) found.\n\
-         Drop a model into ~/.cache/askel/models/ or pass --model <path> (or ASKEL_MODEL).\n\
-         For zero-GPU CPU mode, drop a Qwen2.5 or Qwen3 GGUF (Q4_K_M recommended) into ~/.cache/askel/models/.\n\
-         Note: `askel test` and `askel doctor` work immediately with no model."
-            .to_string()
+        crate::i18n::tr("onboard_missing_gpu_model").to_string()
     } else {
-        "No compatible CPU GGUF model (qwen2/qwen3) found.\n\
-         Drop a Qwen2.5 or Qwen3 GGUF (e.g. qwen2.5-1.5b-q4_k_m.gguf) into ~/.cache/askel/models/.\n\
-         Or specify one directly via --model <path> or ASKEL_MODEL=<path>.\n\
-         Note: `askel test` and `askel doctor` work immediately with no model."
-            .to_string()
+        crate::i18n::tr("onboard_missing_cpu_model").to_string()
     }
 }
 
@@ -599,15 +591,16 @@ pub fn resolve_any_model_spec_in_dirs(
     if let Some(raw) = spec.to_str() {
         let q = raw.trim();
         if let Some(preset) = crate::model_catalog::find_preset(q) {
-            return Err(format!(
-                "model '{}' is not installed locally.\nDownload it with: askel pull {}\nOr inspect installed models with: askel models",
-                q, preset.id
+            return Err(crate::i18n::tr_fmt(
+                "onboard_preset_not_installed",
+                &[("query", q), ("preset", preset.id)],
             ));
         }
     }
-    Err(format!(
-        "model not found: {} (run `askel models` to list local and downloadable Qwen models)",
-        spec.display()
+    let spec_s = spec.display().to_string();
+    Err(crate::i18n::tr_fmt(
+        "onboard_model_not_found",
+        &[("spec", &spec_s)],
     ))
 }
 
@@ -916,6 +909,7 @@ pub enum UiSubcommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
+    Lang(Option<String>),
     Open { dir: PathBuf, untrusted: bool },
     Switch(String),
     Fork(String),
@@ -959,6 +953,13 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
     let rest: Vec<&str> = parts.collect();
     match cmd {
         "/help" | "/?" => Some(SlashCommand::Help),
+        "/lang" | "/language" => match rest.as_slice() {
+            [] | ["list"] => Some(SlashCommand::Lang(None)),
+            [code] => Some(SlashCommand::Lang(Some((*code).to_string()))),
+            _ => Some(SlashCommand::Unknown(
+                "usage: /lang [code | auto]".into(),
+            )),
+        },
         "/quit" | "/exit" => Some(SlashCommand::Quit),
         "/test" => Some(SlashCommand::Test),
         "/diff" => Some(SlashCommand::Diff),
@@ -1243,8 +1244,9 @@ pub fn parse_interactive_line(line: &str) -> Option<SlashCommand> {
                 Some(SlashCommand::Fix(task))
             }
         }
-        other => Some(SlashCommand::Unknown(format!(
-            "unknown command '{other}' (type /help)"
+        other => Some(SlashCommand::Unknown(crate::i18n::tr_fmt(
+            "repl_unknown_command",
+            &[("cmd", other)],
         ))),
     }
 }

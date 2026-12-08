@@ -1344,26 +1344,39 @@ fn handle_raw_tool_invoke(
 
 fn render_index_html(store: &WasmToolStore) -> String {
     let tools = store.list_tools().unwrap_or_default();
+    let lang = crate::i18n::active_locale();
+    let dir = crate::i18n::html_dir();
+    let open_lbl = html_escape(crate::i18n::tr("ui_link_open"));
+    let stream_lbl = html_escape(crate::i18n::tr("ui_link_stream"));
+    let heading = html_escape(crate::i18n::tr("ui_index_heading"));
+    let subtitle = html_escape(crate::i18n::tr("ui_index_subtitle"));
+    let col_tool = html_escape(crate::i18n::tr("ui_col_tool"));
+    let col_ver = html_escape(crate::i18n::tr("ui_col_ver"));
+    let col_sha = html_escape(crate::i18n::tr("ui_col_sha256"));
+    let col_size = html_escape(crate::i18n::tr("ui_col_size"));
+    let col_tests = html_escape(crate::i18n::tr("ui_col_tests"));
+    let col_desc = html_escape(crate::i18n::tr("ui_col_description"));
+    let col_surf = html_escape(crate::i18n::tr("ui_col_surface"));
     let mut rows = String::new();
     for t in tools {
         let name_e = html_escape(&t.name);
         let desc_e = html_escape(&t.description);
         let short = html_escape(&t.sha256[..t.sha256.len().min(12)]);
         rows.push_str(&format!(
-            "<tr><td><a href=\"/ui/{name_e}\"><b>{name_e}</b></a></td><td>v{}</td><td><code>{short}</code></td><td>{} B</td><td>{}</td><td>{desc_e}</td><td><a href=\"/ui/{name_e}\">open</a> · <a href=\"/stream/{name_e}\">stream</a></td></tr>",
+            "<tr><td><a href=\"/ui/{name_e}\"><b>{name_e}</b></a></td><td>v{}</td><td><code>{short}</code></td><td>{} B</td><td>{}</td><td>{desc_e}</td><td><a href=\"/ui/{name_e}\">{open_lbl}</a> · <a href=\"/stream/{name_e}\">{stream_lbl}</a></td></tr>",
             t.version,
             t.byte_len,
             t.test_cases.len()
         ));
     }
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>askel · wasm ui</title>\
+        "<!doctype html><html lang=\"{lang}\" dir=\"{dir}\"><head><meta charset=\"utf-8\"><title>{heading}</title>\
 <style>body{{margin:24px;background:#0b0e11;color:#d8dee9;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}\
 a{{color:#88c0d0;text-decoration:none}}a:hover{{text-decoration:underline}}\
-table{{border-collapse:collapse;width:100%;margin-top:14px}}th,td{{border-bottom:1px solid #1e242c;padding:7px 10px;text-align:left}}\
+table{{border-collapse:collapse;width:100%;margin-top:14px}}th,td{{border-bottom:1px solid #1e242c;padding:7px 10px;text-align:start}}\
 th{{color:#81a1c1;font-weight:600}}code{{color:#a3be8c}}</style></head><body>\
-<div><b>askel · WASIp2 loopback surfaces</b> <span style=\"color:#6c7686\">(0 network / 0 filesystem WASI imports · W^X AOT)</span></div>\
-<table><thead><tr><th>Tool</th><th>Ver</th><th>SHA-256</th><th>Size</th><th>Tests</th><th>Description</th><th>Surface</th></tr></thead>\
+<div><b>{heading}</b> <span style=\"color:#6c7686\">{subtitle}</span></div>\
+<table><thead><tr><th>{col_tool}</th><th>{col_ver}</th><th>{col_sha}</th><th>{col_size}</th><th>{col_tests}</th><th>{col_desc}</th><th>{col_surf}</th></tr></thead>\
 <tbody>{rows}</tbody></table></body></html>"
     )
 }
@@ -1372,10 +1385,22 @@ fn render_shell_html(tool: &str, rel_path: &str) -> String {
     let tool_json = serde_json::to_string(tool).unwrap_or_else(|_| "\"\"".into());
     let path_json = serde_json::to_string(rel_path).unwrap_or_else(|_| "\"\"".into());
     let title_e = html_escape(tool);
+    let lang = crate::i18n::active_locale();
+    let dir = crate::i18n::html_dir();
+    let back_lbl = html_escape(crate::i18n::tr("ui_back_tools"));
+    let init_lbl = html_escape(crate::i18n::tr("ui_initializing"));
+    let live_stream_json = serde_json::to_string(crate::i18n::tr("ui_live_stream_label"))
+        .unwrap_or_else(|_| "\"live multipart PNG stream:\"".into());
+    let action_json = serde_json::to_string(crate::i18n::tr("ui_action_default"))
+        .unwrap_or_else(|_| "\"Action\"".into());
+    let raw_ph_json = serde_json::to_string(crate::i18n::tr("ui_raw_placeholder"))
+        .unwrap_or_else(|_| "\"Optional raw stdin or filter…\"".into());
+    let run_btn_json = serde_json::to_string(crate::i18n::tr("ui_run_button"))
+        .unwrap_or_else(|_| "\"Run WASIp2 tool\"".into());
 
     format!(
         r##"<!doctype html>
-<html>
+<html lang="{lang}" dir="{dir}">
 <head>
 <meta charset="utf-8">
 <title>askel · {title_e}</title>
@@ -1414,8 +1439,8 @@ fn render_shell_html(tool: &str, rel_path: &str) -> String {
 </head>
 <body>
 <header>
-  <div><a href="/">← tools</a><b id="h-name"></b><span class="badge" id="h-ver"></span></div>
-  <div class="meta" id="h-telemetry">initializing…</div>
+  <div><a href="/">{back_lbl}</a><b id="h-name"></b><span class="badge" id="h-ver"></span></div>
+  <div class="meta" id="h-telemetry">{init_lbl}</div>
 </header>
 <main>
   <div id="err-box" class="card err" style="display:none;margin-bottom:12px"></div>
@@ -1507,7 +1532,7 @@ function renderPpmCanvas(w, h, rgb) {{
   const surf = document.getElementById('surface');
   let c = document.getElementById('ppm');
   if (!c) {{
-    surf.innerHTML = '<div class="grid"><canvas id="ppm"></canvas><div class="meta">live multipart PNG stream: <a style="color:#88c0d0" href="/stream/' + encodeURIComponent(TOOL) + QS + '" target="_blank">/stream/' + TOOL + '</a></div></div>';
+    surf.innerHTML = '<div class="grid"><canvas id="ppm"></canvas><div class="meta">' + {live_stream_json} + ' <a style="color:#88c0d0" href="/stream/' + encodeURIComponent(TOOL) + QS + '" target="_blank">/stream/' + TOOL + '</a></div></div>';
     c = document.getElementById('ppm');
     const pos = (ev) => {{
       const r = c.getBoundingClientRect();
@@ -1545,7 +1570,7 @@ function buildWidget(w) {{
   }}
   if (kind === 'button') {{
     const b = document.createElement('button');
-    b.textContent = w.label || w.id || 'Action';
+    b.textContent = w.label || w.id || {action_json};
     b.onclick = () => step({{ type: 'click', id: w.id || w.label, value: w.value ?? null }});
     return b;
   }}
@@ -1660,9 +1685,9 @@ function renderJsonSurface(data) {{
   }}
   if (data.mode === 'raw') {{
     const row = document.createElement('div'); row.className = 'row';
-    const ta = document.createElement('textarea'); ta.rows = 3; ta.style.width = '520px'; ta.placeholder = 'Optional raw stdin or filter…'; ta.value = rawInputVal;
+    const ta = document.createElement('textarea'); ta.rows = 3; ta.style.width = '520px'; ta.placeholder = {raw_ph_json}; ta.value = rawInputVal;
     ta.oninput = () => {{ rawInputVal = ta.value; }};
-    const btn = document.createElement('button'); btn.textContent = 'Run WASIp2 tool';
+    const btn = document.createElement('button'); btn.textContent = {run_btn_json};
     btn.onclick = async () => {{
       const res = await fetch('/api/step/' + encodeURIComponent(TOOL) + QS, {{ method: 'POST', body: rawInputVal }});
       const out = await res.json();

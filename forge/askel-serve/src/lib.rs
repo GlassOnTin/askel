@@ -19,6 +19,7 @@ pub(crate) mod hw_probe;
 pub mod hw_setting;
 pub(crate) mod hw_spec;
 pub mod hw_trace;
+pub mod i18n;
 pub mod line_editor;
 pub mod model_catalog;
 pub(crate) mod model_pull;
