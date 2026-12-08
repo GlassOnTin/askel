@@ -17,7 +17,13 @@
 
 ![Askel recorded session: starting from everyday plain-English prompts, forging and visually checking small WebAssembly tools, then scaling up to self-hosted WASIp2 web studios](../../assets/askel-hero.webp)
 
-> **记录的步骤（点击任一步骤复现）：** **[(1) 日常提示](../examples/01-everyday-prompts.md)** 在 `$ askel` 中：汇总每日咖啡支出 (`4.50, 3.80, 5.20, 4.10, 4.90` → `22.50` 总计，`4.50`/天)，绘制日落天空渐变并由 Askel 自检 (`sunset_gradient`, `-1645` 草稿令牌折叠)，以及构建可复用的移动平均滤波器用于噪声传感器读取 (`smooth_filter`)。 **[(2) 浏览器工作室与 `.ask` cartridge](../examples/02-web-studio-and-cartridges.md)**：从小工具扩展到自托管网页 UI (`askel ui --root askel_ui`, `0` 主机 HTML) 与签名的 `.ask` cartridge。 **[(3) 实时射频与音频信号链](../examples/03-rf-signal-chain.md)**：`askel_ui` v1 在 `127.0.0.1`，将 `660 Hz` 切换至 `1378.1 Hz` (`BIN 32`) 并在已验证的调用树中平移。 **[(4) 轨道弹弓与共享原语](../examples/04-orbital-slingshot-reuse.md)**：升级至 v2 工作室，添加双体 RK4 重力弹弓 (`WIDE` 到 `CLOSE` 近掠) 并与信号链共享已验证块 (`SHARED ×2`, `SHARED ×3` 为琥珀色)。 **[(5) 多模型工作室](../examples/05-multi-model-studios.md)**：另外两种模型 (`DeepSeek-V4.1` 与 `GLM-5.3`) 各自独立打造自己的 `WASIp2` 网页工作室。
+> **记录的步骤（点击任一步骤复现）：**
+>
+> 1. **[日常提示](../examples/01-everyday-prompts.md)** 在 `$ askel` 中：汇总每日咖啡支出 (`4.50, 3.80, 5.20, 4.10, 4.90` → `22.50` 总计，`4.50`/天)，绘制日落天空渐变并由 Askel 自检 (`sunset_gradient`, `-1645` 草稿令牌折叠)，以及构建可复用的移动平均滤波器用于噪声传感器读取 (`smooth_filter`)。
+> 2. **[浏览器工作室与 `.ask` cartridge](../examples/02-web-studio-and-cartridges.md)**：从小工具扩展到自托管网页 UI (`askel ui --root askel_ui`, `0` 主机 HTML) 与签名的 `.ask` cartridge。
+> 3. **[实时射频与音频信号链](../examples/03-rf-signal-chain.md)**：`askel_ui` v1 在 `127.0.0.1`，将 `660 Hz` 切换至 `1378.1 Hz` (`BIN 32`) 并在已验证的调用树中平移。
+> 4. **[轨道弹弓与共享原语](../examples/04-orbital-slingshot-reuse.md)**：升级至 v2 工作室，添加双体 RK4 重力弹弓 (`WIDE` 到 `CLOSE` 近掠) 并与信号链共享已验证块 (`SHARED ×2`, `SHARED ×3` 为琥珀色)。
+> 5. **[多模型工作室](../examples/05-multi-model-studios.md)**：另外两种模型 (`DeepSeek-V4.1` 与 `GLM-5.3`) 各自独立打造自己的 `WASIp2` 网页工作室。
 
 *Askel* 来自古诺尔斯语 *Áskell*，是 *Haskell* 的词根，也来源于芬兰语 *askel*，意为“一步”。
 

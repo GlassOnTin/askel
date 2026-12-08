@@ -128,6 +128,15 @@ def main() -> int:
                 errors += 1
                 print(f"✖ {rel}: missing required CLI/license anchor {anchor!r}", file=sys.stderr)
 
+        for step_num in range(1, 6):
+            prefix = f"> {step_num}. **["
+            if not any(line.startswith(prefix) for line in text.splitlines()):
+                errors += 1
+                print(
+                    f"✖ {rel}: hero caption step {step_num} must be on its own line starting with {prefix!r}",
+                    file=sys.stderr,
+                )
+
         for lerr in check_links(path, text):
             errors += 1
             print(f"✖ {rel}: {lerr}", file=sys.stderr)
