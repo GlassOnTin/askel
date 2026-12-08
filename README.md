@@ -4,33 +4,33 @@ Like Haskell, for functional LLMs. Minimal runtime for hardware-resident languag
 
 ![Askel recorded session: starting from a bare TTY, forging pure WASIp2 signal and orbital physics blocks plus its own zero-host-HTML web studio, upgrading v1 to v2 with shared primitives, and showing three independent WASIp2 UI variations](assets/askel-hero.webp)
 
-*Askel* comes from Old Norse *Áskell* (the root of *Haskell*, meaning cauldron or crucible) and Finnish *askel* (a step).
+*Askel* comes from Old Norse *Áskell*, the root of *Haskell*, and Finnish *askel*, a step.
 
-It starts nearly empty close to bare-metal hardware: a local model, a copy-on-write memory tree, a raw hardware bus, and a WebAssembly sandbox. Describe what you want in plain language; the model writes small WebAssembly tools, tests them, and composes them into working systems.
+Askel starts close to the hardware floor: a local model, a copy-on-write memory tree, a raw hardware bus, and a WebAssembly sandbox. You describe what you want. The model writes small WebAssembly tools, tests them, and composes them into working systems.
 
-No coding knowledge required. Deep engineering stays available when you want it.
+No coding knowledge is required. Deep engineering stays available when you want it.
 
 The model is the interface. Verified tools are the product.
 
 ## Scaling to complex engineering
 
-Large codebases fail when a model must hold thousands of mutable lines in context at once. Askel avoids that ceiling by building like a functional programming language for a language model.
+Large codebases fail when a model must hold thousands of mutable lines in context at once. Askel builds like a functional programming language for a language model.
 
 Each tool is a small, stateless, verified function: a packet codec, an FFT, an FEM solver, a parser, a renderer, an instrument controller.
 
-Tools are content-addressed with compact `in -> out` port signatures (`askel tool find` / `pipe`). A monotonic regression and QuickCheck property ratchet (with automatic counterexample shrinking) rejects any upgrade that breaks a prior test or algebraic law, and any version rolls back by hash.
+Tools are content-addressed with compact `in -> out` port signatures. Use `askel tool find` to inspect them and `pipe` to compose them. Regression tests and QuickCheck property ratchets reject upgrades that break prior tests or algebraic laws. Any version can roll back by hash.
 
 Once verified, a tool's internals leave active context. The model remembers the compact interface and tool inventory, then composes higher layers from trusted parts without growing prompt clutter.
 
-Competing designs run on copy-on-write state branches. Dead branches discard both their state and the model's memory of them cleanly; surviving branches carry their proofs forward.
+Competing designs run on copy-on-write state branches. Dead branches discard both their state and the model's memory of them cleanly. Surviving branches carry their proofs forward.
 
-Hardware replies and rendered screen pixels feed directly back into the model's attention (at `0 MiB` extra GPU VRAM) so it checks and corrects its own output, and `askel trace` (plus raster `read_file`) traces bitmaps back into compact editable `<svg>` paths on CPU when optional `Unlimited-SVG` weights are present. Finished tools also import, run standalone at `0 MiB` VRAM without the model loaded, pack into signed single-file `.ask` cartridges (carrying transitive `compose` callees, `CAS` blobs, and regression proofs with `0` `rustc` required on target hosts), or attach as live input and output pipes such as voice and ears.
+Hardware replies and rendered screen pixels feed back into the model's attention so it can check and correct its own output. Finished tools can import, run standalone without the model loaded, pack into signed single-file `.ask` cartridges, or attach as live input and output pipes such as voice and ears.
 
 This is how a plain-language request grows into a device driver, a physics simulation, a signal chain, or a full instrument stack. Small proofs, composed.
 
 ## In practice
 
-Interactive session on a single GPU (`ASKEL_WASM_RUSTC=/nonexistent/rustc`, `0` host compiler, `mmproj` visual self-inspection at `0 MiB` extra VRAM):
+Interactive session on a single GPU:
 
 ```text
 askel 0.1.0 · gpu · Qwen4-35B-A3B-UD-Q4_K_XL · single-GPU · 10496 hot slots · K=2 MTP
@@ -43,7 +43,7 @@ The frame rendered as a smooth, slowly shifting gradient of deep blues and purpl
 (256 tok · 156.7 tok/s · 2 tool step(s) · 2 visual frame(s), 400 ViT tok)
 ```
 
-Standalone CLI tool forging, static arrow type-checking, and `.ask` cartridge signing (`0` GGUF model loaded, `0` `rustc`, `0 MiB` VRAM):
+Standalone CLI tool forging, static arrow type-checking, and `.ask` cartridge signing:
 
 ```text
 $ askel tool find "pcm -> csv"
@@ -56,38 +56,47 @@ $ askel pack scope -o scope.ask
 packed scope.ask (367843 B, entry=scope, tools=["ema_lp", "pcm_samples", "plot_svg", "svg_render", "tone_pcm", "scope"], cas_blobs=0, author=6ba8e66e33c8, payload_sha256=7d3d114bcda2, 0 ambient hw grants)
 ```
 
-Run `askel tool forge --help` for the built-in `fn:` (Turing-complete imperative compiler), `stream:`, `pipe:`, `shader:` (`0..255` RGB byte scale), `html:`, and `svg:` zero-`rustc` DSL reference, and `askel tool sdk` for the auto-injected Rust `WASIp2` guest APIs (`askel_blobs`, `askel_tools`, `askel_hw`) and `CAS` commands (`askel tool blob-put -q <file>`, `askel tool blobs`).
+Run `askel tool forge --help` for the built-in `fn:`, `stream:`, `pipe:`, `shader:`, `html:`, and `svg:` zero-`rustc` DSL reference. Run `askel tool sdk` for the auto-injected Rust `WASIp2` guest APIs (`askel_blobs`, `askel_tools`, `askel_hw`) and `CAS` commands.
+
+If a tool exposes a UI, run it with:
+
+```sh
+askel ui --root <tool>
+```
 
 ## Why WebAssembly
 
 `WASIp2` is the contract that makes functional tooling hold on real hardware.
 
-**Enforced purity.** Zero ambient memory, filesystem, network, or hardware access. A call receives only the capabilities explicitly passed to it, such as `askel:hw/bus` for raw I/O or `askel:blobs/cas` for read-only weight tables. Tools behave as pure functions and cannot pollute host state across rollbacks.
+**Enforced purity.** Tools have zero ambient memory, filesystem, network, or hardware access. A call receives only the capabilities explicitly passed to it, such as `askel:hw/bus` for raw I/O or `askel:blobs/cas` for read-only weight tables. Tools behave as pure functions and cannot pollute host state across rollbacks.
 
-**Deterministic bounds.** Write-xor-execute (`W^X`) machine code with hard fuel and memory limits. Bad code traps in milliseconds as structured feedback instead of hanging the machine.
+**Deterministic bounds.** Write-xor-execute machine code runs with hard fuel and memory limits. Bad code traps in milliseconds as structured feedback instead of hanging the machine.
 
-**Microsecond composition.** Roughly `10` to `20 µs` per instantiation, and verified tools call each other directly through `askel:tools/compose` in under a millisecond (with automatic `(epoch, sha256, input)` memoization on pure tools) without routing intermediate data back through token generation.
+**Microsecond composition.** Verified tools call each other directly through `askel:tools/compose` without routing intermediate data back through token generation. Pure tools use automatic `(epoch, sha256, input)` memoization.
 
-**Bare-metal portability.** The same `.wasm` binary runs over a thin Linux supervisor today and a bare-metal kernel (`Plane D`) tomorrow.
+**Bare-metal portability.** The same `.wasm` binary runs over a thin Linux supervisor today and a bare-metal kernel tomorrow.
 
 ## Install
 
 Linux (`x86_64` and `aarch64`), macOS (`aarch64` Apple Silicon), and Windows (`x86_64`), from source:
 
 ```sh
-# Install git and rustup first (plus optional bubblewrap on Linux for namespace-contained cargo test).
+# Install git and rustup first.
+# Optional on Linux: bubblewrap for namespace-contained cargo test.
 git clone https://github.com/GlassOnTin/askel.git
 cd askel
 cargo build --release --bin askel
 export PATH="$PWD/target/release:$PATH"
-askel tour                # zero-model WASIp2 + QuickCheck + .ask tour (0 GGUF, 0 MiB VRAM)
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
 askel doctor              # check Tier 1-3 readiness on this machine
 askel models
 askel pull qwen2.5-1.5b   # or: askel pull qwen4
 askel --auto
 ```
 
-To deploy without a Rust compiler on target hosts (`askel` ships a 9-tool `WASIp2` Starter Orchestra and compiles `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, and `svg:` `.wasm` components in-process with `0` `rustc`; host `rustc` `wasm32-wasip2` is only needed for custom crate-style Rust `.wasm` tools), package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` on Linux and macOS (or the `.zip` archive on Windows).
+To deploy without a Rust compiler on target hosts, package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` on Linux and macOS, or the `.zip` archive on Windows.
+
+Askel ships a 9-tool `WASIp2` Starter Orchestra and compiles `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, and `svg:` `.wasm` components in-process with `0` `rustc`. Host `rustc` `wasm32-wasip2` is only needed for custom crate-style Rust `.wasm` tools.
 
 ## Pros and cons vs. a conventional OS + agent
 
@@ -97,18 +106,21 @@ A conventional OS gives an agent thousands of pre-installed apps, drivers, mutab
 
 - Pure, content-addressed tools with enforced capabilities, regression proofs, direct `WASIp2`-to-`WASIp2` composition, and hash rollback.
 - Complex systems assemble from small verified parts, so active context stays flat as systems grow.
-- Copy-on-write state tree rewinds world state and model memory together; parked sessions hold `0 MiB` VRAM and wake in ~0.25-0.5 s.
-- Hardware and pixel feedback (`0 MiB` extra VRAM) let the model check its own work against reality, and finished tools run standalone without the model.
+- Copy-on-write state tree rewinds world state and model memory together.
+- Hardware and pixel feedback let the model check its own work against reality, and finished tools run standalone without the model.
 
 **Cons**
 
-- Local reasoning scales with your RAM and VRAM; multi-GPU tensor parallelism and `K=2 MTP` CUDA-graph kernels target NVIDIA `sm_80` to `sm_120` (`--vulkan` runs single-GPU quantized dense and `Qwen4` MoE models on Vulkan 1.0+ and MoltenVK).
-- Tools are pure `WASIp2` components rather than wrappers around mutable desktop GUI apps or ambient host shell scripts, and direct `/dev` hardware bus bindings (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) require Linux.
+- Local reasoning scales with your RAM and VRAM.
+- Multi-GPU tensor parallelism and `K=2 MTP` CUDA-graph kernels target NVIDIA `sm_80` to `sm_120`.
+- `--vulkan` runs single-GPU quantized dense and `Qwen4` MoE models on Vulkan 1.0+ and MoltenVK.
+- Tools are pure `WASIp2` components rather than wrappers around mutable desktop GUI apps or ambient host shell scripts.
+- Direct `/dev` hardware bus bindings (`hw:i2c`, `hw:spi`, `hw:usb*`, `hw:pcm`) require Linux.
 
 ## Proofs, trust, and license
 
 - **What tool proofs check:** Every registered tool carries deterministic input/output regression cases, optional `QuickCheck` property laws (`no_trap`, `utf8`, `json`, `p6`, `idempotent`, `roundtrip`, `bytes_roundtrip`) with counterexample shrinking, static `0`-net/`0`-FS WASI import verification, bounded fuel, and NIST FIPS 204 `ML-DSA-65` post-quantum signatures. These gates catch regressions, panics, and capability leaks rather than proving full formal specification equivalence.
-- **Cartridge trust:** `askel unpack <file.ask>` verifies `ML-DSA-65` + SHA-256 integrity (`PayloadTampered` on any byte flip), rejects unknown external keys by default (`UntrustedAuthor` unless `--trust-pubkey <64hex>` or `--trust-author` is passed), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access (`--hw <spec>` remains explicit at runtime).
+- **Cartridge trust:** `askel unpack <file.ask>` verifies `ML-DSA-65` + SHA-256 integrity, rejects unknown external keys by default (`UntrustedAuthor`; pass `--trust-pubkey <64hex>`), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access. Hardware access remains explicit at runtime.
 - **License boundary:** The Askel host runtime is `AGPL-3.0-or-later`. Independent `.wasm` tools and `.ask` cartridges that you build and exchange over standard `WASIp2` / stdio interfaces carry your own chosen license.
 
 Copyright (C) 2026 GlassOnTin. Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V65](forge/verification/), [NOTICE](NOTICE), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
