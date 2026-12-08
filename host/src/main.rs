@@ -6,6 +6,7 @@ mod json;
 mod kvm;
 mod nvidia;
 mod ops;
+mod pi_boot;
 mod rebar;
 mod sysfs;
 
@@ -16,6 +17,10 @@ use std::process;
 use boot::{
     run_boot_install, run_boot_status, run_boot_uninstall, BootInstallOptions, BootInstallReport,
     BootStatusReport, BootUninstallOptions, BootUninstallReport,
+};
+use pi_boot::{
+    run_pi_boot_install, run_pi_boot_status, run_pi_boot_uninstall, run_pi_kvm_microvm,
+    PiBootInstallOptions, PiTrybootMode,
 };
 use json::JsonValue;
 use kvm::{run_kvm_askel, KvmRunOptions, KvmRunReport, DEFAULT_KERNEL_ELF};
@@ -47,6 +52,10 @@ USAGE:
   askel-host boot-status [--root-dir <DIR>] [--json]
   askel-host boot-install --user <USER> --bin <PATH> [--workdir <DIR>] [--model <PATH>] [--gpu] [--extra-kargs <STR>] [--root-dir <DIR>] [--dry-run] [--json]
   askel-host boot-uninstall [--root-dir <DIR>] [--dry-run] [--json]
+  askel-host pi-kvm-run --kernel <ASKEL_2712.IMG> [--json]
+  askel-host pi-boot-status [--root-dir <DIR>] [--json]
+  askel-host pi-boot-install [--pi-mode <appliance|baremetal>] [--user <USER>] [--bin <PATH>] [--kernel <ASKEL_2712.IMG>] [--root-dir <DIR>] [--dry-run] [--json]
+  askel-host pi-boot-uninstall [--root-dir <DIR>] [--dry-run] [--json]
 
 SAFETY:
   askel-bind and flr-gate enforce a strict pre-flight tenancy check and refuse (exit 2)
@@ -691,6 +700,7 @@ fn run() -> Result<i32, String> {
     let mut boot_model: Option<PathBuf> = None;
     let mut boot_gpu = false;
     let mut boot_extra_kargs: Option<String> = None;
+    let mut pi_mode = PiTrybootMode::Appliance;
     let mut root_dir = PathBuf::from("/");
 
     let mut i = 0;
@@ -755,6 +765,9 @@ fn run() -> Result<i32, String> {
             }
             "--extra-kargs" => {
                 boot_extra_kargs = Some(parse_flag_value(rest, &mut i, "--extra-kargs")?)
+            }
+            "--pi-mode" => {
+                pi_mode = PiTrybootMode::parse(&parse_flag_value(rest, &mut i, "--pi-mode")?)?
             }
             "--root-dir" => {
                 root_dir = PathBuf::from(parse_flag_value(rest, &mut i, "--root-dir")?)
@@ -845,6 +858,52 @@ fn run() -> Result<i32, String> {
         "boot-uninstall" => {
             let report = run_boot_uninstall(&BootUninstallOptions { root_dir, dry_run })?;
             print_boot_uninstall(&report, as_json);
+            Ok(if report.zero_residue { EXIT_OK } else { EXIT_ERROR })
+        }
+        "pi-kvm-run" => {
+            let kimg = kernel_path
+                .ok_or_else(|| "missing required --kernel <PATH_TO_ASKEL_2712.IMG>".to_string())?;
+            let report = run_pi_kvm_microvm(&kimg)?;
+            if as_json {
+                println!("{}", report.to_json().to_pretty_string());
+            } else {
+                for line in &report.serial_lines {
+                    println!("  {line}");
+                }
+                println!(
+                    "pi-kvm-run: gate_passed={} traps_caught={}/2 sdot_bit_exact={} fb_glyphs={} fb_pixels={} elapsed={}ms",
+                    report.gate_passed,
+                    report.traps_caught,
+                    report.sdot_bit_exact,
+                    report.fb_glyphs,
+                    report.fb_nonzero_pixels,
+                    report.elapsed_ms
+                );
+            }
+            Ok(if report.gate_passed { EXIT_OK } else { EXIT_ERROR })
+        }
+        "pi-boot-status" => {
+            let report = run_pi_boot_status(&root_dir);
+            println!("{}", report.to_json().to_pretty_string());
+            Ok(EXIT_OK)
+        }
+        "pi-boot-install" => {
+            let report = run_pi_boot_install(&PiBootInstallOptions {
+                mode: pi_mode,
+                user: boot_user,
+                bin: boot_bin,
+                workdir: boot_workdir,
+                model: boot_model,
+                kernel_img: kernel_path,
+                root_dir,
+                dry_run,
+            })?;
+            println!("{}", report.to_json().to_pretty_string());
+            Ok(EXIT_OK)
+        }
+        "pi-boot-uninstall" => {
+            let report = run_pi_boot_uninstall(&root_dir, dry_run)?;
+            println!("{}", report.to_json().to_pretty_string());
             Ok(if report.zero_residue { EXIT_OK } else { EXIT_ERROR })
         }
         "-h" | "--help" | "help" => {

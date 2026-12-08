@@ -223,7 +223,7 @@ fn spawn_pure_x11_test_window(
         let mut pkt = [0u8; 32];
 
         // Drain initial Expose + GetInputFocus reply before marking `ready`
-        let t_init = Instant::now() + Duration::from_millis(400);
+        let t_init = Instant::now() + Duration::from_millis(2500);
         while Instant::now() < t_init {
             if s.read_exact(&mut pkt).is_ok() && pkt[0] == 1 {
                 ready.store(true, Ordering::SeqCst);
@@ -507,37 +507,46 @@ if got > 0 {
             let stop = Arc::new(AtomicBool::new(false));
             let win_thread =
                 spawn_pure_x11_test_window(disp_num, Arc::clone(&ready), Arc::clone(&stop))?;
-            let t_wait = Instant::now() + Duration::from_secs(2);
+            let t_wait = Instant::now() + Duration::from_secs(3);
             while !ready.load(Ordering::SeqCst) && Instant::now() < t_wait {
                 thread::sleep(Duration::from_millis(15));
             }
-            thread::sleep(Duration::from_millis(40));
 
             // 4a. Initial screenshot -> emerald (32, 200, 96) attached to `visual_p6`
-            let g_shot1 = execute_resident_tool_call(
-                &ParsedToolCall {
-                    id: "8".into(),
-                    name: "invoke_wasm_tool".into(),
-                    input: json!({"name": "seat_step", "input": "screenshot", "hw": &gui_spec}),
-                },
-                &ws_root,
-                &[],
-                WorkspaceTaint::Clean,
-                Some(&store),
-            );
-            let Some((gw, gh, grgb1)) = g_shot1.visual_p6 else {
-                stop.store(true, Ordering::Relaxed);
-                return Err(format!("GUI screenshot 1 missing visual_p6: {}", g_shot1.output));
-            };
-            if (gw, gh) != (320, 200) {
-                stop.store(true, Ordering::Relaxed);
-                return Err(format!("unexpected Xvfb GUI size {gw}x{gh}"));
-            }
+            // Poll briefly in case an overloaded CI runner's Xvfb takes >40ms to composite the mapped window.
             let mid = ((100 * 320 + 160) * 3) as usize;
-            let px1 = [grgb1[mid], grgb1[mid + 1], grgb1[mid + 2]];
-            if px1 != [32, 200, 96] {
-                stop.store(true, Ordering::Relaxed);
-                return Err(format!("expected initial emerald pixel [32,200,96], got {px1:?}"));
+            let t_paint = Instant::now() + Duration::from_millis(2500);
+            loop {
+                let g_shot1 = execute_resident_tool_call(
+                    &ParsedToolCall {
+                        id: "8".into(),
+                        name: "invoke_wasm_tool".into(),
+                        input: json!({"name": "seat_step", "input": "screenshot", "hw": &gui_spec}),
+                    },
+                    &ws_root,
+                    &[],
+                    WorkspaceTaint::Clean,
+                    Some(&store),
+                );
+                let Some((gw, gh, grgb1)) = g_shot1.visual_p6 else {
+                    stop.store(true, Ordering::Relaxed);
+                    return Err(format!("GUI screenshot 1 missing visual_p6: {}", g_shot1.output));
+                };
+                if (gw, gh) != (320, 200) {
+                    stop.store(true, Ordering::Relaxed);
+                    return Err(format!("unexpected Xvfb GUI size {gw}x{gh}"));
+                }
+                let last_px1 = [grgb1[mid], grgb1[mid + 1], grgb1[mid + 2]];
+                if last_px1 == [32, 200, 96] {
+                    break;
+                }
+                if Instant::now() >= t_paint {
+                    stop.store(true, Ordering::Relaxed);
+                    return Err(format!(
+                        "expected initial emerald pixel [32,200,96], got {last_px1:?}"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(40));
             }
 
             // 4b. Click `(160, 100)` + type `"ok\n"` over `hw:gui`

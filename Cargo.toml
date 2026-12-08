@@ -12,6 +12,7 @@ members = [
 ]
 exclude = [
     "askel/kernel",
+    "askel/pi5-kernel",
     "askel/wasm-statement",
     "askel/wasm-tools/agent-orchestrator",
     "forge/wasip2-guest",

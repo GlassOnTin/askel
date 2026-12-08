@@ -66,6 +66,18 @@ Route B becomes a standalone compute/inference boot mode rather than a verificat
 
 ---
 
+## ARM64 Companion Track: Raspberry Pi 5 (`BCM2712` + `RP1`, `tryboot.txt`)
+
+Raspberry Pi 5 (`BCM2712` C1 and D0 steppings, including 16 GB boards) uses the factory SPI EEPROM's hardware-backed one-shot `/boot/firmware/tryboot.txt` (`sudo reboot "0 tryboot"`) rather than archived community `EDK2` ports, so `/boot/firmware/config.txt` and `/boot/firmware/cmdline.txt` remain untouched and any reset returns automatically to Raspberry Pi OS:
+
+| Gate | Requirement | Pass Criterion |
+| :--- | :--- | :--- |
+| **P1** | Cortex-A76 `SDOT` + `16 KiB`-page runtime parity | `askel` (`aarch64-unknown-linux-gnu`, `0` strong `GLIBC_2.35+` symbols) passes `askel doctor`, `askel tour --no-gfx` (`6/6`), `askel hw` (passive `ARM64 NEON+SDOT`, `Hailo-10H`, `VideoCore VII V3D`, `ttyAMA*`), `quant_k` `SDOT` parity tests, and resident CoW KV-snapshot save/wake on a live `PAGESIZE=16384` Pi 5. |
+| **P2** | Unprivileged `/dev/kvm` bare-metal `askel_2712.img` proof | `askel/pi5-kernel` (`aarch64-unknown-none` -> `askel_2712.img`, valid `0x644d5241` `ARM\x64` header) passes `askel-host pi-kvm-run` on live BCM2712 Cortex-A76 silicon (`EL1` 39-bit identity MMU, FDT `.dtb` parse, `2/2` `VBAR_EL1` `SVC64`+`UDF` trap recovery, bit-exact `SDOT`, and `8×16` linear framebuffer glyph rendering). |
+| **P3** | Reversible `tryboot.txt` appliance & bare-metal staging | `askel-host pi-boot-install` (`--pi-mode appliance` and `--pi-mode baremetal`) stages `tryboot.txt` without modifying `config.txt` or `cmdline.txt`, passes `systemd-analyze verify`, and `pi-boot-uninstall` removes staged files with `zero_residue = true`. Live `sudo reboot "0 tryboot"` sign-off is human-gated. |
+
+---
+
 ## Scope & Hardware Notes
 
 - **External USB4 / Thunderbolt GPUs:** Under Route A, the Linux USB4 Connection Manager enumerates and maintains PCIe tunnels automatically. Under Route B, external USB4 GPUs remain visible after `ExitBootServices()` only if firmware pre-boot PCIe tunneling persists across handoff; otherwise a bare-metal USB4 NHI connection manager is required.

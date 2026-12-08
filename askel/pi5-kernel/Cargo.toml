@@ -1,0 +1,20 @@
+[package]
+name = "askel-pi5-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Minimal no_std aarch64 Raspberry Pi 5 (BCM2712 / KVM) bare-metal kernel with FDT parser, VBAR_EL1 JSON trap telemetry, VideoCore/linear framebuffer 8x16 console, and Cortex-A76 SDOT self-test"
+
+[[bin]]
+name = "askel-pi5-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1

@@ -162,7 +162,6 @@ unsafe extern "C" {
     fn tcgetattr(fd: i32, termios_p: *mut LinuxTermios) -> i32;
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const LinuxTermios) -> i32;
     fn cfmakeraw(termios_p: *mut LinuxTermios);
-    fn cfsetspeed(termios_p: *mut LinuxTermios, speed: u32) -> i32;
 }
 
 enum BusKind {
@@ -310,11 +309,13 @@ fn configure_raw_serial_fd(fd: i32, baud: u32) -> Result<(), String> {
     }
     unsafe { cfmakeraw(&mut tio) };
     // Never assert HUPCL so closing the fd does not pulse DTR and reset attached MCUs.
-    tio.c_cflag = (tio.c_cflag & !HUPCL) | CREAD | CLOCAL;
+    // Set CBAUD | CBAUDEX (0o010017) directly in LinuxTermios so Linux binaries never
+    // bind to glibc 2.42's re-versioned `cfsetspeed@GLIBC_2.42` symbol.
+    const CBAUD_MASK: u32 = 0o010017;
     let speed_c = baud_to_termios_const(baud);
-    unsafe {
-        let _ = cfsetspeed(&mut tio, speed_c);
-    }
+    tio.c_cflag = ((tio.c_cflag & !(HUPCL | CBAUD_MASK)) | CREAD | CLOCAL) | (speed_c & CBAUD_MASK);
+    tio.c_ispeed = speed_c;
+    tio.c_ospeed = speed_c;
     if unsafe { tcsetattr(fd, TCSANOW, &tio) } != 0 {
         return Err(format!(
             "SerialConfigFailed: tcsetattr: {}",

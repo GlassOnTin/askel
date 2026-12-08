@@ -327,6 +327,32 @@ out_str("\"}");
             return Err(format!("Gate 1 FAIL: forbidden GPU link in `ldd askel`:\n{ldd_s}"));
         }
     }
+    if Path::new("/usr/bin/objdump").is_file() {
+        let obj_out = Command::new("/usr/bin/objdump")
+            .args(["-T", askel_bin.to_str().unwrap_or("target/release/askel")])
+            .output()
+            .map_err(|e| e.to_string())?;
+        for line in String::from_utf8_lossy(&obj_out.stdout).lines() {
+            // Allow weak (`  w   DF *UND*`) opportunistic probes like `pidfd_spawnp@GLIBC_2.39`,
+            // while rejecting any strong non-weak `GLIBC_2.35+` binding (such as `cfsetspeed@GLIBC_2.42`)
+            // so Linux release binaries run cleanly on Debian 12/13, Raspberry Pi OS, and Ubuntu 22.04/24.04.
+            if line.contains("*UND*") && !line.contains("  w   ") {
+                if let Some(idx) = line.find("GLIBC_2.") {
+                    let minor_s: String = line[idx + 8..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect();
+                    if let Ok(minor) = minor_s.parse::<u32>() {
+                        if minor >= 35 {
+                            return Err(format!(
+                                "Gate 1 FAIL: non-portable strong GLIBC_2.{minor} symbol in `askel`:\n{line}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let maps = WasmToolStore::proc_maps_audit()?;
     if maps.rwxp_mappings != 0 || maps.libcuda_mappings != 0 {
         return Err(format!(

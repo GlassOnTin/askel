@@ -29,6 +29,17 @@ pub(crate) fn read_proc_cpu_summary() -> (String, usize) {
             }
         }
     }
+    if count == 0 {
+        count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+    }
+    if model.is_none() {
+        model = fs::read_to_string("/proc/device-tree/model")
+            .ok()
+            .map(|s| s.trim_matches('\0').trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
     (model.unwrap_or_else(|| "CPU".into()), count.max(1))
 }
 
@@ -230,4 +241,59 @@ pub fn is_cuda_sm80_plus_gpu_name(name: &str) -> bool {
         || low.contains("b100")
         || low.contains("b200")
         || low.contains("gb200")
+}
+
+/// Passive ARM64 SIMD tier label (`"ARM64 NEON+SDOT"` on Cortex-A76 / Apple Silicon / Neoverse).
+pub(crate) fn passive_arm_simd_label() -> &'static str {
+    if askel_runtime::quant_k::has_aarch64_dotprod() {
+        "ARM64 NEON+SDOT"
+    } else {
+        "ARM64 NEON"
+    }
+}
+
+/// Passive (`0` `/dev/*` opens, `0` subprocesses) scan for non-NVIDIA edge accelerators:
+/// - Hailo PCIe AI processors (`0x1e60`: `0x45c4` `Hailo-10H AI HAT+ 2`, `0x2864` `Hailo-8/8L AI HAT+`)
+/// - Broadcom VideoCore VII `V3D` Vulkan compute render node (`brcm,2712-v3d`)
+pub(crate) fn passive_edge_accel_summary() -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(rd) = fs::read_dir("/sys/bus/pci/devices") {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let vid = fs::read_to_string(p.join("vendor")).unwrap_or_default();
+            if vid.trim().eq_ignore_ascii_case("0x1e60") {
+                let did = fs::read_to_string(p.join("device"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let bdf = ent.file_name().to_string_lossy().into_owned();
+                let name = match did.as_str() {
+                    "0x45c4" => "Hailo-10H AI HAT+ 2 [1e60:45c4]",
+                    "0x2864" => "Hailo-8/8L AI HAT+ [1e60:2864]",
+                    _ => "Hailo PCIe NPU [1e60]",
+                };
+                parts.push(format!("{name}@{bdf}"));
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir("/sys/class/drm") {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("renderD") {
+                continue;
+            }
+            let uev = fs::read_to_string(ent.path().join("device/uevent")).unwrap_or_default();
+            if uev.contains("brcm,2712-v3d") {
+                parts.push("VideoCore VII V3D [Vulkan]".into());
+                break;
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        parts.sort();
+        parts.dedup();
+        Some(parts.join(" + "))
+    }
 }

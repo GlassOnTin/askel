@@ -8,7 +8,10 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
-use crate::hw_probe::{detect_x86_simd_flags, read_proc_cpu_summary, read_proc_meminfo_mib};
+use crate::hw_probe::{
+    detect_x86_simd_flags, passive_arm_simd_label, passive_edge_accel_summary,
+    read_proc_cpu_summary, read_proc_meminfo_mib,
+};
 use crate::wasm_tool_store::WasmToolStore;
 
 fn count_sys_entries_matching(dir: &str, prefix: &str, suffix_opt: Option<&str>) -> Vec<String> {
@@ -137,17 +140,21 @@ pub fn build_passive_setting_summary(tool_store: Option<&WasmToolStore>) -> Stri
         #[cfg(target_arch = "aarch64")]
         {
             let _ = detect_x86_simd_flags();
-            "ARM64 NEON"
+            passive_arm_simd_label()
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
-            let _ = detect_x86_simd_flags();
+            let _ = (detect_x86_simd_flags(), passive_arm_simd_label());
             std::env::consts::ARCH
         }
     };
+    #[cfg(target_arch = "x86_64")]
+    let _ = passive_arm_simd_label;
     let gpu_count = passive_nvidia_pci_count();
     let gpu_str = if gpu_count > 0 {
         format!("{gpu_count}x NVIDIA PCIe GPU")
+    } else if let Some(edge) = passive_edge_accel_summary() {
+        format!("CPU-only (0 MiB GPU VRAM) + {edge}")
     } else {
         "CPU-only (0 MiB GPU VRAM)".to_string()
     };
@@ -185,6 +192,7 @@ pub fn build_passive_setting_summary(tool_store: Option<&WasmToolStore>) -> Stri
     }
     let mut serial = count_sys_entries_matching("/sys/class/tty", "ttyUSB", None);
     serial.extend(count_sys_entries_matching("/sys/class/tty", "ttyACM", None));
+    serial.extend(count_sys_entries_matching("/sys/class/tty", "ttyAMA", None));
     if !serial.is_empty() {
         serial.truncate(4);
         buses.push(format!("serial(hw:serial {})", serial.join(",")));
@@ -385,8 +393,9 @@ pub fn build_detailed_hw_scan_report(tool_store: Option<&WasmToolStore>) -> Stri
 
     let mut serial = count_sys_entries_matching("/sys/class/tty", "ttyUSB", None);
     serial.extend(count_sys_entries_matching("/sys/class/tty", "ttyACM", None));
+    serial.extend(count_sys_entries_matching("/sys/class/tty", "ttyAMA", None));
     if serial.is_empty() {
-        out.push_str(&format!("  {:<26} 0 USB/ACM serial ports detected in /sys/class/tty (untouched)\n", "hw:serial:<tty>@115200"));
+        out.push_str(&format!("  {:<26} 0 USB/ACM/AMA serial ports detected in /sys/class/tty (untouched)\n", "hw:serial:<tty>@115200"));
     } else {
         for tty in serial.iter().take(6) {
             out.push_str(&format!(

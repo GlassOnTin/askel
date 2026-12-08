@@ -155,13 +155,17 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup default 1.97.1
+          rustup target add aarch64-unknown-none
 
-      - name: Build and verify on native ARM64 Linux (optional bubblewrap absent)
+      - name: Build and verify on native ARM64 Linux (SDOT quant_k, pi_boot, pi5-kernel)
         run: |
-          RUSTFLAGS="-D warnings" cargo build --release --locked --bin askel --bin askel-v65-verify
+          RUSTFLAGS="-D warnings" cargo test --locked -p askel-runtime quant_k -p askel-host
+          (cd askel/pi5-kernel && RUSTFLAGS="-D warnings" cargo build --release --locked)
+          RUSTFLAGS="-D warnings" cargo build --release --locked --bin askel --bin askel-host --bin askel-v65-verify
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
           CUDA_VISIBLE_DEVICES="" ./target/release/askel doctor
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tour --no-gfx
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel hw
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v65-verify
 
   verify-macos-arm64:

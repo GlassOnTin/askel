@@ -321,13 +321,12 @@ mod tests {
         for blk in payload[..(payload.len() / 64) * 64].chunks_exact(64) {
             Sha256::compress_scalar(&mut h_sc, blk.try_into().unwrap());
         }
-        let mut h_hw = H0;
         #[cfg(target_arch = "x86_64")]
         if has_x86_shani() {
+            let mut h_hw = H0;
             unsafe { compress_blocks_x86_shani(&mut h_hw, &payload[..(payload.len() / 64) * 64]) };
             assert_eq!(h_hw, h_sc, "SHA-NI vs scalar state mismatch");
         }
-        let _ = h_hw;
         let mut streamed = Sha256::new();
         for ch in payload.chunks(137) {
             streamed.update(ch);
