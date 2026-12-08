@@ -136,7 +136,7 @@ fn run_v4_verify(wasm_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("AOT precompile_component failed: {e}"))?;
     let aot_compile_ms = t_aot.elapsed().as_secs_f64() * 1000.0;
 
-    let cwasm_path = PathBuf::from("/tmp/crucible-kv-stats.cwasm");
+    let cwasm_path = PathBuf::from("/tmp/askel-kv-stats.cwasm");
     fs::write(&cwasm_path, &cwasm_bytes)
         .map_err(|e| format!("failed to write {}: {e}", cwasm_path.display()))?;
 
@@ -240,7 +240,7 @@ fn run_v4_verify(wasm_path: &Path) -> Result<(), String> {
     // Clean up temporary AOT cache file
     let _ = fs::remove_file(&cwasm_path);
 
-    println!("=== Crucible Horizon 1 WASIp2 W^X Sandbox Verification (V4) ===");
+    println!("=== Askel Horizon 1 WASIp2 W^X Sandbox Verification (V4) ===");
     println!(
         "Component:       {} ({} bytes, WASIp2 component magic verified)",
         wasm_path.display(),

@@ -1,7 +1,7 @@
-//! Crucible V47 Verification: Axiomatic Minimal-Floor Hardware Bus (`askel:hw/bus@0.1.0`) &
+//! Askel V47 Verification: Axiomatic Minimal-Floor Hardware Bus (`askel:hw/bus@0.1.0`) &
 //! `WASIp2`-Resident SCSI/MMC Device Drivers (`0` Host Device Drivers; Raw `0x12` `INQUIRY`,
 //! `0x43` `READ TOC`, `0xBE` `READ CD`, LBA Seek, VU/Waveform DSP, and Kitty UI All Inside Wasm)
-//! (`crucible-v47-verify`).
+//! (`askel-v47-verify`).
 
 use std::collections::VecDeque;
 use std::env;
@@ -509,7 +509,7 @@ Now forge a self-contained WASIp2 optical CD hardware driver + 240x160 Netpbm P6
         ));
     }
 
-    // Install into `~/.local/share/crucible/tools` when `--install-shared` is passed
+    // Install into `~/.local/share/askel/tools` when `--install-shared` is passed
     let mut installed_sha: Option<String> = None;
     if install_shared {
         if let Some(ref rust_src) = inspect.rust_source {
@@ -582,9 +582,9 @@ fn main() -> Result<(), String> {
     } else {
         "Live Single-5090 Qwen4 Wasm-Resident SCSI Driver + Kitty Player"
     };
-    println!("=== Crucible V47 Verification (mode={mode_label}) ===");
+    println!("=== Askel V47 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v47-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v47-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

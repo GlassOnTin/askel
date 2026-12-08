@@ -1,4 +1,4 @@
-//! Askel V60 Verification (`crucible-v60-verify`):
+//! Askel V60 Verification (`askel-v60-verify`):
 //! Pitch Alignment + Clean-Environment End-to-End Release Dry-Run:
 //! 1. Audits `README.md`, `VISION.md`, and `SECURITY.md` for `0` hardcoded `/home/` paths,
 //!    `0` em-dashes in `README.md`, and valid local relative links.
@@ -30,7 +30,7 @@ fn audit_docs_and_links() -> Result<(), String> {
     if readme.contains('\u{2014}') {
         return Err("DocAuditFail: README.md contains em-dash U+2014".into());
     }
-    for doc in ["README.md", "VISION.md", "SECURITY.md", "AGENTS.md", "CLAUDE.md"] {
+    for doc in ["README.md", "VISION.md", "SECURITY.md", "AGENTS.md", "CONTRIBUTING.md"] {
         if Path::new(doc).is_file() {
             let text = fs::read_to_string(doc).map_err(|e| format!("read {doc}: {e}"))?;
             if text.contains("/home/") {
@@ -137,7 +137,7 @@ fn run_gate1_release_dry_run(tmp: &Path) -> Result<(Value, PathBuf, PathBuf), St
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let bin_dir = exe
         .parent()
-        .ok_or("cannot determine parent dir of crucible-v60-verify")?;
+        .ok_or("cannot determine parent dir of askel-v60-verify")?;
 
     // 1. Package release tarball via `./host/package-release.sh`
     let pkg_out = Command::new("bash")

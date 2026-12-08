@@ -21,7 +21,7 @@ use crate::cli_ux::discover_artifact;
 use crate::wasm_tool_store::{WasmToolEntry, WasmToolStore, WasmToolTestCase};
 use crate::wasm_ui_server::parse_ppm_p6;
 
-/// Nominal fuel deducted on a memoized `crucible:tools/compose` cache hit so recursive/looping
+/// Nominal fuel deducted on a memoized `askel:tools/compose` cache hit so recursive/looping
 /// callers remain strictly bounded by `OutOfFuel`.
 pub const MEMO_HIT_FUEL_COST: u64 = 1_000;
 const MAX_MEMO_ENTRIES: usize = 64;
@@ -45,7 +45,7 @@ struct MemoState {
     total_bytes: usize,
 }
 
-/// Bounded LRU memo table for pure (`0` `crucible:hw/bus`) `WASIp2` composition calls.
+/// Bounded LRU memo table for pure (`0` `askel:hw/bus`) `WASIp2` composition calls.
 pub struct PureComposeMemo {
     state: Mutex<MemoState>,
     hits: AtomicU64,
@@ -530,7 +530,7 @@ pub fn run_quickcheck_on_loaded(
     })
 }
 
-/// Run a `QuickCheckLaw` against a registered tool in `store` (`crucible verify <tool> --quickcheck <law>`).
+/// Run a `QuickCheckLaw` against a registered tool in `store` (`askel verify <tool> --quickcheck <law>`).
 pub fn run_quickcheck_registered(
     store: &WasmToolStore,
     tool_name: &str,
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn quickcheck_shrinks_buggy_rle_counterexample_and_accepts_escaped_rle() {
         let dir = PathBuf::from(format!(
-            "/tmp/crucible-v57-qc-unit-{}",
+            "/tmp/askel-v57-qc-unit-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);

@@ -1,4 +1,4 @@
-//! `crucible-v23-verify` — Pre-Registered 5-Gate Empirical Verifier for Crucible V23
+//! `askel-v23-verify` — Pre-Registered 5-Gate Empirical Verifier for Askel V23
 //! (Remediating All 3 Kimi-K3.1-Pro Red-Team Priorities):
 //!
 //! 1. Gate 1: 5/5 Unprivileged `bwrap` Containment & Immutability Negative Probes
@@ -7,7 +7,7 @@
 //!    Steps (`256` steps: top-1 flip %, top-5 overlap %, median/p95 `|Δlogit|` vs top-1/top-2 margin,
 //!    mean `D_KL`, first greedy divergence position) + Batch-Size Invariance (`B=64/256/1024`)
 //! 3. Gate 3: Controlled Repeated-Run (`N = 3`) Benchmark (`llama-completion -t 16 -tb 16 -b 2048 -ub 1024 -fa on`
-//!    vs Crucible `MTP-off K=1` vs Crucible `K=2 MTP` cold & warm; reports median and `[min..max]`)
+//!    vs Askel `MTP-off K=1` vs Askel `K=2 MTP` cold & warm; reports median and `[min..max]`)
 //! 4. Gate 4: `4,096`-tok Dense-vs-Spill Differential Parity + `>= 16,384`-tok 3-Needle (Randomized
 //!    Positions ~12%/52%/88%) + 6 Numerical Distractors under `64 MiB/GPU` KV Cap
 //! 5. Gate 5: 6-Task Held-Out Multi-File Suite (Task 1 = Real Read-Only `fieldsmith-mesh` Canary +
@@ -139,7 +139,7 @@ struct LlamaTrial {
 }
 
 fn run_llama_matched_trial(prompt: &str, n_predict: usize) -> Result<LlamaTrial, String> {
-    let tmp_prompt = Path::new("/tmp/crucible-v23-llama-prompt.txt");
+    let tmp_prompt = Path::new("/tmp/askel-v23-llama-prompt.txt");
     fs::write(tmp_prompt, prompt).map_err(|e| format!("write llama prompt: {e}"))?;
     let out = Command::new(llama_completion_bin())
         .env("CUDA_VISIBLE_DEVICES", "0,1")
@@ -360,7 +360,7 @@ fn build_16k_three_needle_distractor_prompt(
 
     let mut prompt = String::from(
         "<|im_start|>system\nYou are a precise engineering assistant. Extract ONLY the three requested VERIFIED calibration constants, ignoring all decoy constants.<|im_end|>\n\
-         <|im_start|>user\nCrucible Source & Calibration Archive:\n\n",
+         <|im_start|>user\nAskel Source & Calibration Archive:\n\n",
     );
     let mut est_toks = tok.encode(&prompt, true).len();
     let mut placed_needles = [false; 3];
@@ -415,14 +415,14 @@ fn main() -> Result<(), String> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let t_total = Instant::now();
-    let crucible_rev = git_short_rev(".");
+    let askel_rev = git_short_rev(".");
     let llama_rev = git_short_rev(llama_repo_dir());
     let model_head_sha = sha256_head_4mib_hex(Path::new(default_model_125b()));
     let cubin_sha = sha256_file_hex(Path::new(DEFAULT_CUBIN_PATH));
 
-    println!("=== CRUCIBLE V23 PRE-REGISTERED EMPIRICAL VERIFICATION (run_id={run_id}) ===");
+    println!("=== ASKEL V23 PRE-REGISTERED EMPIRICAL VERIFICATION (run_id={run_id}) ===");
     println!(
-        "Pinned provenance: crucible_rev={crucible_rev} llama_cpp_rev={llama_rev} model_head4m_sha256={}.. cubin_sha256={}.. gpus=01:00.0+19:00.0(49:00.0=0MiB) cgroup=MemoryMax=16G",
+        "Pinned provenance: askel_rev={askel_rev} llama_cpp_rev={llama_rev} model_head4m_sha256={}.. cubin_sha256={}.. gpus=01:00.0+19:00.0(49:00.0=0MiB) cgroup=MemoryMax=16G",
         &model_head_sha[..16],
         &cubin_sha[..16]
     );
@@ -459,7 +459,7 @@ fn main() -> Result<(), String> {
         println!("\n[Gate 3A] Skipping llama-completion N=3 baseline (--skip-llama)");
     }
 
-    // Load Crucible Dual-RTX 5090 engine ONCE for Gates 2, 3B, 4, 5
+    // Load Askel Dual-RTX 5090 engine ONCE for Gates 2, 3B, 4, 5
     let cubin = fs::read(DEFAULT_CUBIN_PATH).map_err(|e| format!("read cubin: {e}"))?;
     let gguf = Arc::new(GgufFile::open(Path::new(default_model_125b()))?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
@@ -486,11 +486,11 @@ fn main() -> Result<(), String> {
     assert_gpu49_zero("post-engine-load")?;
 
     // -------------------------------------------------------------------------
-    // Gate 3B (Deliverable 2B): Crucible N=3 Repeated Benchmark (MTP-off K=1 + K=2 MTP)
+    // Gate 3B (Deliverable 2B): Askel N=3 Repeated Benchmark (MTP-off K=1 + K=2 MTP)
     // -------------------------------------------------------------------------
     let bench_ids = tok.encode(&bench_prompt, false);
     println!(
-        "\n[Gate 3B] Running N=3 Repeated Crucible Trials on {}-tok Prompt (MTP-off K=1 apples-to-apples + K=2 MTP cold/warm)...",
+        "\n[Gate 3B] Running N=3 Repeated Askel Trials on {}-tok Prompt (MTP-off K=1 apples-to-apples + K=2 MTP cold/warm)...",
         bench_ids.len()
     );
     let mut c_pf_tps = Vec::new();
@@ -582,7 +582,7 @@ fn main() -> Result<(), String> {
         engine.cow_rollback(&mut br_k2, &mut pools);
         engine.cow_rollback(&mut br, &mut pools);
         println!(
-            "  Crucible trial {trial}/3: prefill={pf_ms:.1} ms ({pf_tps:.2} tok/s) | K=1(MTP-off)={k1_tps:.2} tok/s | K=2 cold={cold_tps:.2} tok/s (acc={acc}/{dr}) | K=2 warm(flushed={flushed})={warm_tps:.2} tok/s (acc={wacc}/{wdr})"
+            "  Askel trial {trial}/3: prefill={pf_ms:.1} ms ({pf_tps:.2} tok/s) | K=1(MTP-off)={k1_tps:.2} tok/s | K=2 cold={cold_tps:.2} tok/s (acc={acc}/{dr}) | K=2 warm(flushed={flushed})={warm_tps:.2} tok/s (acc={wacc}/{wdr})"
         );
     }
 
@@ -591,7 +591,7 @@ fn main() -> Result<(), String> {
     let (k2c_med, k2c_min, k2c_max) = median_min_max(&c_k2_cold_tps);
     let (k2w_med, k2w_min, k2w_max) = median_min_max(&c_k2_warm_tps);
     println!(
-        "  Crucible N=3 Summary: prefill={pf_med:.2} [{pf_min:.2}..{pf_max:.2}] tok/s | K=1(MTP-off)={k1_med:.2} [{k1_min:.2}..{k1_max:.2}] tok/s | K=2 cold={k2c_med:.2} [{k2c_min:.2}..{k2c_max:.2}] tok/s | K=2 warm={k2w_med:.2} [{k2w_min:.2}..{k2w_max:.2}] tok/s"
+        "  Askel N=3 Summary: prefill={pf_med:.2} [{pf_min:.2}..{pf_max:.2}] tok/s | K=1(MTP-off)={k1_med:.2} [{k1_min:.2}..{k1_max:.2}] tok/s | K=2 cold={k2c_med:.2} [{k2c_min:.2}..{k2c_max:.2}] tok/s | K=2 warm={k2w_med:.2} [{k2w_min:.2}..{k2w_max:.2}] tok/s"
     );
     if !llama_trials.is_empty() {
         let lp: Vec<f64> = llama_trials.iter().map(|t| t.prompt_tps).collect();
@@ -1016,7 +1016,7 @@ fn main() -> Result<(), String> {
         let traj_path = Path::new("forge/trajectories/horizon4-v23-cow-racing.jsonl");
         let traj_summary = emit_and_validate_v23_trajectories(
             traj_path,
-            &crucible_rev,
+            &askel_rev,
             &cubin_sha,
             &race_outcomes,
         )?;

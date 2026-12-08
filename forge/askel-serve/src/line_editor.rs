@@ -1194,7 +1194,7 @@ mod tests {
 
     #[test]
     fn persistent_history_deduplicates_and_roundtrips() {
-        let dir = std::env::temp_dir().join(format!("crucible-hist-ut-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("askel-hist-ut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("history");
 

@@ -1,9 +1,9 @@
 //! Compact page-aligned firmware bundle (`ASKEL_FW_BUNDLE_V1`) passed to
-//! the bare-metal Crucible guest via QEMU `-initrd` (PVH `modlist`).
+//! the bare-metal Askel guest via QEMU `-initrd` (PVH `modlist`).
 //!
 //! All binary payloads inside this bundle are extracted unmodified from
 //! `/lib/firmware/nvidia/595.99.02/gsp_ga10x.bin` and the pinned `595.99.02`
-//! `open-gpu-kernel-modules` bindata archives by `crucible-bindgen pack-fw`.
+//! `open-gpu-kernel-modules` bindata archives by `askel-bindgen pack-fw`.
 
 pub const FW_BUNDLE_MAGIC: [u8; 8] = *b"ASKLFW01";
 pub const FW_BUNDLE_VERSION: u32 = 4;

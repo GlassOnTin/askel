@@ -561,7 +561,7 @@ fn resolve_wasm(cfg: &CliConfig) -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// Mode 1: `crucible doctor` (1-second zero-GPU readiness check)
+// Mode 1: `askel doctor` (1-second zero-GPU readiness check)
 // ---------------------------------------------------------------------------
 
 fn pinned_toolchain_channel(root: &Path) -> Option<String> {
@@ -630,7 +630,7 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
         .and_then(pinned_toolchain_channel);
     let pin_ref = pin.as_deref();
 
-    // Run independent host probes concurrently so `crucible doctor` completes in < 25 ms.
+    // Run independent host probes concurrently so `askel doctor` completes in < 25 ms.
     let (bwrap_ver, rustc_ver, has_systemd, models, nv_rows) = std::thread::scope(|s| {
         let h_bwrap = s.spawn(|| {
             Command::new("/usr/bin/bwrap")
@@ -845,7 +845,7 @@ fn run_doctor(cfg: &CliConfig) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Mode 1b: `crucible models` & `crucible pull` (`V45`)
+// Mode 1b: `askel models` & `askel pull` (`V45`)
 // ---------------------------------------------------------------------------
 
 fn detect_host_profile(cfg: &CliConfig) -> HardwareProfile {
@@ -994,7 +994,7 @@ fn current_model_completion_names() -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Mode 2: `crucible test [dir] [-- <extra cargo args>]`
+// Mode 2: `askel test [dir] [-- <extra cargo args>]`
 // ---------------------------------------------------------------------------
 
 fn run_contained_test_dir(ws: &Path, extra: &[&str]) -> Result<(), String> {
@@ -2443,7 +2443,7 @@ fn run_interactive_entry(cfg: &CliConfig, ws_dir: &Path) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Mode 3: `crucible demo [--auto]` (disposable guided tour, 0 MiB VRAM)
+// Mode 3: `askel demo [--auto]` (disposable guided tour, 0 MiB VRAM)
 // ---------------------------------------------------------------------------
 
 fn run_git_clean(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -2569,7 +2569,7 @@ fn run_demo(cfg: &CliConfig, auto: bool) -> Result<(), String> {
             ask_m.out_tokens, ask_m.decode_tok_s
         );
 
-        // Step 4: Fork demo -> demo@exp (O(1) CoW + git worktree crucible/exp)
+        // Step 4: Fork demo -> demo@exp (O(1) CoW + git worktree askel/exp)
         let fk = session.mgr.fork_sub_branch("demo", "exp")?;
         println!(
             "[4/7] fork:     {} -> {} (branch {}) · cow_fork={:.1} us · git_worktree={:.1} ms",
@@ -2634,7 +2634,7 @@ fn run_demo(cfg: &CliConfig, auto: bool) -> Result<(), String> {
             ));
         }
 
-        // Re-apply edit and promote to branch crucible/exp (verifying main untouched)
+        // Re-apply edit and promote to branch askel/exp (verifying main untouched)
         fs::write(wt_root.join("src/lib.rs"), edited_src)
             .map_err(|e| format!("re-write demo@exp src/lib.rs: {e}"))?;
         let prom = session
@@ -2682,7 +2682,7 @@ fn run_demo(cfg: &CliConfig, auto: bool) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// Mode 4: `crucible ask <prompt...>` (single-shot streamed question)
+// Mode 4: `askel ask <prompt...>` (single-shot streamed question)
 // ---------------------------------------------------------------------------
 
 fn run_single_gpu_ask(

@@ -1,4 +1,4 @@
-//! Crucible V30 Pre-Registered Zero-GPU Hardening & Repack Quality Verification (`crucible-v30-verify`).
+//! Askel V30 Pre-Registered Zero-GPU Hardening & Repack Quality Verification (`askel-v30-verify`).
 //!
 //! Runs completely headless with `CUDA_VISIBLE_DEVICES=""` and verifies `0 MiB` VRAM on all GPUs
 //! start-to-end:
@@ -43,7 +43,7 @@ use askel_serve::wasm_orchestrator::{OrchestratorDecision, WasmTurnOrchestrator}
 use askel_serve::workspace_mux::WorkspaceTaint;
 
 const CPU_THREADS: usize = 16;
-const QUANT_DIR: &str = "/tmp/crucible-v26-quants";
+const QUANT_DIR: &str = "/tmp/askel-v26-quants";
 
 fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
@@ -167,7 +167,7 @@ fn init_git_repo(dir: &Path) -> Result<(), String> {
 fn run_gate1_hardening() -> Result<String, String> {
     println!("\n=== GATE 1: P0.1 + P0.2 + P1 Containment, Git Hardening & Fail-Closed Rollback ===");
     let pid = std::process::id();
-    let base = std::env::temp_dir().join(format!("crucible-v30-gate1-{pid}"));
+    let base = std::env::temp_dir().join(format!("askel-v30-gate1-{pid}"));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).map_err(|e| e.to_string())?;
 
@@ -631,7 +631,7 @@ fn run_gate2_quality_and_rss() -> Result<String, String> {
     let mpath = q4k_model_path();
     if !mpath.exists() {
         return Err(format!(
-            "Q4_K_M model missing at {} (run crucible-v29-verify first or set ASKEL_V30_Q4K_MODEL)",
+            "Q4_K_M model missing at {} (run askel-v29-verify first or set ASKEL_V30_Q4K_MODEL)",
             mpath.display()
         ));
     }
@@ -801,7 +801,7 @@ fn main() {
     };
 
     println!("=========================================================================");
-    println!("Crucible V30 Pre-v0.1.0 Red-Team Hardening & Quality Verification");
+    println!("Askel V30 Pre-v0.1.0 Red-Team Hardening & Quality Verification");
     println!("  run_id     : {run_id}");
     println!("  git_rev    : {}", git_rev_short());
     println!("  pid        : {}", std::process::id());

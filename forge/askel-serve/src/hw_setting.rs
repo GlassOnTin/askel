@@ -355,7 +355,7 @@ pub fn is_bare_empty_workspace(ws_dir: &Path) -> bool {
         .any(|n| !n.starts_with('.') && !matches!(n.as_str(), "target" | "node_modules"))
 }
 
-/// Build an actionable passive `/sys` + `/proc` hardware capability table (`crucible hw` / `/hw`)
+/// Build an actionable passive `/sys` + `/proc` hardware capability table (`askel hw` / `/hw`)
 /// listing detected buses and exact `--hw <spec>` capability grants with `0` `/dev/*` opens and `0` subprocesses.
 pub fn build_detailed_hw_scan_report(tool_store: Option<&WasmToolStore>) -> String {
     let mut out = String::from("=== Askel Passive Hardware & Capability Map (0 /dev opens) ===\n");

@@ -1,6 +1,6 @@
 //! SECONDARY EXPERIMENTAL DEMO MODULE (`VISION.md` / V23 Scope Boundary):
 //! Disposable Micro-App Studio UI (`GET /`) & `/api/studio/*` + `/share/<sha256>` Backend
-//! (shared by `crucible-runtime serve` and `crucible-serve`, covered by `verify-v20`).
+//! (shared by `askel-runtime serve` and `askel-serve`, covered by `verify-v20`).
 //!
 //! Secondary experimental demo surface; not part of the core CoW hybrid-state coding-agent path.
 //!

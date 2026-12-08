@@ -1,4 +1,4 @@
-//! Crucible V41 Verification & Live `Qwen4-35B-A3B` Topology Benchmark (`crucible-v41-verify`).
+//! Askel V41 Verification & Live `Qwen4-35B-A3B` Topology Benchmark (`askel-v41-verify`).
 //!
 //! Modes:
 //! - Default (CPU-CI when `CUDA_VISIBLE_DEVICES=""`): runs Gate 1 (synthetic 2-shard split GGUF +
@@ -10,7 +10,7 @@
 //!   parity & acceptance rate) + Gate 3 (live multi-step `WASIp2` `code_outline` + `read_file` +
 //!   `edit_file` + scoped `run_cargo_test` + `/compact` + `0.000e0` CoW rollback).
 //! - Explicit single-topology benchmark mode:
-//!   `crucible-v41-verify --bench <gguf_path> --topo <single|dual|tri> [--tag <name>] [--skip-gate3]`
+//!   `askel-v41-verify --bench <gguf_path> --topo <single|dual|tri> [--tag <name>] [--skip-gate3]`
 
 use std::env;
 use std::fs;
@@ -315,8 +315,8 @@ mod tests {
     );
     fs::write(repo_dir.join("src/adaptive.rs"), &adaptive).map_err(|e| e.to_string())?;
     run_git_clean(repo_dir, &["init", "-q", "-b", "main"])?;
-    run_git_clean(repo_dir, &["config", "user.email", "v41@crucible.local"])?;
-    run_git_clean(repo_dir, &["config", "user.name", "Crucible V41"])?;
+    run_git_clean(repo_dir, &["config", "user.email", "v41@askel.local"])?;
+    run_git_clean(repo_dir, &["config", "user.name", "Askel V41"])?;
     run_git_clean(repo_dir, &["add", "."])?;
     run_git_clean(repo_dir, &["commit", "-q", "-m", "initial v41 fixture"])?;
     Ok(())
@@ -708,13 +708,13 @@ fn main() -> Result<(), String> {
         }
     }
 
-    let tmp = env::temp_dir().join(format!("crucible-v41-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v41-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 
     let gpu_disabled = env::var("CUDA_VISIBLE_DEVICES").ok().as_deref() == Some("");
     println!(
-        "=== Crucible V41 Verification (mode={}) ===",
+        "=== Askel V41 Verification (mode={}) ===",
         if gpu_disabled {
             "CPU-CI (CUDA_VISIBLE_DEVICES=\"\")"
         } else {

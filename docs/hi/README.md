@@ -5,7 +5,7 @@ Haskell की तरह, फ़ंक्शनल LLMs के लिए। ह�
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
-  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-orange?style=flat-square" alt="License: AGPL-3.0" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
@@ -102,20 +102,25 @@ askel ui --root <tool>
 Linux (`x86_64` और `aarch64`), macOS (`aarch64` Apple Silicon), और Windows (`x86_64`), स्रोत से:
 
 ```sh
-# Install git and rustup first.
-# Optional on Linux: bubblewrap for namespace-contained cargo test.
+# Option A: Prebuilt release binary on Linux (x86_64/aarch64) or macOS (Apple Silicon):
+curl -fsSL https://raw.githubusercontent.com/GlassOnTin/askel/main/install.sh | sh
+
+# Option B: Build from source on Linux, macOS, or Windows (install git and rustup 1.97.1 first):
 git clone https://github.com/GlassOnTin/askel.git
 cd askel
 cargo build --release --bin askel
 export PATH="$PWD/target/release:$PATH"
-askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
+
+# Verify and pull a local model matching your hardware:
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour (0 MiB RAM/VRAM weights)
 askel doctor              # check Tier 1-3 readiness on this machine
 askel models
-askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
+# askel pull qwen4        # ~24 GB VRAM (35B-A3B MoE shown in the recorded GPU session)
 askel --auto
 ```
 
-टारबॉल बनाने के लिए `./host/package-release.sh` चलाएँ या लक्ष्य होस्ट पर Rust कंपाइलर के बिना डिप्लॉय करने के लिए `./install.sh` (Linux/macOS) या Windows पर `.zip` आर्काइव का उपयोग करें।
+`v*` टैग वाले GitHub रिलीज़ प्रीबिल्ट आर्काइव और `SHA256SUMS.txt` प्रकाशित करते हैं Linux (`x86_64`, `aarch64`), macOS (`aarch64`) और Windows (`x86_64` `.zip`; `Get-FileHash -Algorithm SHA256` से `SHA256SUMS.txt` के विरुद्ध सत्यापित करें) के लिए। `install.sh` निकाले जाने से पहले SHA-256 डाइजेस्ट की जाँच करता है (`--version v0.1.0` एक सटीक टैग को पिन करता है), और `./host/package-release.sh` लक्ष्य होस्ट पर `rustc` की आवश्यकता के बिना ऑफ़लाइन टारबॉल बनाता है।
 
 Askel 9-टूल `WASIp2` स्टार्टर ऑर्केस्ट्रा प्रदान करता है और `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, `svg:` `.wasm` कंपोनेंट्स को इन-प्रोसेस `0` `rustc` के साथ कंपाइल करता है। कस्टम क्रेट-स्टाइल Rust `.wasm` टूल्स के लिए होस्ट `rustc` `wasm32-wasip2` केवल तभी आवश्यक है जब आप अपना टूल बनाते हैं।
 
@@ -150,4 +155,4 @@ CLI, इंटरैक्टिव सत्र, लूपबैक UI इं�
 - **कार्ट्रिज भरोसा:** `askel unpack <file.ask>` `ML-DSA-65` + SHA-256 इंटेग्रिटी की जाँच करता है, डिफ़ॉल्ट रूप से अज्ञात बाहरी कुंजियों को अस्वीकार करता है (`UntrustedAuthor`; `--trust-pubkey <64hex>` पास करके), प्रत्येक बंडल टेस्ट को `hw_bus = None` के साथ पुनः चलाता है, और कभी भी एंबिएंट हार्डवेयर एक्सेस नहीं देता। हार्डवेयर एक्सेस रन-टाइम पर स्पष्ट रहता है।
 - **लाइसेंस सीमा:** Askel होस्ट रन-टाइम `AGPL-3.0-or-later` है। स्वतंत्र `.wasm` टूल्स और `.ask` कार्ट्रिज जिन्हें आप बनाते और मानक `WASIp2` / stdio इंटरफ़ेस के माध्यम से साझा करते हैं, आपके द्वारा चुने गए लाइसेंस के तहत होते हैं।
 
-Copyright (C) 2026 GlassOnTin. पढ़ें [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE), और [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. पढ़ें [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE), और [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

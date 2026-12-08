@@ -1,16 +1,16 @@
-//! Crucible V26 Pre-Registered Empirical Verification Suite (`crucible-v26-verify`).
+//! Askel V26 Pre-Registered Empirical Verification Suite (`askel-v26-verify`).
 //!
 //! Runs 100% unprivileged under `CUDA_VISIBLE_DEVICES=""` (`0 MiB` VRAM across all 3 GPUs):
 //! - **Gate 1 (4-Quant Parity & Controlled `N = 3` Head-to-Head CPU Benchmark vs `llama-completion -ngl 0 -t 16`):**
 //!   - Local `llama-quantize --allow-requantize` generates `Q4_K_M`, `Q5_K_M`, and `Q6_K` GGUFs
-//!     from `qwen2.5-1.5b-instruct-q8_0.gguf` into `/tmp/crucible-v26-quants/` (reused if valid).
+//!     from `qwen2.5-1.5b-instruct-q8_0.gguf` into `/tmp/askel-v26-quants/` (reused if valid).
 //!   - Verifies `16`-token greedy parity on 2 prompts across ALL 4 real `1.5B` GGUFs
 //!     (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`) vs `llama-completion -ngl 0 -t 16 -tb 16 --temp 0 --seed 1 --no-warmup -no-cnv`.
 //!   - Verifies batched (`B = 64`) vs sequential prefill exact argmax parity on `Q4_K_M`.
 //!   - Runs controlled `N = 3` repeated trials on `qwen2.5-1.5b-q4_k_m.gguf` (`512`-tok real Rust
-//!     prompt + `32`-tok greedy decode, `16` threads): Crucible `--backend cpu` vs
+//!     prompt + `32`-tok greedy decode, `16` threads): Askel `--backend cpu` vs
 //!     `llama-completion -ngl 0 -t 16 -tb 16 -b 512 -ub 512`.
-//! - **Gate 2 (Full `Q4_K_M` CPU Laptop `crucible-mux` E2E with `--backend auto`, Streaming `ask`,
+//! - **Gate 2 (Full `Q4_K_M` CPU Laptop `askel-mux` E2E with `--backend auto`, Streaming `ask`,
 //!   `bwrap`, `WASIp2` & Cross-Process NVMe Wake):**
 //!   - 3 workspaces (`ws/alpha`, `ws/beta`, `ws/untrusted`) on `qwen2.5-1.5b-q4_k_m.gguf` (`0 MiB` VRAM),
 //!   - Interleaved switch `ws/untrusted -> ws/alpha` proving `0.000e0` logit restoration + DDR5 switch speedup,
@@ -18,7 +18,7 @@
 //!   - Sub-fork `ws/alpha@exp` + `diff` + `bwrap` `cargo test` via `artifacts/agent-orchestrator.wasm`
 //!     + `promote` (`Clean` PASS, `UntrustedExternal` `TaintEscalationDenied`),
 //!   - Cross-process NVMe cold wake (`--cpu-q4k-wake-child`) proving `0.000e0` parity + 1-byte tamper reject,
-//!   - Live scripted `crucible-mux --backend auto --auto-save` CLI round-trip proving `--backend auto`
+//!   - Live scripted `askel-mux --backend auto --auto-save` CLI round-trip proving `--backend auto`
 //!     selects CPU at `0 MiB` VRAM with streaming `ask` and clean auto-save / auto-load.
 //! - **Gate 3 (`0 MiB` VRAM Throughout & Post-Exit Audit).**
 
@@ -48,7 +48,7 @@ fn llama_quantize_bin() -> &'static str {
 fn llama_completion_bin() -> &'static str {
     askel_verify::home_static("models/llama.cpp/build-cuda-master/bin/llama-completion")
 }
-const QUANT_DIR: &str = "/tmp/crucible-v26-quants";
+const QUANT_DIR: &str = "/tmp/askel-v26-quants";
 const CPU_THREADS: usize = 16;
 
 fn sha256_file_head4m(path: &Path) -> Result<Sha256Digest, String> {
@@ -353,10 +353,10 @@ fn run_cpu_q4k_wake_child(snap_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(&tamper_dir).map_err(|e| e.to_string())?;
     fs::copy(snap_dir.join("ledger.jsonl"), tamper_dir.join("ledger.jsonl"))
         .map_err(|e| e.to_string())?;
-    let mut raw = fs::read(snap_dir.join("state.cruccpu")).map_err(|e| e.to_string())?;
+    let mut raw = fs::read(snap_dir.join("state.asklcpu")).map_err(|e| e.to_string())?;
     let last = raw.len() - 1;
     raw[last] ^= 0x01;
-    fs::write(tamper_dir.join("state.cruccpu"), &raw).map_err(|e| e.to_string())?;
+    fs::write(tamper_dir.join("state.asklcpu"), &raw).map_err(|e| e.to_string())?;
     let res = mgr.wake_workspace_from_nvme(
         "ws/tamper",
         snap_dir.join("ws_alpha"),
@@ -415,11 +415,11 @@ fn run_gate1(models: &[(&'static str, PathBuf)]) -> Result<String, String> {
             let mut kv = NeuralKvBranch::new(Arc::clone(&slabs), model.cfg.n_layer, model.cfg.n_kv_embd);
             let logits = model.prefill(&ids, &mut kv)?;
             let (gen_ids, _) = model.generate_greedy(&logits, 16, 151645, &mut kv)?;
-            let cruc_text = tok.decode(&gen_ids);
+            let askel_text = tok.decode(&gen_ids);
             let _ = kv.release_all()?;
 
             let llama_text = run_llama_completion_text(path, prompt, 16)?;
-            let c_clean = cruc_text.trim_end_matches('\n');
+            let c_clean = askel_text.trim_end_matches('\n');
             let l_clean = llama_text.trim_end_matches('\n');
             let exact = c_clean == l_clean;
             let llama_ids = tok.encode(l_clean, false);
@@ -442,24 +442,24 @@ fn run_gate1(models: &[(&'static str, PathBuf)]) -> Result<String, String> {
                 let l_tok = llama_ids[prefix_match];
                 let margin = (tie_logits[c_tok as usize] - tie_logits[l_tok as usize]).abs();
                 println!(
-                    "    {pid} 16-tok parity={exact} (prefix_match={prefix_match}/16, tie_margin={margin:.4} between {:?} ({:.4}) and {:?} ({:.4})) | crucible={:?} | llama={:?}",
+                    "    {pid} 16-tok parity={exact} (prefix_match={prefix_match}/16, tie_margin={margin:.4} between {:?} ({:.4}) and {:?} ({:.4})) | askel={:?} | llama={:?}",
                     tok.decode(&[c_tok]),
                     tie_logits[c_tok as usize],
                     tok.decode(&[l_tok]),
                     tie_logits[l_tok as usize],
-                    cruc_text,
+                    askel_text,
                     llama_text
                 );
                 // Accept only if >=12/16 prefix tokens match AND the flip is a genuine razor-thin near-tie (< 0.05 logit gap)
                 if prefix_match < 12 || margin > 0.05 {
                     return Err(format!(
-                        "{qname} {pid} parity mismatch: prefix={prefix_match}/16 margin={margin:.4} crucible={cruc_text:?} vs llama={llama_text:?}"
+                        "{qname} {pid} parity mismatch: prefix={prefix_match}/16 margin={margin:.4} askel={askel_text:?} vs llama={llama_text:?}"
                     ));
                 }
             } else {
                 println!(
-                    "    {pid} 16-tok parity=true (16/16 exact) | crucible={:?} | llama={:?}",
-                    cruc_text, llama_text
+                    "    {pid} 16-tok parity=true (16/16 exact) | askel={:?} | llama={:?}",
+                    askel_text, llama_text
                 );
             }
             parity_passed += 1;
@@ -497,8 +497,8 @@ fn run_gate1(models: &[(&'static str, PathBuf)]) -> Result<String, String> {
     }
 
     // Controlled N=3 Head-to-Head Benchmark (16 threads, 512-tok real Rust prompt + 32-tok decode)
-    let mut cruc_pf_tps = Vec::with_capacity(3);
-    let mut cruc_dec_tps = Vec::with_capacity(3);
+    let mut askel_pf_tps = Vec::with_capacity(3);
+    let mut askel_dec_tps = Vec::with_capacity(3);
     let mut llama_pf_tps = Vec::with_capacity(3);
     let mut llama_dec_tps = Vec::with_capacity(3);
 
@@ -524,22 +524,22 @@ fn run_gate1(models: &[(&'static str, PathBuf)]) -> Result<String, String> {
 
         let (lp, ld) = run_llama_completion_bench(q4k_path, &prompt_file, 32)?;
         println!(
-            "  [Bench Trial {trial}/3 | Q4_K_M | {CPU_THREADS}T | {}p+32d] Crucible: prefill={pf_tps:.2} tok/s decode={dec_tps:.2} tok/s | llama.cpp: prefill={lp:.2} tok/s decode={ld:.2} tok/s",
+            "  [Bench Trial {trial}/3 | Q4_K_M | {CPU_THREADS}T | {}p+32d] Askel: prefill={pf_tps:.2} tok/s decode={dec_tps:.2} tok/s | llama.cpp: prefill={lp:.2} tok/s decode={ld:.2} tok/s",
             rust_ids.len()
         );
-        cruc_pf_tps.push(pf_tps);
-        cruc_dec_tps.push(dec_tps);
+        askel_pf_tps.push(pf_tps);
+        askel_dec_tps.push(dec_tps);
         llama_pf_tps.push(lp);
         llama_dec_tps.push(ld);
     }
 
-    let (cp_med, cp_min, cp_max) = median_min_max(&cruc_pf_tps);
-    let (cd_med, cd_min, cd_max) = median_min_max(&cruc_dec_tps);
+    let (cp_med, cp_min, cp_max) = median_min_max(&askel_pf_tps);
+    let (cd_med, cd_min, cd_max) = median_min_max(&askel_dec_tps);
     let (lp_med, lp_min, lp_max) = median_min_max(&llama_pf_tps);
     let (ld_med, ld_min, ld_max) = median_min_max(&llama_dec_tps);
 
     println!(
-        "  [Q4_K_M N=3 Summary] Crucible 16T: prefill={cp_med:.2} [{cp_min:.2}..{cp_max:.2}] tok/s, decode={cd_med:.2} [{cd_min:.2}..{cd_max:.2}] tok/s"
+        "  [Q4_K_M N=3 Summary] Askel 16T: prefill={cp_med:.2} [{cp_min:.2}..{cp_max:.2}] tok/s, decode={cd_med:.2} [{cd_min:.2}..{cd_max:.2}] tok/s"
     );
     println!(
         "  [Q4_K_M N=3 Summary] llama.cpp 16T: prefill={lp_med:.2} [{lp_min:.2}..{lp_max:.2}] tok/s, decode={ld_med:.2} [{ld_min:.2}..{ld_max:.2}] tok/s"
@@ -547,15 +547,15 @@ fn run_gate1(models: &[(&'static str, PathBuf)]) -> Result<String, String> {
     assert_all_gpus_zero("gate1-end")?;
 
     Ok(format!(
-        "parity={parity_passed}/{total_parity} (Q4_K_M/Q5_K_M/Q6_K/Q8_0) | B=64 vs seq argmax=EXACT (diff={batch_diff:.2e}) | Crucible Q4_K_M 16T prefill={cp_med:.1} tok/s decode={cd_med:.1} tok/s vs llama.cpp prefill={lp_med:.1} tok/s decode={ld_med:.1} tok/s"
+        "parity={parity_passed}/{total_parity} (Q4_K_M/Q5_K_M/Q6_K/Q8_0) | B=64 vs seq argmax=EXACT (diff={batch_diff:.2e}) | Askel Q4_K_M 16T prefill={cp_med:.1} tok/s decode={cd_med:.1} tok/s vs llama.cpp prefill={lp_med:.1} tok/s decode={ld_med:.1} tok/s"
     ))
 }
 
 fn run_gate2() -> Result<String, String> {
-    println!("\n=== GATE 2: Q4_K_M CPU crucible-mux E2E (--backend auto, streaming ask, rollback, bwrap, WASIp2, NVMe wake) ===");
+    println!("\n=== GATE 2: Q4_K_M CPU askel-mux E2E (--backend auto, streaming ask, rollback, bwrap, WASIp2, NVMe wake) ===");
     assert_all_gpus_zero("gate2-start")?;
 
-    let base = PathBuf::from("/tmp/crucible-v26-cpu-gate2");
+    let base = PathBuf::from("/tmp/askel-v26-cpu-gate2");
     let _ = fs::remove_dir_all(&base);
     let alpha_dir = base.join("ws_alpha");
     let beta_dir = base.join("ws_beta");
@@ -738,7 +738,7 @@ fn run_gate2() -> Result<String, String> {
         return Err(format!("Gate 2 leaked slabs: {}", mgr.live_slab_count()));
     }
 
-    // 5. Live scripted `crucible-mux --backend auto --auto-save` CLI round-trip (NO --backend cpu flag!)
+    // 5. Live scripted `askel-mux --backend auto --auto-save` CLI round-trip (NO --backend cpu flag!)
     let mux_bin = Path::new("./target/release/askel-mux");
     let auto_dir = base.join("auto_save");
     let script1 = base.join("session1.mux");
@@ -767,7 +767,7 @@ fn run_gate2() -> Result<String, String> {
             script1.to_str().unwrap(),
         ])
         .output()
-        .map_err(|e| format!("run crucible-mux session 1: {e}"))?;
+        .map_err(|e| format!("run askel-mux session 1: {e}"))?;
     let s1_out = String::from_utf8_lossy(&s1.stdout);
     if !s1.status.success()
         || !s1_out.contains("STATUS [cpu]: arch=qwen2")
@@ -776,7 +776,7 @@ fn run_gate2() -> Result<String, String> {
         || !s1_out.contains("AUTO-SAVE [cpu]: persisted 1 workspace(s)")
     {
         return Err(format!(
-            "crucible-mux --backend auto session 1 failed:\nstdout:\n{s1_out}\nstderr:\n{}",
+            "askel-mux --backend auto session 1 failed:\nstdout:\n{s1_out}\nstderr:\n{}",
             String::from_utf8_lossy(&s1.stderr)
         ));
     }
@@ -800,15 +800,15 @@ fn run_gate2() -> Result<String, String> {
             script2.to_str().unwrap(),
         ])
         .output()
-        .map_err(|e| format!("run crucible-mux session 2: {e}"))?;
+        .map_err(|e| format!("run askel-mux session 2: {e}"))?;
     let s2_out = String::from_utf8_lossy(&s2.stdout);
     if !s2.status.success() || !s2_out.contains("AUTO-LOAD [cpu]: restored 1 workspace(s)") {
         return Err(format!(
-            "crucible-mux --backend auto session 2 failed:\nstdout:\n{s2_out}\nstderr:\n{}",
+            "askel-mux --backend auto session 2 failed:\nstdout:\n{s2_out}\nstderr:\n{}",
             String::from_utf8_lossy(&s2.stderr)
         ));
     }
-    println!("  Live CLI `crucible-mux --backend auto --auto-save`: auto-routed qwen2->CPU (0 MiB VRAM), streamed ask, rolled back, auto-saved & cold-reloaded 1 workspace");
+    println!("  Live CLI `askel-mux --backend auto --auto-save`: auto-routed qwen2->CPU (0 MiB VRAM), streamed ask, rolled back, auto-saved & cold-reloaded 1 workspace");
 
     assert_all_gpus_zero("gate2-end")?;
 
@@ -836,7 +836,7 @@ fn main() -> Result<(), String> {
     let gpus_start = assert_all_gpus_zero("v26-start")?;
 
     println!("=========================================================================");
-    println!("Crucible V26 Pre-Registered Zero-GPU Empirical Verification");
+    println!("Askel V26 Pre-Registered Zero-GPU Empirical Verification");
     println!("  run_id     : {run_id}");
     println!("  git_rev    : {rev}");
     println!("  pid        : {}", std::process::id());
@@ -854,7 +854,7 @@ fn main() -> Result<(), String> {
     println!("\n=========================================================================");
     println!("V26 SUMMARY (run_id={run_id} | wall={total_s:.1}s | rss={:.1} MiB)", current_vm_rss_mib());
     println!("  Gate 1 (4-Quant Parity & N=3 Bench): PASS | {g1}");
-    println!("  Gate 2 (Q4_K_M crucible-mux E2E)   : PASS | {g2}");
+    println!("  Gate 2 (Q4_K_M askel-mux E2E)   : PASS | {g2}");
     println!("  Gate 3 (Zero-GPU VRAM Audit)       : PASS | start={gpus_start:?} end={gpus_end:?}");
     println!("ALL V26 GATES PASSED");
     println!("=========================================================================");

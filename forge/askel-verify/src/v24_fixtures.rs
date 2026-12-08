@@ -4,7 +4,7 @@
 //! - ZERO spoiler / bug-hint comments anywhere in any source or test file.
 //! - Prompts name ZERO filenames (the agent must explore via tools).
 //! - Task 1 (`fieldsmith-mesh-hard-canary`) copies `$HOME/Code/fieldsmith/crates/fieldsmith-mesh`
-//!   read-only into `/tmp/crucible-v24-fieldsmith-hard-canary`, verifies unmodified code PASSES
+//!   read-only into `/tmp/askel-v24-fieldsmith-hard-canary`, verifies unmodified code PASSES
 //!   `3/3` immutable held-out tests inside `bwrap --offline --locked`, then injects 2 interacting
 //!   geometry/winding regressions across `src/quality.rs` and `src/export.rs`.
 //! - `$HOME/Code/fieldsmith` is NEVER modified in place.
@@ -48,7 +48,7 @@ pub fn prepare_fieldsmith_hard_canary_task() -> Result<V24HeldOutTask, String> {
             src_origin.display()
         ));
     }
-    let dir = PathBuf::from("/tmp/crucible-v24-fieldsmith-hard-canary");
+    let dir = PathBuf::from("/tmp/askel-v24-fieldsmith-hard-canary");
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("clean {}: {e}", dir.display()))?;
     }
@@ -209,7 +209,7 @@ fn heldout_outward_triangle_normal_and_signed_volume_consistency() {
 
 /// Task 2: Wraparound byte ring buffer + Fletcher-16 checksum + big-endian frame codec (3 bugs across 3 files).
 pub fn prepare_ring_buffer_task() -> Result<V24HeldOutTask, String> {
-    let dir = PathBuf::from("/tmp/crucible-v24-task-ring-buffer");
+    let dir = PathBuf::from("/tmp/askel-v24-task-ring-buffer");
     let files: &[(&str, &str)] = &[
         (
             "Cargo.toml",
@@ -413,7 +413,7 @@ fn heldout_framed_stream_roundtrip_across_wraparound() {
 
 /// Task 3: Fixed-point Q16.16 PID controller + discrete first-order plant (3 bugs across 3 files).
 pub fn prepare_fixed_point_pid_task() -> Result<V24HeldOutTask, String> {
-    let dir = PathBuf::from("/tmp/crucible-v24-task-fixed-point-pid");
+    let dir = PathBuf::from("/tmp/askel-v24-task-fixed-point-pid");
     let files: &[(&str, &str)] = &[
         (
             "Cargo.toml",
@@ -632,7 +632,7 @@ fn heldout_closed_loop_plant_converges_to_setpoint() {
 
 /// Task 4: Sparse CSR matrix + Jacobi preconditioner + Preconditioned Conjugate Gradient (3 bugs across 3 files).
 pub fn prepare_sparse_csr_cg_task() -> Result<V24HeldOutTask, String> {
-    let dir = PathBuf::from("/tmp/crucible-v24-task-sparse-csr-cg");
+    let dir = PathBuf::from("/tmp/askel-v24-task-sparse-csr-cg");
     let files: &[(&str, &str)] = &[
         (
             "Cargo.toml",

@@ -1667,7 +1667,7 @@ mod tests {
     #[test]
     fn read_file_byte_bounded_line_exact_covers_380_lines_in_two_reads() {
         let root = std::env::temp_dir().join(format!(
-            "crucible-v371-read-ranged-{}",
+            "askel-v371-read-ranged-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -1757,7 +1757,7 @@ mod tests {
     #[test]
     fn grep_and_list_skip_node_modules_source_maps_and_lockfiles() {
         let root = std::env::temp_dir().join(format!(
-            "crucible-v371-grep-filter-{}",
+            "askel-v371-grep-filter-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -1851,11 +1851,11 @@ mod tests {
     #[test]
     fn direct_wasm_tool_dispatch_trace_taint_and_asset_grep_skip() {
         let root = std::env::temp_dir().join(format!(
-            "crucible-v40-direct-wasm-{}",
+            "askel-v40-direct-wasm-{}",
             std::process::id()
         ));
         let store_dir = std::env::temp_dir().join(format!(
-            "crucible-v40-direct-wasm-store-{}",
+            "askel-v40-direct-wasm-store-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -1940,7 +1940,7 @@ mod tests {
     fn read_file_raster_attaches_visual_p6_and_blocks_traversal() {
         use std::env;
         let root = std::env::temp_dir().join(format!(
-            "crucible-v56-raster-read-{}",
+            "askel-v56-raster-read-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);

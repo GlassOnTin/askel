@@ -1098,7 +1098,7 @@ impl HybridCowBranch {
 }
 
 // ===========================================================================
-// Binary NVMe Hybrid-State Snapshot Container (`CRUCV24\0`)
+// Binary NVMe Hybrid-State Snapshot Container (`ASKLV24\0`)
 // ===========================================================================
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
@@ -1263,7 +1263,7 @@ fn decode_stage(r: &mut BinReader<'_>) -> Result<ParkedStageState, SnapshotError
     })
 }
 
-/// Serialize a DDR5 [`ParkedHybridState`] to NVMe inside a tamper-evident `"CRUCV24\0"` container
+/// Serialize a DDR5 [`ParkedHybridState`] to NVMe inside a tamper-evident `"ASKLV24\0"` container
 /// bound to `model_head4m_sha256`, `ledger_sha256`, and full `payload_sha256`.
 pub fn save_parked_to_nvme(
     parked: &ParkedHybridState,
@@ -1339,7 +1339,7 @@ pub fn save_parked_to_nvme(
     })
 }
 
-/// Load and strictly verify a `"CRUCV24\0"` NVMe snapshot against `expected_model_sha`,
+/// Load and strictly verify a `"ASKLV24\0"` NVMe snapshot against `expected_model_sha`,
 /// `expected_ledger_sha`, and its internal `payload_sha256`. Any mismatch or 1-byte corruption
 /// returns [`SnapshotError::SnapshotStaleOrCorrupt`].
 pub fn load_parked_from_nvme(
@@ -1523,7 +1523,7 @@ mod tests {
     #[test]
     fn nvme_snapshot_roundtrip_and_tamper_or_stale_rejection() {
         let tmp = std::env::temp_dir().join(format!(
-            "crucible-v24-snap-test-{}.snap",
+            "askel-v24-snap-test-{}.snap",
             std::process::id()
         ));
         let orig = sample_parked_dual();
@@ -1575,7 +1575,7 @@ mod tests {
     #[test]
     fn nvme_snapshot_roundtrip_tri_stage() {
         let tmp = std::env::temp_dir().join(format!(
-            "crucible-v34-tri-snap-test-{}.snap",
+            "askel-v34-tri-snap-test-{}.snap",
             std::process::id()
         ));
         let ParkedHybridState::Dual { stage0, stage1 } = sample_parked_dual() else {

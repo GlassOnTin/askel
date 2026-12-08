@@ -7,7 +7,7 @@
 //!   `0x03` (`mode = 1`).
 //! - Stopping capture (`[0x03, 0]`) or dropping [`BoundedPcmAudio`] immediately terminates and
 //!   reaps the capture child process (`parec` / `arecord`), releasing the OS microphone handle.
-//! - Setting `CRUCIBLE_HW_PCM_CAPTURE_FILE` feeds deterministic `s16le` PCM (or `.wav`) bytes in
+//! - Setting `ASKEL_HW_PCM_CAPTURE_FILE` feeds deterministic `s16le` PCM (or `.wav`) bytes in
 //!   headless/CI environments without touching any physical microphone.
 
 use std::collections::VecDeque;

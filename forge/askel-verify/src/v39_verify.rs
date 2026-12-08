@@ -1,4 +1,4 @@
-//! Crucible V39 Canonical Verification Harness (`crucible-v39-verify`, `0 MiB` VRAM CPU-only).
+//! Askel V39 Canonical Verification Harness (`askel-v39-verify`, `0 MiB` VRAM CPU-only).
 //!
 //! Pre-registered gates:
 //! - Gate 1: Real-scale `39K`-token (`46`-entry) structural compaction, ChatML single-wrap
@@ -7,7 +7,7 @@
 //!   (`code_outline` + `tet_orient_check`), and `< 512` B folded breadcrumbs naming `tet_orient_check`.
 //! - Gate 2: Live CPU workspace `/fork feat-ctx` + `forge_wasm_tool("v39_line_counter")` +
 //!   `/compact` + `/clear` (`reset_workspace_context`) preserving the `/fork` git worktree,
-//!   `crucible/feat-ctx` branch, uncommitted file edit, and live `WASIp2` tools with `0` leaked
+//!   `askel/feat-ctx` branch, uncommitted file edit, and live `WASIp2` tools with `0` leaked
 //!   CPU slabs (`rwxp = 0`, `libcuda = 0`).
 //! - Gate 3: Live Linux PTY `/status`, `ASKEL_AUTO_COMPACT_TOKENS=2200` automatic pre-turn
 //!   compaction before `Ask`, manual `/compact`, manual `/clear`, and clean `/quit`.
@@ -341,8 +341,8 @@ fn run_gate2(
         .map_err(|e| e.to_string())?;
 
     run_git_clean(&repo, &["init", "-q"])?;
-    run_git_clean(&repo, &["config", "user.email", "verify@crucible.local"])?;
-    run_git_clean(&repo, &["config", "user.name", "Crucible Verify"])?;
+    run_git_clean(&repo, &["config", "user.email", "verify@askel.local"])?;
+    run_git_clean(&repo, &["config", "user.name", "Askel Verify"])?;
     run_git_clean(&repo, &["add", "."])?;
     run_git_clean(&repo, &["commit", "-q", "-m", "initial commit"])?;
 
@@ -362,7 +362,7 @@ fn run_gate2(
         tok,
     )?;
 
-    // 1. `/fork feat-ctx` creates a real git worktree on branch `crucible/feat-ctx`
+    // 1. `/fork feat-ctx` creates a real git worktree on branch `askel/feat-ctx`
     let fm = mgr.fork_sub_branch("ws-root", "feat-ctx")?;
     if fm.git_branch.as_deref() != Some("askel/feat-ctx") {
         return Err(format!("unexpected fork branch: {:?}", fm.git_branch));
@@ -717,7 +717,7 @@ fn run_gate3(
     println!("V39 Gate 3: Live PTY /status, Auto-Compact (2200 tok), /compact & /clear");
     println!("======================================================================");
 
-    let crucible_bin = env::current_exe()
+    let askel_bin = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("askel")))
         .filter(|p| p.is_file())
@@ -779,7 +779,7 @@ fn run_gate3(
     }
 
     let mut pty = PtySession::spawn(
-        &crucible_bin,
+        &askel_bin,
         &[
             "--state-dir".into(),
             state_dir.to_string_lossy().into_owned(),
@@ -836,12 +836,12 @@ fn run_gate3(
             break st;
         }
         if Instant::now() >= exit_deadline {
-            return Err(format!("crucible did not exit on /quit:\n{}", pty.buf));
+            return Err(format!("askel did not exit on /quit:\n{}", pty.buf));
         }
         std::thread::sleep(Duration::from_millis(30));
     };
     if !st.success() {
-        return Err(format!("crucible exited non-zero: {st}"));
+        return Err(format!("askel exited non-zero: {st}"));
     }
 
     println!(
@@ -852,7 +852,7 @@ fn run_gate3(
 
 fn main() {
     let t0 = Instant::now();
-    let tmp_root = env::temp_dir().join(format!("crucible-v39-verify-{}", std::process::id()));
+    let tmp_root = env::temp_dir().join(format!("askel-v39-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     if let Err(e) = fs::create_dir_all(&tmp_root) {
         eprintln!("FATAL: mkdir {}: {e}", tmp_root.display());

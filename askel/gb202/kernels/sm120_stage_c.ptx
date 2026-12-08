@@ -1,4 +1,4 @@
-// Crucible Horizon 2 Stage C (V7) — Model-Agnostic Blackwell sm_120 Primitive Suite.
+// Askel Horizon 2 Stage C (V7) — Model-Agnostic Blackwell sm_120 Primitive Suite.
 // Assembled on host by `/usr/local/cuda/bin/ptxas -arch=sm_120` and packed as raw SASS
 // into `ASKEL_FW_BUNDLE_V3` (zero libcuda.so inside the bare-metal guest).
 //

@@ -6,7 +6,7 @@
 //! - Every task has an immutable `tests/heldout.rs` (overlaid `--ro-bind` inside `bwrap`,
 //!   and hard-rejected by `edit_file`).
 //! - Task 1 copies `$HOME/Code/fieldsmith/crates/fieldsmith-mesh/src` strictly READ-ONLY
-//!   into `/tmp/crucible-v23-fieldsmith-canary` and NEVER modifies `$HOME/Code/fieldsmith`.
+//!   into `/tmp/askel-v23-fieldsmith-canary` and NEVER modifies `$HOME/Code/fieldsmith`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,14 +47,14 @@ fn write_files(root: &Path, files: &[(&str, &str)]) -> Result<(), String> {
 }
 
 /// Task 1: Real read-only snapshot of `$HOME/Code/fieldsmith/crates/fieldsmith-mesh` (`10` files,
-/// `7,937` LOC) copied into `/tmp/crucible-v23-fieldsmith-canary`, verified PASSING inside `bwrap`
+/// `7,937` LOC) copied into `/tmp/askel-v23-fieldsmith-canary`, verified PASSING inside `bwrap`
 /// BEFORE injecting a single clean geometry regression in `src/quality.rs` + immutable `tests/heldout.rs`.
 pub fn prepare_fieldsmith_canary_task() -> Result<V23HeldOutTask, String> {
     let src_origin = Path::new(askel_verify::home_static("Code/fieldsmith/crates/fieldsmith-mesh/src"));
     if !src_origin.exists() {
         return Err(format!("fieldsmith-mesh source not found at {}", src_origin.display()));
     }
-    let dir = PathBuf::from("/tmp/crucible-v23-fieldsmith-canary");
+    let dir = PathBuf::from("/tmp/askel-v23-fieldsmith-canary");
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("clean {}: {e}", dir.display()))?;
     }
@@ -177,7 +177,7 @@ fn heldout_right_corner_tet_quality_bounds() {
 
 /// Task 2: 4-file RF link budget crate (zero bug-hint comments + immutable `tests/heldout.rs`).
 pub fn prepare_rf_link_task() -> Result<V23HeldOutTask, String> {
-    let dir = PathBuf::from("/tmp/crucible-v23-task-rf-link");
+    let dir = PathBuf::from("/tmp/askel-v23-task-rf-link");
     write_files(
         &dir,
         &[
@@ -274,7 +274,7 @@ fn link_margin_and_viability() {
 
 /// Task 3: 4-file 1D Finite-Element Stiffness Assembly crate (immutable `tests/heldout.rs`).
 pub fn prepare_fem_stiffness_task() -> Result<V23HeldOutTask, String> {
-    let dir = PathBuf::from("/tmp/crucible-v23-task-fem");
+    let dir = PathBuf::from("/tmp/askel-v23-task-fem");
     write_files(
         &dir,
         &[
@@ -377,7 +377,7 @@ fn two_bars_in_series_match_closed_form_displacement() {
 
 /// Task 4: 4-file CRC-16/CCITT-FALSE Framing Parser crate (immutable `tests/heldout.rs`).
 pub fn prepare_crc_framing_task() -> Result<V23HeldOutTask, String> {
-    let dir = PathBuf::from("/tmp/crucible-v23-task-crc");
+    let dir = PathBuf::from("/tmp/askel-v23-task-crc");
     write_files(
         &dir,
         &[
@@ -487,7 +487,7 @@ fn frame_roundtrip_and_tamper_rejection() {
 
 /// Task 5: 4-file Thermal Resistance Network crate (immutable `tests/heldout.rs`).
 pub fn prepare_thermal_solver_task() -> Result<V23HeldOutTask, String> {
-    let dir = PathBuf::from("/tmp/crucible-v23-task-thermal");
+    let dir = PathBuf::from("/tmp/askel-v23-task-thermal");
     write_files(
         &dir,
         &[
@@ -580,7 +580,7 @@ fn two_layer_wall_heat_flux() {
 
 /// Task 6: 4-file Priority State-Machine Scheduler crate (immutable `tests/heldout.rs`).
 pub fn prepare_scheduler_task() -> Result<V23HeldOutTask, String> {
-    let dir = PathBuf::from("/tmp/crucible-v23-task-scheduler");
+    let dir = PathBuf::from("/tmp/askel-v23-task-scheduler");
     write_files(
         &dir,
         &[

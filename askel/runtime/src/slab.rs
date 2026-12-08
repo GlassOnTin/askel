@@ -673,7 +673,7 @@ mod tests {
 
     #[test]
     fn content_addressed_dedup_reclaim_and_nvme_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("crucible-slab-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("askel-slab-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = SlabStore::new(4 * 1024 * 1024, Some(dir.clone())).expect("slab store");
 

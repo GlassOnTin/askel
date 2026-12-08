@@ -4,7 +4,7 @@
 //! cleanly when `libnvidia-ml.so.1` is absent on CPU-only laptops. Queries per-GPU PCI BDF,
 //! name, VRAM (`used`/`total` MiB), power (`W`), temperature (`C`), fan (`%`), performance state
 //! (`P0`..`P15`), and clock-throttle bitmask in `< 10 ms` (replacing the ~`2.8 s` `nvidia-smi`
-//! subprocess in `crucible doctor` and powering live `crucible --gpu` `/status`).
+//! subprocess in `askel doctor` and powering live `askel --gpu` `/status`).
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
@@ -124,7 +124,7 @@ impl NvmlGpuTelemetry {
         format_throttle_reasons(self.throttle_reasons)
     }
 
-    /// Compact single-line status string for `crucible doctor` and `crucible --gpu` `/status`.
+    /// Compact single-line status string for `askel doctor` and `askel --gpu` `/status`.
     pub fn format_compact(&self) -> String {
         if self.total_mib == 0 && self.power_watts.is_none() && self.temp_c.is_none() {
             return format!(

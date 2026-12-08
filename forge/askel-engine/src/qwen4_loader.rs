@@ -273,7 +273,7 @@ pub fn split_shard2_candidate(main_path: &Path) -> Option<PathBuf> {
 }
 
 /// Discover and open the companion GGUF holding `per_layer_token_embd.weight`:
-/// 1. Explicit `explicit_ple` path or `ASKEL_PLE` (`CRUCIBLE_PLE` fallback) env var takes precedence (allows custom Engram swaps).
+/// 1. Explicit `explicit_ple` path or `ASKEL_PLE` (`ASKEL_PLE` fallback) env var takes precedence (allows custom Engram swaps).
 /// 2. If `main_gguf` already contains `per_layer_token_embd.weight`, return `Some(Arc::clone(main_gguf))`.
 /// 3. If `main_gguf.path` matches `*-00001-of-<N>.gguf` and sibling `*-00002-of-<N>.gguf` exists,
 ///    open it via read-only `mmap` (`0 MiB` VRAM).

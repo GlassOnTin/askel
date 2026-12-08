@@ -1,4 +1,4 @@
-//! Crucible V52 Verification (`crucible-v52-verify`):
+//! Askel V52 Verification (`askel-v52-verify`):
 //! Zero-Compiler Binary Installer (`install.sh` + `SHA256SUMS.txt` tamper rejection + standalone
 //! `PATH="/usr/bin:/bin"` execution outside repo) & `aarch64-unknown-linux-gnu` (`EM_AARCH64` +
 //! ARM64 `NEON` + Cranelift `AArch64` `WASIp2` `W^X`) Cross-Build and `qemu-aarch64` Execution.
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let repo_root =
-        discover_repo_root().ok_or("Gate 1 FAIL: could not locate Crucible repository root")?;
+        discover_repo_root().ok_or("Gate 1 FAIL: could not locate Askel repository root")?;
     let pkg_script = repo_root.join("host/package-release.sh");
     let install_script = repo_root.join("install.sh");
     if !pkg_script.is_file() || !install_script.is_file() {
@@ -108,12 +108,12 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    let installed_crucible = prefix.join("bin/askel");
+    let installed_askel = prefix.join("bin/askel");
     let installed_runtime = prefix.join("bin/askel-runtime");
     let installed_orch_wasm = prefix.join("share/askel/artifacts/agent-orchestrator.wasm");
     let installed_outline_wasm = prefix.join("share/askel/artifacts/code-outline.wasm");
     for req in [
-        &installed_crucible,
+        &installed_askel,
         &installed_runtime,
         &installed_orch_wasm,
         &installed_outline_wasm,
@@ -139,8 +139,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         }
     }
 
-    // Run `crucible doctor` from `empty_ws` with `PATH=min_bin` (guaranteed zero Rust toolchain!)
-    let doc_out = Command::new(&installed_crucible)
+    // Run `askel doctor` from `empty_ws` with `PATH=min_bin` (guaranteed zero Rust toolchain!)
+    let doc_out = Command::new(&installed_askel)
         .env_clear()
         .env("HOME", &clean_home)
         .env("PATH", &min_bin)
@@ -148,20 +148,20 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         .current_dir(&empty_ws)
         .arg("doctor")
         .output()
-        .map_err(|e| format!("installed crucible doctor: {e}"))?;
+        .map_err(|e| format!("installed askel doctor: {e}"))?;
     let doc_text = String::from_utf8_lossy(&doc_out.stdout);
     if !doc_out.status.success()
         || !doc_text.contains("rustc:        optional (not installed")
         || !doc_text.contains("share/askel/artifacts/agent-orchestrator.wasm")
     {
         return Err(format!(
-            "Gate 1 FAIL: standalone crucible doctor output unexpected:\n{doc_text}\nstderr={}",
+            "Gate 1 FAIL: standalone askel doctor output unexpected:\n{doc_text}\nstderr={}",
             String::from_utf8_lossy(&doc_out.stderr)
         ));
     }
 
-    // 4. Run `crucible models --all`, `crucible pull qwen3-8b --dry-run`, and `crucible-runtime verify-v18` with `PATH=min_bin` (zero `rustc` / `cargo`!)
-    let mod_out = Command::new(&installed_crucible)
+    // 4. Run `askel models --all`, `askel pull qwen3-8b --dry-run`, and `askel-runtime verify-v18` with `PATH=min_bin` (zero `rustc` / `cargo`!)
+    let mod_out = Command::new(&installed_askel)
         .env_clear()
         .env("HOME", &clean_home)
         .env("PATH", &min_bin)
@@ -169,12 +169,12 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         .current_dir(&empty_ws)
         .args(["models", "--all"])
         .output()
-        .map_err(|e| format!("installed crucible models: {e}"))?;
+        .map_err(|e| format!("installed askel models: {e}"))?;
     if !mod_out.status.success() {
-        return Err("Gate 1 FAIL: standalone crucible models --all failed".into());
+        return Err("Gate 1 FAIL: standalone askel models --all failed".into());
     }
 
-    let pull_out = Command::new(&installed_crucible)
+    let pull_out = Command::new(&installed_askel)
         .env_clear()
         .env("HOME", &clean_home)
         .env("PATH", &min_bin)
@@ -182,9 +182,9 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         .current_dir(&empty_ws)
         .args(["pull", "qwen3-8b", "--dry-run"])
         .output()
-        .map_err(|e| format!("installed crucible pull --dry-run: {e}"))?;
+        .map_err(|e| format!("installed askel pull --dry-run: {e}"))?;
     if !pull_out.status.success() {
-        return Err("Gate 1 FAIL: standalone crucible pull --dry-run failed".into());
+        return Err("Gate 1 FAIL: standalone askel pull --dry-run failed".into());
     }
 
     let v18_out = Command::new(&installed_runtime)
@@ -194,10 +194,10 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         .current_dir(&repo_root)
         .arg("verify-v18")
         .output()
-        .map_err(|e| format!("installed crucible-runtime verify-v18: {e}"))?;
+        .map_err(|e| format!("installed askel-runtime verify-v18: {e}"))?;
     if !v18_out.status.success() {
         return Err(format!(
-            "Gate 1 FAIL: installed crucible-runtime verify-v18 failed: {}",
+            "Gate 1 FAIL: installed askel-runtime verify-v18 failed: {}",
             String::from_utf8_lossy(&v18_out.stderr)
         ));
     }
@@ -255,14 +255,14 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
     }
 
     let repo_root =
-        discover_repo_root().ok_or("Gate 2 FAIL: could not locate Crucible repository root")?;
+        discover_repo_root().ok_or("Gate 2 FAIL: could not locate Askel repository root")?;
     let cargo_bin = env::var("HOME")
         .ok()
         .map(|h| format!("{h}/.cargo/bin/cargo"))
         .filter(|p| Path::new(p).is_file())
         .unwrap_or_else(|| "cargo".to_string());
 
-    // 1. Cross-compile release `crucible-runtime` and `crucible-serve` (`crucible`) for `aarch64-unknown-linux-gnu`
+    // 1. Cross-compile release `askel-runtime` and `askel-serve` (`askel`) for `aarch64-unknown-linux-gnu`
     let build_out = Command::new(&cargo_bin)
         .current_dir(&repo_root)
         .env(
@@ -290,10 +290,10 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
     }
 
     let arm_bin_dir = repo_root.join("target/aarch64-unknown-linux-gnu/release");
-    let arm_crucible = arm_bin_dir.join("askel");
-    let hdr = fs::read(&arm_crucible).map_err(|e| e.to_string())?;
+    let arm_askel = arm_bin_dir.join("askel");
+    let hdr = fs::read(&arm_askel).map_err(|e| e.to_string())?;
     if hdr.len() < 20 || &hdr[0..4] != b"\x7fELF" {
-        return Err("Gate 2 FAIL: invalid ELF magic on aarch64 crucible binary".into());
+        return Err("Gate 2 FAIL: invalid ELF magic on aarch64 askel binary".into());
     }
     let e_machine = u16::from_le_bytes([hdr[18], hdr[19]]);
     if e_machine != 183 {
@@ -354,7 +354,7 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    // 3. Execute the installed `aarch64` `crucible` & `crucible-runtime` binaries under `qemu-aarch64`!
+    // 3. Execute the installed `aarch64` `askel` & `askel-runtime` binaries under `qemu-aarch64`!
     let empty_ws = tmp.join("arm64-ws");
     fs::create_dir_all(&empty_ws).map_err(|e| e.to_string())?;
 
@@ -372,16 +372,16 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
             "--all",
         ])
         .output()
-        .map_err(|e| format!("qemu-aarch64 crucible models: {e}"))?;
+        .map_err(|e| format!("qemu-aarch64 askel models: {e}"))?;
     let q_models_txt = String::from_utf8_lossy(&q_models.stdout);
     if !q_models.status.success() || !q_models_txt.contains("NEON)") {
         return Err(format!(
-            "Gate 2 FAIL: qemu-aarch64 `crucible models --all` did not report NEON:\n{q_models_txt}\nstderr={}",
+            "Gate 2 FAIL: qemu-aarch64 `askel models --all` did not report NEON:\n{q_models_txt}\nstderr={}",
             String::from_utf8_lossy(&q_models.stderr)
         ));
     }
 
-    // Run Cranelift AArch64 WASIp2 W^X verification (`crucible-runtime verify-v18`) from repo root
+    // Run Cranelift AArch64 WASIp2 W^X verification (`askel-runtime verify-v18`) from repo root
     let q_v18 = Command::new("/usr/bin/qemu-aarch64")
         .env_clear()
         .env("HOME", &arm_home)
@@ -399,7 +399,7 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
     let q_v18_txt = String::from_utf8_lossy(&q_v18.stdout);
     if !q_v18.status.success() {
         return Err(format!(
-            "Gate 2 FAIL: qemu-aarch64 `crucible-runtime verify-v18` failed:\n{q_v18_txt}\nstderr={}",
+            "Gate 2 FAIL: qemu-aarch64 `askel-runtime verify-v18` failed:\n{q_v18_txt}\nstderr={}",
             String::from_utf8_lossy(&q_v18.stderr)
         ));
     }
@@ -426,9 +426,9 @@ fn main() -> Result<(), String> {
     } else {
         "Full Release Tarball + Zero-Compiler Install + aarch64 Cross-Build & QEMU"
     };
-    println!("=== Crucible V52 Verification (mode={mode_label}) ===");
+    println!("=== Askel V52 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v52-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v52-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

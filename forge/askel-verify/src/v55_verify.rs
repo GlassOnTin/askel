@@ -1,4 +1,4 @@
-//! Crucible V55 Verification (`crucible-v55-verify`):
+//! Askel V55 Verification (`askel-v55-verify`):
 //! Ephemeral CoW Forge Folding, Model-Driven CoW Design Branches (`cow_branch`),
 //! Passive `/sys` Hardware Setting Inventory, Empty Bare-Directory Synthesis, & Mux Tidying:
 //! 1. Modular host source line-count audit (`workspace_mux.rs`, `cpu_mux.rs`, `mux_types.rs`,
@@ -721,9 +721,9 @@ fn main() -> Result<(), String> {
     } else {
         "Full Ephemeral CoW Forge Folding + Model CoW Branching + Bare-Dir Qwen4 Synthesis"
     };
-    println!("=== Crucible V55 Verification (mode={mode_label}) ===");
+    println!("=== Askel V55 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v55-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v55-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

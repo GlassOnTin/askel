@@ -1,4 +1,4 @@
-//! Crucible V54 Verification (`crucible-v54-verify`):
+//! Askel V54 Verification (`askel-v54-verify`):
 //! Minimalist `.wasm` Voice, Ears, and Compute Primitives + Host Module Tidiness:
 //! 1. Modular host source caps (`hw_bus.rs`, `model_catalog.rs`, `wasm_tool_store.rs`, `engine.rs`, `agent_loop.rs`).
 //! 2. Content-addressed read-only weight streaming (`askel:blobs/cas@0.1.0`) with `0` `wasi:filesystem`.
@@ -6,7 +6,7 @@
 //!    while preserving the `16 MiB` default cap.
 //! 4. Symmetric `pcm_read` (`hw:mic`) + `pcm_write` (`hw:pcm`) + generic model-agnostic `ReplIoPipes`
 //!    (`ears_dsp.wasm` + `voice_synth.wasm`, `TaintEscalationDenied` on `UntrustedExternal`).
-//! 5. External `.wasm` CLI workflow (`crucible tool blob-put | import | inspect | run`) and static
+//! 5. External `.wasm` CLI workflow (`askel tool blob-put | import | inspect | run`) and static
 //!    `PolicyDenied` rejection of `wasi:filesystem` imports.
 //! 6. Gate 2 (live `1×` RTX 5090 `Qwen4-35B-A3B`): live forging of a `.wasm` audio + `P6` scope tool
 //!    combining `askel_blobs::` and `askel_hw::pcm_read`/`pcm_write` with `mmproj` feedback.
@@ -72,7 +72,7 @@ fn build_modulated_speech_fixture_wav(message: &[u8]) -> Vec<u8> {
     wav
 }
 
-fn find_crucible_bin() -> Option<PathBuf> {
+fn find_askel_bin() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             let cand = dir.join("askel");
@@ -372,29 +372,29 @@ fn main() {{
     }
     let _ = pipes.apply_subcommand(Some(&store), &PipeSubcommand::ClearAll)?;
 
-    // 6. Standalone `crucible tool blob-put | import | inspect | run` CLI verification
+    // 6. Standalone `askel tool blob-put | import | inspect | run` CLI verification
     let mut cli_import_ok = false;
-    if let Some(crucible_bin) = find_crucible_bin() {
+    if let Some(askel_bin) = find_askel_bin() {
         let cli_tools_dir = tmp.join("cli-tools");
         let blob_file = tmp.join("cli_weights.bin");
         fs::write(&blob_file, &weight_bytes).map_err(|e| e.to_string())?;
 
-        let bp = Command::new(&crucible_bin)
+        let bp = Command::new(&askel_bin)
             .env("ASKEL_TOOLS_DIR", &cli_tools_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
             .args(["tool", "blob-put", &blob_file.to_string_lossy()])
             .output()
-            .map_err(|e| format!("spawn crucible tool blob-put: {e}"))?;
+            .map_err(|e| format!("spawn askel tool blob-put: {e}"))?;
         let bp_out = String::from_utf8_lossy(&bp.stdout);
         if !bp.status.success() || !bp_out.contains(&weights_sha) {
-            return Err(format!("Gate 1 FAIL: crucible tool blob-put failed: {bp_out}"));
+            return Err(format!("Gate 1 FAIL: askel tool blob-put failed: {bp_out}"));
         }
 
         let voice_wasm_path = store
             .root_dir()
             .join("blobs")
             .join(format!("{}.wasm", voice_forged.entry.sha256));
-        let imp = Command::new(&crucible_bin)
+        let imp = Command::new(&askel_bin)
             .env("ASKEL_TOOLS_DIR", &cli_tools_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
             .args([
@@ -410,15 +410,15 @@ fn main() {{
                 "voice_offline_ok",
             ])
             .output()
-            .map_err(|e| format!("spawn crucible tool import: {e}"))?;
+            .map_err(|e| format!("spawn askel tool import: {e}"))?;
         if !imp.status.success() {
             return Err(format!(
-                "Gate 1 FAIL: crucible tool import failed: {}",
+                "Gate 1 FAIL: askel tool import failed: {}",
                 String::from_utf8_lossy(&imp.stderr)
             ));
         }
 
-        let run_out = Command::new(&crucible_bin)
+        let run_out = Command::new(&askel_bin)
             .env("ASKEL_TOOLS_DIR", &cli_tools_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
             .args([
@@ -430,10 +430,10 @@ fn main() {{
                 " Bench Ready ",
             ])
             .output()
-            .map_err(|e| format!("spawn crucible tool run: {e}"))?;
+            .map_err(|e| format!("spawn askel tool run: {e}"))?;
         let run_s = String::from_utf8_lossy(&run_out.stdout);
         if !run_out.status.success() || !run_s.contains("voice_offline_ok:") {
-            return Err(format!("Gate 1 FAIL: crucible tool run failed: {run_s}"));
+            return Err(format!("Gate 1 FAIL: askel tool run failed: {run_s}"));
         }
         cli_import_ok = true;
     }
@@ -680,9 +680,9 @@ fn main() -> Result<(), String> {
     } else {
         "Full Minimalist WASIp2 Voice/Ears/CAS/SIMD128 + Live Qwen4 Verification"
     };
-    println!("=== Crucible V54 Verification (mode={mode_label}) ===");
+    println!("=== Askel V54 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v54-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v54-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

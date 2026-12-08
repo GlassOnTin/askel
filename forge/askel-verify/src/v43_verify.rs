@@ -1,7 +1,7 @@
-//! Crucible V43 Verification: Loopback `W^X` `WASIp2` Interactive `/ui` Substrate, 4-Mode
+//! Askel V43 Verification: Loopback `W^X` `WASIp2` Interactive `/ui` Substrate, 4-Mode
 //! Auto-Detection (`ui` + `svg` + `P6` Pixel/Multipart-PNG Video Stream + Sandboxed `html`),
 //! State-Preserving Hot-Reload, and Live `Qwen4-35B-A3B` Autonomous UI + Video Stream Synthesis
-//! (`crucible-v43-verify`).
+//! (`askel-v43-verify`).
 
 use std::env;
 use std::fs;
@@ -512,9 +512,9 @@ fn main() -> Result<(), String> {
     } else {
         "Live Single-5090 Qwen4 UI Forge"
     };
-    println!("=== Crucible V43 Verification (mode={mode_label}) ===");
+    println!("=== Askel V43 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v43-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v43-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

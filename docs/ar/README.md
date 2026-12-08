@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
-  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-orange?style=flat-square" alt="License: AGPL-3.0" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
@@ -118,22 +118,27 @@ askel ui --root <tool>
 <div dir="ltr">
 
 ```sh
-# Install git and rustup first.
-# Optional on Linux: bubblewrap for namespace-contained cargo test.
+# Option A: Prebuilt release binary on Linux (x86_64/aarch64) or macOS (Apple Silicon):
+curl -fsSL https://raw.githubusercontent.com/GlassOnTin/askel/main/install.sh | sh
+
+# Option B: Build from source on Linux, macOS, or Windows (install git and rustup 1.97.1 first):
 git clone https://github.com/GlassOnTin/askel.git
 cd askel
 cargo build --release --bin askel
 export PATH="$PWD/target/release:$PATH"
-askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
+
+# Verify and pull a local model matching your hardware:
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour (0 MiB RAM/VRAM weights)
 askel doctor              # check Tier 1-3 readiness on this machine
 askel models
-askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
+# askel pull qwen4        # ~24 GB VRAM (35B-A3B MoE shown in the recorded GPU session)
 askel --auto
 ```
 
 </div>
 
-لنشر بدون مترجم Rust على الأنظمة المستهدفة، احزم أرشيف tarball بـ `./host/package-release.sh` أو ثبّت إصدارًا موسومًا من GitHub عبر `./install.sh` على لينكس و macOS، أو أرشيف `.zip` على ويندوز.
+تم نشر إصدارات GitHub الموسومة بـ `v*` أرشيفات مسبقة البناء وملف `SHA256SUMS.txt` لأنظمة Linux (`x86_64`، `aarch64`)، macOS (`aarch64`)، وWindows (`x86_64` `.zip`؛ تحقق باستخدام `Get-FileHash -Algorithm SHA256` مقابل `SHA256SUMS.txt`). يتحقق `install.sh` من ملخصات SHA-256 قبل الاستخراج (`--version v0.1.0` يثبت علامة محددة)، و`./host/package-release.sh` يُحزم أرشيفات tar غير متصلة بالإنترنت دون الحاجة إلى `rustc` على الأجهزة المستهدفة.
 
 يأتي Askel مع أوركسترا `WASIp2` مبدئية مكوّنة من 9 أدوات ويُصرّف مكوّنات `fn:`, `pipe:`, `stream:`, `shader:`, `html:` و `svg:` `.wasm` داخل العملية بـ `0` `rustc`. يحتاج مترجم المضيف `rustc` `wasm32-wasip2` فقط للأدوات Rust `.wasm` المخصصة بنمط crate.
 
@@ -168,6 +173,6 @@ askel --auto
 - **ثقة الحاوية:** `askel unpack <file.ask>` يتحقق من سلامة `ML-DSA-65` + SHA-256، يرفض المفاتيح الخارجية غير المعروفة افتراضيًا (`UntrustedAuthor`; مرّر `--trust-pubkey <64hex>`)، يعيد تشغيل كل اختبار مضمّن مع `hw_bus = None`، ولا يمنح أي وصول عتادي محيطي. يبقى وصول العتاد صريحًا وقت التشغيل.
 - **حد الترخيص:** وقت تشغيل مضيف Askel هو `AGPL-3.0-or-later`. الأدوات `.wasm` المستقلة وحاويات `.ask` التي تبنيها وتبادلها عبر واجهات `WASIp2` / stdio تحمل الترخيص الذي تختاره أنت.
 
-حقوق النشر (C) 2026 GlassOnTin. اقرأ [VISION.md](../../VISION.md)، [SECURITY.md](../../SECURITY.md)، [AGENTS.md](../../AGENTS.md)، [verification V1-V66](../../forge/verification/)، [NOTICE](../../NOTICE)، و [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+حقوق النشر (C) 2026 GlassOnTin. اقرأ [VISION.md](../../VISION.md)، [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md)، [AGENTS.md](../../AGENTS.md)، [verification V1-V66](../../forge/verification/)، [NOTICE](../../NOTICE)، و [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
 
 </div>

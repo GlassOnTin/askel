@@ -689,7 +689,7 @@ impl Drop for CpuMatmulPool {
 // ---------------------------------------------------------------------------
 
 /// Returns `true` when load-time 16-row AVX-512 VNNI tile repacking is enabled.
-/// Automatically disabled on non-AVX-512-VNNI CPUs or when `CRUCIBLE_CPU_REPACK=0`.
+/// Automatically disabled on non-AVX-512-VNNI CPUs or when `ASKEL_CPU_REPACK=0`.
 #[inline]
 pub fn cpu_repack_enabled() -> bool {
     if !has_avx512_vnni() {
@@ -4111,7 +4111,7 @@ mod tests {
             bytes.extend_from_slice(data);
         }
 
-        let tmp = std::env::temp_dir().join(format!("crucible-v29-synth-{}.gguf", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("askel-v29-synth-{}.gguf", std::process::id()));
         fs::write(&tmp, &bytes).unwrap();
         let gguf = Arc::new(GgufFile::open(&tmp).unwrap());
 

@@ -13,7 +13,7 @@ Each stage is a strict go/no-go boundary. No stage may modify `/boot/efi` or att
 
 Goal: prove a reversible, zero-desktop GRUB boot mode that runs the full Askel stack on `tty1`.
 
-Status: `V33` CLI (`askel-host boot-status`, `boot-install`, `boot-uninstall`) and pre-write validators (`systemd-analyze verify` + `grub-script-check`) are implemented and verified under dry-run and staged `--root-dir` runs ([V33.md](forge/verification/V33.md)); live GRUB reboot sign-off into `askel.target` is pending human reboot.
+Status: `V33` CLI (`askel-host boot-status`, `boot-install`, `boot-uninstall`) and pre-write validators (`systemd-analyze verify` + `grub-script-check`) are implemented and verified under dry-run and staged `--root-dir` runs ([V33.md](../forge/verification/V33.md)); live GRUB reboot sign-off into `askel.target` is pending human reboot.
 
 | Gate | Requirement | Pass Criterion |
 | :--- | :--- | :--- |

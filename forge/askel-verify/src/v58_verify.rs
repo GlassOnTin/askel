@@ -1,4 +1,4 @@
-//! Askel V58 Verification (`crucible-v58-verify`):
+//! Askel V58 Verification (`askel-v58-verify`):
 //! Starter Orchestra (`Prelude`) + Zero-`rustc` In-Process `WASIp2` Forging Tier:
 //! 1. 9-tool Starter Orchestra (`code_outline`, `svg_render`, `statement-parse`, `num_stats`,
 //!    `pcm_samples`, `tone_pcm`, `plot_svg`, `hex_encode`, `hex_decode`) seeded & verified with
@@ -63,7 +63,7 @@ fn locate_askel_bin() -> Result<PathBuf, String> {
             return fs::canonicalize(&p).map_err(|e| e.to_string());
         }
     }
-    Err("could not locate compiled `askel` CLI binary alongside crucible-v58-verify".into())
+    Err("could not locate compiled `askel` CLI binary alongside askel-v58-verify".into())
 }
 
 fn run_askel_compiler_free(

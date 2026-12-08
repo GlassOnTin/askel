@@ -471,7 +471,7 @@ fn apply_vision_rope_2d(
 
 impl Qwen3VlVisionEncoder {
     /// Discover a compatible `mmproj*.gguf` (`clip.projector_type == "qwen3vl_merger"` and
-    /// `clip.vision.projection_dim == expected_proj_dim`) via `ASKEL_MMPROJ` (`CRUCIBLE_MMPROJ` fallback) or sibling/parent
+    /// `clip.vision.projection_dim == expected_proj_dim`) via `ASKEL_MMPROJ` (`ASKEL_MMPROJ` fallback) or sibling/parent
     /// directories of `model_path`. Set `ASKEL_MMPROJ=none` (or `0`/`off`) to disable.
     pub fn resolve_for_model(model_path: &Path, expected_proj_dim: usize) -> Option<PathBuf> {
         if let Ok(raw) = askel_runtime::askel_env("MMPROJ") {

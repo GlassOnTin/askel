@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn raw_linux_io_uring_write_fsync_and_read_roundtrip() {
-        let path = std::env::temp_dir().join(format!("crucible-iouring-test-{}.bin", std::process::id()));
+        let path = std::env::temp_dir().join(format!("askel-iouring-test-{}.bin", std::process::id()));
         let payload: Vec<u8> = (0..16384u32).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
 
         let mut ring = IoUring::new(32).expect("io_uring_setup on Linux 7.0");

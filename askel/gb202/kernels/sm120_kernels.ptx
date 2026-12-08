@@ -1,4 +1,4 @@
-// Crucible Horizon 2 Stage B (V6) — Real Blackwell sm_120 compute kernels.
+// Askel Horizon 2 Stage B (V6) — Real Blackwell sm_120 compute kernels.
 // Assembled on host by `/usr/local/cuda/bin/ptxas -arch=sm_120` and packed as
 // raw SASS code into `ASKEL_FW_BUNDLE_V2` (zero libcuda.so inside guest).
 

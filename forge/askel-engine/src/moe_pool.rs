@@ -21,7 +21,7 @@ use askel_runtime::quant_k::{
 const SPIN_ITERS_BEFORE_PARK: u32 = 8_000;
 
 /// Empirically tuned default MoE worker thread count (physical cores on Zen 5, overridable via
-/// `ASKEL_MOE_THREADS`, with `CRUCIBLE_MOE_THREADS` fallback).
+/// `ASKEL_MOE_THREADS`, with `ASKEL_MOE_THREADS` fallback).
 pub fn default_moe_threads() -> usize {
     if let Ok(val) = askel_runtime::askel_env("MOE_THREADS") {
         if let Ok(n) = val.trim().parse::<usize>() {

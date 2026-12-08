@@ -1,4 +1,4 @@
-//! Crucible V37 Canonical Verification Harness (`crucible-v37-verify`).
+//! Askel V37 Canonical Verification Harness (`askel-v37-verify`).
 //!
 //! - **Gate 1 (Hermetic `WASIp2` Tool Forge, Security/Tamper & CPU Multi-Step Turn, `0 MiB` VRAM):**
 //!   - `ToolCallStreamFilter` checks (`Vec<u8>` generics pass through; `<tool_call>` leaks `0` bytes).
@@ -110,7 +110,7 @@ fn parse_cli() -> Result<Cli, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "crucible-v37-verify [--gate1-only] [--gate2-only] [--model <gpu.gguf>] [--cpu-model <cpu.gguf>] [--cubin <path>] [--wasm <path>] [--threads <n>]"
+                    "askel-v37-verify [--gate1-only] [--gate2-only] [--model <gpu.gguf>] [--cpu-model <cpu.gguf>] [--cubin <path>] [--wasm <path>] [--threads <n>]"
                 );
                 std::process::exit(0);
             }
@@ -177,9 +177,9 @@ fn run_git_init_and_commit(dir: &Path, msg: &str) -> Result<(), String> {
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
-                "user.name=Crucible V37",
+                "user.name=Askel V37",
                 "-c",
-                "user.email=v37@crucible.local",
+                "user.email=v37@askel.local",
                 "-C",
             ])
             .arg(dir)
@@ -213,7 +213,7 @@ fn resolve_cpu_model(cli: &Cli) -> Result<PathBuf, String> {
     if let Some(ref p) = cli.model_cpu {
         return Ok(p.clone());
     }
-    let q4 = PathBuf::from("/tmp/crucible-v26-quants/qwen2.5-1.5b-q4_k_m.gguf");
+    let q4 = PathBuf::from("/tmp/askel-v26-quants/qwen2.5-1.5b-q4_k_m.gguf");
     if q4.is_file() {
         return Ok(q4);
     }
@@ -246,7 +246,7 @@ fn run_gate1(cli: &Cli) -> Result<(), String> {
     }
 
     let pid = std::process::id();
-    let tmp_root = env::temp_dir().join(format!("crucible-v37-gate1-{pid}"));
+    let tmp_root = env::temp_dir().join(format!("askel-v37-gate1-{pid}"));
     let _ = fs::remove_dir_all(&tmp_root);
     fs::create_dir_all(&tmp_root).map_err(|e| format!("mkdir tmp: {e}"))?;
 
@@ -480,11 +480,11 @@ fn main() {
     fs::create_dir_all(&stale_dir).map_err(|e| format!("mkdir stale: {e}"))?;
     fs::write(
         stale_dir.join("manifest.json"),
-        r#"{"schema_version":"crucible.autosave.v1","backend":"gpu","workspaces":[]}"#,
+        r#"{"schema_version":"askel.autosave.v1","backend":"gpu","workspaces":[]}"#,
     )
     .map_err(|e| format!("write stale manifest: {e}"))?;
     if read_auto_save_manifest(&stale_dir)?.is_some() {
-        return Err("stale crucible.autosave.v1 manifest was not rejected".into());
+        return Err("stale askel.autosave.v1 manifest was not rejected".into());
     }
     write_auto_save_manifest(
         &stale_dir,
@@ -644,7 +644,7 @@ fn run_gate2(cli: &Cli) -> Result<(), String> {
     let orch = WasmTurnOrchestrator::load(&wasm_path)?;
 
     let pid = std::process::id();
-    let tmp_root = env::temp_dir().join(format!("crucible-v37-gate2-{pid}"));
+    let tmp_root = env::temp_dir().join(format!("askel-v37-gate2-{pid}"));
     let _ = fs::remove_dir_all(&tmp_root);
     fs::create_dir_all(&tmp_root).map_err(|e| format!("mkdir gate2 tmp: {e}"))?;
 

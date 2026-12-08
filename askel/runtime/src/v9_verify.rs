@@ -51,7 +51,7 @@ pub fn default_llama_bin_dir() -> std::path::PathBuf {
 }
 
 const COLD_LEDGER_TEXT: &str =
-    "Base Root: Crucible engineering ledger. Material Al6061-T6 has yield strength 276 MPa. The capital of France";
+    "Base Root: Askel engineering ledger. Material Al6061-T6 has yield strength 276 MPa. The capital of France";
 const COLD_PROBE_SUFFIX: &str = " is";
 
 fn hash_f32_slice(vals: &[f32]) -> String {
@@ -428,33 +428,33 @@ pub fn cmd_verify_v9(
 
     const N_GEN: usize = 16;
     let t_dec = Instant::now();
-    let (crucible_gen_ids, _) =
+    let (askel_gen_ids, _) =
         model.generate_greedy(&init_logits, N_GEN, tok.eos_token_id, &mut kv_gen)?;
     let dec_sec = t_dec.elapsed().as_secs_f64();
     // 1st token comes from init_logits; remaining (len - 1) tokens each ran forward_token
-    let decode_steps = crucible_gen_ids.len().saturating_sub(1).max(1);
+    let decode_steps = askel_gen_ids.len().saturating_sub(1).max(1);
     let decode_tok_s = (decode_steps as f64) / dec_sec.max(1e-6);
-    let crucible_gen_text = tok.decode(&crucible_gen_ids);
+    let askel_gen_text = tok.decode(&askel_gen_ids);
 
     // Compare against live llama-completion -ngl 0 --temp 0 --top-k 1 -n 16
     let llama_raw = run_llama_greedy(llama_bin_dir, model_05b, gen_prompt, N_GEN)?;
     let llama_clean = llama_raw.trim_end_matches(&['\r', '\n'][..]);
     let llama_gen_ids = run_llama_tokenize(llama_bin_dir, model_05b, llama_clean)?;
-    let crucible_trimmed = crucible_gen_text.trim_end_matches(&['\r', '\n'][..]);
+    let askel_trimmed = askel_gen_text.trim_end_matches(&['\r', '\n'][..]);
     let mut matched_prefix_tokens = 0usize;
-    for (a, b) in crucible_gen_ids.iter().zip(llama_gen_ids.iter()) {
+    for (a, b) in askel_gen_ids.iter().zip(llama_gen_ids.iter()) {
         if a == b {
             matched_prefix_tokens += 1;
         } else {
             break;
         }
     }
-    let exact_text_match = crucible_trimmed == llama_clean;
+    let exact_text_match = askel_trimmed == llama_clean;
     if !exact_text_match {
         return Err(format!(
-            "Greedy generation mismatch vs llama.cpp ({matched_prefix_tokens}/{} tokens matched):\n  crucible: {:?}\n  llama:    {:?}",
-            crucible_gen_ids.len(),
-            crucible_trimmed,
+            "Greedy generation mismatch vs llama.cpp ({matched_prefix_tokens}/{} tokens matched):\n  askel: {:?}\n  llama:    {:?}",
+            askel_gen_ids.len(),
+            askel_trimmed,
             llama_clean
         ));
     }
@@ -614,7 +614,7 @@ pub fn cmd_verify_v9(
     metrics.insert("q8_0_avx512_speedup".into(), Json::Number(q8_speedup));
     metrics.insert("prefill_tok_s".into(), Json::Number(prefill_tok_s));
     metrics.insert("decode_tok_s".into(), Json::Number(decode_tok_s));
-    metrics.insert("greedy_tokens_matched".into(), Json::Number(crucible_gen_ids.len() as f64));
+    metrics.insert("greedy_tokens_matched".into(), Json::Number(askel_gen_ids.len() as f64));
     metrics.insert("neural_cow_fork_a_us".into(), Json::Number(fork_a_us));
     metrics.insert("neural_cow_fork_b_us".into(), Json::Number(fork_b_us));
     metrics.insert("cow_fork_max_abs_logit_diff".into(), Json::Number(max_diff_a.max(max_diff_b) as f64));
@@ -636,7 +636,7 @@ pub fn cmd_verify_v9(
         messages: vec![
             Message {
                 role: "system".into(),
-                content: "Crucible Horizon 3 Stage B unprivileged resident runtime (zero-copy GGUF v3, 151,936-token Qwen BPE, AVX-512 Q8_0 neural engine, CoW KV slabs, raw Linux io_uring NVMe cold wake).".into(),
+                content: "Askel Horizon 3 Stage B unprivileged resident runtime (zero-copy GGUF v3, 151,936-token Qwen BPE, AVX-512 Q8_0 neural engine, CoW KV slabs, raw Linux io_uring NVMe cold wake).".into(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -651,10 +651,10 @@ pub fn cmd_verify_v9(
             Message {
                 role: "assistant".into(),
                 content: String::new(),
-                reasoning: Some("Execute crucible-runtime verify-v9 against local Qwen2.5-0.5B, Qwen2.5-1.5B, 106 GiB Qwen3.8-Flash-Next, and CPU llama.cpp oracles to collect empirical parity, CoW fork diff, and multi-process io_uring cold-wake metrics.".into()),
+                reasoning: Some("Execute askel-runtime verify-v9 against local Qwen2.5-0.5B, Qwen2.5-1.5B, 106 GiB Qwen3.8-Flash-Next, and CPU llama.cpp oracles to collect empirical parity, CoW fork diff, and multi-process io_uring cold-wake metrics.".into()),
                 tool_calls: vec![ToolCall {
                     id: "tc_v9_1".into(),
-                    name: "crucible_runtime_verify_v9".into(),
+                    name: "askel_runtime_verify_v9".into(),
                     arguments: r#"{"model_05b":"qwen2.5-0.5b-instruct-q8_0.gguf","model_15b":"qwen2.5-1.5b-instruct-q8_0.gguf","model_106g":"Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf"}"#.into(),
                 }],
                 tool_call_id: None,
@@ -679,7 +679,7 @@ pub fn cmd_verify_v9(
             },
         ],
         oracle: OracleVerdict {
-            verifier: "crucible-runtime verify-v9 + llama-tokenize + llama-completion -ngl 0 --temp 0 + 3-process io_uring cold-wake".into(),
+            verifier: "askel-runtime verify-v9 + llama-tokenize + llama-completion -ngl 0 --temp 0 + 3-process io_uring cold-wake".into(),
             passed: true,
             metrics,
             git_rev,
@@ -698,7 +698,7 @@ pub fn cmd_verify_v9(
             .map_err(|e| format!("failed to write {}: {e}", out_p.display()))?;
     }
 
-    println!("=== Crucible Horizon 3 Stage B Verification (V9) ===");
+    println!("=== Askel Horizon 3 Stage B Verification (V9) ===");
     println!(
         "Process hygiene (/proc/{}/maps): PASS (rwxp={}, rxp={}, libcuda={}, libpython={})",
         maps.pid, maps.rwxp_mappings, maps.rxp_mappings, maps.libcuda_mappings, maps.libpython_mappings
@@ -723,9 +723,9 @@ pub fn cmd_verify_v9(
     );
     println!(
         "Real Neural Qwen2.5-0.5B ({threads}T): prefill={prefill_tok_s:.1} tok/s | decode={decode_tok_s:.1} tok/s | greedy parity vs llama.cpp={}/{} EXACT ({:?})",
-        crucible_gen_ids.len(),
+        askel_gen_ids.len(),
         N_GEN,
-        crucible_trimmed
+        askel_trimmed
     );
     println!(
         "Real Neural CoW fork() (24 layers): fork_A={fork_a_us:.1} µs, fork_B={fork_b_us:.1} µs (gate < 5000 µs: PASS, extra_slabs=0) | max_abs_logit_diff=(A:{max_diff_a:.1e}, B:{max_diff_b:.1e}) | fork_A=>{:?} fork_B=>{:?}",

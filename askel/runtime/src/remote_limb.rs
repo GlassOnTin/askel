@@ -1,7 +1,7 @@
 //! `RemoteApiLimb` & Local Privacy Egress Guard (`VISION.md` / V20 Hardened).
 //!
 //! Pure-Rust HTTP client for local or LAN OpenAI- or Anthropic-compatible upstream servers
-//! (`ollama`, `llama-server`, `crucible-serve`, or a user's own local TLS reverse proxy) with
+//! (`ollama`, `llama-server`, `askel-serve`, or a user's own local TLS reverse proxy) with
 //! zero `/usr/bin/curl` shell-out and zero OpenSSL runtime dependency (`ldd`: `libgcc_s`/`libm`/`libc` ONLY):
 //! - Rejects `https://` URLs cleanly (`UnsupportedScheme`) rather than spawning external binaries.
 //! - Branches carrying `PrivateFinancial` or `UntrustedExternal` tags are HARD-BLOCKED from

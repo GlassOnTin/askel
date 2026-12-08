@@ -182,13 +182,13 @@ pub struct HybridQwen4V17Engine<'ctx> {
     /// Total K+V page slabs hydrated back from host DDR5 into GDDR7 on demand.
     pub kv_pages_hydrated_from_ddr5: u64,
     pub(crate) kv_access_clock: u64,
-    /// V35: enable `Q8_1` + `__dp4a` `MMVQ` decode kernels (`true` by default; `CRUCIBLE_DISABLE_MMVQ=1` disables).
+    /// V35: enable `Q8_1` + `__dp4a` `MMVQ` decode kernels (`true` by default; `ASKEL_DISABLE_MMVQ=1` disables).
     pub use_mmvq: bool,
     /// V35: enable `Q8_1` + Blackwell INT8 Tensor Core `MMQ` & expert-grouped MoE prefill (`true` by default).
     pub use_mmq: bool,
-    /// V36: enable `170`-SM Split-KV Flash-Decode + fused sigmoid gate (`true` by default; `CRUCIBLE_DISABLE_SPLIT_KV=1` disables).
+    /// V36: enable `170`-SM Split-KV Flash-Decode + fused sigmoid gate (`true` by default; `ASKEL_DISABLE_SPLIT_KV=1` disables).
     pub use_split_kv: bool,
-    /// V36: enable Blackwell `HMMA` Tensor-Core FlashAttention-2 prefill (`true` by default; `CRUCIBLE_DISABLE_FLASH_ATTN=1` disables).
+    /// V36: enable Blackwell `HMMA` Tensor-Core FlashAttention-2 prefill (`true` by default; `ASKEL_DISABLE_FLASH_ATTN=1` disables).
     pub use_flash_attn: bool,
 }
 

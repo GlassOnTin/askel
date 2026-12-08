@@ -1,6 +1,6 @@
 //! Horizon 3 Stage C / Horizon 4 Prep (`V10`) end-to-end verification suite:
 //!
-//! 1. Live multi-process `crucible-runtime serve --model <0.5B GGUF>` over Streamable HTTP MCP:
+//! 1. Live multi-process `askel-runtime serve --model <0.5B GGUF>` over Streamable HTTP MCP:
 //!    - Live `fieldsmith-mcp` (`:18789`) bridge + in-loop `W^X` `WASIp2` (`kv-stats.wasm`)
 //!    - Real neural `generate` (both unconstrained & `AVX-512` JSON-grammar constrained)
 //!    - Real neural canary `compact_ledger` (negative corrupted rejection + positive promotion)
@@ -137,7 +137,7 @@ fn spawn_serve_process(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to spawn crucible-runtime serve: {e}"))?;
+        .map_err(|e| format!("failed to spawn askel-runtime serve: {e}"))?;
     let pid = child.id();
     let stdout = child
         .stdout
@@ -176,7 +176,7 @@ fn spawn_serve_process(
     let (Some(ep), Some(hz)) = (endpoint, healthz) else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("crucible-runtime serve exited before printing READY line".into());
+        return Err("askel-runtime serve exited before printing READY line".into());
     };
 
     // Keep draining stdout in a daemon thread so the child never blocks on SIGPIPE/pipe full
@@ -208,7 +208,7 @@ pub fn cmd_verify_v10(
     fs::create_dir_all(slab_dir).map_err(|e| format!("mkdir {} failed: {e}", slab_dir.display()))?;
 
     // =======================================================================
-    // PART 1: Live Multi-Process Neural `crucible-runtime serve` over HTTP MCP
+    // PART 1: Live Multi-Process Neural `askel-runtime serve` over HTTP MCP
     // =======================================================================
     let srv1 = spawn_serve_process(model_05b, wasm_path, fieldsmith_url, slab_dir, true)?;
     let t4_promote_tok = srv1
@@ -270,7 +270,7 @@ pub fn cmd_verify_v10(
         &mut client1,
         "measurement",
         "al6061_coupon_cal",
-        "Coupon lot CRUCIBLE-7B (Al6061-T6) measured yield strength is 284.5 MPa (nominal 276 MPa, E=70000 MPa, nu=0.33).",
+        "Coupon lot ASKEL-7B (Al6061-T6) measured yield strength is 284.5 MPa (nominal 276 MPa, E=70000 MPa, nu=0.33).",
     )?;
     for i in 0..3 {
         append_entry(
@@ -288,7 +288,7 @@ pub fn cmd_verify_v10(
         nc.insert("name".into(), Json::Str("al6061_coupon_cal_neural".into()));
         nc.insert(
             "prompt".into(),
-            Json::Str("From the ledger above, coupon lot CRUCIBLE-7B measured yield strength is".into()),
+            Json::Str("From the ledger above, coupon lot ASKEL-7B measured yield strength is".into()),
         );
         nc.insert("expected_substring".into(), Json::Str("284.5".into()));
         nc.insert("max_tokens".into(), Json::Number(8.0));
@@ -609,7 +609,7 @@ pub fn cmd_verify_v10(
     let p2_wake_sqes = json_num(&h2_json, "cold_wake_io_uring_sqes")? as u64;
 
     let mut client2 = StreamableHttpMcpClient::new(&srv2.endpoint);
-    let _ = client2.initialize("crucible-v10-cold-wake")?;
+    let _ = client2.initialize("askel-v10-cold-wake")?;
 
     let (p2_logits_sha, p2_top1_logit, p2_gen_text, p2_gen_toks) = {
         let mut a = BTreeMap::new();
@@ -801,14 +801,14 @@ pub fn cmd_verify_v10(
         messages: vec![
             Message {
                 role: "system".into(),
-                content: "Crucible Horizon 3 Stage C live neural MCP server (Qwen2.5-0.5B Q8_0 real KV slabs + io_uring NVMe persistence + AVX-512 JSON grammar masker + live fieldsmith-mcp :18789 bridge).".into(),
+                content: "Askel Horizon 3 Stage C live neural MCP server (Qwen2.5-0.5B Q8_0 real KV slabs + io_uring NVMe persistence + AVX-512 JSON grammar masker + live fieldsmith-mcp :18789 bridge).".into(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
             Message {
                 role: "user".into(),
-                content: "Verify steel-on-Al6061-T6 point contact geometry over live neural crucible-runtime serve, run real neural generate + fieldsmith-mcp + kv-stats.wasm, roll back failing branches, promote the passing head, and confirm cold-process NVMe wake parity.".into(),
+                content: "Verify steel-on-Al6061-T6 point contact geometry over live neural askel-runtime serve, run real neural generate + fieldsmith-mcp + kv-stats.wasm, roll back failing branches, promote the passing head, and confirm cold-process NVMe wake parity.".into(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -842,7 +842,7 @@ pub fn cmd_verify_v10(
             },
         ],
         oracle: OracleVerdict {
-            verifier: "crucible-runtime verify-v10 + live crucible-runtime serve + live fieldsmith-mcp :18789".into(),
+            verifier: "askel-runtime verify-v10 + live askel-runtime serve + live fieldsmith-mcp :18789".into(),
             passed: false,
             metrics: metrics_b,
             git_rev: git_rev.clone(),
@@ -860,14 +860,14 @@ pub fn cmd_verify_v10(
         messages: vec![
             Message {
                 role: "system".into(),
-                content: "Crucible Horizon 3 Stage C live neural MCP server (Qwen2.5-0.5B Q8_0 real KV slabs + io_uring NVMe persistence + AVX-512 JSON grammar masker + live fieldsmith-mcp :18789 bridge).".into(),
+                content: "Askel Horizon 3 Stage C live neural MCP server (Qwen2.5-0.5B Q8_0 real KV slabs + io_uring NVMe persistence + AVX-512 JSON grammar masker + live fieldsmith-mcp :18789 bridge).".into(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
             Message {
                 role: "user".into(),
-                content: "Verify steel-on-Al6061-T6 point contact geometry over live neural crucible-runtime serve, run real neural generate + fieldsmith-mcp + kv-stats.wasm, roll back failing branches, promote the passing head, and confirm cold-process NVMe wake parity.".into(),
+                content: "Verify steel-on-Al6061-T6 point contact geometry over live neural askel-runtime serve, run real neural generate + fieldsmith-mcp + kv-stats.wasm, roll back failing branches, promote the passing head, and confirm cold-process NVMe wake parity.".into(),
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -921,7 +921,7 @@ pub fn cmd_verify_v10(
             },
         ],
         oracle: OracleVerdict {
-            verifier: "crucible-runtime verify-v10 + live neural serve + cold-wake parity + 106 GiB Qwen3.8-Flash-Next blocks".into(),
+            verifier: "askel-runtime verify-v10 + live neural serve + cold-wake parity + 106 GiB Qwen3.8-Flash-Next blocks".into(),
             passed: true,
             metrics: metrics_a,
             git_rev,
@@ -949,7 +949,7 @@ pub fn cmd_verify_v10(
     // =======================================================================
     // Report Summary
     // =======================================================================
-    println!("=== Crucible Horizon 3 Stage C / Horizon 4 Prep Verification (V10) ===");
+    println!("=== Askel Horizon 3 Stage C / Horizon 4 Prep Verification (V10) ===");
     println!(
         "1. Live Neural MCP Server (Process 1 PID={p1_pid}, tools={}): PASS | hygiene clean=true (rwxp=0, libcuda=0, libpython=0)",
         tools.len()

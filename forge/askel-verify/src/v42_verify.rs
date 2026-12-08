@@ -1,6 +1,6 @@
-//! Crucible V42 Verification: Meta `WASIp2` Tool Inspection, Monotonic Regression Ratcheting,
+//! Askel V42 Verification: Meta `WASIp2` Tool Inspection, Monotonic Regression Ratcheting,
 //! Source/Test Signature Integrity, Rollback, Default `Qwen4` GPU Routing, and Live `Qwen4-35B-A3B`
-//! Autonomous Tool Self-Upgrade (`crucible-v42-verify`).
+//! Autonomous Tool Self-Upgrade (`askel-v42-verify`).
 //!
 //! Modes:
 //! - CPU-CI (`CUDA_VISIBLE_DEVICES=""`): runs Gate 1 at `0 MiB` VRAM (`0` `rwxp`, `0` `libcuda`).
@@ -583,9 +583,9 @@ fn main() -> Result<(), String> {
     } else {
         "Live Single-5090 Qwen4"
     };
-    println!("=== Crucible V42 Verification (mode={mode_label}) ===");
+    println!("=== Askel V42 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v42-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v42-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

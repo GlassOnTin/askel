@@ -1,6 +1,6 @@
 //! Algebraic-Effect `HwBusCapability` Trace Recorder & Deterministic Offline Replayer (`V57`).
 //!
-//! Treats `crucible:hw/bus@0.1.0` (`info`, `xfer`, `pcm_write`) as a Free-Monad effect algebra:
+//! Treats `askel:hw/bus@0.1.0` (`info`, `xfer`, `pcm_write`) as a Free-Monad effect algebra:
 //! - [`RecordingHwBus`] wraps any live `Arc<dyn HwBusCapability>` and appends every observed
 //!   effect step (`op`, inputs, and `Ok`/`Err` result) to a canonical `.hwjsonl` transcript.
 //! - [`ReplayHwBus`] interprets a `.hwjsonl` transcript purely in memory (`0` `/dev/*` opens,
@@ -129,7 +129,7 @@ enum IoStep {
 /// Pure in-memory `HwBusCapability` interpreter over a recorded `.hwjsonl` transcript (`0` `/dev` opens).
 ///
 /// Separates idempotent bus metadata (`info` = `Reader` environment) from sequential packet/audio
-/// transactions (`xfer` / `pcm_write` = `State` queue) so calling `crucible_hw::info()` zero or
+/// transactions (`xfer` / `pcm_write` = `State` queue) so calling `askel_hw::info()` zero or
 /// multiple times never desynchronizes packet replay.
 pub struct ReplayHwBus {
     source_label: String,
@@ -331,7 +331,7 @@ mod tests {
     #[test]
     fn record_and_replay_hw_effect_algebra_deterministically() {
         let trace_path = std::env::temp_dir().join(format!(
-            "crucible-v57-hwtrace-{}.hwjsonl",
+            "askel-v57-hwtrace-{}.hwjsonl",
             std::process::id()
         ));
         let rec = RecordingHwBus::wrap(Arc::new(MockSensorBus), trace_path.clone()).unwrap();

@@ -12,7 +12,7 @@
 //!      an interactive `<canvas>` and served as live `multipart/x-mixed-replace` PNG video at
 //!      `GET /stream/<tool>`
 //!   4. Raw `<!doctype html>` / `<html>` rendered inside `<iframe sandbox="allow-scripts">` with
-//!      a `window.crucible.step(...)` `postMessage` bridge for custom Canvas2D / WebGPU / WebAudio
+//!      a `window.askel.step(...)` `postMessage` bridge for custom Canvas2D / WebGPU / WebAudio
 //!      experiences.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1747,7 +1747,7 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let d = std::env::temp_dir().join(format!(
-            "crucible-v43-ui-{tag}-{}-{id}",
+            "askel-v43-ui-{tag}-{}-{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&d);

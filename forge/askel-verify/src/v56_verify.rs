@@ -1,9 +1,9 @@
-//! Crucible V56 Verification (`crucible-v56-verify`):
-//! Signed Single-File `.crb` (`CRUCCRB1`) Stack Cartridges (`crucible pack` / `unpack` / `cartridge`),
-//! Live On-Demand Proof Auditing (`crucible verify`), & Passive Hardware Capability Map (`crucible hw`):
+//! Askel V56 Verification (`askel-v56-verify`):
+//! Signed Single-File `.crb` (`CRUCCRB1`) Stack Cartridges (`askel pack` / `unpack` / `cartridge`),
+//! Live On-Demand Proof Auditing (`askel verify`), & Passive Hardware Capability Map (`askel hw`):
 //! 1. Host module line-count caps audit (`workspace_mux.rs`, `cpu_mux.rs`, `wasm_tool_store.rs`,
 //!    `wasm_cartridge.rs`, `model_catalog.rs`, `hw_bus.rs`, `agent_loop.rs`, `engine.rs`).
-//! 2. `crucible hw` CLI subprocess (`0` `/dev/*` opens, `< 200 ms`, capability table).
+//! 2. `askel hw` CLI subprocess (`0` `/dev/*` opens, `< 200 ms`, capability table).
 //! 3. Full 3-tool composed + `CAS`-backed + `askel:hw/bus`-importing stack (`fir_kernel` ->
 //!    `hw_probe_sensor` -> `instrument_panel`) packed into `instrument.crb`, inspected, tamper-tested
 //!    (`PayloadTampered` on 1-byte flip), trust-gated (`UntrustedAuthor` on foreign store without
@@ -52,7 +52,7 @@ fn count_lines(rel: &str) -> Result<usize, String> {
     Ok(text.lines().count())
 }
 
-fn locate_crucible_bin() -> Result<PathBuf, String> {
+fn locate_askel_bin() -> Result<PathBuf, String> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("askel");
@@ -67,7 +67,7 @@ fn locate_crucible_bin() -> Result<PathBuf, String> {
             return fs::canonicalize(&p).map_err(|e| e.to_string());
         }
     }
-    Err("could not locate compiled `askel` CLI binary alongside crucible-v56-verify".into())
+    Err("could not locate compiled `askel` CLI binary alongside askel-v56-verify".into())
 }
 
 fn write_s16le_pcm_fixture(path: &Path, samples: &[i16]) -> Result<(), String> {
@@ -78,7 +78,7 @@ fn write_s16le_pcm_fixture(path: &Path, samples: &[i16]) -> Result<(), String> {
     fs::write(path, &bytes).map_err(|e| format!("write pcm fixture {}: {e}", path.display()))
 }
 
-fn run_crucible_cmd(
+fn run_askel_cmd(
     bin: &Path,
     tools_dir: &Path,
     extra_env: &[(&str, &str)],
@@ -123,13 +123,13 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         }
     }
 
-    let crucible_bin = locate_crucible_bin()?;
+    let askel_bin = locate_askel_bin()?;
     let host_a_dir = tmp.join("host-a-tools");
     let host_b_dir = tmp.join("host-b-tools");
 
-    // 2. `crucible hw` CLI subprocess check (0 /dev opens)
+    // 2. `askel hw` CLI subprocess check (0 /dev opens)
     let t_hw = Instant::now();
-    let (hw_code, hw_out_b, hw_err) = run_crucible_cmd(&crucible_bin, &host_a_dir, &[], &["hw"])?;
+    let (hw_code, hw_out_b, hw_err) = run_askel_cmd(&askel_bin, &host_a_dir, &[], &["hw"])?;
     let hw_ms = t_hw.elapsed().as_secs_f64() * 1000.0;
     let hw_out = String::from_utf8_lossy(&hw_out_b);
     if hw_code != 0
@@ -137,7 +137,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         || !hw_out.contains("Ambient authority: 0 WASIp2 tools receive hardware access")
     {
         return Err(format!(
-            "Gate 1 FAIL: `crucible hw` failed (code={hw_code}): stdout={hw_out} stderr={hw_err}"
+            "Gate 1 FAIL: `askel hw` failed (code={hw_code}): stdout={hw_out} stderr={hw_err}"
         ));
     }
 
@@ -233,8 +233,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     // Pack only the top-level entry tool `instrument_panel` via CLI -> must transitively pack all 3 tools + CAS!
     let crb_path = tmp.join("instrument.ask");
     let crb_s = crb_path.to_str().unwrap();
-    let (pack_code, pack_out_b, pack_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (pack_code, pack_out_b, pack_err) = run_askel_cmd(
+        &askel_bin,
         &host_a_dir,
         &[],
         &["pack", "instrument_panel", "-o", crb_s],
@@ -247,13 +247,13 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         || !pack_out.contains("cas_blobs=1")
     {
         return Err(format!(
-            "Gate 1 FAIL: `crucible pack` failed (code={pack_code}): out={pack_out} err={pack_err}"
+            "Gate 1 FAIL: `askel pack` failed (code={pack_code}): out={pack_out} err={pack_err}"
         ));
     }
 
     // Inspect cartridge via CLI
-    let (insp_code, insp_out_b, insp_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (insp_code, insp_out_b, insp_err) = run_askel_cmd(
+        &askel_bin,
         &host_a_dir,
         &[],
         &["cartridge", "inspect", crb_s],
@@ -266,7 +266,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         || !insp_out.contains("0 ambient hardware grants")
     {
         return Err(format!(
-            "Gate 1 FAIL: `crucible cartridge inspect` mismatch (code={insp_code}): out={insp_out} err={insp_err}"
+            "Gate 1 FAIL: `askel cartridge inspect` mismatch (code={insp_code}): out={insp_out} err={insp_err}"
         ));
     }
 
@@ -276,8 +276,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     tampered_bytes[flip_idx] ^= 0x40;
     let tampered_path = tmp.join("tampered.ask");
     fs::write(&tampered_path, &tampered_bytes).map_err(|e| e.to_string())?;
-    let (tamp_code, _, tamp_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (tamp_code, _, tamp_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_dir,
         &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["cartridge", "inspect", tampered_path.to_str().unwrap()],
@@ -289,8 +289,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     }
 
     // Foreign store B without `--trust-pubkey` / `--trust-author` must fail closed with `UntrustedAuthor`
-    let (untrust_code, _, untrust_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (untrust_code, _, untrust_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_dir,
         &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["unpack", crb_s],
@@ -303,8 +303,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
 
     // Unpack on clean Host B with `--trust-pubkey <host_a_pk>` and `ASKEL_WASM_RUSTC=/nonexistent/rustc`
     let t_unpack = Instant::now();
-    let (up_code, up_out_b, up_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (up_code, up_out_b, up_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_dir,
         &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["unpack", crb_s, "--trust-pubkey", &host_a_pk],
@@ -317,9 +317,9 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    // Live `crucible verify --all` on Host B (0 rustc)
-    let (ver_code, ver_out_b, ver_err) = run_crucible_cmd(
-        &crucible_bin,
+    // Live `askel verify --all` on Host B (0 rustc)
+    let (ver_code, ver_out_b, ver_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_dir,
         &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["verify", "--all"],
@@ -331,7 +331,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         || !ver_out.contains("PASS  instrument_panel")
     {
         return Err(format!(
-            "Gate 1 FAIL: Host B `crucible verify --all` failed (code={ver_code}): out={ver_out} err={ver_err}"
+            "Gate 1 FAIL: Host B `askel verify --all` failed (code={ver_code}): out={ver_out} err={ver_err}"
         ));
     }
 
@@ -341,8 +341,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     write_s16le_pcm_fixture(&pcm_fix, &[0, 400, 400, 0, 0, 0, 0, 0])?;
     let pcm_fix_s = pcm_fix.to_str().unwrap();
 
-    let (nohw_code, nohw_out_b, nohw_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (nohw_code, nohw_out_b, nohw_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_dir,
         &[
             ("ASKEL_WASM_RUSTC", "/nonexistent/rustc"),
@@ -358,8 +358,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     }
 
     // Explicitly granting `--hw hw:mic` at runtime reads the PCM fixture and runs the CAS FIR filter (`300.000`)!
-    let (hwrun_code, hwrun_out_b, hwrun_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (hwrun_code, hwrun_out_b, hwrun_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_dir,
         &[
             ("ASKEL_WASM_RUSTC", "/nonexistent/rustc"),
@@ -375,8 +375,8 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     }
 
     // Run top-level `instrument_panel` on Host B (0 rustc, 0 VRAM) -> valid 120x60 P6!
-    let (pan_code, pan_out_b, pan_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (pan_code, pan_out_b, pan_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_dir,
         &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["tool", "run", "instrument_panel"],
@@ -496,7 +496,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
 }
 
 fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String> {
-    let crucible_bin = locate_crucible_bin()?;
+    let askel_bin = locate_askel_bin()?;
     let disc = discover_model(true, None)?;
     let cubin_path = discover_cuda_module().ok_or("Gate 2 FAIL: no CUDA fatbin/cubin discovered")?;
     let cubin = fs::read(&cubin_path).map_err(|e| format!("read cuda module: {e}"))?;
@@ -597,8 +597,8 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
     let host_b_tools = tmp.join("gate2-host-b-tools");
     let crb_s = crb_file.to_str().unwrap();
     let t_b = Instant::now();
-    let (up_code, up_out_b, up_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (up_code, up_out_b, up_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_tools,
         &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["unpack", crb_s, "--trust-pubkey", &host_a_pk],
@@ -609,8 +609,8 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
             String::from_utf8_lossy(&up_out_b)
         ));
     }
-    let (ver_code, _, ver_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (ver_code, _, ver_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_tools,
         &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["verify", "harmonic_scope"],
@@ -618,8 +618,8 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
     if ver_code != 0 {
         return Err(format!("Gate 2 FAIL: Host B verify failed: {ver_err}"));
     }
-    let (run_code, run_out_b, run_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (run_code, run_out_b, run_err) = run_askel_cmd(
+        &askel_bin,
         &host_b_tools,
         &[("ASKEL_WASM_RUSTC", "/nonexistent/rustc")],
         &["tool", "run", "harmonic_scope"],
@@ -627,7 +627,7 @@ fn run_gate2_live_qwen4_cartridge_synthesis(tmp: &Path) -> Result<Value, String>
     let host_b_total_ms = t_b.elapsed().as_secs_f64() * 1000.0;
     if run_code != 0 {
         return Err(format!(
-            "Gate 2 FAIL: Host B standalone `crucible tool run harmonic_scope` failed: {run_err}"
+            "Gate 2 FAIL: Host B standalone `askel tool run harmonic_scope` failed: {run_err}"
         ));
     }
     let ppm = parse_ppm_p6(&run_out_b)
@@ -702,9 +702,9 @@ fn main() -> Result<(), String> {
     } else {
         "Full Signed .crb Stack Cartridges + Proof Verifier + Live Qwen4 Cross-Host Synthesis"
     };
-    println!("=== Crucible V56 Verification (mode={mode_label}) ===");
+    println!("=== Askel V56 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v56-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v56-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

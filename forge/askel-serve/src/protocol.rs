@@ -1,5 +1,5 @@
 //! Anthropic `/v1/messages` and OpenAI `/v1/chat/completions` wire protocol adapter for
-//! `Qwen3.8-Flash-Next` (`crucible-serve`, V18 Deliverable 2).
+//! `Qwen3.8-Flash-Next` (`askel-serve`, V18 Deliverable 2).
 //!
 //! - Formats Qwen3.8 ChatML (`<|im_start|>`, `<|im_end|>`, `<tools>`, `<tool_call>`,
 //!   `<tool_response>`, `<think>`).
@@ -853,13 +853,13 @@ mod tests {
 
     #[test]
     fn parses_qwen38_xml_and_json_tool_calls_and_thinking() {
-        let xml = "<think>\nNeed to read file.\n</think>\n\n<tool_call>\n<function=Read>\n<parameter=file_path>\n/tmp/crucible-v18-canary.txt\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        let xml = "<think>\nNeed to read file.\n</think>\n\n<tool_call>\n<function=Read>\n<parameter=file_path>\n/tmp/askel-v18-canary.txt\n</parameter>\n</function>\n</tool_call><|im_end|>";
         let p = parse_assistant_output(xml, false);
         assert_eq!(p.thinking.as_deref(), Some("Need to read file."));
         assert_eq!(p.text, "");
         assert_eq!(p.tool_calls.len(), 1);
         assert_eq!(p.tool_calls[0].name, "Read");
-        assert_eq!(p.tool_calls[0].input["file_path"], "/tmp/crucible-v18-canary.txt");
+        assert_eq!(p.tool_calls[0].input["file_path"], "/tmp/askel-v18-canary.txt");
 
         let json_tc = "<tool_call>{\"name\":\"Read\",\"arguments\":{\"file_path\":\"/tmp/x.txt\"}}</tool_call>";
         let p2 = parse_assistant_output(json_tc, false);
@@ -1006,12 +1006,12 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].input["path"], "src/lib.rs");
         assert_eq!(parsed.tool_calls[0].input["line"], 42);
 
-        let raw_json = "</think>\nRunning check.\n<tool_call>{\"name\":\"run_cargo_test\",\"arguments\":{\"pkg\":\"crucible-runtime\"}}</tool_call>";
+        let raw_json = "</think>\nRunning check.\n<tool_call>{\"name\":\"run_cargo_test\",\"arguments\":{\"pkg\":\"askel-runtime\"}}</tool_call>";
         let pj = parse_assistant_output(raw_json, false);
         assert!(pj.thinking.is_none());
         assert_eq!(pj.text, "Running check.");
         assert_eq!(pj.tool_calls.len(), 1);
         assert_eq!(pj.tool_calls[0].name, "run_cargo_test");
-        assert_eq!(pj.tool_calls[0].input["pkg"], "crucible-runtime");
+        assert_eq!(pj.tool_calls[0].input["pkg"], "askel-runtime");
     }
 }

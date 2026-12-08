@@ -566,7 +566,7 @@ pub fn emit_and_validate_v22_trajectory(
     let pair_id = "pair-v22-native-125b-multifile-rf-bugfix";
     let timestamp = "2026-12-02T17:15:00Z";
     let rejected_rec = json!({
-        "schema_version": "crucible.trajectory.v1",
+        "schema_version": "askel.trajectory.v1",
         "id": "traj-v22-native-agent-multifile-rejected",
         "timestamp": timestamp,
         "pair_kind": "preference",
@@ -606,7 +606,7 @@ pub fn emit_and_validate_v22_trajectory(
             }
         ],
         "oracle": {
-            "verifier": "crucible-v22-verify + cargo test (MemoryMax=16G)",
+            "verifier": "askel-v22-verify + cargo test (MemoryMax=16G)",
             "passed": false,
             "git_rev": git_rev,
             "artifact_sha256": artifact_sha256,
@@ -632,7 +632,7 @@ pub fn emit_and_validate_v22_trajectory(
         }));
     }
     let accepted_rec = json!({
-        "schema_version": "crucible.trajectory.v1",
+        "schema_version": "askel.trajectory.v1",
         "id": "traj-v22-native-agent-multifile-accepted",
         "timestamp": timestamp,
         "pair_kind": "preference",
@@ -640,7 +640,7 @@ pub fn emit_and_validate_v22_trajectory(
         "fork_role": "accepted",
         "messages": acc_messages,
         "oracle": {
-            "verifier": "crucible-agent + cargo test (MemoryMax=16G)",
+            "verifier": "askel-agent + cargo test (MemoryMax=16G)",
             "passed": outcome.solved,
             "git_rev": git_rev,
             "artifact_sha256": artifact_sha256,
@@ -685,7 +685,7 @@ pub fn emit_and_validate_v21_trajectory(
     let pair_id = "pair-v21-native-125b-hertz-bugfix";
     let timestamp = "2026-12-02T14:45:00Z";
     let rejected_rec = json!({
-        "schema_version": "crucible.trajectory.v1",
+        "schema_version": "askel.trajectory.v1",
         "id": "traj-v21-native-agent-hertz-rejected",
         "timestamp": timestamp,
         "pair_kind": "preference",
@@ -721,7 +721,7 @@ pub fn emit_and_validate_v21_trajectory(
             }
         ],
         "oracle": {
-            "verifier": "crucible-v21-verify + cargo test (MemoryMax=16G)",
+            "verifier": "askel-v21-verify + cargo test (MemoryMax=16G)",
             "passed": false,
             "git_rev": git_rev,
             "artifact_sha256": artifact_sha256,
@@ -737,7 +737,7 @@ pub fn emit_and_validate_v21_trajectory(
     let passed_cnt = outcome.final_test.as_ref().map(|t| t.passed).unwrap_or(0);
     let failed_cnt = outcome.final_test.as_ref().map(|t| t.failed).unwrap_or(0);
     let chosen_rec = json!({
-        "schema_version": "crucible.trajectory.v1",
+        "schema_version": "askel.trajectory.v1",
         "id": "traj-v21-native-agent-hertz-chosen",
         "timestamp": timestamp,
         "pair_kind": "preference",
@@ -745,7 +745,7 @@ pub fn emit_and_validate_v21_trajectory(
         "fork_role": "accepted",
         "messages": outcome.transcript_messages,
         "oracle": {
-            "verifier": "crucible-agent + cargo test (MemoryMax=16G)",
+            "verifier": "askel-agent + cargo test (MemoryMax=16G)",
             "passed": outcome.solved,
             "git_rev": git_rev,
             "artifact_sha256": artifact_sha256,
@@ -812,7 +812,7 @@ pub fn emit_and_validate_race_trajectories(
 
         if let Some(rej) = failed_cand {
             let rejected_rec = json!({
-                "schema_version": "crucible.trajectory.v1",
+                "schema_version": "askel.trajectory.v1",
                 "id": rejected_id,
                 "timestamp": timestamp,
                 "pair_kind": "preference",
@@ -834,7 +834,7 @@ pub fn emit_and_validate_race_trajectories(
                 }
             });
             let chosen_rec = json!({
-                "schema_version": "crucible.trajectory.v1",
+                "schema_version": "askel.trajectory.v1",
                 "id": chosen_id,
                 "timestamp": timestamp,
                 "pair_kind": "preference",
@@ -860,7 +860,7 @@ pub fn emit_and_validate_race_trajectories(
             push_normalized(chosen_rec)?;
         } else {
             let verified_rec = json!({
-                "schema_version": "crucible.trajectory.v1",
+                "schema_version": "askel.trajectory.v1",
                 "id": chosen_id,
                 "timestamp": timestamp,
                 "pair_kind": "verified",
@@ -907,7 +907,7 @@ pub fn emit_and_validate_v23_trajectories(
     emit_and_validate_race_trajectories(
         out_path,
         "v23",
-        "crucible-v23-verify + bwrap cargo test --offline (immutable tests/heldout.rs)",
+        "askel-v23-verify + bwrap cargo test --offline (immutable tests/heldout.rs)",
         "2026-12-02T19:00:00Z",
         git_rev,
         artifact_sha256,
@@ -924,7 +924,7 @@ pub fn emit_and_validate_v24_trajectories(
     emit_and_validate_race_trajectories(
         out_path,
         "v24",
-        "crucible-v24-verify + bwrap cargo test --offline + WASIp2 agent-orchestrator",
+        "askel-v24-verify + bwrap cargo test --offline + WASIp2 agent-orchestrator",
         "2026-12-02T20:45:00Z",
         git_rev,
         artifact_sha256,
@@ -939,7 +939,7 @@ mod tests {
 
     #[test]
     fn hertz_bugfix_fixture_starts_with_2_passed_and_2_failed() {
-        let tmp = std::env::temp_dir().join("crucible-v21-hertz-fixture-test");
+        let tmp = std::env::temp_dir().join("askel-v21-hertz-fixture-test");
         create_hertz_bugfix_crate(&tmp).unwrap();
         let res = run_workspace_cargo_test(&tmp).unwrap();
         assert_ne!(res.exit_code, 0);
@@ -950,7 +950,7 @@ mod tests {
 
     #[test]
     fn multifile_rf_fixture_starts_with_3_passed_3_failed_and_supports_list_and_grep() {
-        let tmp = std::env::temp_dir().join("crucible-v22-rf-fixture-test");
+        let tmp = std::env::temp_dir().join("askel-v22-rf-fixture-test");
         create_multifile_rf_bugfix_crate(&tmp).unwrap();
         let files = list_workspace_files(&tmp).unwrap();
         assert!(files.contains(&"Cargo.toml".to_string()));

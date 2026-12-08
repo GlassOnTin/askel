@@ -1,4 +1,4 @@
-//! O(1) Copy-on-Write `36×SSM + 12×KV` Prefix Session Cache (`crucible-serve`, V18 Deliverable 2).
+//! O(1) Copy-on-Write `36×SSM + 12×KV` Prefix Session Cache (`askel-serve`, V18 Deliverable 2).
 //!
 //! Stores up to `MAX_CACHED_PREFIXES` (8) LRU GPU branch snapshots keyed by exact token-prefix
 //! sequence. Because `Qwen3.8-Flash-Next` has 36 recurrent SSM layers, a cached snapshot at token

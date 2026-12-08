@@ -1,4 +1,4 @@
-//! Askel V59 Verification (`crucible-v59-verify`):
+//! Askel V59 Verification (`askel-v59-verify`):
 //! Zero-Model Out-of-the-Box `askel tour` + Tiered `askel doctor`:
 //! 1. Verifies `askel tour` completes all 6 live functional steps (`setting`, `prelude`, `forge`,
 //!    `laws`, `safety`, `cartridge`) in `< 5 s` inside an empty `$HOME` with `0` GGUF models,
@@ -40,7 +40,7 @@ fn locate_askel_bin() -> Result<PathBuf, String> {
             return fs::canonicalize(&p).map_err(|e| e.to_string());
         }
     }
-    Err("could not locate compiled `askel` CLI binary alongside crucible-v59-verify".into())
+    Err("could not locate compiled `askel` CLI binary alongside askel-v59-verify".into())
 }
 
 fn run_gate1(tmp: &Path) -> Result<Value, String> {

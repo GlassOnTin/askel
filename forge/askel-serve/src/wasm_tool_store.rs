@@ -1634,7 +1634,7 @@ mod tests {
     fn temp_store_dir(tag: &str) -> PathBuf {
         let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
         let d = env::temp_dir().join(format!(
-            "crucible-v37-toolstore-{tag}-{}-{id}",
+            "askel-v37-toolstore-{tag}-{}-{id}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&d);
@@ -1861,7 +1861,7 @@ fn main() {
 
     #[test]
     fn builtin_svg_render_and_compose_p6_pipeline() {
-        let dir = env::temp_dir().join(format!("crucible-svg-render-test-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("askel-svg-render-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = WasmToolStore::open(dir.clone()).expect("open store");
         assert!(store.has_tool("svg_render"), "svg_render should be seeded");
@@ -1898,7 +1898,7 @@ fn main() {
         let c_idx = (60 * 240 + 44) * 3;
         assert_eq!(&ppm.rgb[c_idx..c_idx + 3], &[34, 197, 94]);
 
-        // 2. Composed WASIp2 UI tool calling `crucible_tools::call("svg_render", ...)` -> P6
+        // 2. Composed WASIp2 UI tool calling `askel_tools::call("svg_render", ...)` -> P6
         let ui_src = r##"
 use std::io::{self, Read, Write};
 fn main() {

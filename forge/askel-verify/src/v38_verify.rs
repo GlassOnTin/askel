@@ -1,4 +1,4 @@
-//! Crucible V38 Canonical Verification Harness (`crucible-v38-verify`, `0 MiB` VRAM CPU-only).
+//! Askel V38 Canonical Verification Harness (`askel-v38-verify`, `0 MiB` VRAM CPU-only).
 //!
 //! Pre-registered gates:
 //! - Gate 1: Built-in `artifacts/code-outline.wasm` `W^X` `WASIp2` sigil: `0` net/FS WASI imports,
@@ -9,7 +9,7 @@
 //!   `crate-b` has an intentional failing test and `crate-a` has `test_fast_target` + `test_other`
 //!   (`passed=1, failed=0`), plus flag-injection rejection (`package="-v"`, `filter="--help"`) in
 //!   both `agent-orchestrator.wasm` and `execute_resident_tool_call`.
-//! - Gate 3: Live Linux PTY `Ctrl-C` (`0x03` / `SIGINT`) mid-turn cancellation of `./target/release/crucible`
+//! - Gate 3: Live Linux PTY `Ctrl-C` (`0x03` / `SIGINT`) mid-turn cancellation of `./target/release/askel`
 //!   (process stays alive, prints turn-cancelled notice, restores pre-turn state with `0` dangling
 //!   ledger entries, immediately answers a follow-up prompt cleanly before `/quit`) + live
 //!   system-prompt / tool-catalog refresh on session wake (`auto_load_dir_with_heal_and_prompt`).
@@ -609,7 +609,7 @@ fn run_gate3(tmp_root: &Path) -> Result<(), String> {
     println!("======================================================================");
 
     // --- Part 3A: Live Linux PTY Ctrl-C (SIGINT) mid-turn cancellation ---
-    let crucible_bin = env::current_exe()
+    let askel_bin = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("askel")))
         .filter(|p| p.is_file())
@@ -632,7 +632,7 @@ fn run_gate3(tmp_root: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     let mut pty = PtySession::spawn(
-        &crucible_bin,
+        &askel_bin,
         &[
             "--state-dir".into(),
             pty_state.to_string_lossy().into_owned(),
@@ -665,12 +665,12 @@ fn run_gate3(tmp_root: &Path) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(30));
     }
 
-    // Deliver Ctrl-C (0x03) over the PTY -> kernel sends SIGINT to crucible
+    // Deliver Ctrl-C (0x03) over the PTY -> kernel sends SIGINT to askel
     pty.send_bytes(&[0x03])?;
     let p_cancel = pty.wait_for("turn cancelled; workspace state preserved", after_echo, Duration::from_secs(15))?;
     let p_back = pty.wait_for("ws-pty> ", p_cancel, Duration::from_secs(10))?;
 
-    // Verify crucible is STILL ALIVE and cleanly answers a subsequent prompt!
+    // Verify askel is STILL ALIVE and cleanly answers a subsequent prompt!
     let followup = "Reply with only the single word READY and nothing else.";
     pty.send_bytes(format!("{followup}\r").as_bytes())?;
     let p_toks = pty.wait_for("tok/s)", p_back, Duration::from_secs(30))?;
@@ -680,7 +680,7 @@ fn run_gate3(tmp_root: &Path) -> Result<(), String> {
         return Err(format!("follow-up turn did not complete cleanly:\n{fu_slice}"));
     }
 
-    // Cleanly /quit so crucible auto-saves ledger.jsonl
+    // Cleanly /quit so askel auto-saves ledger.jsonl
     pty.send_bytes(b"/quit\r")?;
     let exit_deadline = Instant::now() + Duration::from_secs(15);
     let exit_status = loop {
@@ -689,12 +689,12 @@ fn run_gate3(tmp_root: &Path) -> Result<(), String> {
             break st;
         }
         if Instant::now() >= exit_deadline {
-            return Err(format!("crucible did not exit on /quit. Output:\n{}", pty.buf));
+            return Err(format!("askel did not exit on /quit. Output:\n{}", pty.buf));
         }
         std::thread::sleep(Duration::from_millis(30));
     };
     if !exit_status.success() {
-        return Err(format!("crucible exited non-zero after /quit: {exit_status}"));
+        return Err(format!("askel exited non-zero after /quit: {exit_status}"));
     }
 
     // Inspect saved ledger.jsonl: cancelled prompt MUST be absent, follow-up MUST be present, 0 dangling tool calls!
@@ -836,7 +836,7 @@ fn main() {
 
 fn main() {
     let t0 = Instant::now();
-    let tmp_root = env::temp_dir().join(format!("crucible-v38-verify-{}", std::process::id()));
+    let tmp_root = env::temp_dir().join(format!("askel-v38-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     if let Err(e) = fs::create_dir_all(&tmp_root) {
         eprintln!("FATAL: mkdir {}: {e}", tmp_root.display());

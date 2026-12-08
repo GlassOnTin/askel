@@ -1,11 +1,11 @@
-//! Crucible V28 Verification: Real `git worktree` Workflow & Live `125B` `RequestRollbackAndRetry`
+//! Askel V28 Verification: Real `git worktree` Workflow & Live `125B` `RequestRollbackAndRetry`
 //!
 //! 1. Gate 1 (`0 MiB` VRAM, CPU `1.5B` `Q4_K_M`): `CpuWorkspaceManager` + real `git worktree`
 //!    (`open`, `fork` -> `askel/feat-git`, `.gitignore` preservation, `diff`, transactional
 //!    `rollback` with `0.000e0` CPU KV parity, `promote` -> reviewable Git commit leaving parent
 //!    checkout & uncommitted files untouched, `UntrustedExternal` `TaintEscalationDenied`, and
 //!    clean worktree/branch pruning on `drop`).
-//! 2. Gate 2 (`Dual-5090 125B`, `0000:49:00.0 = 0 MiB`): Disposable Git repo `/tmp/crucible-v28-git-repo`
+//! 2. Gate 2 (`Dual-5090 125B`, `0000:49:00.0 = 0 MiB`): Disposable Git repo `/tmp/askel-v28-git-repo`
 //!    opened in `WorkspaceManager`, forked to real `git worktree` `ws/v28-repo@fix` (`askel/fix`),
 //!    live speculative regression -> `bwrap` `exit=101` -> live `artifacts/agent-orchestrator.wasm`
 //!    `RequestRollbackAndRetry` -> transactional `git_worktree_rollback` + `O(1)` CoW GPU rollback
@@ -44,8 +44,8 @@ use serde_json::{json, Value};
 
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
 const TRAJ_OUT_PATH: &str = "forge/trajectories/horizon4-v28-git-rollback.jsonl";
-const CPU_REPO_DIR: &str = "/tmp/crucible-v28-git-cpu";
-const GPU_REPO_DIR: &str = "/tmp/crucible-v28-git-repo";
+const CPU_REPO_DIR: &str = "/tmp/askel-v28-git-cpu";
+const GPU_REPO_DIR: &str = "/tmp/askel-v28-git-repo";
 
 fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
@@ -57,7 +57,7 @@ fn default_cpu_model_path() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    let q4 = PathBuf::from("/tmp/crucible-v26-quants/qwen2.5-1.5b-q4_k_m.gguf");
+    let q4 = PathBuf::from("/tmp/askel-v26-quants/qwen2.5-1.5b-q4_k_m.gguf");
     if q4.exists() {
         return q4;
     }
@@ -168,7 +168,7 @@ fn create_disposable_cpu_git_repo(dir: &Path) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     run_git(dir, &["init", "-b", "main"])?;
-    run_git(dir, &["config", "user.name", "Crucible Verify"])?;
+    run_git(dir, &["config", "user.name", "Askel Verify"])?;
     run_git(dir, &["config", "user.email", "verify@localhost"])?;
     run_git(dir, &["add", "-A"])?;
     run_git(dir, &["commit", "-m", "initial commit"])?;
@@ -271,7 +271,7 @@ fn create_disposable_gpu_git_repo(dir: &Path) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
 
     run_git(dir, &["init", "-b", "main"])?;
-    run_git(dir, &["config", "user.name", "Crucible Verify"])?;
+    run_git(dir, &["config", "user.name", "Askel Verify"])?;
     run_git(dir, &["config", "user.email", "verify@localhost"])?;
     run_git(dir, &["add", "-A"])?;
     run_git(dir, &["commit", "-m", "initial commit"])?;
@@ -297,7 +297,7 @@ fn run_gate1_cpu_git_worktree() -> Result<String, String> {
     let threads = default_moe_threads().min(16);
     let model = QwenModel::from_gguf(Arc::clone(&gguf), threads)?;
 
-    let state_dir = PathBuf::from("/tmp/crucible-v28-cpu-mux");
+    let state_dir = PathBuf::from("/tmp/askel-v28-cpu-mux");
     let _ = fs::remove_dir_all(&state_dir);
     let mut mgr = CpuWorkspaceManager::new(state_dir)?;
 
@@ -467,7 +467,7 @@ fn run_gate2_live_rollback_recovery(git_rev: &str) -> Result<String, String> {
     // 1. Verify pre-fix bwrap cargo test fails cleanly (1 passed / 3 failed)
     let pre_fix = run_workspace_cargo_test_with_opts(&repo_dir, &imm_paths, &[], 120)?;
     println!(
-        "  [1/6] Pre-fix bwrap test on /tmp/crucible-v28-git-repo: exit={} passed={} failed={} ({:.0} ms)",
+        "  [1/6] Pre-fix bwrap test on /tmp/askel-v28-git-repo: exit={} passed={} failed={} ({:.0} ms)",
         pre_fix.exit_code, pre_fix.passed, pre_fix.failed, pre_fix.duration_ms
     );
     if pre_fix.exit_code == 0 || pre_fix.failed < 2 {
@@ -505,7 +505,7 @@ fn run_gate2_live_rollback_recovery(git_rev: &str) -> Result<String, String> {
     let (inv_before, _, _) = orch.telemetry();
 
     // 3. Open git repo in WorkspaceManager & fork real git worktree ws/v28-repo@fix (branch askel/fix)
-    let mux_state = PathBuf::from("/tmp/crucible-v28-gpu-mux");
+    let mux_state = PathBuf::from("/tmp/askel-v28-gpu-mux");
     let _ = fs::remove_dir_all(&mux_state);
     let mut mgr = WorkspaceManager::new(mux_state)?;
     let (open_toks, open_ms) = mgr.open_workspace(
@@ -780,7 +780,7 @@ apply minimal exact fixes with edit_file, and re-run run_cargo_test until all 4 
         .unwrap_or(0);
     let pair_id = "pair-v28-git-rollback-01";
     let rej_raw = json!({
-        "schema_version": "crucible.trajectory.v1",
+        "schema_version": "askel.trajectory.v1",
         "id": "traj-v28-rejected-git-rollback-01",
         "timestamp": format!("2026-12-03T00:00:{:02}Z", now_s % 60),
         "pair_kind": "preference",
@@ -788,7 +788,7 @@ apply minimal exact fixes with edit_file, and re-run run_cargo_test until all 4 
         "fork_role": "rejected",
         "messages": rejected_transcript,
         "oracle": {
-            "verifier": "crucible-v28-verify",
+            "verifier": "askel-v28-verify",
             "passed": false,
             "git_rev": git_rev,
             "artifact_sha256": cubin_sha,
@@ -801,7 +801,7 @@ apply minimal exact fixes with edit_file, and re-run run_cargo_test until all 4 
         }
     });
     let acc_raw = json!({
-        "schema_version": "crucible.trajectory.v1",
+        "schema_version": "askel.trajectory.v1",
         "id": "traj-v28-accepted-git-rollback-01",
         "timestamp": format!("2026-12-03T00:00:{:02}Z", (now_s + 1) % 60),
         "pair_kind": "preference",
@@ -809,7 +809,7 @@ apply minimal exact fixes with edit_file, and re-run run_cargo_test until all 4 
         "fork_role": "accepted",
         "messages": rec.transcript_messages,
         "oracle": {
-            "verifier": "crucible-v28-verify",
+            "verifier": "askel-v28-verify",
             "passed": true,
             "git_rev": git_rev,
             "artifact_sha256": cubin_sha,
@@ -874,7 +874,7 @@ fn main() -> Result<(), String> {
     let gpus_start = assert_all_gpus_zero("startup")?;
 
     println!("=========================================================================");
-    println!("Crucible V28 Verification: git worktree + Live 125B RequestRollbackAndRetry");
+    println!("Askel V28 Verification: git worktree + Live 125B RequestRollbackAndRetry");
     println!("  run_id     : {run_id}");
     println!("  git_rev    : {git_rev}");
     println!("  pid        : {}", std::process::id());

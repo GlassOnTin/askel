@@ -21,7 +21,7 @@ pub struct PullItem {
     pub already_present: bool,
 }
 
-/// Resolved download plan for `crucible pull <preset | repo:file | url>`.
+/// Resolved download plan for `askel pull <preset | repo:file | url>`.
 #[derive(Debug, Clone)]
 pub struct PullPlan {
     pub label: String,

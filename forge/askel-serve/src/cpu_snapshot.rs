@@ -85,7 +85,7 @@ pub fn wake_cpu_branch(
     Ok(br)
 }
 
-/// Serialize a [`ParkedCpuState`] into a tamper-evident `"CRUCCPU\0"` NVMe snapshot bound to
+/// Serialize a [`ParkedCpuState`] into a tamper-evident `"ASKLCPU\0"` NVMe snapshot bound to
 /// `model_head4m_sha256`, `ledger_sha256`, and full `payload_sha256`.
 pub fn save_cpu_parked_to_nvme(
     parked: &ParkedCpuState,

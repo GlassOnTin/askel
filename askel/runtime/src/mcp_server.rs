@@ -3,7 +3,7 @@
 //! Exposes JSON-RPC 2.0 over HTTP/1.1 (`POST /mcp`, `Mcp-Session-Id`, `202 Accepted` on
 //! notifications, `GET /healthz`, `DELETE /mcp`) with zero external HTTP framework dependencies.
 //!
-//! In Horizon 3 Stage C (`V10`), `crucible-runtime serve --model <path.gguf>` backs named
+//! In Horizon 3 Stage C (`V10`), `askel-runtime serve --model <path.gguf>` backs named
 //! KV-cache apps and branches with real [`QwenModel`] neural KV slabs stored in `SlabStore`
 //! (`mmap(MADV_HUGEPAGE)` DDR5 + raw Linux `io_uring` NVMe), supporting live autoregressive
 //! `generate` (with optional `AVX-512` JSON grammar masking), real neural canary `compact_ledger`,
@@ -2415,7 +2415,7 @@ pub const MAX_CONCURRENT_HTTP_REQUESTS: usize = 16;
 /// Strict HTTP `Content-Security-Policy` applied to every `GET /share/<sha256>` standalone response.
 pub const SHARE_CSP_HEADER: &str = "sandbox allow-scripts; default-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:";
 
-/// HTTP surface security policy shared between `crucible-runtime` and `crucible-serve`.
+/// HTTP surface security policy shared between `askel-runtime` and `askel-serve`.
 #[derive(Debug, Clone)]
 pub struct HttpSecurityPolicy {
     pub allow_non_loopback: bool,

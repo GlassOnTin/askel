@@ -1,4 +1,4 @@
-//! Crucible V27 Thin Host Agent Executor (`< 1,000` LOC).
+//! Askel V27 Thin Host Agent Executor (`< 1,000` LOC).
 //!
 //! Prompt construction (`init_session`), tool-output truncation/ChatML formatting
 //! (`format_tool_response`), XML parsing, taint/immutable-path policy enforcement, and turn/rollback
@@ -741,7 +741,7 @@ fn finish_agent_outcome(res: LoopRunResult, post_test: Option<CargoTestResult>, 
     }
 }
 
-/// Execute Crucible's single-branch `WASIp2`-orchestrated native Rust engineering loop.
+/// Execute Askel's single-branch `WASIp2`-orchestrated native Rust engineering loop.
 #[allow(clippy::too_many_arguments)]
 pub fn run_native_agent_task<'c0, 'c1>(
     engine: &mut ServerEngine<'c0, 'c1>, pools: &mut ServerPools<'c0, 'c1>,
@@ -957,7 +957,7 @@ mod tests {
 
     #[test]
     fn workspace_path_guard_rejects_traversal_and_absolute_paths() {
-        let tmp = std::env::temp_dir().join("crucible-v27-path-test");
+        let tmp = std::env::temp_dir().join("askel-v27-path-test");
         let _ = fs::create_dir_all(&tmp);
         assert!(resolve_workspace_path(&tmp, "../etc/passwd").is_err());
         assert!(resolve_workspace_path(&tmp, "/etc/passwd").is_err());
@@ -969,7 +969,7 @@ mod tests {
 
     #[test]
     fn ranged_read_file_defaults_to_200_lines_and_slices_exact_range() {
-        let tmp = std::env::temp_dir().join(format!("crucible-v27-ranged-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("askel-v27-ranged-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("src")).unwrap();
         let big: String = (1..=350).map(|i| format!("line_{i:03}\n")).collect();

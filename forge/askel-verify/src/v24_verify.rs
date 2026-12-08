@@ -1,7 +1,7 @@
-//! Crucible V24 Pre-Registered Empirical Verification Suite (`crucible-v24-verify`).
+//! Askel V24 Pre-Registered Empirical Verification Suite (`askel-v24-verify`).
 //!
 //! Executes all four V24 gates in ONE canonical authoritative run (`run_id`):
-//! - **Gate 1:** 4-Project Interleaved Live Context Switching (`ws/fieldsmith`, `ws/crucible-rt`,
+//! - **Gate 1:** 4-Project Interleaved Live Context Switching (`ws/fieldsmith`, `ws/askel-rt`,
 //!   `ws/rf-link`, `ws/untrusted-inbox`) + DDR5 parking (`0` GPU slabs when parked) + `O(1)` CoW
 //!   sub-branching (`ws/fieldsmith@exp`) + `248,320`-logit `max_abs_diff == 0.0e0` + taint isolation.
 //! - **Gate 2:** Cross-Process NVMe Cold Wake (spawns child `--nvme-wake-child <snap_dir>` under
@@ -146,8 +146,8 @@ fn build_fieldsmith_context_text() -> Result<String, String> {
     Ok(out)
 }
 
-fn build_crucible_rt_context_text() -> Result<String, String> {
-    let mut out = String::from("Project workspace: ws/crucible-rt (taint, consent, sandbox)\n\n");
+fn build_askel_rt_context_text() -> Result<String, String> {
+    let mut out = String::from("Project workspace: ws/askel-rt (taint, consent, sandbox)\n\n");
     for rel in [
         "askel/runtime/src/taint.rs",
         "askel/runtime/src/consent.rs",
@@ -230,7 +230,7 @@ fn run_nvme_wake_child(snap_dir: &Path) -> Result<(), String> {
     let (toks, wake_ms) = mgr
         .wake_workspace_from_nvme(
             "ws/fieldsmith",
-            PathBuf::from("/tmp/crucible-v24-ws-fieldsmith"),
+            PathBuf::from("/tmp/askel-v24-ws-fieldsmith"),
             snap_dir,
             default_immutable_rel_paths(),
             WorkspaceTaint::Clean,
@@ -275,13 +275,13 @@ fn run_nvme_wake_child(snap_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(&tamper_dir).map_err(|e| e.to_string())?;
     fs::copy(snap_dir.join("ledger.jsonl"), tamper_dir.join("ledger.jsonl"))
         .map_err(|e| e.to_string())?;
-    let mut snap_bytes = fs::read(snap_dir.join("state.crucv24")).map_err(|e| e.to_string())?;
+    let mut snap_bytes = fs::read(snap_dir.join("state.asklv24")).map_err(|e| e.to_string())?;
     let last_idx = snap_bytes.len() - 1;
     snap_bytes[last_idx] ^= 0x01;
-    fs::write(tamper_dir.join("state.crucv24"), &snap_bytes).map_err(|e| e.to_string())?;
+    fs::write(tamper_dir.join("state.asklv24"), &snap_bytes).map_err(|e| e.to_string())?;
     let tamper_res = mgr.wake_workspace_from_nvme(
         "ws/tamper",
-        PathBuf::from("/tmp/crucible-v24-ws-fieldsmith"),
+        PathBuf::from("/tmp/askel-v24-ws-fieldsmith"),
         &tamper_dir,
         default_immutable_rel_paths(),
         WorkspaceTaint::Clean,
@@ -305,7 +305,7 @@ fn run_nvme_wake_child(snap_dir: &Path) -> Result<(), String> {
     let stale_dir = snap_dir.join("stale_ledger_probe");
     let _ = fs::remove_dir_all(&stale_dir);
     fs::create_dir_all(&stale_dir).map_err(|e| e.to_string())?;
-    fs::copy(snap_dir.join("state.crucv24"), stale_dir.join("state.crucv24"))
+    fs::copy(snap_dir.join("state.asklv24"), stale_dir.join("state.asklv24"))
         .map_err(|e| e.to_string())?;
     fs::write(
         stale_dir.join("ledger.jsonl"),
@@ -315,7 +315,7 @@ fn run_nvme_wake_child(snap_dir: &Path) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     let stale_res = mgr.wake_workspace_from_nvme(
         "ws/stale",
-        PathBuf::from("/tmp/crucible-v24-ws-fieldsmith"),
+        PathBuf::from("/tmp/askel-v24-ws-fieldsmith"),
         &stale_dir,
         default_immutable_rel_paths(),
         WorkspaceTaint::Clean,
@@ -330,7 +330,7 @@ fn run_nvme_wake_child(snap_dir: &Path) -> Result<(), String> {
     }
     let (rebuilt_toks, rebuild_ms) = mgr.rebuild_from_ledger(
         "ws/stale",
-        PathBuf::from("/tmp/crucible-v24-ws-fieldsmith"),
+        PathBuf::from("/tmp/askel-v24-ws-fieldsmith"),
         &stale_dir,
         default_immutable_rel_paths(),
         WorkspaceTaint::Clean,
@@ -373,14 +373,14 @@ fn main() -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let crucible_rev = git_rev_short(".");
+    let askel_rev = git_rev_short(".");
     let model_sha = sha256_file_head4m(Path::new(default_model_125b()))?;
     let model_sha_hex = digest_to_hex(&model_sha);
     let cubin_sha = sha256_file_full(Path::new(DEFAULT_CUBIN_PATH))?;
 
-    println!("=== CRUCIBLE V24 PRE-REGISTERED EMPIRICAL VERIFICATION (run_id={run_id}) ===");
+    println!("=== ASKEL V24 PRE-REGISTERED EMPIRICAL VERIFICATION (run_id={run_id}) ===");
     println!(
-        "Pinned provenance: crucible_rev={crucible_rev} model_head4m_sha256={}.. cubin_sha256={}.. gpus=01:00.0+19:00.0(49:00.0=0MiB) cgroup=MemoryMax=16G",
+        "Pinned provenance: askel_rev={askel_rev} model_head4m_sha256={}.. cubin_sha256={}.. gpus=01:00.0+19:00.0(49:00.0=0MiB) cgroup=MemoryMax=16G",
         &model_sha_hex[..16],
         &cubin_sha[..16]
     );
@@ -463,7 +463,7 @@ fn main() -> Result<(), String> {
         askel_runtime::quant_k::has_avx512_vnni()
     );
 
-    let snap_dir = PathBuf::from("/tmp/crucible-v24-nvme-snap");
+    let snap_dir = PathBuf::from("/tmp/askel-v24-nvme-snap");
     let _ = fs::remove_dir_all(&snap_dir);
     fs::create_dir_all(&snap_dir).map_err(|e| e.to_string())?;
 
@@ -489,20 +489,20 @@ fn main() -> Result<(), String> {
         // so both same-process switches and cross-process child cold wake evaluate identical MoE paths.
         engine.set_freeze_promotions(true);
         let mut pools = ServerPools::Dual(DualSlabPools::new());
-        let mut mgr = WorkspaceManager::new(PathBuf::from("/tmp/crucible-v24-mux-state"))?;
+        let mut mgr = WorkspaceManager::new(PathBuf::from("/tmp/askel-v24-mux-state"))?;
 
         // =====================================================================
         // Gate 1 (Deliverable 1C): 4-Project Interleaved Live Context Switching
         // =====================================================================
         println!("\n[Gate 1] 4-Project Interleaved Live Context Switching + Sub-Forking + Taint Isolation...");
         let fs_ctx = build_fieldsmith_context_text()?;
-        let rt_ctx = build_crucible_rt_context_text()?;
+        let rt_ctx = build_askel_rt_context_text()?;
         let rf_ctx = build_rf_link_context_text();
         let inbox_ctx = build_untrusted_inbox_context_text();
 
         let (fs_toks, fs_pf_ms) = mgr.open_workspace(
             "ws/fieldsmith",
-            PathBuf::from("/tmp/crucible-v24-ws-fieldsmith"),
+            PathBuf::from("/tmp/askel-v24-ws-fieldsmith"),
             imm.clone(),
             WorkspaceTaint::Clean,
             &fs_ctx,
@@ -533,8 +533,8 @@ fn main() -> Result<(), String> {
 
         // Open 3 more projects -> each parks the outgoing active workspace to DDR5 automatically!
         let (rt_toks, rt_pf_ms) = mgr.open_workspace(
-            "ws/crucible-rt",
-            PathBuf::from("/tmp/crucible-v24-ws-crucible-rt"),
+            "ws/askel-rt",
+            PathBuf::from("/tmp/askel-v24-ws-askel-rt"),
             imm.clone(),
             WorkspaceTaint::Clean,
             &rt_ctx,
@@ -544,12 +544,12 @@ fn main() -> Result<(), String> {
         )?;
         let rt_slabs = pools.live_slabs();
         println!(
-            "  2/4 Opened ws/crucible-rt: {rt_toks} tok in {rt_pf_ms:.1} ms, active_gpu_ws={} live_slabs={rt_slabs:?}",
+            "  2/4 Opened ws/askel-rt: {rt_toks} tok in {rt_pf_ms:.1} ms, active_gpu_ws={} live_slabs={rt_slabs:?}",
             mgr.active_gpu_workspace_count()
         );
         let (rf_toks, rf_pf_ms) = mgr.open_workspace(
             "ws/rf-link",
-            PathBuf::from("/tmp/crucible-v24-ws-rf-link"),
+            PathBuf::from("/tmp/askel-v24-ws-rf-link"),
             imm.clone(),
             WorkspaceTaint::Clean,
             &rf_ctx,
@@ -564,7 +564,7 @@ fn main() -> Result<(), String> {
         );
         let (in_toks, in_pf_ms) = mgr.open_workspace(
             "ws/untrusted-inbox",
-            PathBuf::from("/tmp/crucible-v24-ws-untrusted"),
+            PathBuf::from("/tmp/askel-v24-ws-untrusted"),
             imm.clone(),
             WorkspaceTaint::UntrustedExternal,
             &inbox_ctx,
@@ -699,7 +699,7 @@ fn main() -> Result<(), String> {
     // =========================================================================
     println!("\n[Gate 2] Spawning Separate Child Process for Cross-Process NVMe Cold Wake + Tamper/Stale Probes...");
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let unit_name = format!("crucible-v24-child-{}", std::process::id());
+    let unit_name = format!("askel-v24-child-{}", std::process::id());
     let child_out = Command::new("systemd-run")
         .args([
             "--user",
@@ -829,7 +829,7 @@ fn main() -> Result<(), String> {
 
         let traj_path = Path::new("forge/trajectories/horizon4-v24-workspace-mux.jsonl");
         let traj_summary =
-            emit_and_validate_v24_trajectories(traj_path, &crucible_rev, &cubin_sha, &outcomes)?;
+            emit_and_validate_v24_trajectories(traj_path, &askel_rev, &cubin_sha, &outcomes)?;
         println!("  Contract #4 trajectories: {} -> {traj_summary}", traj_path.display());
 
         let fs_status = Command::new("git")

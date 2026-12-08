@@ -387,7 +387,7 @@ fn extract_mcp_json_body(resp: &HttpResponse) -> Result<Json, String> {
 }
 
 /// Minimal Streamable HTTP MCP client used both by `BridgeRegistry` (calling `fieldsmith-mcp`)
-/// and by integration/V8 tests calling `crucible-runtime`'s own Streamable HTTP MCP server.
+/// and by integration/V8 tests calling `askel-runtime`'s own Streamable HTTP MCP server.
 pub struct StreamableHttpMcpClient {
     pub endpoint: String,
     pub session_id: Option<String>,
@@ -758,7 +758,7 @@ impl BridgeRegistry {
 
     /// Gate any outbound URL/browser bridge call against the compiled banking-origin deny-list.
     /// Deliberately ignores Tier 3 standing policies and Tier 4 approval tokens for blocked origins
-    /// so no privilege level inside Crucible can ever override the banking boundary.
+    /// so no privilege level inside Askel can ever override the banking boundary.
     pub fn authorize_url_bridge_call(
         &self,
         url: &str,

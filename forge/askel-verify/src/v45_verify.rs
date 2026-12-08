@@ -1,7 +1,7 @@
-//! Crucible V45 Verification: Hardware-Aware Qwen Model Advisor, Dynamic Per-GPU
+//! Askel V45 Verification: Hardware-Aware Qwen Model Advisor, Dynamic Per-GPU
 //! Topology Sizing, Curated 14-Preset Pull Planner, Cross-Backend `--model` Routing,
 //! In-Place CPU `swap_model_in_place` (`0` Slab Leaks), and Live `CPU -> GPU Qwen4 -> CPU`
-//! Interactive `/model` Session Transition (`crucible-v45-verify`).
+//! Interactive `/model` Session Transition (`askel-v45-verify`).
 
 use std::env;
 use std::fs;
@@ -122,7 +122,7 @@ fn create_tiny_git_repo(dir: &Path) -> Result<(), String> {
                 "-c",
                 "user.name=Verify",
                 "-c",
-                "user.email=verify@crucible.local",
+                "user.email=verify@askel.local",
                 "-C",
             ])
             .arg(dir)
@@ -255,7 +255,7 @@ fn run_gate1() -> Result<(), String> {
     }
 
     // 2. Verify all 14 curated Qwen presets + dry-run pull planner + cross-backend selector + 4-shard stub filter.
-    let tmp_root = env::temp_dir().join(format!("crucible-v45-g1-{}", std::process::id()));
+    let tmp_root = env::temp_dir().join(format!("askel-v45-g1-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     fs::create_dir_all(&tmp_root).map_err(|e| e.to_string())?;
 
@@ -407,7 +407,7 @@ fn run_gate1() -> Result<(), String> {
     Ok(())
 }
 
-fn find_crucible_bin() -> Option<PathBuf> {
+fn find_askel_bin() -> Option<PathBuf> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             let cand = dir.join("askel");
@@ -447,11 +447,11 @@ fn run_gate2() -> Result<(), String> {
         println!("[Gate 2 SKIP] no single-GPU Qwen4 GGUF installed");
         return Ok(());
     };
-    let Some(crucible_bin) = find_crucible_bin() else {
-        return Err("crucible binary not found next to crucible-v45-verify (build crucible first)".into());
+    let Some(askel_bin) = find_askel_bin() else {
+        return Err("askel binary not found next to askel-v45-verify (build askel first)".into());
     };
 
-    // Verify 0 MiB VRAM before launching `crucible`!
+    // Verify 0 MiB VRAM before launching `askel`!
     for g in NvmlProbe::doctor_snapshot() {
         if g.used_mib > 0 {
             return Err(format!(
@@ -461,18 +461,18 @@ fn run_gate2() -> Result<(), String> {
         }
     }
 
-    let tmp_root = env::temp_dir().join(format!("crucible-v45-g2-{}", std::process::id()));
+    let tmp_root = env::temp_dir().join(format!("askel-v45-g2-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     let demo_repo = tmp_root.join("live_repo");
     let state_dir = tmp_root.join("state");
     create_tiny_git_repo(&demo_repo)?;
 
-    // Drive the real `crucible` CLI binary across:
+    // Drive the real `askel` CLI binary across:
     //   1) CPU boot (`cpu_small`, 0 MiB VRAM) + ask turn
     //   2) `/model <gpu_q4>` live transition `cpu -> gpu` (1x RTX 5090, rebuilds ledger!) + ask turn
     //   3) `/model <cpu_small>` live transition `gpu -> cpu` (destroys CUDA context -> 0 MiB VRAM!) + `/status`
     let t0 = Instant::now();
-    let mut child = Command::new(&crucible_bin)
+    let mut child = Command::new(&askel_bin)
         .args(["--no-save", "--state-dir"])
         .arg(&state_dir)
         .arg("--model")
@@ -482,7 +482,7 @@ fn run_gate2() -> Result<(), String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("spawn crucible: {e}"))?;
+        .map_err(|e| format!("spawn askel: {e}"))?;
 
     let script = format!(
         "In one short sentence, what does add(a, b) in src/lib.rs compute?\n\
@@ -500,7 +500,7 @@ fn run_gate2() -> Result<(), String> {
     }
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("wait crucible: {e}"))?;
+        .map_err(|e| format!("wait askel: {e}"))?;
     let wall_s = t0.elapsed().as_secs_f64();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -508,7 +508,7 @@ fn run_gate2() -> Result<(), String> {
 
     if !out.status.success() {
         return Err(format!(
-            "crucible exited with {:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+            "askel exited with {:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
             out.status.code()
         ));
     }
@@ -521,7 +521,7 @@ fn run_gate2() -> Result<(), String> {
     ] {
         if !stdout.contains(needle) {
             return Err(format!(
-                "missing expected transition '{needle}' in crucible stdout:\n{stdout}\nstderr:\n{stderr}"
+                "missing expected transition '{needle}' in askel stdout:\n{stdout}\nstderr:\n{stderr}"
             ));
         }
     }
@@ -548,7 +548,7 @@ fn run_gate2() -> Result<(), String> {
 
 fn main() {
     if let Err(e) = run_gate1().and_then(|()| run_gate2()) {
-        eprintln!("crucible-v45-verify FAILED: {e}");
+        eprintln!("askel-v45-verify FAILED: {e}");
         std::process::exit(1);
     }
 }

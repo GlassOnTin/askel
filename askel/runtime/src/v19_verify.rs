@@ -111,9 +111,9 @@ pub fn cmd_verify_v19(statement_wasm_path: &Path) -> Result<(), String> {
         return Err("Living Sigil Layer A lossless roundtrip mismatch".into());
     }
 
-    let tmp_png = std::env::temp_dir().join("crucible-v19-sigil-test.png");
-    let tmp_jpg = std::env::temp_dir().join("crucible-v19-sigil-q75.jpg");
-    let tmp_rgb = std::env::temp_dir().join("crucible-v19-sigil-q75.rgb");
+    let tmp_png = std::env::temp_dir().join("askel-v19-sigil-test.png");
+    let tmp_jpg = std::env::temp_dir().join("askel-v19-sigil-q75.jpg");
+    let tmp_rgb = std::env::temp_dir().join("askel-v19-sigil-q75.rgb");
     fs::write(&tmp_png, &png_bytes).map_err(|e| format!("write tmp png: {e}"))?;
     let py = format!(
         "from PIL import Image; im=Image.open({:?}).convert('RGB'); im.save({:?}, 'JPEG', quality=75); im2=Image.open({:?}).convert('RGB'); open({:?}, 'wb').write(im2.tobytes())",

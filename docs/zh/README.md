@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
-  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-orange?style=flat-square" alt="License: AGPL-3.0" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
@@ -102,20 +102,25 @@ askel ui --root <tool>
 Linux（`x86_64` 与 `aarch64`）、macOS（`aarch64` Apple Silicon）和 Windows（`x86_64`），从源码编译：
 
 ```sh
-# Install git and rustup first.
-# Optional on Linux: bubblewrap for namespace-contained cargo test.
+# Option A: Prebuilt release binary on Linux (x86_64/aarch64) or macOS (Apple Silicon):
+curl -fsSL https://raw.githubusercontent.com/GlassOnTin/askel/main/install.sh | sh
+
+# Option B: Build from source on Linux, macOS, or Windows (install git and rustup 1.97.1 first):
 git clone https://github.com/GlassOnTin/askel.git
 cd askel
 cargo build --release --bin askel
 export PATH="$PWD/target/release:$PATH"
-askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
+
+# Verify and pull a local model matching your hardware:
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour (0 MiB RAM/VRAM weights)
 askel doctor              # check Tier 1-3 readiness on this machine
 askel models
-askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
+# askel pull qwen4        # ~24 GB VRAM (35B-A3B MoE shown in the recorded GPU session)
 askel --auto
 ```
 
-若在目标主机上不想安装 Rust 编译器，可使用 `./host/package-release.sh` 打包 tarball，或在 Linux/macOS 上通过 `./install.sh` 安装标记的 GitHub Release，Windows 上使用 `.zip` 包。
+标记为 `v*` 的 GitHub Releases 会发布 Linux（`x86_64`、`aarch64`）、macOS（`aarch64`）以及 Windows（`x86_64` `.zip`）的预构建压缩包和 `SHA256SUMS.txt`（可使用 `Get-FileHash -Algorithm SHA256` 对照 `SHA256SUMS.txt` 验证）。`install.sh` 在解压前会验证 SHA-256 摘要（`--version v0.1.0` 固定使用特定标签），而 `./host/package-release.sh` 则在离线环境下打包 tar 包，无需目标主机上安装 `rustc`。
 
 Askel 附带 9 工具的 `WASIp2` 入门套件，并在进程内使用 `0` `rustc` 编译 `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, `svg:` `.wasm` 组件。宿主的 `rustc` `wasm32-wasip2` 仅在自定义 crate-style Rust `.wasm` 工具时需要。
 
@@ -150,4 +155,4 @@ CLI、交互会话、回环 UI 索引以及 README 提供 12 种语言版本：�
 - **卡带信任：** `askel unpack <file.ask>` 验证 `ML-DSA-65` + SHA-256 完整性，默认拒绝未知外部密钥（`UntrustedAuthor`；可使用 `--trust-pubkey <64hex>`），在 `hw_bus = None` 环境下重放所有捆绑测试，且永不授予环境硬件访问。硬件访问始终在运行时显式授权。
 - **许可证边界：** Askel 主机运行时采用 `AGPL-3.0-or-later`。独立的 `.wasm` 工具和 `.ask` 卡带由你自行构建并通过标准 `WASIp2` / stdio 接口交换，使用你选择的许可证。
 
-Copyright (C) 2026 GlassOnTin. 阅读 [VISION.md](../../VISION.md)、[SECURITY.md](../../SECURITY.md)、[AGENTS.md](../../AGENTS.md)、[verification V1-V66](../../forge/verification/)、[NOTICE](../../NOTICE) 与 [LICENSE](../../LICENSE)（AGPL-3.0-or-later）。
+Copyright (C) 2026 GlassOnTin. 阅读 [VISION.md](../../VISION.md)、[SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md)、[AGENTS.md](../../AGENTS.md)、[verification V1-V66](../../forge/verification/)、[NOTICE](../../NOTICE) 与 [LICENSE](../../LICENSE)（AGPL-3.0-or-later）。

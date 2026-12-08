@@ -1,6 +1,6 @@
-//! Crucible V51 Verification: Multi-Architecture (`sm_80+` Ampere / Ada / Hopper / Blackwell + PTX)
+//! Askel V51 Verification: Multi-Architecture (`sm_80+` Ampere / Ada / Hopper / Blackwell + PTX)
 //! CUDA Fatbin & Pure-Rust `0 MiB`-VRAM `Qwen4` (`qwen4`/`qwen4exp`) Hybrid CPU Mode
-//! (`crucible-v51-verify`).
+//! (`askel-v51-verify`).
 
 use std::env;
 use std::fs;
@@ -597,7 +597,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    let snap_path = tmp.join("tiny-qwen4.cruccpu");
+    let snap_path = tmp.join("tiny-qwen4.asklcpu");
     let m_sha = sha256_bytes(b"tiny-qwen4-2shard");
     let l_sha = sha256_bytes(b"tiny-ledger");
     let _ = save_cpu_parked_to_nvme(&parked, &snap_path, m_sha, l_sha)
@@ -802,7 +802,7 @@ fn run_gate2_fatbin_gpu_vs_cpu_qwen4_parity(tmp: &Path) -> Result<Value, String>
     let _ = cpu_fork.release_all()?;
 
     let parked_real = park_cpu_branch(cpu_br)?;
-    let snap_real = tmp.join("real-qwen4.cruccpu");
+    let snap_real = tmp.join("real-qwen4.asklcpu");
     let m_sha = sha256_bytes(b"qwen4-35b-a3b");
     let l_sha = sha256_bytes(prompt.as_bytes());
     let _ = save_cpu_parked_to_nvme(&parked_real, &snap_real, m_sha, l_sha)
@@ -865,9 +865,9 @@ fn main() -> Result<(), String> {
     } else {
         "Live 5-Arch CUDA Fatbin + 0-VRAM Pure-Rust Qwen4 Cross-Device Parity"
     };
-    println!("=== Crucible V51 Verification (mode={mode_label}) ===");
+    println!("=== Askel V51 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v51-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v51-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

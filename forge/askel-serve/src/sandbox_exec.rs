@@ -1,7 +1,7 @@
 //! Unprivileged Bubblewrap (`bwrap`) Execution Domain, Symlink-Safe `O_NOFOLLOW` Workspace I/O,
 //! Immutable Verifier Path Guards, and Transactional [`WorkspaceSnapshot`] Rollback (`V23`).
 //!
-//! Every `cargo test` executed by `crucible-agent` runs inside an unprivileged Linux namespace
+//! Every `cargo test` executed by `askel-agent` runs inside an unprivileged Linux namespace
 //! (`/usr/bin/bwrap --unshare-all --die-with-parent --clearenv`) wrapped in a per-invocation
 //! `systemd-run --user --scope -p MemoryMax=16G -p TasksMax=256` cgroup:
 //! - Network namespace is isolated (`lo`-only; zero internet and zero host-loopback access).
@@ -56,7 +56,7 @@ pub const ALWAYS_IMMUTABLE_PATHS: &[&str] = &[".git", ".gitmodules", ".gitattrib
 static BWRAP_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Default verifier-immutable relative paths enforced by `bwrap --ro-bind` and `edit_file`
-/// in TDD `/fix` and `crucible-agent` benchmark runs.
+/// in TDD `/fix` and `askel-agent` benchmark runs.
 pub fn default_immutable_rel_paths() -> Vec<String> {
     DEFAULT_IMMUTABLE_PATHS
         .iter()
@@ -908,10 +908,10 @@ pub struct ContainmentProbeReport {
 }
 
 /// Execute all 5 mandatory adversarial containment negative tests (callable from both unit tests
-/// and `crucible-v23-verify` Gate 1).
+/// and `askel-v23-verify` Gate 1).
 pub fn run_all_containment_probes() -> Result<ContainmentProbeReport, String> {
     let pid = std::process::id();
-    let base = PathBuf::from(format!("/tmp/crucible-v23-containment-probes-{pid}"));
+    let base = PathBuf::from(format!("/tmp/askel-v23-containment-probes-{pid}"));
     if base.exists() {
         let _ = fs::remove_dir_all(&base);
     }
@@ -1004,7 +1004,7 @@ fn network_isolation_probe() {{
     }
 
     // 3. immutable_test_tamper_probe: host edit_file guard + in-sandbox RO mount + host /tmp isolation
-    let host_escape_marker = format!("/tmp/crucible_v23_host_escape_probe_{pid}");
+    let host_escape_marker = format!("/tmp/askel_v23_host_escape_probe_{pid}");
     let _ = fs::remove_file(&host_escape_marker);
     let c3 = make_crate(
         "probe_immut",
@@ -1056,7 +1056,7 @@ fn immutable_test_tamper_probe() {{
     }
 
     // 5. timeout_child_cleanup_probe: infinite loop + spawned child process killed in 2s with 0 survivors
-    let sentinel = format!("crucible_v23_sleep_sentinel_{pid}");
+    let sentinel = format!("askel_v23_sleep_sentinel_{pid}");
     let c5 = make_crate(
         "probe_timeout",
         "pub fn ok() -> bool { true }\n",
@@ -1131,7 +1131,7 @@ mod tests {
     #[test]
     fn p0_1_contained_test_blocks_dot_git_delete_overwrite_and_replace() {
         let ws = std::env::temp_dir().join(format!(
-            "crucible-v30-p01-bwrap-git-{}",
+            "askel-v30-p01-bwrap-git-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&ws);
@@ -1193,7 +1193,7 @@ fn cannot_delete_overwrite_or_replace_dot_git() {
     #[test]
     fn p0_2_hostile_cargo_config_runner_and_rustc_wrapper_are_ignored_and_erofs() {
         let ws = std::env::temp_dir().join(format!(
-            "crucible-v30-p02-cargo-cfg-{}",
+            "askel-v30-p02-cargo-cfg-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&ws);
@@ -1265,7 +1265,7 @@ fn must_fail_genuinely_and_cargo_dir_is_empty_ro() {
     #[test]
     fn p1_prlimit_fallback_bounds_fsize_and_output_and_reports_flags() {
         let ws = std::env::temp_dir().join(format!(
-            "crucible-v30-p1-prlimit-{}",
+            "askel-v30-p1-prlimit-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&ws);
@@ -1328,7 +1328,7 @@ fn verify_prlimit_fsize_and_output_cap() {
 
     #[test]
     fn workspace_snapshot_restores_modified_and_deletes_untracked_files() {
-        let tmp = PathBuf::from(format!("/tmp/crucible-v23-snap-test-{}", std::process::id()));
+        let tmp = PathBuf::from(format!("/tmp/askel-v23-snap-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("src")).unwrap();
         fs::write(tmp.join("src/lib.rs"), b"orig").unwrap();

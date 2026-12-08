@@ -1,9 +1,9 @@
-//! Zero-GPU Pure-Rust CPU Backend for `crucible-mux` (`--backend cpu`, `V25` Deliverable 1).
+//! Zero-GPU Pure-Rust CPU Backend for `askel-mux` (`--backend cpu`, `V25` Deliverable 1).
 //!
 //! Runs directly on `askel_runtime::qwen_engine::{QwenModel, NeuralKvBranch}` + `SlabStore`
 //! with **ZERO `libcuda.so` calls and `0 MiB` GPU VRAM** so any Linux developer on a CPU-only
 //! laptop can open, switch (DDR5 park/wake with `0.000e0` logit restoration), fork (`O(1)` CoW),
-//! diff, promote, rollback, save/cold-wake (tamper-evident `"CRUCCPU\0"` NVMe snapshots), ask,
+//! diff, promote, rollback, save/cold-wake (tamper-evident `"ASKLCPU\0"` NVMe snapshots), ask,
 //! and run contained `bwrap` + `WASIp2` coding tasks.
 
 use std::collections::BTreeMap;
@@ -1696,7 +1696,7 @@ impl CpuWorkspaceManager {
         };
         let meta = save_cpu_parked_to_nvme(
             parked,
-            &snap_dir.join("state.cruccpu"),
+            &snap_dir.join("state.asklcpu"),
             model_head4m_sha256,
             ledger_sha,
         )
@@ -1723,7 +1723,7 @@ impl CpuWorkspaceManager {
 
         let t0 = Instant::now();
         let parked = load_cpu_parked_from_nvme(
-            &snap_dir.join("state.cruccpu"),
+            &snap_dir.join("state.asklcpu"),
             expected_model_sha,
             ledger_sha,
         )?;
@@ -2256,7 +2256,7 @@ mod tests {
     #[test]
     fn cpu_nvme_snapshot_roundtrip_and_tamper_rejection() {
         let tmp = std::env::temp_dir().join(format!(
-            "crucible-v25-cpu-snap-{}.cruccpu",
+            "askel-v25-cpu-snap-{}.asklcpu",
             std::process::id()
         ));
         let orig = ParkedCpuState {
@@ -2297,7 +2297,7 @@ mod tests {
         use std::process::Command;
 
         let base = std::env::temp_dir().join(format!(
-            "crucible-v30-cpumux-poison-{}",
+            "askel-v30-cpumux-poison-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);

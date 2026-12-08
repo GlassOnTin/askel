@@ -957,15 +957,15 @@ mod tests {
         assert!(err.contains("HostSeatNotGranted"), "got: {err}");
 
         let tty = LinuxTtySeatBus::new_isolated("hw:tty:80x24", 80, 24, true);
-        let _ = tty.xfer(b"ASKEL_TTY_VAR=crucible_42\n", 4096).unwrap();
+        let _ = tty.xfer(b"ASKEL_TTY_VAR=askel_42\n", 4096).unwrap();
         let out = tty
             .xfer(b"echo \"OUT:${ASKEL_TTY_VAR}:$((6*7))\"\n", 8192)
             .unwrap();
         let out_s = String::from_utf8_lossy(&out);
-        assert!(out_s.contains("OUT:crucible_42:42"), "got: {out_s}");
+        assert!(out_s.contains("OUT:askel_42:42"), "got: {out_s}");
 
         let scr = tty.xfer(br#"{"op":"screen"}"#, 16384).unwrap();
-        assert!(String::from_utf8_lossy(&scr).contains("OUT:crucible_42:42"));
+        assert!(String::from_utf8_lossy(&scr).contains("OUT:askel_42:42"));
 
         let shot = tty.xfer(br#"{"op":"screenshot"}"#, 512 * 1024).unwrap();
         let ppm = parse_ppm_p6(&shot).expect("valid P6 PTY screenshot");

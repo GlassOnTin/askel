@@ -1,6 +1,6 @@
 //! Resident Multi-Project Context Switcher (`WorkspaceManager`, `V24` / `V25`).
 //!
-//! Manages `N` simultaneous named project workspaces (`ws/fieldsmith`, `ws/crucible-rt`,
+//! Manages `N` simultaneous named project workspaces (`ws/fieldsmith`, `ws/askel-rt`,
 //! `ws/rf-link`, `ws/untrusted-inbox`, plus named sub-branches `<name>@<branch>`):
 //! - **Single-Active-GPU-Workspace Invariant:** Switching `switch_workspace(target)` automatically
 //!   parks the outgoing active workspace to DDR5 (`0` GPU slabs held while parked) and wakes
@@ -9,7 +9,7 @@
 //!   baseline `WorkspaceSnapshot`, taint-checked `promote` (refusing `UntrustedExternal` with
 //!   `TaintEscalationDenied` and recording promoted diff SHA-256 in `ledger.jsonl`), transactional
 //!   `rollback` (restoring BOTH files and CoW state), and `--auto-save <dir>` session persistence.
-//! - **Cross-Process NVMe Cold Wake:** Persists any workspace into a tamper-evident `"CRUCV24\0"`
+//! - **Cross-Process NVMe Cold Wake:** Persists any workspace into a tamper-evident `"ASKLV24\0"`
 //!   snapshot bound to `model_head4m_sha256` + `ledger_sha256`, with clean Canonical Replay Ledger
 //!   fallback on stale or corrupted snapshots.
 
@@ -710,7 +710,7 @@ impl WorkspaceManager {
         Ok(sha256_bytes(&bytes))
     }
 
-    /// Persist a workspace (`ledger.jsonl` + `state.crucv24`) to `snap_dir` on NVMe.
+    /// Persist a workspace (`ledger.jsonl` + `state.asklv24`) to `snap_dir` on NVMe.
     pub fn save_workspace_to_nvme<'c0, 'c1>(
         &mut self,
         name: &str,
@@ -743,7 +743,7 @@ impl WorkspaceManager {
                 return Err("expected parked state after park_active_to_ddr5".into());
             }
         };
-        let snap_path = snap_dir.join("state.crucv24");
+        let snap_path = snap_dir.join("state.asklv24");
         let meta = save_parked_to_nvme(parked, &snap_path, model_head4m_sha256, ledger_sha)
             .map_err(|e| e.to_string())?;
         Ok((meta, ledger_sha))
@@ -879,7 +879,7 @@ impl WorkspaceManager {
         Ok(loaded)
     }
 
-    /// Cold-wake a workspace from an NVMe snapshot directory (`ledger.jsonl` + `state.crucv24`).
+    /// Cold-wake a workspace from an NVMe snapshot directory (`ledger.jsonl` + `state.asklv24`).
     #[allow(clippy::too_many_arguments)]
     pub fn wake_workspace_from_nvme<'c0, 'c1>(
         &mut self,
@@ -899,7 +899,7 @@ impl WorkspaceManager {
         let ledger_entries =
             parse_ledger_jsonl(&ledger_raw).map_err(SnapshotError::SnapshotStaleOrCorrupt)?;
 
-        let snap_path = snap_dir.join("state.crucv24");
+        let snap_path = snap_dir.join("state.asklv24");
         let t0 = Instant::now();
         let parked = load_parked_from_nvme(&snap_path, expected_model_sha, ledger_sha)?;
 
@@ -1109,7 +1109,7 @@ impl WorkspaceManager {
 
     /// Run a greedy streaming `ask` turn on the active GPU workspace: checkpoints the pre-ask
     /// CoW branch + ledger so `rollback` restores pre-turn state cleanly, uses lossless `K=2`
-    /// `MTP` speculative decoding when the model has an MTP head (unless `CRUCIBLE_DISABLE_MTP`
+    /// `MTP` speculative decoding when the model has an MTP head (unless `ASKEL_DISABLE_MTP`
     /// is set), streams each decoded UTF-8 piece via `on_piece`, and records the exchange into
     /// `ledger.jsonl`.
     #[allow(clippy::too_many_arguments)]
@@ -2471,7 +2471,7 @@ mod tests {
 
     #[test]
     fn diff_promote_taint_block_rollback_and_autosave_manifest_roundtrip() {
-        let base = std::env::temp_dir().join(format!("crucible-v25-mux-ux-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("askel-v25-mux-ux-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let parent_dir = base.join("parent");
         let child_dir = base.join("child");

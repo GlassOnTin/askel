@@ -1,9 +1,9 @@
-//! Crucible V40 End-to-End Verification Gate (`crucible-v40-verify`).
+//! Askel V40 End-to-End Verification Gate (`askel-v40-verify`).
 //!
 //! Runs 3 deterministic verification gates across real corpora, real session migration,
 //! and live `3x` RTX 5090 `125B` interactive tool turns (automatically running the full CPU
 //! subset with `0 MiB` VRAM when `CUDA_VISIBLE_DEVICES=""` for headless CI):
-//! - **Gate 1:** Full-corpus `code-outline.wasm` sweep (`crucible/` + `forge/` + sibling
+//! - **Gate 1:** Full-corpus `code-outline.wasm` sweep (`askel/` + `forge/` + sibling
 //!   `../fieldsmith` if present + synthetic `6,700`-line `.tsx` & `6,200`-line `.rs` fixtures):
 //!   `0` traps across 100% of files, TS/TSX class-method recall, `0` net/FS imports, `0` `rwxp`.
 //! - **Gate 2:** Real `39K`-tok legacy session wake & auto-migration (on an isolated `/tmp` copy),
@@ -220,8 +220,8 @@ mod tests {
     fs::write(repo_dir.join("src/adaptive.rs"), &adaptive).map_err(|e| e.to_string())?;
 
     run_git_clean(repo_dir, &["init", "-q", "-b", "main"])?;
-    run_git_clean(repo_dir, &["config", "user.email", "v40@crucible.local"])?;
-    run_git_clean(repo_dir, &["config", "user.name", "Crucible V40"])?;
+    run_git_clean(repo_dir, &["config", "user.email", "v40@askel.local"])?;
+    run_git_clean(repo_dir, &["config", "user.name", "Askel V40"])?;
     run_git_clean(repo_dir, &["add", "."])?;
     run_git_clean(repo_dir, &["commit", "-q", "-m", "initial mesh-ws fixture"])?;
     run_git_clean(repo_dir, &["rev-parse", "HEAD"])
@@ -300,13 +300,13 @@ fn create_synthetic_legacy_session(
 }
 
 fn main() -> Result<(), String> {
-    let tmp = env::temp_dir().join(format!("crucible-v40-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v40-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 
     let gpu_disabled = env::var("CUDA_VISIBLE_DEVICES").ok().as_deref() == Some("");
     println!(
-        "=== Crucible V40 Verification (mode={}) ===",
+        "=== Askel V40 Verification (mode={}) ===",
         if gpu_disabled {
             "CPU-CI (CUDA_VISIBLE_DEVICES=\"\")"
         } else {
@@ -339,7 +339,7 @@ fn main() -> Result<(), String> {
 
     let store = WasmToolStore::open(tmp.join("tools"))?;
     let mut files = Vec::new();
-    collect_corpus_files(Path::new("crucible"), &mut files);
+    collect_corpus_files(Path::new("askel"), &mut files);
     collect_corpus_files(Path::new("forge"), &mut files);
     let sibling_fs = Path::new("../fieldsmith");
     let has_sibling_fs = sibling_fs.is_dir();

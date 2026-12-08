@@ -44,7 +44,7 @@ Usage: install.sh [options]
 
 Options:
   --prefix <dir>          Install prefix (default: $HOME/.local)
-  --version <tag>         Release tag to download (default: latest)
+  --version <tag>         Release tag to download, e.g. v0.1.0 (default: latest)
   --repo <owner/repo>     GitHub repository (default: GlassOnTin/askel)
   --from-tarball <path>   Install from a local release tarball (offline mode)
   --sha256-file <path>    Path to SHA256SUMS.txt for --from-tarball
@@ -162,9 +162,21 @@ if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
     exit 1
 fi
 
+# Reject absolute paths or `..` traversal entries before extracting archive.
+if ! tar -tzf "${TAR_PATH}" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { bad=1; exit 1 } END { exit (bad ? 1 : 0) }'; then
+    echo "error: unsafe path entry detected in ${TAR_BASE}" >&2
+    exit 1
+fi
+
 EXTRACT_DIR="${WORK_DIR}/extract"
 mkdir -p "${EXTRACT_DIR}"
 tar -xzf "${TAR_PATH}" -C "${EXTRACT_DIR}"
+
+DIR_COUNT="$(find "${EXTRACT_DIR}" -mindepth 1 -maxdepth 1 -type d | awk 'END { print NR }')"
+if [ "${DIR_COUNT}" != "1" ]; then
+    echo "error: expected 1 top-level directory in ${TAR_BASE}, found ${DIR_COUNT}" >&2
+    exit 1
+fi
 
 SRC_DIR="$(find "${EXTRACT_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 if [ -z "${SRC_DIR}" ] || [ ! -x "${SRC_DIR}/bin/askel" ]; then
@@ -176,15 +188,21 @@ mkdir -p "${PREFIX}/bin" "${PREFIX}/share/askel/artifacts"
 
 for b in "${SRC_DIR}/bin/"*; do
     if [ -f "$b" ]; then
-        cp "$b" "${PREFIX}/bin/$(basename "$b")"
-        chmod 0755 "${PREFIX}/bin/$(basename "$b")"
+        dst="${PREFIX}/bin/$(basename "$b")"
+        tmp="${dst}.tmp.$$"
+        cp "$b" "$tmp"
+        chmod 0755 "$tmp"
+        mv -f "$tmp" "$dst"
     fi
 done
 
 for a in "${SRC_DIR}/share/askel/artifacts/"*; do
     if [ -f "$a" ]; then
-        cp "$a" "${PREFIX}/share/askel/artifacts/$(basename "$a")"
-        chmod 0644 "${PREFIX}/share/askel/artifacts/$(basename "$a")"
+        dst="${PREFIX}/share/askel/artifacts/$(basename "$a")"
+        tmp="${dst}.tmp.$$"
+        cp "$a" "$tmp"
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$dst"
     fi
 done
 

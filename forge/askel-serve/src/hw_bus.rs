@@ -1,4 +1,4 @@
-//! Minimal Capability-Scoped Hardware Bus Floor (`crucible:hw/bus@0.1.0`).
+//! Minimal Capability-Scoped Hardware Bus Floor (`askel:hw/bus@0.1.0`).
 //!
 //! Axiom 1 (`VISION.md`): native code owns only raw kernel bus transport (`SG_IO`, `usbfs`,
 //! `termios` serial, `gpiochip` v2, `hidraw`, and bounded PCM drain) plus capability/taint
@@ -1178,7 +1178,7 @@ mod tests {
                 }
             }
             assert_eq!(got, b"*IDN?\n");
-            let _ = master.write_all(b"CRUCIBLE,SIM-OSC,V49\n");
+            let _ = master.write_all(b"ASKEL,SIM-OSC,V49\n");
             thread::sleep(Duration::from_millis(50));
         });
 
@@ -1186,7 +1186,7 @@ mod tests {
         let info = bus.info().unwrap();
         assert!(info.contains("\"bus\":\"serial\""));
         let rx = bus.xfer(b"*IDN?\n", 128).unwrap();
-        assert_eq!(rx, b"CRUCIBLE,SIM-OSC,V49\n");
+        assert_eq!(rx, b"ASKEL,SIM-OSC,V49\n");
         responder.join().unwrap();
     }
 }

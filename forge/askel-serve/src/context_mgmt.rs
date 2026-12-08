@@ -36,7 +36,7 @@ pub struct CompactMetrics {
 
 /// Resolve the automatic pre-turn compaction token threshold.
 ///
-/// Reads `CRUCIBLE_AUTO_COMPACT_TOKENS`:
+/// Reads `ASKEL_AUTO_COMPACT_TOKENS`:
 /// - `"0"` disables auto-compaction (`None`).
 /// - Positive integer overrides the default threshold (`Some(n)`).
 /// - Unset or invalid falls back to `49_152` on GPU and `12_288` on CPU.

@@ -1,4 +1,4 @@
-//! `crucible-v21-verify` — Authoritative End-to-End Empirical Verifier for Crucible V21:
+//! `askel-v21-verify` — Authoritative End-to-End Empirical Verifier for Askel V21:
 //! 1. Batched prompt-chunk prefill (`B=64`) parity (`max_abs_diff < 1e-3`) + `16/16` exact greedy
 //!    decode parity vs `llama-completion` on BOTH standard prompts
 //! 2. Cold `2,220`-token prefill benchmark head-to-head vs `V18` (`152 s` / `14.6 tok/s`) and
@@ -6,7 +6,7 @@
 //! 3. Live `>= 4,096`-token context proving lazy paged `FP16` KV + live `QSA` Top-2048 sparse
 //!    eviction (`evicted_blocks > 0`, coherent needle recall, `0` NaN/Inf)
 //! 4. Cold vs warm `K=2` `MTP` decode throughput proving USB4 cold-decode stall fix (`>> 4 tok/s`)
-//! 5. Native in-process `crucible-agent` (`0` `claude-code`, `0` Node.js, `0` HTTP!) `O(1)` CoW
+//! 5. Native in-process `askel-agent` (`0` `claude-code`, `0` Node.js, `0` HTTP!) `O(1)` CoW
 //!    branch-and-rollback proof (`max_abs_diff = 0.0e0` across `248,320` logits, `0` leaked slabs)
 //!    + `WASIp2` `W^X` micro-tool check + autonomous 2-bug Hertzian contact Rust crate fix (`4/4` PASS)
 //!    + Contract #4 `(rejected, chosen)` trajectory emitted to `forge/trajectories/horizon4-v21-native-agent.jsonl`
@@ -123,7 +123,7 @@ fn run_llama_completion_ref(
     if prompt.len() <= 512 {
         cmd.args(["-p", prompt]);
     } else {
-        let tmp_prompt = Path::new("/tmp/crucible-v21-llama-prompt.txt");
+        let tmp_prompt = Path::new("/tmp/askel-v21-llama-prompt.txt");
         fs::write(tmp_prompt, prompt).map_err(|e| format!("write llama prompt: {e}"))?;
         cmd.args(["-f", tmp_prompt.to_str().unwrap()]);
     }
@@ -229,14 +229,14 @@ fn main() -> Result<(), String> {
     let skip_llama = std::env::args().any(|a| a == "--skip-llama");
 
     let t_total = Instant::now();
-    println!("=== CRUCIBLE V21 EMPIRICAL VERIFICATION (NATIVE RESIDENT 125B ENGINE + AGENT) ===");
+    println!("=== ASKEL V21 EMPIRICAL VERIFICATION (NATIVE RESIDENT 125B ENGINE + AGENT) ===");
 
     let prompt_2220 = build_2220_tok_engineering_prompt();
     let prompt_4150 = build_4150_tok_needle_prompt();
 
     // -------------------------------------------------------------------------
     // Phase 0: Offline `llama-completion` reference parity + 2,220-tok benchmark
-    //          (run BEFORE Crucible allocates VRAM so both run uncontended on 01:00 + 19:00!)
+    //          (run BEFORE Askel allocates VRAM so both run uncontended on 01:00 + 19:00!)
     // -------------------------------------------------------------------------
     let (llama_p1, llama_p2, llama_2220) = if !skip_llama && Path::new(llama_completion_bin()).exists() {
         println!("[Phase 0] Running offline llama-completion comparator on 01:00.0 + 19:00.0...");
@@ -311,7 +311,7 @@ fn main() -> Result<(), String> {
     let cold_prefill_tps = (p2220_ids.len() as f64) / (cold_prefill_ms / 1000.0);
     let speedup_vs_v18 = cold_prefill_tps / 14.6;
     println!(
-        "  Crucible V21 cold prefill: {} tok in {:.1} ms ({:.2} tok/s, {:.2}x vs V18 14.6 tok/s)",
+        "  Askel V21 cold prefill: {} tok in {:.1} ms ({:.2} tok/s, {:.2}x vs V18 14.6 tok/s)",
         p2220_ids.len(),
         cold_prefill_ms,
         cold_prefill_tps,
@@ -494,7 +494,7 @@ fn main() -> Result<(), String> {
         }
         br.release(&mut pools);
         let text = tok.decode(&gen);
-        println!("  Crucible V21 {label} (16 tok): {:?}", text);
+        println!("  Askel V21 {label} (16 tok): {:?}", text);
         if let Some(lref) = llama_ref {
             let lref_clean = lref.generated_text.trim_end_matches('\n');
             let ref_toks = tok.encode(lref_clean, false);
@@ -512,7 +512,7 @@ fn main() -> Result<(), String> {
             );
             if matched < 16 && text != lref_clean {
                 return Err(format!(
-                    "{label} greedy parity mismatch ({matched}/16): crucible={text:?} llama={:?}",
+                    "{label} greedy parity mismatch ({matched}/16): askel={text:?} llama={:?}",
                     lref_clean
                 ));
             }
@@ -592,11 +592,11 @@ fn main() -> Result<(), String> {
     }
 
     // -------------------------------------------------------------------------
-    // Gate 4: Native In-Process `crucible-agent` CoW Rollback Proof + `WASIp2`
+    // Gate 4: Native In-Process `askel-agent` CoW Rollback Proof + `WASIp2`
     //         Micro-Tool + Autonomous 2-Bug Hertzian Physics Rust Crate Fix
     // -------------------------------------------------------------------------
-    println!("\n[Gate 4] Native Resident crucible-agent (0 claude CLI, 0 Node.js, 0 HTTP)...");
-    let crate_dir = Path::new("/tmp/crucible-v21-hertz-crate");
+    println!("\n[Gate 4] Native Resident askel-agent (0 claude CLI, 0 Node.js, 0 HTTP)...");
+    let crate_dir = Path::new("/tmp/askel-v21-hertz-crate");
     create_hertz_bugfix_crate(crate_dir)?;
     let pre_test = run_workspace_cargo_test(crate_dir)?;
     println!(
@@ -649,7 +649,7 @@ fn main() -> Result<(), String> {
         rollback.logit_max_abs_diff
     );
 
-    // 4C. Autonomous multi-turn bug-fix loop directly over `crucible-engine`!
+    // 4C. Autonomous multi-turn bug-fix loop directly over `askel-engine`!
     let agent_task = "This Rust crate implements Hertzian elastic point contact mechanics in `src/lib.rs`. \
                       Currently `cargo test` fails 2 of 4 unit tests due to 2 physics formula bugs in `src/lib.rs`. \
                       Read `src/lib.rs`, diagnose both bugs, fix them with `edit_file`, and run `run_cargo_test` to confirm all 4 tests pass.";
@@ -722,7 +722,7 @@ fn main() -> Result<(), String> {
              Cold 2220-tok prefill : V18=14.6 tok/s (152.0 s) | V21={:.2} tok/s ({:.2} s, {:.2}x vs V18) | llama-completion={:.2} tok/s ({:.2} s)\n\
              Decode (USB4 cold->warm): V18=2.38-3.99 tok/s | V21 cold={:.2} tok/s -> warm={:.2} tok/s (K=2 MTP) | llama-completion={:.2} tok/s\n\
              Long-ctx QSA Top-2048 : {} tok, evicted_blocks={}, needle='7391.4' RECALLED\n\
-             Native crucible-agent : 2/4 FAIL -> 4/4 PASS in {} turns ({:.1} s), CoW rollback max_abs_diff={:.1e}, 0 leaks",
+             Native askel-agent : 2/4 FAIL -> 4/4 PASS in {} turns ({:.1} s), CoW rollback max_abs_diff={:.1e}, 0 leaks",
             cold_prefill_tps,
             cold_prefill_ms / 1000.0,
             speedup_vs_v18,

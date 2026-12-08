@@ -5,7 +5,7 @@ Like Haskell, for functional LLMs. Minimal runtime for hardware-resident languag
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-orange?style=flat-square" alt="License: AGPL-3.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
@@ -102,20 +102,25 @@ askel ui --root <tool>
 Linux (`x86_64` and `aarch64`), macOS (`aarch64` Apple Silicon), and Windows (`x86_64`), from source:
 
 ```sh
-# Install git and rustup first.
-# Optional on Linux: bubblewrap for namespace-contained cargo test.
+# Option A: Prebuilt release binary on Linux (x86_64/aarch64) or macOS (Apple Silicon):
+curl -fsSL https://raw.githubusercontent.com/GlassOnTin/askel/main/install.sh | sh
+
+# Option B: Build from source on Linux, macOS, or Windows (install git and rustup 1.97.1 first):
 git clone https://github.com/GlassOnTin/askel.git
 cd askel
 cargo build --release --bin askel
 export PATH="$PWD/target/release:$PATH"
-askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
+
+# Verify and pull a local model matching your hardware:
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour (0 MiB RAM/VRAM weights)
 askel doctor              # check Tier 1-3 readiness on this machine
 askel models
-askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
+# askel pull qwen4        # ~24 GB VRAM (35B-A3B MoE shown in the recorded GPU session)
 askel --auto
 ```
 
-To deploy without a Rust compiler on target hosts, package a tarball with `./host/package-release.sh` or install a tagged GitHub Release via `./install.sh` on Linux and macOS, or the `.zip` archive on Windows.
+Tagged `v*` GitHub Releases publish prebuilt archives and `SHA256SUMS.txt` for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), and Windows (`x86_64` `.zip`; verify with `Get-FileHash -Algorithm SHA256` against `SHA256SUMS.txt`). `install.sh` verifies SHA-256 digests before extraction (`--version v0.1.0` pins an exact tag), and `./host/package-release.sh` packages offline tarballs without requiring `rustc` on target hosts.
 
 Askel ships a 9-tool `WASIp2` Starter Orchestra and compiles `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, and `svg:` `.wasm` components in-process with `0` `rustc`. Host `rustc` `wasm32-wasip2` is only needed for custom crate-style Rust `.wasm` tools.
 
@@ -150,4 +155,4 @@ To improve a phrasing or start a new language without a local Rust build, open t
 - **Cartridge trust:** `askel unpack <file.ask>` verifies `ML-DSA-65` + SHA-256 integrity, rejects unknown external keys by default (`UntrustedAuthor`; pass `--trust-pubkey <64hex>`), replays every bundled test with `hw_bus = None`, and never grants ambient hardware access. Hardware access remains explicit at runtime.
 - **License boundary:** The Askel host runtime is `AGPL-3.0-or-later`. Independent `.wasm` tools and `.ask` cartridges that you build and exchange over standard `WASIp2` / stdio interfaces carry your own chosen license.
 
-Copyright (C) 2026 GlassOnTin. Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [AGENTS.md](AGENTS.md), [verification V1-V66](forge/verification/), [NOTICE](NOTICE), and [LICENSE](LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Read [VISION.md](VISION.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md), [verification V1-V66](forge/verification/), [NOTICE](NOTICE), and [LICENSE](LICENSE) (AGPL-3.0-or-later).

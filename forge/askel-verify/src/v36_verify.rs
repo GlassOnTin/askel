@@ -1,4 +1,4 @@
-//! V36 Canonical Verification Suite (`crucible-v36-verify`):
+//! V36 Canonical Verification Suite (`askel-v36-verify`):
 //! - Gate 1 (CPU `1.5B` `Q4_K_M`, `0 MiB` VRAM, `16T`):
 //!   `64/64` exact greedy token parity (`2 x 32` tok) vs `llama-completion -ngl 0 -t 16`
 //!   + controlled `N=3` alternating `512p + 32d` head-to-head benchmark.
@@ -33,7 +33,7 @@ use askel_serve::cli_ux::discover_model;
 
 const TARGET_BENCH_TOKENS: usize = 2239;
 const BENCH_DECODE_TOKENS: usize = 128;
-const CPU_QUANT_DIR: &str = "/tmp/crucible-v26-quants";
+const CPU_QUANT_DIR: &str = "/tmp/askel-v26-quants";
 
 const PROMPT_A: &str = "<|im_start|>user\nWrite a concise Rust function `fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32` and explain one edge case.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
 const PROMPT_B: &str = "<|im_start|>user\nCompute the exact sum of squares 1^2 + 2^2 + ... + 10^2 step by step.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -49,7 +49,7 @@ struct Cli {
     gate2_only: bool,
     gate3_only: bool,
     skip_llama: bool,
-    bench_crucible_once: Option<PathBuf>,
+    bench_askel_once: Option<PathBuf>,
     bench_llama_once: Option<PathBuf>,
     verify_nvme_wake: Option<(PathBuf, PathBuf)>,
 }
@@ -67,7 +67,7 @@ fn parse_cli() -> Result<Cli, String> {
         gate2_only: false,
         gate3_only: false,
         skip_llama: false,
-        bench_crucible_once: None,
+        bench_askel_once: None,
         bench_llama_once: None,
         verify_nvme_wake: None,
     };
@@ -120,8 +120,8 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.skip_llama = true;
                 i += 1;
             }
-            "--bench-crucible-once" if i + 1 < args.len() => {
-                cli.bench_crucible_once = Some(PathBuf::from(&args[i + 1]));
+            "--bench-askel-once" if i + 1 < args.len() => {
+                cli.bench_askel_once = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--bench-llama-once" if i + 1 < args.len() => {
@@ -433,7 +433,7 @@ fn run_gate1(cli: &Cli) -> Result<(), String> {
                 println!("  [{label}] {n_par}-tok parity={eff_matched}/{n_par} (exact_tok={matched}/{n_par})");
                 if eff_matched < n_par {
                     return Err(format!(
-                        "Gate 1 {label} parity failed ({matched}/{n_par}):\n  crucible: {gen_text:?}\n  llama:    {ll_text:?}"
+                        "Gate 1 {label} parity failed ({matched}/{n_par}):\n  askel: {gen_text:?}\n  llama:    {ll_text:?}"
                     ));
                 }
             } else {
@@ -448,7 +448,7 @@ fn run_gate1(cli: &Cli) -> Result<(), String> {
     // 1B. Controlled N=3 alternating 512p + 32d benchmark
     let mut bench_text = String::from("Rust memory safety and zero-copy systems engineering benchmark:\n");
     let src_txt = fs::read_to_string("forge/askel-engine/src/paged_kv.rs")
-        .unwrap_or_else(|_| "fn main() { println!(\"crucible\"); }\n".repeat(200));
+        .unwrap_or_else(|_| "fn main() { println!(\"askel\"); }\n".repeat(200));
     for line in src_txt.lines() {
         bench_text.push_str(line);
         bench_text.push('\n');
@@ -462,7 +462,7 @@ fn run_gate1(cli: &Cli) -> Result<(), String> {
     let mut l_pf = Vec::new();
     let mut l_dc = Vec::new();
 
-    let pf_file = env::temp_dir().join(format!("crucible-v36-cpu-prompt-{}.txt", std::process::id()));
+    let pf_file = env::temp_dir().join(format!("askel-v36-cpu-prompt-{}.txt", std::process::id()));
     fs::write(&pf_file, &bench_text).map_err(|e| format!("write cpu prompt: {e}"))?;
 
     for trial in 1..=cli.n_runs {
@@ -503,9 +503,9 @@ fn run_gate1(cli: &Cli) -> Result<(), String> {
                 let (_, lp, ld) = parse_llama_perf(&stderr);
                 l_pf.push(lp);
                 l_dc.push(ld);
-                println!("  [Trial {trial}/{}] Crucible: pf={pf_tps:.1} dc={dc_tps:.2} tok/s | llama.cpp: pf={lp:.1} dc={ld:.2} tok/s", cli.n_runs);
+                println!("  [Trial {trial}/{}] Askel: pf={pf_tps:.1} dc={dc_tps:.2} tok/s | llama.cpp: pf={lp:.1} dc={ld:.2} tok/s", cli.n_runs);
             } else {
-                println!("  [Trial {trial}/{}] Crucible: pf={pf_tps:.1} dc={dc_tps:.2} tok/s", cli.n_runs);
+                println!("  [Trial {trial}/{}] Askel: pf={pf_tps:.1} dc={dc_tps:.2} tok/s", cli.n_runs);
             }
         }
     }
@@ -517,7 +517,7 @@ fn run_gate1(cli: &Cli) -> Result<(), String> {
     let c_pf_max = c_pf.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let c_dc_min = c_dc.iter().copied().fold(f64::INFINITY, f64::min);
     let c_dc_max = c_dc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    println!("  [CPU N={} Median] Crucible V36: pf={c_pf_med:.1} [{c_pf_min:.1}..{c_pf_max:.1}] tok/s | dc={c_dc_med:.2} [{c_dc_min:.2}..{c_dc_max:.2}] tok/s | rss={:.1} MiB", cli.n_runs, current_vm_rss_mib());
+    println!("  [CPU N={} Median] Askel V36: pf={c_pf_med:.1} [{c_pf_min:.1}..{c_pf_max:.1}] tok/s | dc={c_dc_med:.2} [{c_dc_min:.2}..{c_dc_max:.2}] tok/s | rss={:.1} MiB", cli.n_runs, current_vm_rss_mib());
     if !l_pf.is_empty() {
         let l_pf_med = median(l_pf.clone());
         let l_dc_med = median(l_dc.clone());
@@ -823,7 +823,7 @@ fn run_gate2(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
     }
 
     // 2D. CoW Rollback, DDR5 Switch, and Cross-Process NVMe Cold Wake (0.000e0)
-    let tmp_dir = env::temp_dir().join(format!("crucible-v36-gate2-{}", std::process::id()));
+    let tmp_dir = env::temp_dir().join(format!("askel-v36-gate2-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp: {e}"))?;
 
@@ -953,12 +953,12 @@ fn run_gate2(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
             );
             if text_a.trim() != ll_a.trim() && cmp_a < 32 {
                 return Err(format!(
-                    "Prompt A llama parity {cmp_a}/32:\n  crucible: {text_a:?}\n  llama:    {ll_a:?}"
+                    "Prompt A llama parity {cmp_a}/32:\n  askel: {text_a:?}\n  llama:    {ll_a:?}"
                 ));
             }
             if text_b.trim() != ll_b.trim() && cmp_b < 32 {
                 return Err(format!(
-                    "Prompt B llama parity {cmp_b}/32:\n  crucible: {text_b:?}\n  llama:    {ll_b:?}"
+                    "Prompt B llama parity {cmp_b}/32:\n  askel: {text_b:?}\n  llama:    {ll_b:?}"
                 ));
             }
         }
@@ -1033,7 +1033,7 @@ fn run_nvme_wake_child(
 // ===========================================================================
 // GATE 3: Controlled N=3 Alternating 3x RTX 5090 Head-to-Head Benchmark
 // ===========================================================================
-fn run_crucible_bench_once(
+fn run_askel_bench_once(
     cli: &Cli,
     model_path: &Path,
     cubin_path: &Path,
@@ -1083,7 +1083,7 @@ fn run_crucible_bench_once(
     let total_vram_mib: u64 = nvml_snap.iter().map(|g| g.used_mib).sum();
 
     let json_line = serde_json::json!({
-        "engine": "crucible_v36",
+        "engine": "askel_v36",
         "prompt_tokens": prompt_ids.len(),
         "decode_tokens": BENCH_DECODE_TOKENS,
         "load_s": load_s,
@@ -1148,7 +1148,7 @@ fn run_gate3(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
     let gguf = GgufFile::open(model_path)?;
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let (bench_prompt, bench_ids) = build_rust_bench_prompt(&tok)?;
-    let prompt_file = env::temp_dir().join(format!("crucible-v36-bench-prompt-{}.txt", std::process::id()));
+    let prompt_file = env::temp_dir().join(format!("askel-v36-bench-prompt-{}.txt", std::process::id()));
     fs::write(&prompt_file, &bench_prompt).map_err(|e| format!("write bench prompt: {e}"))?;
     println!(
         "  Matched prompt: {} tokens (Rust hot_cache.rs), decode={} tokens",
@@ -1169,21 +1169,21 @@ fn run_gate3(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
             .arg(cubin_path)
             .arg("--threads")
             .arg(cli.threads.to_string())
-            .arg("--bench-crucible-once")
+            .arg("--bench-askel-once")
             .arg(&prompt_file)
             .output()
-            .map_err(|e| format!("spawn crucible bench child: {e}"))?;
+            .map_err(|e| format!("spawn askel bench child: {e}"))?;
         let stdout_c = String::from_utf8_lossy(&out_c.stdout);
         if !out_c.status.success() {
             return Err(format!(
-                "Crucible bench run {run_idx} failed:\n{stdout_c}\n{}",
+                "Askel bench run {run_idx} failed:\n{stdout_c}\n{}",
                 String::from_utf8_lossy(&out_c.stderr)
             ));
         }
         let line_c = stdout_c
             .lines()
             .find_map(|l| l.strip_prefix("BENCH_JSON:"))
-            .ok_or_else(|| format!("missing BENCH_JSON in Crucible run {run_idx}:\n{stdout_c}"))?;
+            .ok_or_else(|| format!("missing BENCH_JSON in Askel run {run_idx}:\n{stdout_c}"))?;
         let val_c: serde_json::Value = serde_json::from_str(line_c).map_err(|e| format!("parse c json: {e}"))?;
         println!(
             "  Run C{run_idx}: load={:.2}s | prefill={:.1} tok/s | K=1={:.1} tok/s | K=2_T1={:.1} tok/s ({:.1}% acc) | K=2_T2={:.1} tok/s ({:.1}% acc) | temp={}C pwr={:.0}W",
@@ -1250,10 +1250,10 @@ fn run_gate3(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
     let (c_k2, c_k2min, c_k2max) = med(&c_runs, "k2_t2_tps");
 
     println!("\n=== V36 N={} MEDIAN SUMMARY (3x RTX 5090, {} tok prompt) ===", cli.n_runs, bench_ids.len());
-    println!("  Crucible V36 load:    {c_load:.2} s [{c_lmin:.2}..{c_lmax:.2}]");
-    println!("  Crucible V36 prefill: {c_pf:.1} tok/s [{c_pmin:.1}..{c_pmax:.1}]");
-    println!("  Crucible V36 K=1:     {c_k1:.1} tok/s [{c_k1min:.1}..{c_k1max:.1}]");
-    println!("  Crucible V36 K=2 MTP: {c_k2:.1} tok/s [{c_k2min:.1}..{c_k2max:.1}]");
+    println!("  Askel V36 load:    {c_load:.2} s [{c_lmin:.2}..{c_lmax:.2}]");
+    println!("  Askel V36 prefill: {c_pf:.1} tok/s [{c_pmin:.1}..{c_pmax:.1}]");
+    println!("  Askel V36 K=1:     {c_k1:.1} tok/s [{c_k1min:.1}..{c_k1max:.1}]");
+    println!("  Askel V36 K=2 MTP: {c_k2:.1} tok/s [{c_k2min:.1}..{c_k2max:.1}]");
     if !l_runs.is_empty() {
         let (l_load, l_lmin, l_lmax) = med(&l_runs, "load_s");
         let (l_pf, l_pmin, l_pmax) = med(&l_runs, "prefill_tps");
@@ -1277,8 +1277,8 @@ fn main() -> Result<(), String> {
     if let Some((ref snap, ref meta)) = cli.verify_nvme_wake {
         return run_nvme_wake_child(&model_path, &cubin_path, snap, meta, cli.threads);
     }
-    if let Some(ref pf) = cli.bench_crucible_once {
-        return run_crucible_bench_once(&cli, &model_path, &cubin_path, pf);
+    if let Some(ref pf) = cli.bench_askel_once {
+        return run_askel_bench_once(&cli, &model_path, &cubin_path, pf);
     }
     if let Some(ref pf) = cli.bench_llama_once {
         return run_llama_bench_once(&cli, &model_path, pf);

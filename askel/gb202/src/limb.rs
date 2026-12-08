@@ -1,6 +1,6 @@
 //! Vendor-neutral `ComputeLimb` abstraction (VISION.md §5 & §6).
 //!
-//! Higher Crucible layers interact with hardware compute limbs through this
+//! Higher Askel layers interact with hardware compute limbs through this
 //! trait rather than coupling directly to NVIDIA Blackwell register maps or
 //! GSP-RM wire formats. `Gb202Limb` is the first concrete implementation.
 

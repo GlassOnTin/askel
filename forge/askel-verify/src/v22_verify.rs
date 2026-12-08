@@ -1,4 +1,4 @@
-//! `crucible-v22-verify` — Authoritative End-to-End Empirical Verifier for Crucible V22:
+//! `askel-v22-verify` — Authoritative End-to-End Empirical Verifier for Askel V22:
 //! Closes all 4 named V21 empirical gaps before independent red-team review:
 //! 1. Gate 1 (Deliverable 1): AVX-512 VNNI MoE + batched register-resident SSM + 8-warp Flash-Decode
 //!    head-to-head vs `V18`, `V21`, and `llama-completion` (cold 2,239-tok prefill, cold/warm K=2 MTP
@@ -7,12 +7,12 @@
 //!    proving live `QSA` Top-2048 eviction (`evicted_blocks > 0`), live GDDR7->DDR5 spill (`> 0`),
 //!    live DDR5->GDDR7 hydration (`> 0`), `0` NaN/Inf, exact recall of BOTH early (~1,500) & late (~14,500)
 //!    planted needles, and `0` leaked slabs
-//! 3. Gate 3 (Deliverable 3): Generalized native in-process `crucible-agent` (`0` claude CLI, `0` Node.js,
+//! 3. Gate 3 (Deliverable 3): Generalized native in-process `askel-agent` (`0` claude CLI, `0` Node.js,
 //!    `0` HTTP) discovering & fixing 3 cross-file bugs across a fresh 4-file RF Link-Budget crate
 //!    (prompt names NO files!) until 6/6 `cargo test` PASS + `0.0e0` CoW rollback proof + Contract #4
-//!    preference trajectory validated via `crucible-trajectories`
+//!    preference trajectory validated via `askel-trajectories`
 //! 4. Gate 4: Clean engine teardown (`leaked_slabs = (0, 0)`, `0 MiB` VRAM before spawning server)
-//! 5. Gate 5 (Deliverable 4): Live consolidated `crucible-serve --bind 127.0.0.1:18790` GPU HTTP smoke
+//! 5. Gate 5 (Deliverable 4): Live consolidated `askel-serve --bind 127.0.0.1:18790` GPU HTTP smoke
 //!    gate under bare `env -u CUDA_VISIBLE_DEVICES` (`0000:49:00.0 = 0 MiB`, `/healthz = 200`,
 //!    `Host: attacker.evil = 403`, `Origin: https://evil.example = 403`, 2-turn `/v1/messages` hitting
 //!    `O(1)` CoW prefix cache on `/slots`, clean `SIGTERM` exit -> `0 MiB` VRAM on ALL 3 RTX 5090s!)
@@ -76,7 +76,7 @@ fn build_2220_tok_engineering_prompt() -> String {
     s
 }
 
-/// Build a `>= 16,384`-token real-code archive from actual Crucible repository Rust sources,
+/// Build a `>= 16,384`-token real-code archive from actual Askel repository Rust sources,
 /// planting TWO distinct calibration needles:
 /// - Early needle near token `~1,500`: `ALPHA-7 = 4829.6 kPa` (spilled to DDR5, hydrated via QSA!)
 /// - Late needle near token `~14,500`: `OMEGA-3 = 9174.2 MHz`
@@ -99,7 +99,7 @@ fn build_16k_dual_needle_prompt(tok: &QwenBpeTokenizer) -> Result<(String, usize
 
     let mut prompt = String::from(
         "<|im_start|>system\nYou are a precise engineering assistant. Extract exact calibration numbers from the source archive.<|im_end|>\n\
-         <|im_start|>user\nCrucible Source & Calibration Archive:\n\n",
+         <|im_start|>user\nAskel Source & Calibration Archive:\n\n",
     );
     let mut early_pos = 0usize;
     let mut late_pos = 0usize;
@@ -181,7 +181,7 @@ fn run_llama_completion_ref(
     if prompt.len() <= 512 {
         cmd.args(["-p", prompt]);
     } else {
-        let tmp_prompt = Path::new("/tmp/crucible-v22-llama-prompt.txt");
+        let tmp_prompt = Path::new("/tmp/askel-v22-llama-prompt.txt");
         fs::write(tmp_prompt, prompt).map_err(|e| format!("write llama prompt: {e}"))?;
         cmd.args(["-f", tmp_prompt.to_str().unwrap()]);
     }
@@ -351,7 +351,7 @@ fn main() -> Result<(), String> {
     let skip_serve = std::env::args().any(|a| a == "--skip-serve");
 
     let t_total = Instant::now();
-    println!("=== CRUCIBLE V22 EMPIRICAL VERIFICATION (ALL 4 GAP-CLOSURE DELIVERABLES) ===");
+    println!("=== ASKEL V22 EMPIRICAL VERIFICATION (ALL 4 GAP-CLOSURE DELIVERABLES) ===");
 
     let prompt_2220 = build_2220_tok_engineering_prompt();
 
@@ -451,7 +451,7 @@ fn main() -> Result<(), String> {
         let cold_prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
         let cold_prefill_tps = (p2220_ids.len() as f64) / (cold_prefill_ms / 1000.0);
         println!(
-            "  Crucible V22 cold prefill: {} tok in {:.1} ms ({:.2} tok/s, {:.2}x vs V18 14.6 tok/s, {:.2}x vs V21 49.19 tok/s)",
+            "  Askel V22 cold prefill: {} tok in {:.1} ms ({:.2} tok/s, {:.2}x vs V18 14.6 tok/s, {:.2}x vs V21 49.19 tok/s)",
             p2220_ids.len(),
             cold_prefill_ms,
             cold_prefill_tps,
@@ -637,7 +637,7 @@ fn main() -> Result<(), String> {
             }
             br.release(&mut pools);
             let text = tok.decode(&gen);
-            println!("  Crucible V22 {label} (16 tok): {:?}", text);
+            println!("  Askel V22 {label} (16 tok): {:?}", text);
             if let Some(lref) = llama_ref {
                 let lref_clean = lref.generated_text.trim_end_matches('\n');
                 let ref_toks = tok.encode(lref_clean, false);
@@ -655,7 +655,7 @@ fn main() -> Result<(), String> {
                 );
                 if matched < 16 && text != lref_clean {
                     return Err(format!(
-                        "{label} greedy parity mismatch ({matched}/16): crucible={text:?} llama={:?}",
+                        "{label} greedy parity mismatch ({matched}/16): askel={text:?} llama={:?}",
                         lref_clean
                     ));
                 }
@@ -774,13 +774,13 @@ fn main() -> Result<(), String> {
         };
 
         // ---------------------------------------------------------------------
-        // Gate 3 (Deliverable 3): Generalized Native `crucible-agent` on Fresh
+        // Gate 3 (Deliverable 3): Generalized Native `askel-agent` on Fresh
         //         4-File RF Link-Budget Crate (Prompt Names NO Files!)
         // ---------------------------------------------------------------------
         println!(
-            "\n[Gate 3] Generalized Native crucible-agent (4-File RF Crate, 3 Cross-File Bugs, 0 Hardcoding)..."
+            "\n[Gate 3] Generalized Native askel-agent (4-File RF Crate, 3 Cross-File Bugs, 0 Hardcoding)..."
         );
-        let crate_dir = Path::new("/tmp/crucible-v22-multifile-crate");
+        let crate_dir = Path::new("/tmp/askel-v22-multifile-crate");
         create_multifile_rf_bugfix_crate(crate_dir)?;
         let pre_test = run_workspace_cargo_test(crate_dir)?;
         println!(
@@ -867,7 +867,7 @@ fn main() -> Result<(), String> {
         if !outcome.solved || post_test.exit_code != 0 || post_test.passed != 6 || post_test.failed != 0
         {
             return Err(format!(
-                "native multi-file crucible-agent failed: solved={} exit={} passed={} failed={}",
+                "native multi-file askel-agent failed: solved={} exit={} passed={} failed={}",
                 outcome.solved, post_test.exit_code, post_test.passed, post_test.failed
             ));
         }
@@ -925,16 +925,16 @@ fn main() -> Result<(), String> {
         )
     };
 
-    // Wait briefly for CUDA driver context teardown before spawning `crucible-serve`
+    // Wait briefly for CUDA driver context teardown before spawning `askel-serve`
     std::thread::sleep(Duration::from_millis(500));
     let pre_serve_gpus = query_gpu_vram_mib()?;
 
     // -------------------------------------------------------------------------
-    // Gate 5 (Deliverable 4): Live Consolidated `crucible-serve` Loopback GPU HTTP Smoke
+    // Gate 5 (Deliverable 4): Live Consolidated `askel-serve` Loopback GPU HTTP Smoke
     // -------------------------------------------------------------------------
     if !skip_serve {
         println!(
-            "\n[Gate 5] Live Consolidated crucible-serve Loopback GPU HTTP Smoke (bare env -u CUDA_VISIBLE_DEVICES)..."
+            "\n[Gate 5] Live Consolidated askel-serve Loopback GPU HTTP Smoke (bare env -u CUDA_VISIBLE_DEVICES)..."
         );
         let mut child = Command::new("./target/release/askel-serve")
             .env_remove("CUDA_VISIBLE_DEVICES")
@@ -942,7 +942,7 @@ fn main() -> Result<(), String> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("spawn crucible-serve: {e}"))?;
+            .map_err(|e| format!("spawn askel-serve: {e}"))?;
 
         let serve_result: Result<(), String> = (|| {
             // 1. Wait for GET /healthz -> 200 OK
@@ -964,16 +964,16 @@ fn main() -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(250));
             }
             if !ready {
-                return Err("crucible-serve failed to respond 200 on /healthz within 90 s".into());
+                return Err("askel-serve failed to respond 200 on /healthz within 90 s".into());
             }
 
-            // 2. Verify `0000:49:00.0` stays at 0 MiB while crucible-serve is live!
+            // 2. Verify `0000:49:00.0` stays at 0 MiB while askel-serve is live!
             let live_gpus = query_gpu_vram_mib()?;
             for (bus, mib) in &live_gpus {
-                println!("  Live crucible-serve GPU {bus}: {mib} MiB");
+                println!("  Live askel-serve GPU {bus}: {mib} MiB");
                 if bus.ends_with("49:00.0") && *mib > 0 {
                     return Err(format!(
-                        "crucible-serve polluted 0000:49:00.0 with {mib} MiB VRAM!"
+                        "askel-serve polluted 0000:49:00.0 with {mib} MiB VRAM!"
                     ));
                 }
             }
@@ -1094,8 +1094,8 @@ fn main() -> Result<(), String> {
         // Send SIGTERM and wait for clean exit
         let pid = child.id().to_string();
         let _ = Command::new("kill").args(["-TERM", &pid]).status();
-        let exit_st = child.wait().map_err(|e| format!("wait crucible-serve: {e}"))?;
-        println!("  crucible-serve SIGTERM exit: {exit_st}");
+        let exit_st = child.wait().map_err(|e| format!("wait askel-serve: {e}"))?;
+        println!("  askel-serve SIGTERM exit: {exit_st}");
         serve_result?;
 
         std::thread::sleep(Duration::from_millis(750));

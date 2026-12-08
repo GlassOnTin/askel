@@ -1,4 +1,4 @@
-//! Crucible V29 Verification: Pure-Rust 16-Row Interleaved AVX-512 VNNI CPU Tile Repacking
+//! Askel V29 Verification: Pure-Rust 16-Row Interleaved AVX-512 VNNI CPU Tile Repacking
 //!
 //! Runs 100% unprivileged under `CUDA_VISIBLE_DEVICES=""` (`0 MiB` VRAM across all 3 GPUs):
 //! - **Gate 1 (Multi-Quant Repacked Parity vs `llama-completion -ngl 0 -t 16`):**
@@ -7,12 +7,12 @@
 //!   - `ASKEL_CPU_REPACK=1` vs `ASKEL_CPU_REPACK=0` logit `max_abs_diff` & argmax parity,
 //!   - Batched (`B=128`) vs sequential prefill (`512` tok) logit `max_abs_diff` & argmax parity.
 //! - **Gate 2 (Controlled `N = 3` Alternating Head-to-Head CPU Benchmark, `Q4_K_M`, `512p+32d`, `16T`):**
-//!   - Alternates: (1) Crucible V29 repacked, (2) Crucible un-repacked (`ASKEL_CPU_REPACK=0`),
+//!   - Alternates: (1) Askel V29 repacked, (2) Askel un-repacked (`ASKEL_CPU_REPACK=0`),
 //!     (3) `llama-completion -ngl 0 -t 16 -tb 16 -b 2048 -ub 512` (pinned `llama.cpp` `87a068c00`),
 //!   - Reports median `[min..max]` prefill & decode (`tok/s`), speedup over un-repacked, ratio vs
 //!     `llama-completion`, load-time repack cost (`ms`), and extra RAM (`MiB` / `%` over mmap GGUF),
 //!   - Asserts V29 median prefill `>= 900 tok/s`.
-//! - **Gate 3 (`crucible-mux` CPU E2E Regression Check at `0 MiB` VRAM):**
+//! - **Gate 3 (`askel-mux` CPU E2E Regression Check at `0 MiB` VRAM):**
 //!   - Multi-project DDR5 switch (`0.000e0`), streaming `ask`, transactional `rollback` (`0.000e0`),
 //!     and cross-process NVMe cold wake (`0.000e0`) + 1-byte tamper rejection.
 
@@ -34,7 +34,7 @@ use askel_serve::cpu_mux::CpuWorkspaceManager;
 use askel_serve::sandbox_exec::default_immutable_rel_paths;
 use askel_serve::workspace_mux::WorkspaceTaint;
 
-const QUANT_DIR: &str = "/tmp/crucible-v26-quants";
+const QUANT_DIR: &str = "/tmp/askel-v26-quants";
 const CPU_THREADS: usize = 16;
 
 fn home_dir() -> PathBuf {
@@ -338,7 +338,7 @@ fn run_gate1_and_gate2() -> Result<(String, String), String> {
             let exp = run_llama_completion_text(mpath, prompt, 16)?;
             let exact = got.trim_end() == exp.trim_end();
             println!(
-                "    P{} 16-tok parity={exact} ({}/16) | crucible={:?} | llama={:?}",
+                "    P{} 16-tok parity={exact} ({}/16) | askel={:?} | llama={:?}",
                 p_idx + 1,
                 gen_ids.len(),
                 got,
@@ -417,7 +417,7 @@ fn run_gate1_and_gate2() -> Result<(String, String), String> {
     let mut llama_dc = Vec::new();
 
     for trial in 1..=3 {
-        // 1. Crucible V29 repacked
+        // 1. Askel V29 repacked
         let s1 = Arc::new(SlabStore::new(32 * 1024 * 1024, None)?);
         let mut kv1 = NeuralKvBranch::new(s1, m_rep.cfg.n_layer, m_rep.cfg.n_kv_embd);
         let t0 = Instant::now();
@@ -431,7 +431,7 @@ fn run_gate1_and_gate2() -> Result<(String, String), String> {
         rep_pf.push(r_pf);
         rep_dc.push(r_dc);
 
-        // 2. Crucible un-repacked baseline (ASKEL_CPU_REPACK=0)
+        // 2. Askel un-repacked baseline (ASKEL_CPU_REPACK=0)
         let s2 = Arc::new(SlabStore::new(32 * 1024 * 1024, None)?);
         let mut kv2 = NeuralKvBranch::new(s2, m_raw.cfg.n_layer, m_raw.cfg.n_kv_embd);
         let t2 = Instant::now();
@@ -468,10 +468,10 @@ fn run_gate1_and_gate2() -> Result<(String, String), String> {
     let dc_vs_llama = (r_dc_med / l_dc_med.max(1e-9)) * 100.0;
 
     println!(
-        "  [N=3 Median] Crucible V29 repacked : prefill={r_pf_med:.2} [{r_pf_min:.2}..{r_pf_max:.2}] tok/s | decode={r_dc_med:.2} [{r_dc_min:.2}..{r_dc_max:.2}] tok/s"
+        "  [N=3 Median] Askel V29 repacked : prefill={r_pf_med:.2} [{r_pf_min:.2}..{r_pf_max:.2}] tok/s | decode={r_dc_med:.2} [{r_dc_min:.2}..{r_dc_max:.2}] tok/s"
     );
     println!(
-        "  [N=3 Median] Crucible un-repacked  : prefill={u_pf_med:.2} [{u_pf_min:.2}..{u_pf_max:.2}] tok/s | decode={u_dc_med:.2} [{u_dc_min:.2}..{u_dc_max:.2}] tok/s"
+        "  [N=3 Median] Askel un-repacked  : prefill={u_pf_med:.2} [{u_pf_min:.2}..{u_pf_max:.2}] tok/s | decode={u_dc_med:.2} [{u_dc_min:.2}..{u_dc_max:.2}] tok/s"
     );
     println!(
         "  [N=3 Median] llama.cpp (-ngl 0 16T): prefill={l_pf_med:.2} [{l_pf_min:.2}..{l_pf_max:.2}] tok/s | decode={l_dc_med:.2} [{l_dc_min:.2}..{l_dc_max:.2}] tok/s"
@@ -506,7 +506,7 @@ fn run_cpu_wake_child(args: &[String]) -> Result<(), String> {
     let model = QwenModel::from_gguf_with_repack(Arc::clone(&gguf), CPU_THREADS, true)?;
     let model_sha = sha256_file_head4m(model_path)?;
 
-    let state_dir = PathBuf::from("/tmp/crucible-v29-cpu-child-state");
+    let state_dir = PathBuf::from("/tmp/askel-v29-cpu-child-state");
     let _ = fs::remove_dir_all(&state_dir);
     let mut mgr = CpuWorkspaceManager::new(state_dir)?;
 
@@ -533,7 +533,7 @@ fn run_cpu_wake_child(args: &[String]) -> Result<(), String> {
     }
 
     // Negative 1-byte tamper test
-    let snap_file = snap_dir.join("state.cruccpu");
+    let snap_file = snap_dir.join("state.asklcpu");
     let mut raw = fs::read(&snap_file).map_err(|e| e.to_string())?;
     let flip = raw.len() - 17;
     raw[flip] ^= 0x01;
@@ -542,7 +542,7 @@ fn run_cpu_wake_child(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&tamper_dir).map_err(|e| e.to_string())?;
     fs::copy(snap_dir.join("ledger.jsonl"), tamper_dir.join("ledger.jsonl"))
         .map_err(|e| e.to_string())?;
-    fs::write(tamper_dir.join("state.cruccpu"), &raw).map_err(|e| e.to_string())?;
+    fs::write(tamper_dir.join("state.asklcpu"), &raw).map_err(|e| e.to_string())?;
     let err = mgr
         .wake_workspace_from_nvme(
             "ws/tampered",
@@ -563,14 +563,14 @@ fn run_cpu_wake_child(args: &[String]) -> Result<(), String> {
 }
 
 fn run_gate3_mux_e2e() -> Result<String, String> {
-    println!("\n=== GATE 3: crucible-mux CPU E2E Regression Check (Q4_K_M, 0 MiB VRAM) ===");
+    println!("\n=== GATE 3: askel-mux CPU E2E Regression Check (Q4_K_M, 0 MiB VRAM) ===");
     let q4k_path = PathBuf::from(QUANT_DIR).join("qwen2.5-1.5b-q4_k_m.gguf");
     let gguf = Arc::new(GgufFile::open(&q4k_path)?);
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let model = QwenModel::from_gguf_with_repack(Arc::clone(&gguf), CPU_THREADS, true)?;
     let model_sha = sha256_file_head4m(&q4k_path)?;
 
-    let root = PathBuf::from("/tmp/crucible-v29-mux-e2e");
+    let root = PathBuf::from("/tmp/askel-v29-mux-e2e");
     let _ = fs::remove_dir_all(&root);
     let ws_a = root.join("alpha");
     let ws_b = root.join("beta");
@@ -684,7 +684,7 @@ fn main() -> Result<(), String> {
     let gpus_start = assert_all_gpus_zero("startup")?;
 
     println!("=========================================================================");
-    println!("Crucible V29 Verification: 16-Row Interleaved AVX-512 VNNI CPU Repacking");
+    println!("Askel V29 Verification: 16-Row Interleaved AVX-512 VNNI CPU Repacking");
     println!("  run_id     : {run_id}");
     println!("  git_rev    : {git_rev}");
     println!("  pid        : {}", std::process::id());
@@ -706,7 +706,7 @@ fn main() -> Result<(), String> {
     );
     println!("  Gate 1 (4-Quant Repacked Parity) : PASS | {g1}");
     println!("  Gate 2 (N=3 Head-to-Head Bench)  : PASS | {g2}");
-    println!("  Gate 3 (crucible-mux CPU E2E)    : PASS | {g3}");
+    println!("  Gate 3 (askel-mux CPU E2E)    : PASS | {g3}");
     println!("  Zero-GPU VRAM Audit              : PASS | start={gpus_start:?} end={gpus_end:?}");
     println!("ALL V29 GATES PASSED");
     println!("=========================================================================");

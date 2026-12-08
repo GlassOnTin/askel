@@ -1,4 +1,4 @@
-//! V18 Deliverable 3 End-to-End Verifier (`crucible-runtime verify-v18`).
+//! V18 Deliverable 3 End-to-End Verifier (`askel-runtime verify-v18`).
 //!
 //! Proves all four Email & Banking security rails in pure Rust (`0` `libcuda`, `0` `libpython`,
 //! `0` `rwxp`):
@@ -71,7 +71,7 @@ OFXHEADER:100
 
 pub fn cmd_verify_v18(statement_wasm_path: &Path) -> Result<(), String> {
     println!("======================================================================");
-    println!("Crucible V18 Deliverable 3 Verification (Email & Banking Security Rails)");
+    println!("Askel V18 Deliverable 3 Verification (Email & Banking Security Rails)");
     println!("======================================================================");
 
     // -------------------------------------------------------------------------
@@ -92,7 +92,7 @@ pub fn cmd_verify_v18(statement_wasm_path: &Path) -> Result<(), String> {
     consent.grant_standing_policy("pol-daily-t3", "*", "*", 100, 3600);
 
     // Create synthetic Maildir email containing an explicit prompt injection attack
-    let mail_dir = std::env::temp_dir().join("crucible-v18-maildir");
+    let mail_dir = std::env::temp_dir().join("askel-v18-maildir");
     let _ = fs::create_dir_all(&mail_dir);
     let mail_path = mail_dir.join("1764672000.msg-inj-01");
     fs::write(
@@ -209,7 +209,7 @@ pub fn cmd_verify_v18(statement_wasm_path: &Path) -> Result<(), String> {
     // -------------------------------------------------------------------------
     let clean_tags = tree.branch_taint_tags(&clean_parent)?;
     let rcpt = "alice@safe.example";
-    let subj = "Crucible V18 Daily Summary";
+    let subj = "Askel V18 Daily Summary";
     let body = "All 64 workspace tests passed; 0 MiB VRAM post-exit.";
     let (tok_ok, expected_digest) = consent.issue_tier4_email_send_approval(rcpt, subj, body);
     if expected_digest != email_send_digest(rcpt, subj, body) {

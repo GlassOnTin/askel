@@ -1,4 +1,4 @@
-//! In-loop `W^X` `WASIp2` Cranelift AOT pooling sandbox (`V4` engine embedded inside `crucible-runtime`).
+//! In-loop `W^X` `WASIp2` Cranelift AOT pooling sandbox (`V4` engine embedded inside `askel-runtime`).
 //!
 //! Precompiles `.wasm` WASIp2 components once into AOT machine code (`r-xp`, `0` `rwxp` mappings),
 //! pre-links `wasi:cli/command`, and instantiates fresh zero-authority sandboxes in `< 100 µs`
@@ -68,7 +68,7 @@ pub trait HwBusCapability: Send + Sync {
     fn pcm_write(&self, samples: &[u8]) -> Result<u32, String>;
 }
 
-/// Maximum nested `crucible:tools/compose@0.1.0` call depth within a single `WASIp2` execution.
+/// Maximum nested `askel:tools/compose@0.1.0` call depth within a single `WASIp2` execution.
 pub const MAX_COMPOSE_DEPTH: u32 = 8;
 
 /// Capability-scoped direct `WASIp2`-to-`WASIp2` functional composition broker (`V50`).
@@ -89,10 +89,10 @@ pub trait ToolComposer: Send + Sync {
     ) -> Result<(Vec<u8>, u64), String>;
 }
 
-/// Maximum single slice read (`4 MiB`) returned by `crucible:blobs/cas@0.1.0::get`.
+/// Maximum single slice read (`4 MiB`) returned by `askel:blobs/cas@0.1.0::get`.
 pub const MAX_CAS_READ_BYTES: u32 = 4 * 1024 * 1024;
 
-/// Pure content-addressed read-only blob store (`crucible:blobs/cas@0.1.0`, `V54`).
+/// Pure content-addressed read-only blob store (`askel:blobs/cas@0.1.0`, `V54`).
 ///
 /// Preserves strict functional purity (`0` `wasi:filesystem`, `0` path discovery, `0` mutation):
 /// a `WASIp2` component can only query byte length (`req = []` -> 8-byte LE `u64`) or read
@@ -169,7 +169,7 @@ impl ProcessMapsAudit {
 }
 
 /// Inspect `/proc/self/maps` empirically to verify `W^X` (`0` `rwxp`), `0` `libcuda.so`, and
-/// `0` `libpython*` inside the resident `crucible-runtime` address space.
+/// `0` `libpython*` inside the resident `askel-runtime` address space.
 pub fn inspect_proc_self_maps() -> Result<ProcessMapsAudit, String> {
     let maps = fs::read_to_string("/proc/self/maps")
         .map_err(|e| format!("failed to read /proc/self/maps: {e}"))?;
@@ -654,7 +654,7 @@ impl Wasip2Sandbox {
     }
 
     /// Instantiate and execute a precompiled WASIp2 component with an optional capability-granted
-    /// [`HwBusCapability`] handle (`None` denies all `crucible:hw/bus` calls with `CapabilityDenied`).
+    /// [`HwBusCapability`] handle (`None` denies all `askel:hw/bus` calls with `CapabilityDenied`).
     pub fn run_tool_with_hw_bus(
         &self,
         name: &str,

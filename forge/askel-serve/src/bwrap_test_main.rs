@@ -139,7 +139,7 @@ fn select_cargo(channel: &Option<String>) -> Result<(String, String), String> {
 }
 
 fn run_selfcheck() -> Result<(), String> {
-    // Prefer the caller's working directory when it is a crucible workspace root
+    // Prefer the caller's working directory when it is a askel workspace root
     // (so a copied binary tests the clone it is invoked in), falling back to the
     // build-time manifest location (<root>/forge/askel-serve -> two parents up).
     let cwd_root = std::env::current_dir()

@@ -111,7 +111,7 @@ fn spawn_v11_server(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("spawn crucible-runtime serve failed: {e}"))?;
+        .map_err(|e| format!("spawn askel-runtime serve failed: {e}"))?;
     let pid = child.id();
     let stdout = child.stdout.take().ok_or("missing stdout pipe")?;
     let mut reader = BufReader::new(stdout);
@@ -144,7 +144,7 @@ fn spawn_v11_server(
     let (Some(ep), Some(hz)) = (endpoint, healthz) else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("crucible-runtime serve exited before READY".into());
+        return Err("askel-runtime serve exited before READY".into());
     };
 
     std::thread::spawn(move || {
@@ -482,7 +482,7 @@ pub fn cmd_verify_v11(
     drop(gguf_15);
 
     // =======================================================================
-    // DELIVERABLE 2: Live `crucible-runtime serve` Dual-Bridge + `explore_branches`
+    // DELIVERABLE 2: Live `askel-runtime serve` Dual-Bridge + `explore_branches`
     // =======================================================================
     let srv = spawn_v11_server(model_05b, wasm_path, fieldsmith_url, haven_url, slab_dir)?;
     let srv_pid = srv.pid;
@@ -831,7 +831,7 @@ pub fn cmd_verify_v11(
         ));
     }
 
-    println!("=== Crucible Horizon 3 Stage D / Horizon 4 Readiness Verification (V11) ===");
+    println!("=== Askel Horizon 3 Stage D / Horizon 4 Readiness Verification (V11) ===");
     println!(
         "1. Deliverable 1 — PDA JSON + JSON-Schema AVX-512 Decoder (10/10 PASS, 0 parse/schema errors):"
     );

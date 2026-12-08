@@ -140,7 +140,7 @@ pub fn detect_term_gfx_env(explicit: Option<TermGfxProtocol>) -> TermGfxEnv {
 }
 
 /// Returns `true` when automatic inline graphics in chat turns have not been disabled via
-/// `ASKEL_TERM_GFX=off|0|none` (`CRUCIBLE_TERM_GFX` fallback).
+/// `ASKEL_TERM_GFX=off|0|none` (`ASKEL_TERM_GFX` fallback).
 pub fn inline_chat_gfx_enabled() -> bool {
     match crate::askel_env("TERM_GFX") {
         Ok(v) => !matches!(
@@ -501,7 +501,7 @@ pub fn encode_terminal_frame(
 }
 
 /// Emit a one-shot inline graphic directly to `stdout` when `stdout` is an interactive TTY and
-/// `CRUCIBLE_TERM_GFX != off` (used by `invoke_shared_wasm_tool` so `P6` plots appear inline in
+/// `ASKEL_TERM_GFX != off` (used by `invoke_shared_wasm_tool` so `P6` plots appear inline in
 /// Haven/Mutiny scrollback without bloating the model's KV+SSM cache).
 pub fn maybe_emit_inline_chat_ppm(width: u32, height: u32, rgb: &[u8]) -> bool {
     if !inline_chat_gfx_enabled() || !io::stdout().is_terminal() {
@@ -1387,7 +1387,7 @@ mod tests {
         );
 
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("crucible-v44-gfx-{}-{id}", std::process::id()));
+        let dir = env::temp_dir().join(format!("askel-v44-gfx-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = WasmToolStore::open(dir.join("tools")).unwrap();
 

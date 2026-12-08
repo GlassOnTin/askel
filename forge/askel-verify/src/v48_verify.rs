@@ -1,5 +1,5 @@
-//! Crucible V48 Verification: Native `mmproj` (`qwen3vl_merger`) Vision Transformer, 2D `IMRoPE`,
-//! and Automatic Closed-Loop `PPM P6` Visual Self-Attention (`crucible-v48-verify`).
+//! Askel V48 Verification: Native `mmproj` (`qwen3vl_merger`) Vision Transformer, 2D `IMRoPE`,
+//! and Automatic Closed-Loop `PPM P6` Visual Self-Attention (`askel-v48-verify`).
 //!
 //! Empirically verifies:
 //! - Gate 1 (`0 MiB` VRAM, CPU-CI safe): 2D `IMRoPE` (`[11, 11, 10, 0]`) delta parity (`< 1e-5`),
@@ -812,9 +812,9 @@ fn main() -> Result<(), String> {
     } else {
         "Live Single-5090 Qwen4 + mmproj-BF16 Closed-Loop Visual Self-Attention"
     };
-    println!("=== Crucible V48 Verification (mode={mode_label}) ===");
+    println!("=== Askel V48 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v48-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v48-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

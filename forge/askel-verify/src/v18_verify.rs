@@ -1,18 +1,18 @@
-//! Crucible Horizon 4 Daily-Driver Gate Verifier (`crucible-v18-verify`, Deliverable 2).
+//! Askel Horizon 4 Daily-Driver Gate Verifier (`askel-v18-verify`, Deliverable 2).
 //!
-//! Spawns real resident `crucible-serve --bind 127.0.0.1:18791 --gpus 0,1 --max-ctx 4096`
+//! Spawns real resident `askel-serve --bind 127.0.0.1:18791 --gpus 0,1 --max-ctx 4096`
 //! (`125B` `Qwen3.8-Flash-Next` on Dual-5090 `01:00.0` + `19:00.0`, leaving `0000:49:00.0` = `0 MiB`),
 //! then proves empirically against REAL `$HOME/.local/bin/claude` (`2.1.291`):
 //! - **Test 2A (Simple Turn):** Real `claude` CLI pointed at `http://127.0.0.1:18791` -> exit `0` + `"Paris"`.
 //! - **Test 2B (Multi-Turn `Read` Tool-Use Loop + `O(1)` CoW `36×SSM + 12×KV` Prefix Hit):**
-//!   Writes `/tmp/crucible-v18-canary.txt` (`CRUCIBLE-CANARY-7492-AL6061`), invokes real `claude`
-//!   (`--allowedTools Read`), verifies `crucible-serve` emits a real Anthropic `tool_use` (`Read`),
-//!   `claude` returns `tool_result` on Turn 2, Turn 2 hits `crucible-serve`'s `O(1)` CoW prefix
+//!   Writes `/tmp/askel-v18-canary.txt` (`ASKEL-CANARY-7492-AL6061`), invokes real `claude`
+//!   (`--allowedTools Read`), verifies `askel-serve` emits a real Anthropic `tool_use` (`Read`),
+//!   `claude` returns `tool_result` on Turn 2, Turn 2 hits `askel-serve`'s `O(1)` CoW prefix
 //!   cache (`prefix_cache_hit_tokens > 0`, `cow_fork_us < 1000`), and `claude` exits `0` outputting
-//!   `CRUCIBLE-CANARY-7492-AL6061`!
+//!   `ASKEL-CANARY-7492-AL6061`!
 //! - **Test 2C (OpenAI `/v1/chat/completions` Streaming SSE + `/slots` + `/v1/models`):**
 //!   Verifies `/slots`, `/v1/models`, and incremental OpenAI SSE chunks + `[DONE]`.
-//! - **Graceful `SIGTERM` Shutdown + `0 MiB` VRAM Check:** Sends `SIGTERM` to `crucible-serve`,
+//! - **Graceful `SIGTERM` Shutdown + `0 MiB` VRAM Check:** Sends `SIGTERM` to `askel-serve`,
 //!   waits for exit `0`, and verifies `nvidia-smi` = `0 MiB` across ALL 3 RTX 5090s!
 
 use std::fs;
@@ -27,8 +27,8 @@ const SERVE_BIN: &str = "target/release/askel-serve";
 fn claude_bin() -> &'static str { askel_verify::home_static(".local/bin/claude") }
 const BIND_ADDR: &str = "127.0.0.1:18791";
 const BASE_URL: &str = "http://127.0.0.1:18791";
-const CANARY_PATH: &str = "/tmp/crucible-v18-canary.txt";
-const CANARY_TOKEN: &str = "CRUCIBLE-CANARY-7492-AL6061";
+const CANARY_PATH: &str = "/tmp/askel-v18-canary.txt";
+const CANARY_TOKEN: &str = "ASKEL-CANARY-7492-AL6061";
 
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -56,7 +56,7 @@ impl ServerGuard {
                     if Instant::now() >= deadline {
                         let _ = c.kill();
                         let _ = c.wait();
-                        return Err("crucible-serve did not exit cleanly within 20 s of SIGTERM".into());
+                        return Err("askel-serve did not exit cleanly within 20 s of SIGTERM".into());
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -122,7 +122,7 @@ fn wait_for_health(timeout_secs: u64) -> Result<Value, String> {
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "timed out waiting {timeout_secs} s for crucible-serve /health on {BASE_URL}"
+                "timed out waiting {timeout_secs} s for askel-serve /health on {BASE_URL}"
             ));
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -139,25 +139,25 @@ fn fetch_health() -> Result<Value, String> {
 
 fn main() -> Result<(), String> {
     println!("======================================================================");
-    println!("Crucible Horizon 4 Daily-Driver Gate Verifier (V18 Deliverable 2)");
+    println!("Askel Horizon 4 Daily-Driver Gate Verifier (V18 Deliverable 2)");
     println!("======================================================================");
 
     if !Path::new(SERVE_BIN).is_file() {
-        return Err(format!("missing {SERVE_BIN}; build crucible-serve --release first"));
+        return Err(format!("missing {SERVE_BIN}; build askel-serve --release first"));
     }
     if !Path::new(claude_bin()).is_file() {
         return Err(format!("missing real claude binary at {}", claude_bin()));
     }
 
     // Write empty MCP config so `claude` does not load 9 external MCP servers
-    let mcp_cfg = "/tmp/crucible-v18-empty-mcp.json";
+    let mcp_cfg = "/tmp/askel-v18-empty-mcp.json";
     fs::write(mcp_cfg, r#"{"mcpServers":{}}"#)
         .map_err(|e| format!("write {mcp_cfg}: {e}"))?;
     fs::write(CANARY_PATH, format!("{CANARY_TOKEN}\n"))
         .map_err(|e| format!("write {CANARY_PATH}: {e}"))?;
 
-    // 1. Spawn resident `crucible-serve` WITHOUT setting CUDA_VISIBLE_DEVICES in parent env
-    //    (proves `crucible-serve` itself isolates `0,1` and leaves `0000:49:00.0` untouched at `0 MiB`!)
+    // 1. Spawn resident `askel-serve` WITHOUT setting CUDA_VISIBLE_DEVICES in parent env
+    //    (proves `askel-serve` itself isolates `0,1` and leaves `0000:49:00.0` untouched at `0 MiB`!)
     let t_boot = Instant::now();
     let child = Command::new(SERVE_BIN)
         .env_remove("CUDA_VISIBLE_DEVICES")
@@ -172,16 +172,16 @@ fn main() -> Result<(), String> {
     let health0 = wait_for_health(120)?;
     let boot_s = t_boot.elapsed().as_secs_f64();
     println!(
-        "[Boot] crucible-serve READY in {:.2} s on {} | health={}",
+        "[Boot] askel-serve READY in {:.2} s on {} | health={}",
         boot_s, BASE_URL, health0
     );
 
-    // Verify 0000:49:00.0 is strictly 0 MiB even while crucible-serve is live!
+    // Verify 0000:49:00.0 is strictly 0 MiB even while askel-serve is live!
     let live_gpus = query_nvidia_smi_vram()?;
     for (bdf, name, mib) in &live_gpus {
         println!("  [Live VRAM] {bdf} ({name}) = {mib} MiB");
         if bdf.ends_with(":49:00.0") && *mib != 0 {
-            return Err(format!("0000:49:00.0 was touched while crucible-serve ran ({mib} MiB != 0)"));
+            return Err(format!("0000:49:00.0 was touched while askel-serve ran ({mib} MiB != 0)"));
         }
     }
 
@@ -213,8 +213,8 @@ fn main() -> Result<(), String> {
     let t_2a = Instant::now();
     let out_2a = Command::new(claude_bin())
         .env("ANTHROPIC_BASE_URL", BASE_URL)
-        .env("ANTHROPIC_API_KEY", "crucible-local")
-        .env("ANTHROPIC_AUTH_TOKEN", "crucible-local")
+        .env("ANTHROPIC_API_KEY", "askel-local")
+        .env("ANTHROPIC_AUTH_TOKEN", "askel-local")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDE_CODE_DISABLE_ARTIFACT", "1")
         .stdin(Stdio::null())
@@ -257,8 +257,8 @@ fn main() -> Result<(), String> {
     let t_2b = Instant::now();
     let out_2b = Command::new(claude_bin())
         .env("ANTHROPIC_BASE_URL", BASE_URL)
-        .env("ANTHROPIC_API_KEY", "crucible-local")
-        .env("ANTHROPIC_AUTH_TOKEN", "crucible-local")
+        .env("ANTHROPIC_API_KEY", "askel-local")
+        .env("ANTHROPIC_AUTH_TOKEN", "askel-local")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDE_CODE_DISABLE_ARTIFACT", "1")
         .stdin(Stdio::null())
@@ -274,7 +274,7 @@ fn main() -> Result<(), String> {
             "--disallowed-tools",
             "WebSearch,WebFetch",
             "-p",
-            "Use the Read tool to read /tmp/crucible-v18-canary.txt and reply with the exact token inside.",
+            "Use the Read tool to read /tmp/askel-v18-canary.txt and reply with the exact token inside.",
         ])
         .output()
         .map_err(|e| format!("failed to run real claude (2B): {e}"))?;
@@ -392,9 +392,9 @@ fn main() -> Result<(), String> {
     let _ = fs::remove_file(mcp_cfg);
     let _ = fs::remove_file(CANARY_PATH);
     let rc = guard.shutdown_and_wait()?;
-    println!("\n[Shutdown] crucible-serve SIGTERM exit_code={rc}");
+    println!("\n[Shutdown] askel-serve SIGTERM exit_code={rc}");
     if rc != 0 {
-        return Err(format!("crucible-serve exited non-zero on SIGTERM: {rc}"));
+        return Err(format!("askel-serve exited non-zero on SIGTERM: {rc}"));
     }
 
     let post_gpus = query_nvidia_smi_vram()?;

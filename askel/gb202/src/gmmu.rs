@@ -10,7 +10,7 @@
 //!
 //! All page-table pages live in identity-mapped guest DMA RAM (`SYSMEM_COH`),
 //! so any physical address stored in a PDE is directly dereferenceable as a
-//! virtual pointer inside the Crucible kernel.
+//! virtual pointer inside the Askel kernel.
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};

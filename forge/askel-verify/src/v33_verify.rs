@@ -1,6 +1,6 @@
-//! Crucible V33 Canonical Verification Harness (`crucible-v33-verify`).
+//! Askel V33 Canonical Verification Harness (`askel-v33-verify`).
 //!
-//! Verifies Route A (`BAREMETAL_GATES.md` Stage 0) reversible GRUB + systemd
+//! Verifies Route A (`docs/baremetal-gates.md` Stage 0) reversible GRUB + systemd
 //! `askel.target` appliance tooling with ZERO `sudo`, ZERO real `/etc` writes,
 //! and ZERO GPU usage (`CUDA_VISIBLE_DEVICES=""`):
 //! - Gate 1: Live `boot-install --dry-run` passes `systemd-analyze verify` (`0` errors,
@@ -41,7 +41,7 @@ fn run() -> Result<(), String> {
         }
     }
 
-    println!("=== Crucible V33 Route A Reversible GRUB/systemd Verification (Zero sudo, Zero GPU) ===");
+    println!("=== Askel V33 Route A Reversible GRUB/systemd Verification (Zero sudo, Zero GPU) ===");
 
     // Gate 1: Live dry-run validation
     let (rc1, out1, err1) = run_host(&[
@@ -91,7 +91,7 @@ fn run() -> Result<(), String> {
     );
 
     // Gate 2: Full staged install -> status -> validate staged files -> uninstall -> zero residue
-    let stage_root = env::temp_dir().join(format!("crucible-v33-stage-{}", process::id()));
+    let stage_root = env::temp_dir().join(format!("askel-v33-stage-{}", process::id()));
     let _ = fs::remove_dir_all(&stage_root);
     fs::create_dir_all(&stage_root)
         .map_err(|e| format!("mkdir {}: {e}", stage_root.display()))?;

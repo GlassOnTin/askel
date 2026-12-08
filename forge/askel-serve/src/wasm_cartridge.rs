@@ -1113,7 +1113,7 @@ mod tests {
     #[test]
     fn signed_cartridge_transitive_compose_cas_tamper_and_cross_store_import() {
         let base = std::env::temp_dir().join(format!(
-            "crucible-v56-crb-unit-{}",
+            "askel-v56-crb-unit-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);

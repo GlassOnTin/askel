@@ -1,4 +1,4 @@
-//! Crucible V25 Pre-Registered Empirical Verification Suite (`crucible-v25-verify`).
+//! Askel V25 Pre-Registered Empirical Verification Suite (`askel-v25-verify`).
 //!
 //! Executes all three V25 gates in ONE canonical authoritative run (`run_id`):
 //! - **Gate 1 (Zero-GPU CPU Laptop Mode, `CUDA_VISIBLE_DEVICES=""`):**
@@ -7,11 +7,11 @@
 //!     `0.000e0` logit restoration + `UntrustedExternal` blocked by `artifacts/agent-orchestrator.wasm`,
 //!   - Sub-fork `ws/alpha@exp` + `diff` + `rollback` + taint-blocked `promote`,
 //!   - Cross-process NVMe cold wake (`--cpu-wake-child`) proving `0.000e0` parity + 1-byte tamper rejection,
-//!   - Live scripted `crucible-mux --backend cpu --auto-save` CLI round-trip (`0 MiB` GPU VRAM).
-//! - **Gate 2 (`WASIp2` `agent-orchestrator.wasm` Audit + Live Scripted `crucible-mux --backend gpu` E2E):**
+//!   - Live scripted `askel-mux --backend cpu --auto-save` CLI round-trip (`0 MiB` GPU VRAM).
+//! - **Gate 2 (`WASIp2` `agent-orchestrator.wasm` Audit + Live Scripted `askel-mux --backend gpu` E2E):**
 //!   - Static audit (`0` net/FS imports, `rwxp = 0`), `5/5` policy probes (taint, immutable, path traversal,
 //!     valid multi-tool), `< 100 us` warm median across 50 runs,
-//!   - Real scripted `crucible-mux --backend gpu --auto-save` sessions on `01:00.0` + `19:00.0` testing
+//!   - Real scripted `askel-mux --backend gpu --auto-save` sessions on `01:00.0` + `19:00.0` testing
 //!     `open`, `list`, `switch`, `fork`, `diff`, `rollback`, `promote` (Clean PASS + UntrustedExternal DENIED),
 //!     `save`, `quit` auto-save, and re-launch auto-load (`0 MiB` on all 3 GPUs post-exit).
 //! - **Gate 3 (Solve 2-Bug `7,937`-LOC `fieldsmith-mesh-hard-canary` + 3 Hard Multi-Bug Crates):**
@@ -191,10 +191,10 @@ fn run_cpu_wake_child(snap_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(&tamper_dir).map_err(|e| e.to_string())?;
     fs::copy(snap_dir.join("ledger.jsonl"), tamper_dir.join("ledger.jsonl"))
         .map_err(|e| e.to_string())?;
-    let mut raw = fs::read(snap_dir.join("state.cruccpu")).map_err(|e| e.to_string())?;
+    let mut raw = fs::read(snap_dir.join("state.asklcpu")).map_err(|e| e.to_string())?;
     let last = raw.len() - 1;
     raw[last] ^= 0x01;
-    fs::write(tamper_dir.join("state.cruccpu"), &raw).map_err(|e| e.to_string())?;
+    fs::write(tamper_dir.join("state.asklcpu"), &raw).map_err(|e| e.to_string())?;
     let res = mgr.wake_workspace_from_nvme(
         "ws/tamper",
         snap_dir.join("ws_alpha"),
@@ -225,7 +225,7 @@ fn run_cpu_wake_child(snap_dir: &Path) -> Result<(), String> {
 /// never touched and all 3 GPUs stay strictly at `0 MiB`!
 fn run_cpu_gate1() -> Result<(), String> {
     assert_all_gpus_zero("cpu-gate1-start")?;
-    let base = PathBuf::from("/tmp/crucible-v25-cpu-gate1");
+    let base = PathBuf::from("/tmp/askel-v25-cpu-gate1");
     let _ = fs::remove_dir_all(&base);
     let alpha_dir = base.join("ws_alpha");
     let beta_dir = base.join("ws_beta");
@@ -347,7 +347,7 @@ fn run_cpu_gate1() -> Result<(), String> {
         return Err("Gate 1 CPU cold-wake child failed".into());
     }
 
-    // Live CLI test of `crucible-mux --backend cpu --auto-save` under CUDA_VISIBLE_DEVICES=""!
+    // Live CLI test of `askel-mux --backend cpu --auto-save` under CUDA_VISIBLE_DEVICES=""!
     let mux_bin = Path::new("./target/release/askel-mux");
     let auto_dir = base.join("cli_autosave");
     let script1 = base.join("cpu_s1.mux");
@@ -378,10 +378,10 @@ fn run_cpu_gate1() -> Result<(), String> {
             &script1.to_string_lossy(),
         ])
         .output()
-        .map_err(|e| format!("run crucible-mux cpu s1: {e}"))?;
+        .map_err(|e| format!("run askel-mux cpu s1: {e}"))?;
     if !c1.status.success() {
         return Err(format!(
-            "crucible-mux --backend cpu session 1 failed: {}",
+            "askel-mux --backend cpu session 1 failed: {}",
             String::from_utf8_lossy(&c1.stderr)
         ));
     }
@@ -400,15 +400,15 @@ fn run_cpu_gate1() -> Result<(), String> {
             &script2.to_string_lossy(),
         ])
         .output()
-        .map_err(|e| format!("run crucible-mux cpu s2: {e}"))?;
+        .map_err(|e| format!("run askel-mux cpu s2: {e}"))?;
     let c2_stdout = String::from_utf8_lossy(&c2.stdout);
     if !c2.status.success() || !c2_stdout.contains("AUTO-LOAD [cpu]: restored 3 workspace(s)") {
         return Err(format!(
-            "crucible-mux --backend cpu auto-load failed: stdout={c2_stdout} stderr={}",
+            "askel-mux --backend cpu auto-load failed: stdout={c2_stdout} stderr={}",
             String::from_utf8_lossy(&c2.stderr)
         ));
     }
-    println!("  Live CLI `crucible-mux --backend cpu --auto-save`: session 1 saved 3 workspaces -> session 2 auto-loaded 3 workspaces (0 MiB GPU VRAM)");
+    println!("  Live CLI `askel-mux --backend cpu --auto-save`: session 1 saved 3 workspaces -> session 2 auto-loaded 3 workspaces (0 MiB GPU VRAM)");
     assert_all_gpus_zero("cpu-gate1-exit")?;
     let _ = fs::remove_dir_all(&base);
     Ok(())
@@ -436,14 +436,14 @@ fn main() -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let crucible_rev = git_rev_short(".");
+    let askel_rev = git_rev_short(".");
     let model_sha = sha256_file_head4m(Path::new(default_model_125b()))?;
     let model_sha_hex = digest_to_hex(&model_sha);
     let cubin_sha = sha256_file_full(Path::new(DEFAULT_CUBIN_PATH))?;
 
-    println!("=== CRUCIBLE V25 AGPL-3.0 PRODUCT RC VERIFICATION (run_id={run_id}) ===");
+    println!("=== ASKEL V25 AGPL-3.0 PRODUCT RC VERIFICATION (run_id={run_id}) ===");
     println!(
-        "Pinned provenance: crucible_rev={crucible_rev} model125b_head4m={}.. cubin_sha256={}.. gpus=01:00.0+19:00.0(49:00.0=0MiB) cgroup=MemoryMax=16G",
+        "Pinned provenance: askel_rev={askel_rev} model125b_head4m={}.. cubin_sha256={}.. gpus=01:00.0+19:00.0(49:00.0=0MiB) cgroup=MemoryMax=16G",
         &model_sha_hex[..16],
         &cubin_sha[..16]
     );
@@ -469,9 +469,9 @@ fn main() -> Result<(), String> {
     assert_all_gpus_zero("post-gate1")?;
 
     // =========================================================================
-    // Gate 2 (Deliverables 2 & 3): Rebuilt WASIp2 Audit + Scripted GPU `crucible-mux` E2E
+    // Gate 2 (Deliverables 2 & 3): Rebuilt WASIp2 Audit + Scripted GPU `askel-mux` E2E
     // =========================================================================
-    println!("\n[Gate 2] Rebuilt `artifacts/agent-orchestrator.wasm` Audit + Live Scripted `crucible-mux --backend gpu` E2E...");
+    println!("\n[Gate 2] Rebuilt `artifacts/agent-orchestrator.wasm` Audit + Live Scripted `askel-mux --backend gpu` E2E...");
     let wasm_path = WasmTurnOrchestrator::default_wasm_path();
     let orch = WasmTurnOrchestrator::load(&wasm_path)?;
     let maps = WasmTurnOrchestrator::proc_maps_audit()?;
@@ -518,8 +518,8 @@ fn main() -> Result<(), String> {
         return Err("Gate 2 WASIp2 audit/policy/latency failed".into());
     }
 
-    // Scripted live GPU `crucible-mux --backend gpu --auto-save` E2E test on 01:00.0 + 19:00.0!
-    let mux_base = PathBuf::from("/tmp/crucible-v25-gpu-mux-e2e");
+    // Scripted live GPU `askel-mux --backend gpu --auto-save` E2E test on 01:00.0 + 19:00.0!
+    let mux_base = PathBuf::from("/tmp/askel-v25-gpu-mux-e2e");
     let _ = fs::remove_dir_all(&mux_base);
     let clean_ws = mux_base.join("ws_clean");
     let untrusted_ws = mux_base.join("ws_untrusted");
@@ -572,7 +572,7 @@ fn main() -> Result<(), String> {
             &s1.to_string_lossy(),
         ])
         .output()
-        .map_err(|e| format!("run crucible-mux gpu s1: {e}"))?;
+        .map_err(|e| format!("run askel-mux gpu s1: {e}"))?;
     let s1_out = String::from_utf8_lossy(&g2_s1.stdout);
     if !g2_s1.status.success() || !s1_out.contains("AUTO-SAVE [gpu]: persisted 3 workspace(s)") {
         return Err(format!(
@@ -601,7 +601,7 @@ fn main() -> Result<(), String> {
             &s2.to_string_lossy(),
         ])
         .output()
-        .map_err(|e| format!("run crucible-mux gpu s2: {e}"))?;
+        .map_err(|e| format!("run askel-mux gpu s2: {e}"))?;
     let s2_out = String::from_utf8_lossy(&g2_s2.stdout);
     if !g2_s2.status.success()
         || !s2_out.contains("AUTO-LOAD [gpu]: restored 3 workspace(s)")
@@ -632,7 +632,7 @@ fn main() -> Result<(), String> {
             "ws/untrusted",
         ])
         .output()
-        .map_err(|e| format!("run crucible-mux gpu neg: {e}"))?;
+        .map_err(|e| format!("run askel-mux gpu neg: {e}"))?;
     let neg_err = String::from_utf8_lossy(&g2_neg.stderr);
     let untrusted_cli_denied = !g2_neg.status.success() && neg_err.contains("TaintEscalationDenied");
     if !untrusted_cli_denied {
@@ -642,7 +642,7 @@ fn main() -> Result<(), String> {
         ));
     }
     println!(
-        "  Live scripted `crucible-mux --backend gpu --auto-save`: s1 saved 3 ws -> s2 auto-loaded 3 ws + diff + promote Clean OK -> promote UntrustedExternal DENIED (TaintEscalationDenied)"
+        "  Live scripted `askel-mux --backend gpu --auto-save`: s1 saved 3 ws -> s2 auto-loaded 3 ws + diff + promote Clean OK -> promote UntrustedExternal DENIED (TaintEscalationDenied)"
     );
     assert_all_gpus_zero("post-gate2")?;
     let _ = fs::remove_dir_all(&mux_base);
@@ -758,7 +758,7 @@ fn main() -> Result<(), String> {
 
         let traj_path = Path::new("forge/trajectories/horizon4-v25-product-rc.jsonl");
         let traj_summary =
-            emit_and_validate_v24_trajectories(traj_path, &crucible_rev, &cubin_sha, &outcomes)?;
+            emit_and_validate_v24_trajectories(traj_path, &askel_rev, &cubin_sha, &outcomes)?;
         println!(
             "  Contract #4 trajectories: {} -> {traj_summary}",
             traj_path.display()

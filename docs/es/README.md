@@ -5,7 +5,7 @@ Como Haskell, para LLMs funcionales. Tiempo de ejecución mínimo para modelos d
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
-  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-orange?style=flat-square" alt="License: AGPL-3.0" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
@@ -102,20 +102,25 @@ askel ui --root <tool>
 Linux (`x86_64` y `aarch64`), macOS (`aarch64` Apple Silicon) y Windows (`x86_64`), desde el código fuente:
 
 ```sh
-# Install git and rustup first.
-# Optional on Linux: bubblewrap for namespace-contained cargo test.
+# Option A: Prebuilt release binary on Linux (x86_64/aarch64) or macOS (Apple Silicon):
+curl -fsSL https://raw.githubusercontent.com/GlassOnTin/askel/main/install.sh | sh
+
+# Option B: Build from source on Linux, macOS, or Windows (install git and rustup 1.97.1 first):
 git clone https://github.com/GlassOnTin/askel.git
 cd askel
 cargo build --release --bin askel
 export PATH="$PWD/target/release:$PATH"
-askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
+
+# Verify and pull a local model matching your hardware:
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour (0 MiB RAM/VRAM weights)
 askel doctor              # check Tier 1-3 readiness on this machine
 askel models
-askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
+# askel pull qwen4        # ~24 GB VRAM (35B-A3B MoE shown in the recorded GPU session)
 askel --auto
 ```
 
-Para desplegar sin un compilador Rust en los hosts objetivo, empaqueta un tarball con `./host/package-release.sh` o instala una versión etiquetada de GitHub Release mediante `./install.sh` en Linux y macOS, o el archivo `.zip` en Windows.
+Etiquetado `v*` GitHub Releases publica archivos precompilados y `SHA256SUMS.txt` para Linux (`x86_64`, `aarch64`), macOS (`aarch64`) y Windows (`x86_64` `.zip`; verifique con `Get-FileHash -Algorithm SHA256` contra `SHA256SUMS.txt`). `install.sh` verifica los digestos SHA-256 antes de la extracción (`--version v0.1.0` fija una etiqueta exacta), y `./host/package-release.sh` empaqueta tarballs offline sin requerir `rustc` en los hosts de destino.
 
 Askel incluye una Orquesta Inicial `WASIp2` de 9 herramientas y compila los componentes `.wasm` `fn:`, `pipe:`, `stream:`, `shader:`, `html:` y `svg:` en proceso con `0` `rustc`. El `rustc` host `wasm32-wasip2` solo es necesario para herramientas Rust `.wasm` de estilo crate personalizadas.
 
@@ -150,4 +155,4 @@ Para mejorar una redacción o iniciar un nuevo idioma sin una compilación local
 - **Confianza en el cartucho:** `askel unpack <file.ask>` verifica integridad `ML-DSA-65` + SHA-256, rechaza claves externas desconocidas por defecto (`UntrustedAuthor`; pasa `--trust-pubkey <64hex>`), reproduce todas las pruebas incluidas con `hw_bus = None` y nunca concede acceso ambientado al hardware. El acceso al hardware sigue siendo explícito en tiempo de ejecución.
 - **Límite de licencia:** El runtime host de Askel es `AGPL-3.0-or-later`. Las herramientas `.wasm` independientes y los cartuchos `.ask` que construyas e intercambies mediante interfaces estándar `WASIp2` / stdio llevan la licencia que elijas.
 
-Copyright (C) 2026 GlassOnTin. Lee [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verificación V1-V66](../../forge/verification/), [NOTICE](../../NOTICE) y [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Lee [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verificación V1-V66](../../forge/verification/), [NOTICE](../../NOTICE) y [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

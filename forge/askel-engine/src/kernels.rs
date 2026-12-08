@@ -1,4 +1,4 @@
-//! GPU kernel handles, weight layouts, scratch buffers, and telemetry structs for `crucible-engine`.
+//! GPU kernel handles, weight layouts, scratch buffers, and telemetry structs for `askel-engine`.
 
 use std::sync::Arc;
 

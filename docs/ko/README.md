@@ -5,7 +5,7 @@ Haskell처럼 함수형 LLM을 위한 최소 런타임. 하드웨어에 상주�
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
   <a href="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/GlassOnTin/askel/actions/workflows/ci.yml/badge.svg?branch=main" alt="Build" /></a>
-  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-orange?style=flat-square" alt="License: AGPL-3.0" /></a>
+  <a href="../../LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-orange?style=flat-square" alt="License: AGPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-4c566a?style=flat-square" alt="Linux, macOS, Windows" />
   <img src="https://img.shields.io/badge/sandbox-WASIp2-654ff0?style=flat-square&logo=webassembly&logoColor=white" alt="WASIp2" />
   <a href="https://github.com/GlassOnTin/askel/releases"><img src="https://img.shields.io/github/downloads/GlassOnTin/askel/total?style=flat-square&label=downloads&cacheSeconds=3600" alt="Downloads" /></a>
@@ -102,20 +102,25 @@ askel ui --root <tool>
 Linux(`x86_64` 및 `aarch64`), macOS(`aarch64` Apple Silicon), Windows(`x86_64`)에서 소스 빌드:
 
 ```sh
-# Install git and rustup first.
-# Optional on Linux: bubblewrap for namespace-contained cargo test.
+# Option A: Prebuilt release binary on Linux (x86_64/aarch64) or macOS (Apple Silicon):
+curl -fsSL https://raw.githubusercontent.com/GlassOnTin/askel/main/install.sh | sh
+
+# Option B: Build from source on Linux, macOS, or Windows (install git and rustup 1.97.1 first):
 git clone https://github.com/GlassOnTin/askel.git
 cd askel
 cargo build --release --bin askel
 export PATH="$PWD/target/release:$PATH"
-askel tour                # zero-model WASIp2 + QuickCheck + .ask tour
+
+# Verify and pull a local model matching your hardware:
+askel tour                # zero-model WASIp2 + QuickCheck + .ask tour (0 MiB RAM/VRAM weights)
 askel doctor              # check Tier 1-3 readiness on this machine
 askel models
-askel pull qwen2.5-1.5b   # or: askel pull qwen4
+askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
+# askel pull qwen4        # ~24 GB VRAM (35B-A3B MoE shown in the recorded GPU session)
 askel --auto
 ```
 
-대상 호스트에 Rust 컴파일러가 없을 경우 `./host/package-release.sh` 로 tarball을 만들거나, Linux·macOS에서는 `./install.sh` 로 GitHub Release 태그를, Windows에서는 `.zip` 아카이브를 설치하세요.
+`v*` 태그가 붙은 GitHub 릴리스는 Linux(`x86_64`, `aarch64`), macOS(`aarch64`), Windows(`x86_64` `.zip`)용 사전 빌드 아카이브와 `SHA256SUMS.txt`를 제공합니다(`Get-FileHash -Algorithm SHA256`로 `SHA256SUMS.txt`와 확인). `install.sh`는 추출 전에 SHA-256 다이제스트를 검증하고(`--version v0.1.0`으로 정확한 태그를 지정), `./host/package-release.sh`는 대상 호스트에 `rustc`가 없어도 오프라인 tarball을 패키징합니다.
 
 Askel 은 9개의 `WASIp2` 스타터 오케스트라를 제공하며, `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, `svg:` `.wasm` 컴포넌트를 `0` `rustc` 로 인프로세스 컴파일합니다. 커스텀 크레이트형 Rust `.wasm` 도구를 만들 때만 호스트 `rustc` `wasm32-wasip2` 가 필요합니다.
 
@@ -150,4 +155,4 @@ CLI, 인터랙티브 세션, 루프백 UI 인덱스, README는 12개 언어로 �
 - **카트리지 신뢰:** `askel unpack <file.ask>` 은 `ML-DSA-65` + SHA-256 무결성을 검증하고, 기본적으로 외부 키(`UntrustedAuthor`)를 거부하며(`--trust-pubkey <64hex>` 로 허용), 번들된 모든 테스트를 `hw_bus = None` 으로 재실행하고, 환경 하드웨어 접근을 절대 부여하지 않습니다. 하드웨어 접근은 런타임에 명시적으로 허용됩니다.
 - **라이선스 경계:** Askel 호스트 런타임은 `AGPL-3.0-or-later` 입니다. 사용자가 만들고 표준 `WASIp2`/stdio 인터페이스를 통해 교환하는 독립 `.wasm` 도구와 `.ask` 카트리지는 사용자가 선택한 라이선스를 가집니다.
 
-Copyright (C) 2026 GlassOnTin. Read [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE), and [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Read [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE), and [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

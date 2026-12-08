@@ -7,17 +7,20 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
-  # Fast source-level i18n & multilingual README parity gates (Haven strategy:
-  # no Rust toolchain needed, fails in <10s on hardcoded UI strings, missing
-  # locale keys, stale docs/i18n/strings.json export, or README translation drift).
+  # Fast source-level i18n, naming, portability & multilingual README parity gates
+  # (no Rust toolchain needed, fails in <10s on hardcoded UI strings, missing
+  # locale keys, stale docs/i18n/strings.json export, README drift, or legacy names).
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check for hardcoded UI/CLI strings
         run: ./scripts/check-i18n-hardcoded.sh
@@ -30,14 +33,32 @@ jobs:
           python3 scripts/i18n_export.py
           git diff --exit-code -- docs/i18n/strings.json
 
-      - name: Check 12-language README parity and relative links
+      - name: Check 12-language README parity, CONTRIBUTING.md, and example links
         run: python3 scripts/check-readme-i18n.py
+
+      - name: Audit zero legacy codename references and zero hardcoded user home paths
+        run: |
+          LEGACY="cruc""ible"
+          if git grep -in "$LEGACY"; then
+            echo "ERROR: legacy codename reference found in tracked files"
+            exit 1
+          fi
+          if git grep -nE '/home/[a-zA-Z0-9_.-]+'; then
+            echo "ERROR: hardcoded user home path found in tracked files"
+            exit 1
+          fi
 
   verify:
     runs-on: ubuntu-latest
     steps:
+      - name: Reclaim unused preinstalled runner SDK disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/powershell
+          df -h /
+
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install bubblewrap and Pillow (for verify-v20 JPEG check)
         run: |
@@ -52,13 +73,20 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Rebuild agent-orchestrator.wasm, code-outline.wasm, and svg-render.wasm from source and audit WASI imports
+      - name: Rebuild WASIp2 tools from source and audit 0 forbidden WASI imports
         run: |
-          for tool in agent-orchestrator code-outline svg-render; do
+          for entry in \
+            "agent-orchestrator:askel/wasm-tools/agent-orchestrator/Cargo.toml" \
+            "code-outline:askel/wasm-tools/code-outline/Cargo.toml" \
+            "svg-render:askel/wasm-tools/svg-render/Cargo.toml" \
+            "statement-parse:askel/wasm-statement/Cargo.toml"; do
+            tool="${entry%%:*}"
+            manifest="${entry#*:}"
+            dir="$(dirname "${manifest}")"
             RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build" \
-              cargo build --manifest-path "askel/wasm-tools/${tool}/Cargo.toml" \
+              cargo build --manifest-path "${manifest}" \
               --target wasm32-wasip2 --release --locked
-            BUILT="askel/wasm-tools/${tool}/target/wasm32-wasip2/release/${tool}.wasm"
+            BUILT="${dir}/target/wasm32-wasip2/release/${tool}.wasm"
             python3 - "$BUILT" "$tool" <<'PY'
           import sys
           data = open(sys.argv[1], "rb").read()
@@ -70,41 +98,25 @@ jobs:
           print(f"OK: rebuilt {name}.wasm ({len(data)} bytes, 0 net/FS WASI imports)")
           PY
             cp "$BUILT" "artifacts/${tool}.wasm"
+            rm -rf "${dir}/target"
           done
+
+      - name: Run workspace unit tests (--locked)
+        run: |
+          cargo test --workspace --locked
+          rm -rf target/debug
 
       - name: Build release workspace (--locked)
         run: cargo build --release --workspace --locked
 
-      - name: Run workspace unit tests (--locked)
-        run: cargo test --workspace --locked
-
       - name: Run headless bwrap selfcheck
         run: ./target/release/askel-bwrap-test --selfcheck
 
-      - name: Run V45-V65 CPU-safe verification checks
+      - name: Run V45-V66 CPU-safe verification checks
         run: |
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v45-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v46-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v47-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v48-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v49-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v50-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v51-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v52-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v53-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v54-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v55-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v56-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v57-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v58-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v59-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v60-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v61-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v62-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v63-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v64-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v65-verify
-          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v66-verify
+          for v in $(seq 45 66); do
+            CUDA_VISIBLE_DEVICES="" "./target/release/askel-v${v}-verify"
+          done
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
           CUDA_VISIBLE_DEVICES="" ./target/release/askel doctor
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tour --no-gfx
@@ -133,22 +145,11 @@ jobs:
             exit 1
           fi
 
-      - name: Audit source and documentation portability
-        run: |
-          if grep -rnE '/home/[a-zA-Z0-9_.-]+' \
-            forge/askel-serve/src/ \
-            askel/runtime/src/qwen_engine.rs \
-            .github/ \
-            README.md SECURITY.md VISION.md AGENTS.md CLAUDE.md; then
-            echo "ERROR: hardcoded user home path found"
-            exit 1
-          fi
-
   verify-linux-arm64:
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install pinned Rust toolchain
         run: |
@@ -164,13 +165,14 @@ jobs:
           CUDA_VISIBLE_DEVICES="" ./target/release/askel-v65-verify
 
   verify-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install pinned Rust toolchain
         run: |
+          uname -a
           rustup toolchain install 1.97.1 --profile minimal
           rustup default 1.97.1
 
@@ -186,7 +188,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install pinned Rust toolchain
         run: |

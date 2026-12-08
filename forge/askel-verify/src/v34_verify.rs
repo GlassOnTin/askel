@@ -1,4 +1,4 @@
-//! Crucible V34 Verification & Head-to-Head 3× RTX 5090 Benchmark Harness (`crucible-v34-verify`).
+//! Askel V34 Verification & Head-to-Head 3× RTX 5090 Benchmark Harness (`askel-v34-verify`).
 //!
 //! Gate 1 (Correctness & Invariants on 3× RTX 5090):
 //! - `TriQwen4Engine` (`01:00.0` layers `0..16`, `19:00.0` layers `16..32`, `49:00.0` layers `32..48 + LM + MTP`)
@@ -44,7 +44,7 @@ struct Cli {
     n_runs: usize,
     gate1_only: bool,
     skip_llama: bool,
-    bench_crucible_once: Option<PathBuf>,
+    bench_askel_once: Option<PathBuf>,
     bench_llama_once: Option<PathBuf>,
     verify_nvme_wake: Option<(PathBuf, PathBuf)>,
     threads: usize,
@@ -60,7 +60,7 @@ fn parse_cli() -> Result<Cli, String> {
         n_runs: 3,
         gate1_only: false,
         skip_llama: false,
-        bench_crucible_once: None,
+        bench_askel_once: None,
         bench_llama_once: None,
         verify_nvme_wake: None,
         threads: default_moe_threads(),
@@ -106,8 +106,8 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.skip_llama = true;
                 i += 1;
             }
-            "--bench-crucible-once" if i + 1 < args.len() => {
-                cli.bench_crucible_once = Some(PathBuf::from(&args[i + 1]));
+            "--bench-askel-once" if i + 1 < args.len() => {
+                cli.bench_askel_once = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--bench-llama-once" if i + 1 < args.len() => {
@@ -121,9 +121,9 @@ fn parse_cli() -> Result<Cli, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "crucible-v34-verify - V34 3x RTX 5090 TriQwen4Engine verification & llama.cpp benchmark\n\
+                    "askel-v34-verify - V34 3x RTX 5090 TriQwen4Engine verification & llama.cpp benchmark\n\
                      Usage:\n\
-                     \x20 crucible-v34-verify [--model <GGUF>] [--cubin <CUBIN>] [--llama-bin <BIN>] [--n-runs 3] [--gate1-only] [--skip-llama]"
+                     \x20 askel-v34-verify [--model <GGUF>] [--cubin <CUBIN>] [--llama-bin <BIN>] [--n-runs 3] [--gate1-only] [--skip-llama]"
                 );
                 std::process::exit(0);
             }
@@ -543,7 +543,7 @@ fn run_gate1(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(Vec<u32
     let mut engine = ServerEngine::Tri(tri);
     let mut sp = ServerPools::Tri(pools);
 
-    let tmp_root = env::temp_dir().join(format!("crucible-v34-gate1-{}", std::process::id()));
+    let tmp_root = env::temp_dir().join(format!("askel-v34-gate1-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_root);
     let ws_a_dir = tmp_root.join("ws_a");
     let ws_b_dir = tmp_root.join("ws_b");
@@ -724,7 +724,7 @@ fn run_gate1(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(Vec<u32
     Ok((k1_a, k1_b))
 }
 
-fn run_crucible_bench_once(
+fn run_askel_bench_once(
     cli: &Cli,
     model_path: &Path,
     cubin_path: &Path,
@@ -790,7 +790,7 @@ fn run_crucible_bench_once(
     let k2_t2_tps = ((BENCH_DECODE_TOKENS - 1) as f64) / (k2_dec_ms_2 / 1000.0);
 
     let json_line = serde_json::json!({
-        "engine": "crucible-v34-tri",
+        "engine": "askel-v34-tri",
         "prompt_tokens": prompt_ids.len(),
         "decode_tokens": BENCH_DECODE_TOKENS,
         "load_s": load_s,
@@ -926,8 +926,8 @@ fn main() -> Result<(), String> {
     if let Some((ref snap, ref meta)) = cli.verify_nvme_wake {
         return run_nvme_wake_child(&model_path, &cubin_path, snap, meta, cli.threads);
     }
-    if let Some(ref pf) = cli.bench_crucible_once {
-        return run_crucible_bench_once(&cli, &model_path, &cubin_path, pf);
+    if let Some(ref pf) = cli.bench_askel_once {
+        return run_askel_bench_once(&cli, &model_path, &cubin_path, pf);
     }
     if let Some(ref pf) = cli.bench_llama_once {
         return run_llama_bench_once(&cli, &model_path, pf);
@@ -950,7 +950,7 @@ fn main() -> Result<(), String> {
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let (bench_prompt, bench_ids) = build_rust_bench_prompt(&tok)?;
     let prompt_file = env::temp_dir().join(format!(
-        "crucible-v34-bench-prompt-{}.txt",
+        "askel-v34-bench-prompt-{}.txt",
         std::process::id()
     ));
     fs::write(&prompt_file, &bench_prompt).map_err(|e| e.to_string())?;
@@ -964,11 +964,11 @@ fn main() -> Result<(), String> {
     let self_exe = env::current_exe().map_err(|e| e.to_string())?;
     let has_llama = !cli.skip_llama && discover_llama_bin(&cli).is_some();
 
-    let mut cruc_runs: Vec<serde_json::Value> = Vec::new();
+    let mut askel_runs: Vec<serde_json::Value> = Vec::new();
     let mut llama_runs: Vec<serde_json::Value> = Vec::new();
 
     for run_idx in 1..=cli.n_runs {
-        // Crucible alternating turn
+        // Askel alternating turn
         let out_c = Command::new(&self_exe)
             .arg("--model")
             .arg(&model_path)
@@ -976,14 +976,14 @@ fn main() -> Result<(), String> {
             .arg(&cubin_path)
             .arg("--threads")
             .arg(cli.threads.to_string())
-            .arg("--bench-crucible-once")
+            .arg("--bench-askel-once")
             .arg(&prompt_file)
             .output()
-            .map_err(|e| format!("spawn crucible bench run {run_idx}: {e}"))?;
+            .map_err(|e| format!("spawn askel bench run {run_idx}: {e}"))?;
         let sc = String::from_utf8_lossy(&out_c.stdout);
         if !out_c.status.success() {
             return Err(format!(
-                "Crucible bench run {run_idx} failed:\n{}\n{}",
+                "Askel bench run {run_idx} failed:\n{}\n{}",
                 sc,
                 String::from_utf8_lossy(&out_c.stderr)
             ));
@@ -991,7 +991,7 @@ fn main() -> Result<(), String> {
         let line_c = sc
             .lines()
             .find_map(|l| l.strip_prefix("BENCH_JSON:"))
-            .ok_or_else(|| format!("missing BENCH_JSON in crucible run {run_idx}"))?;
+            .ok_or_else(|| format!("missing BENCH_JSON in askel run {run_idx}"))?;
         let jc: serde_json::Value = serde_json::from_str(line_c).map_err(|e| e.to_string())?;
         println!(
             "  [C{run_idx}] load={:.2}s | pp={:.1} tok/s | K=1={:.1} tok/s (hit={:.1}%) | K=2 T1={:.1} tok/s (acc={:.1}%, hit={:.1}%) | K=2 T2={:.1} tok/s (acc={:.1}%, hit={:.1}%) | VRAM={}",
@@ -1007,7 +1007,7 @@ fn main() -> Result<(), String> {
             jc["k2_t2_hit_pct"].as_f64().unwrap_or(0.0),
             jc["vram_mib"],
         );
-        cruc_runs.push(jc);
+        askel_runs.push(jc);
 
         if has_llama {
             let mut cmd_l = Command::new(&self_exe);
@@ -1052,14 +1052,14 @@ fn main() -> Result<(), String> {
 
     let _ = fs::remove_file(&prompt_file);
 
-    let med_c_load = median(cruc_runs.iter().filter_map(|v| v["load_s"].as_f64()).collect());
-    let med_c_pp = median(cruc_runs.iter().filter_map(|v| v["prefill_tps"].as_f64()).collect());
-    let med_c_k1 = median(cruc_runs.iter().filter_map(|v| v["k1_tps"].as_f64()).collect());
-    let med_c_k2_t1 = median(cruc_runs.iter().filter_map(|v| v["k2_t1_tps"].as_f64()).collect());
-    let med_c_k2_t2 = median(cruc_runs.iter().filter_map(|v| v["k2_t2_tps"].as_f64()).collect());
+    let med_c_load = median(askel_runs.iter().filter_map(|v| v["load_s"].as_f64()).collect());
+    let med_c_pp = median(askel_runs.iter().filter_map(|v| v["prefill_tps"].as_f64()).collect());
+    let med_c_k1 = median(askel_runs.iter().filter_map(|v| v["k1_tps"].as_f64()).collect());
+    let med_c_k2_t1 = median(askel_runs.iter().filter_map(|v| v["k2_t1_tps"].as_f64()).collect());
+    let med_c_k2_t2 = median(askel_runs.iter().filter_map(|v| v["k2_t2_tps"].as_f64()).collect());
     println!("\n=== V34 SUMMARY (Medians across N={}) ===", cli.n_runs);
     println!(
-        "  Crucible V34 (3x RTX 5090): load={med_c_load:.2}s | prefill={med_c_pp:.1} tok/s | K=1={med_c_k1:.1} tok/s | K=2 MTP T1={med_c_k2_t1:.1} tok/s | K=2 MTP T2={med_c_k2_t2:.1} tok/s"
+        "  Askel V34 (3x RTX 5090): load={med_c_load:.2}s | prefill={med_c_pp:.1} tok/s | K=1={med_c_k1:.1} tok/s | K=2 MTP T1={med_c_k2_t1:.1} tok/s | K=2 MTP T2={med_c_k2_t2:.1} tok/s"
     );
     if !llama_runs.is_empty() {
         let med_l_load = median(llama_runs.iter().filter_map(|v| v["load_s"].as_f64()).collect());

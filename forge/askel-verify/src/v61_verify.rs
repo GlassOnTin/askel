@@ -1,4 +1,4 @@
-//! Askel V61 Verification (`crucible-v61-verify`):
+//! Askel V61 Verification (`askel-v61-verify`):
 //! Closed Vector Out (`WASIp2 svg_render`) <-> Vector In (`0-VRAM Unlimited-SVG`) Loop:
 //! 1. Verifies pure-Rust `encode_rgb_png` <-> `decode_png_to_rgb` bit-exact roundtrip, Netpbm
 //!    `P6` + PNG `decode_raster_image_bytes`, upgraded `svg-render.wasm` (`<use href="#id"/>` +
@@ -53,7 +53,7 @@ fn locate_askel_bin() -> Result<PathBuf, String> {
             return fs::canonicalize(&p).map_err(|e| e.to_string());
         }
     }
-    Err("could not locate compiled `askel` CLI binary alongside crucible-v61-verify".into())
+    Err("could not locate compiled `askel` CLI binary alongside askel-v61-verify".into())
 }
 
 fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {

@@ -23,6 +23,8 @@ REQUIRED_ANCHORS = [
     "03-rf-signal-chain.md",
     "04-orbital-slingshot-reuse.md",
     "05-multi-model-studios.md",
+    "CONTRIBUTING.md",
+    "SHA256SUMS.txt",
     "askel tour",
     "askel doctor",
     'askel tool find "pcm -> csv"',
@@ -141,11 +143,11 @@ def main() -> int:
                 errors += 1
                 print(f"✖ {rel}: missing switcher back-link to ../../README.md", file=sys.stderr)
 
-    # Also verify every linked example walkthrough in docs/examples/*.md
-    ex_files = sorted((REPO / "docs" / "examples").glob("*.md"))
-    if len(ex_files) < 5:
+    # Also verify CONTRIBUTING.md and every linked example walkthrough in docs/examples/*.md
+    ex_files = [REPO / "CONTRIBUTING.md"] + sorted((REPO / "docs" / "examples").glob("*.md"))
+    if len(ex_files) < 6:
         errors += 1
-        print(f"✖ Expected at least 5 docs/examples/*.md guides, found {len(ex_files)}", file=sys.stderr)
+        print(f"✖ Expected CONTRIBUTING.md + at least 5 docs/examples/*.md guides, found {len(ex_files)}", file=sys.stderr)
     for ex_path in ex_files:
         ex_rel = ex_path.relative_to(REPO)
         ex_text = ex_path.read_text(encoding="utf-8")

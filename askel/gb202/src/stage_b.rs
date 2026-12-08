@@ -1347,7 +1347,7 @@ fn execute_rm_and_gpu<M: MmioBus>(
     invalidate_tlb(bus, rm)?;
 
     let mut fault_params = [0u8; 16];
-    // Real sm_120 kernel (`crucible_fault_trigger`) executes `STG.E` to unmapped
+    // Real sm_120 kernel (`askel_fault_trigger`) executes `STG.E` to unmapped
     // `DELIBERATE_FAULT_VA = 0x0000_00DE_ADBE_EF00`, triggering a real Blackwell
     // GMMU / SM illegal-address fault reported via `RC_TRIGGERED` + `OS_ERROR_LOG`.
     fault_params[0..8].copy_from_slice(&DELIBERATE_FAULT_VA.to_le_bytes());

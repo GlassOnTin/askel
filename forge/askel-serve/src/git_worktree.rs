@@ -1,4 +1,4 @@
-//! Pure-`std` hardened transactional `git worktree` backend for `crucible-mux` (`V28`/`V30`).
+//! Pure-`std` hardened transactional `git worktree` backend for `askel-mux` (`V28`/`V30`).
 //!
 //! Zero external git crates: invokes `/usr/bin/git` (or `git` on `PATH=/usr/bin:/bin`) exclusively
 //! through a single hardened runner (`run_git_raw`):
@@ -727,7 +727,7 @@ mod tests {
 
     #[test]
     fn git_worktree_lifecycle_gitignore_diff_rollback_promote_taint_and_cleanup() {
-        let base = std::env::temp_dir().join(format!("crucible-v28-gt-ut-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("askel-v28-gt-ut-{}", std::process::id()));
         let repo = base.join("parent-repo");
         let wt_clean = base.join("wt-clean");
         let wt_taint = base.join("wt-tainted");
@@ -830,7 +830,7 @@ mod tests {
     #[test]
     fn p0_1_direct_tamper_gitdir_redirect_and_hostile_hooks_fail_closed_zero_execution() {
         let base = std::env::temp_dir().join(format!(
-            "crucible-v30-p01-git-tamper-{}",
+            "askel-v30-p01-git-tamper-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -932,7 +932,7 @@ mod tests {
     #[test]
     fn p0_1_poisoned_inherited_git_env_is_ignored_by_hardened_runner() {
         let base = std::env::temp_dir().join(format!(
-            "crucible-v30-p01-git-env-{}",
+            "askel-v30-p01-git-env-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -974,7 +974,7 @@ mod tests {
     #[test]
     fn p1_dirty_parent_contract_reports_staged_unstaged_untracked_and_excludes_ignored() {
         let base = std::env::temp_dir().join(format!(
-            "crucible-v30-p1-dirty-parent-{}",
+            "askel-v30-p1-dirty-parent-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -1034,7 +1034,7 @@ mod tests {
     #[test]
     fn p1_fail_closed_agent_rollback_poisons_corrupted_worktree_and_blocks_promote() {
         let base = std::env::temp_dir().join(format!(
-            "crucible-v30-rb-fault-{}",
+            "askel-v30-rb-fault-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);

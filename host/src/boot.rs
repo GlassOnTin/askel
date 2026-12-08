@@ -1,4 +1,4 @@
-//! Route A (`V33`, `BAREMETAL_GATES.md` Stage 0): Reversible Thin-Linux GRUB + systemd
+//! Route A (`V33`, `docs/baremetal-gates.md` Stage 0): Reversible Thin-Linux GRUB + systemd
 //! `askel.target` appliance installer, validator, status inspector, and clean uninstaller.
 //!
 //! Pure Rust `std` (zero external crates). Never touches `/etc/grub.d/40_custom`, never alters
@@ -701,7 +701,7 @@ pub fn validate_rendered_artifacts(
 ) -> Result<BootValidationResult, String> {
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = env::temp_dir().join(format!(
-        "crucible-boot-validate-{}-{seq}",
+        "askel-boot-validate-{}-{seq}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -740,7 +740,7 @@ pub fn validate_rendered_artifacts(
                     out_norec.status.code()
                 ));
             }
-            // Also run full graph verify and fail on any Crucible-related error or ordering cycle
+            // Also run full graph verify and fail on any Askel-related error or ordering cycle
             let out_full = Command::new(&sa)
                 .arg("verify")
                 .arg(&t_file)
@@ -1030,7 +1030,7 @@ pub fn run_boot_uninstall(opts: &BootUninstallOptions) -> Result<BootUninstallRe
         }
     }
 
-    // Remove empty crucible.target.wants directory if present
+    // Remove empty askel.target.wants directory if present
     let wants_dir = opts.root_dir.join(REL_WANTS_DIR);
     if !opts.dry_run && wants_dir.is_dir() {
         let _ = fs::remove_dir(&wants_dir);
@@ -1074,7 +1074,7 @@ mod tests {
     fn mk_tmp_dir(tag: &str) -> PathBuf {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let d = env::temp_dir().join(format!(
-            "crucible-v33-boot-{tag}-{}-{seq}",
+            "askel-v33-boot-{tag}-{}-{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&d);
@@ -1095,7 +1095,7 @@ mod tests {
 
         let err = run_boot_install(&BootInstallOptions {
             user: "demo".into(),
-            bin: PathBuf::from("/nonexistent/crucible-missing-bin"),
+            bin: PathBuf::from("/nonexistent/askel-missing-bin"),
             workdir: None,
             model: None,
             gpu: false,

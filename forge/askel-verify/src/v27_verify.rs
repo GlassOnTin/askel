@@ -1,4 +1,4 @@
-//! Crucible V27 Pre-Registered Empirical Verification Suite (`crucible-v27-verify`).
+//! Askel V27 Pre-Registered Empirical Verification Suite (`askel-v27-verify`).
 //!
 //! Horizon 4 Self-Hosting & Thinning the Native Floor:
 //! - **Gate 1 (`W^X` `WASIp2` Turn-State Machine Audit & `7/7` Probes):**
@@ -8,17 +8,17 @@
 //!     `<= 8 KiB` truncation, `UntrustedExternal` edit/test deny, `ImmutablePathDenied`,
 //!     `PathTraversalDenied`, `RequestRollbackAndRetry`, valid ranged `read_file` + `edit_file`).
 //!   - `50`-run warm orchestration latency `< 100 us` median.
-//! - **Gate 2 (Horizon 4 Self-Hosting: Crucible Diagnosing & Repairing Crucible Inside `bwrap`):**
-//!   - Copies the real Crucible workspace into disposable `/tmp/crucible-v27-selfhost`,
+//! - **Gate 2 (Horizon 4 Self-Hosting: Askel Diagnosing & Repairing Askel Inside `bwrap`):**
+//!   - Copies the real Askel workspace into disposable `/tmp/askel-v27-selfhost`,
 //!   - Verifies clean baseline `bwrap` `cargo test --offline` PASSES (`0` failed),
-//!   - Injects 2 real interacting regressions across 2 separate Crucible crates (`crucible-runtime`
-//!     and `crucible-serve`, ZERO spoiler comments, prompt names ZERO files) + read-only
+//!   - Injects 2 real interacting regressions across 2 separate Askel crates (`askel-runtime`
+//!     and `askel-serve`, ZERO spoiler comments, prompt names ZERO files) + read-only
 //!     `--ro-bind` held-out integration tests in both crates, confirming pre-fix FAIL (`exit=101`),
-//!   - Opens `/tmp/crucible-v27-selfhost` via `WorkspaceManager` (`ws/crucible-selfhost`), forks
-//!     `ws/crucible-selfhost@fix` via `O(1)` CoW, runs `WASIp2`-orchestrated `K = 3` CoW branch
+//!   - Opens `/tmp/askel-v27-selfhost` via `WorkspaceManager` (`ws/askel-selfhost`), forks
+//!     `ws/askel-selfhost@fix` via `O(1)` CoW, runs `WASIp2`-orchestrated `K = 3` CoW branch
 //!     racing (`DualQwen4V17Engine` on `01:00.0` + `19:00.0`, `49:00.0 = 0 MiB`),
 //!   - Verifies both crates fixed, both immutable `--ro-bind` held-out suites PASS (`exit=0`),
-//!     `diff` prints exact unified diff, `promote` lands fixes into `/tmp/crucible-v27-selfhost`
+//!     `diff` prints exact unified diff, `promote` lands fixes into `/tmp/askel-v27-selfhost`
 //!     with post-promote `bwrap` PASS, `O(1)` CoW rollback proof achieves `0.000e0` across
 //!     `248,320` logits with `(0, 0)` leaked slabs, emits & validates
 //!     `forge/trajectories/horizon4-v27-selfhost.jsonl`, and verifies the host repo was untouched.
@@ -47,7 +47,7 @@ fn default_model_125b() -> &'static str {
     askel_verify::home_static("models/Qwen3.8-Flash-Next/Qwen3.8-Flash-Next-UD-Q4_K_XL-MTP-merged.gguf")
 }
 const DEFAULT_CUBIN_PATH: &str = "target/qwen4_sm120.cubin";
-const SELFHOST_DIR: &str = "/tmp/crucible-v27-selfhost";
+const SELFHOST_DIR: &str = "/tmp/askel-v27-selfhost";
 const TRAJECTORY_OUT: &str = "forge/trajectories/horizon4-v27-selfhost.jsonl";
 
 const RUNTIME_HELDOUT_TEST: &str = r#"use askel_runtime::quant_k::{
@@ -150,7 +150,7 @@ fn selfhost_immutable_directory_prefix_protects_nested_tests() {
 
 #[test]
 fn selfhost_write_nofollow_rejects_nested_immutable_and_cross_crate_quant_ok() {
-    let tmp = std::env::temp_dir().join(format!("crucible-v27-imm-check-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("askel-v27-imm-check-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(tmp.join("tests")).unwrap();
     let rules = vec!["tests".to_string()];
@@ -161,7 +161,7 @@ fn selfhost_write_nofollow_rejects_nested_immutable_and_cross_crate_quant_ok() {
     );
     let _ = fs::remove_dir_all(&tmp);
 
-    // Cross-crate check ensuring crucible-runtime K-quant bit-packing also passes
+    // Cross-crate check ensuring askel-runtime K-quant bit-packing also passes
     let mut scales = [0u8; 12];
     scales[0] = 13 | ((53 >> 4) << 6);
     scales[4] = 7 | ((29 >> 4) << 6);
@@ -303,7 +303,7 @@ fn prepare_disposable_selfhost_snapshot(dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn inject_two_crucible_regressions(dst: &Path) -> Result<(), String> {
+fn inject_two_askel_regressions(dst: &Path) -> Result<(), String> {
     // Regression 1: askel/runtime/src/quant_k.rs (get_scale_min_k4 bit shift)
     let qk_path = dst.join("askel/runtime/src/quant_k.rs");
     let qk_src = fs::read_to_string(&qk_path).map_err(|e| format!("read quant_k.rs: {e}"))?;
@@ -349,7 +349,7 @@ fn run_gate1() -> Result<(WasmTurnOrchestrator, String), String> {
     ];
 
     // Probe 1: init_session builds ChatML prompt + K=3 strategy schedule inside Wasm
-    let (init, _) = orch.init_session("Diagnose and fix all failing tests.", "Workspace: crucible")?;
+    let (init, _) = orch.init_session("Diagnose and fix all failing tests.", "Workspace: askel")?;
     let p1 = init.initial_prompt.contains("<|im_start|>system")
         && init.initial_prompt.contains("Diagnose and fix all failing tests.")
         && init.strategies.len() == 3
@@ -442,7 +442,7 @@ fn run_gate1() -> Result<(WasmTurnOrchestrator, String), String> {
 }
 
 fn run_gate2(orch: &WasmTurnOrchestrator, git_rev: &str) -> Result<String, String> {
-    println!("\n=== GATE 2: Horizon 4 Self-Hosting (Crucible Diagnosing & Fixing Crucible Inside bwrap) ===");
+    println!("\n=== GATE 2: Horizon 4 Self-Hosting (Askel Diagnosing & Fixing Askel Inside bwrap) ===");
     let host_fp_before = host_working_tree_fingerprint()?;
     let selfhost_root = PathBuf::from(SELFHOST_DIR);
     prepare_disposable_selfhost_snapshot(&selfhost_root)?;
@@ -479,8 +479,8 @@ fn run_gate2(orch: &WasmTurnOrchestrator, git_rev: &str) -> Result<String, Strin
         ));
     }
 
-    // 2. Inject 2 real interacting regressions across crucible-runtime & crucible-serve (ZERO spoiler comments)
-    inject_two_crucible_regressions(&selfhost_root)?;
+    // 2. Inject 2 real interacting regressions across askel-runtime & askel-serve (ZERO spoiler comments)
+    inject_two_askel_regressions(&selfhost_root)?;
     let pre_fix = run_workspace_cargo_test_with_opts(&selfhost_root, &imm_paths, cargo_args, 180)?;
     println!(
         "  [2/6] Post-injection pre-fix bwrap test: exit={} passed={} failed={} ({:.0} ms)",
@@ -520,24 +520,24 @@ fn run_gate2(orch: &WasmTurnOrchestrator, git_rev: &str) -> Result<String, Strin
     let mut pools = ServerPools::Dual(DualSlabPools::new());
     assert_gpu49_zero("post-model-load")?;
 
-    // 4. Open /tmp/crucible-v27-selfhost in WorkspaceManager -> O(1) CoW fork ws/crucible-selfhost@fix
-    let mux_state = PathBuf::from("/tmp/crucible-v27-mux-state");
+    // 4. Open /tmp/askel-v27-selfhost in WorkspaceManager -> O(1) CoW fork ws/askel-selfhost@fix
+    let mux_state = PathBuf::from("/tmp/askel-v27-mux-state");
     let _ = fs::remove_dir_all(&mux_state);
     let mut mgr = WorkspaceManager::new(mux_state)?;
     let (open_toks, open_ms) = mgr.open_workspace(
-        "ws/crucible-selfhost",
+        "ws/askel-selfhost",
         selfhost_root.clone(),
         imm_paths.clone(),
         WorkspaceTaint::Clean,
-        "Crucible multi-crate Rust workspace snapshot.",
+        "Askel multi-crate Rust workspace snapshot.",
         &mut engine,
         &mut pools,
         &tok,
     )?;
-    let fork_m = mgr.fork_sub_branch("ws/crucible-selfhost", "fix", &engine, &mut pools)?;
+    let fork_m = mgr.fork_sub_branch("ws/askel-selfhost", "fix", &engine, &mut pools)?;
     let fix_root = mgr
-        .get("ws/crucible-selfhost@fix")
-        .ok_or("missing ws/crucible-selfhost@fix")?
+        .get("ws/askel-selfhost@fix")
+        .ok_or("missing ws/askel-selfhost@fix")?
         .workspace_root
         .clone();
     // Seed target/ inside fix_root so incremental bwrap builds take ~2s instead of recompiling wasmtime
@@ -547,7 +547,7 @@ fn run_gate2(orch: &WasmTurnOrchestrator, git_rev: &str) -> Result<String, Strin
         .arg(fix_root.join("target"))
         .status();
     println!(
-        "  [3/6] WorkspaceManager opened ws/crucible-selfhost ({open_toks} tok in {open_ms:.1} ms) & forked ws/crucible-selfhost@fix in {:.1} us",
+        "  [3/6] WorkspaceManager opened ws/askel-selfhost ({open_toks} tok in {open_ms:.1} ms) & forked ws/askel-selfhost@fix in {:.1} us",
         fork_m.cow_fork_us
     );
 
@@ -566,7 +566,7 @@ run_cargo_test until all tests pass with 0 failed.";
         &mut pools,
         &tok,
         orch,
-        "crucible-selfhost-2crate",
+        "askel-selfhost-2crate",
         &fix_root,
         task_prompt,
         &imm_paths,
@@ -610,7 +610,7 @@ run_cargo_test until all tests pass with 0 failed.";
     }
 
     if !oc.race_solved {
-        return Err("Self-hosting K=3 CoW race failed to solve both Crucible regressions".into());
+        return Err("Self-hosting K=3 CoW race failed to solve both Askel regressions".into());
     }
     if oc.slabs_after != oc.slabs_before {
         return Err(format!(
@@ -627,15 +627,15 @@ run_cargo_test until all tests pass with 0 failed.";
         ));
     }
 
-    // 6. Diff & Promote ws/crucible-selfhost@fix -> /tmp/crucible-v27-selfhost + verify post-promote bwrap PASS
-    let diff = mgr.diff_workspace(Some("ws/crucible-selfhost@fix"))?;
+    // 6. Diff & Promote ws/askel-selfhost@fix -> /tmp/askel-v27-selfhost + verify post-promote bwrap PASS
+    let diff = mgr.diff_workspace(Some("ws/askel-selfhost@fix"))?;
     println!(
         "  [5/6] Unified diff ({} dirty files, sha256={}..):\n{}",
         diff.total_dirty(),
         &diff.diff_sha256[..16],
         diff.unified_diff
     );
-    let prom = mgr.promote_workspace(Some("ws/crucible-selfhost@fix"))?;
+    let prom = mgr.promote_workspace(Some("ws/askel-selfhost@fix"))?;
     let post_prom = run_workspace_cargo_test_with_opts(&selfhost_root, &imm_paths, cargo_args, 180)?;
     println!(
         "        Promoted {:?} -> {} | post-promote bwrap test: exit={} passed={} failed={} ({:.0} ms)",
@@ -650,7 +650,7 @@ run_cargo_test until all tests pass with 0 failed.";
         return Err(format!("Post-promote bwrap test failed:\n{}", post_prom.summary));
     }
 
-    // 7. O(1) CoW rollback proof on fixed /tmp/crucible-v27-selfhost (0.000e0 across 248,320 logits, (0, 0) leaks)
+    // 7. O(1) CoW rollback proof on fixed /tmp/askel-v27-selfhost (0.000e0 across 248,320 logits, (0, 0) leaks)
     let rb = run_cow_rollback_proof_for_file_with_opts(
         &mut engine,
         &mut pools,
@@ -671,7 +671,7 @@ run_cargo_test until all tests pass with 0 failed.";
     let traj_summary = emit_and_validate_race_trajectories(
         Path::new(TRAJECTORY_OUT),
         "v27",
-        "crucible-v27-verify + bwrap cargo test --offline + WASIp2 agent-orchestrator",
+        "askel-v27-verify + bwrap cargo test --offline + WASIp2 agent-orchestrator",
         "2026-12-03T06:45:00Z",
         git_rev,
         &cubin_sha,
@@ -716,7 +716,7 @@ fn main() -> Result<(), String> {
     let gpus_start = assert_gpu49_zero("v27-start")?;
 
     println!("=========================================================================");
-    println!("Crucible V27 Horizon 4 Self-Hosting & WASIp2 State-Machine Verification");
+    println!("Askel V27 Horizon 4 Self-Hosting & WASIp2 State-Machine Verification");
     println!("  run_id     : {run_id}");
     println!("  git_rev    : {git_rev}");
     println!("  pid        : {}", std::process::id());

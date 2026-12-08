@@ -1,4 +1,4 @@
-//! Minimal pure-Rust SHA-256 (FIPS 180-4) so `crucible-bindgen` verifies pinned
+//! Minimal pure-Rust SHA-256 (FIPS 180-4) so `askel-bindgen` verifies pinned
 //! GSP firmware images with zero external crate dependencies.
 
 use std::fs::File;

@@ -1,4 +1,4 @@
-//! Read-only `mmap`-cached content-addressed blob store (`crucible:blobs/cas@0.1.0`, `V54`).
+//! Read-only `mmap`-cached content-addressed blob store (`askel:blobs/cas@0.1.0`, `V54`).
 //!
 //! Lets pure `WASIp2` components stream immutable weight tensors (`.safetensors`, `.gguf`),
 //! voice embeddings, FIR tables, or lookup tables of arbitrary size by exact 64-hex `sha256`

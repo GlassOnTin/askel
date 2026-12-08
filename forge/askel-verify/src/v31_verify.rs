@@ -1,11 +1,11 @@
-//! Crucible V31 Canonical Verification Harness (`crucible-v31-verify`).
+//! Askel V31 Canonical Verification Harness (`askel-v31-verify`).
 //!
 //! Verifies live bare-metal `0000:49:00.0` (`vfio-pci`, zero `libcuda`) execution
 //! of 6 production `sm_120` kernels parsed directly from unmodified `target/qwen4_sm120.cubin`
 //! plus hardware Copy-Engine (`0xCAB5`) VRAM-to-VRAM CoW SSM state fork & rollback:
 //!
 //! 1. Pre-flight PCIe AER, USB4, display (`0000:79:00.0` `amdgpu`), and VRAM (`0 MiB`) audit.
-//! 2. 3x consecutive unprivileged live bare-metal runs via `crucible-host kvm-run`
+//! 2. 3x consecutive unprivileged live bare-metal runs via `askel-host kvm-run`
 //!    (`--require-gsp --require-v6 --require-v7 --require-v31 --json`), verifying
 //!    100% deterministic `FNV-1a-64` repeatability and `< 1 s` VFIO teardown.
 //! 3. Bit-exact Plane C (`0000:01:00.0`, `CUDA_VISIBLE_DEVICES=0`, isolated child process)
@@ -442,12 +442,12 @@ fn run_bare_metal_once(run_idx: usize) -> Result<Value, String> {
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         return Err(format!(
-            "run {run_idx}: crucible-host exited with {:?}\nstderr: {stderr}\nstdout: {stdout}",
+            "run {run_idx}: askel-host exited with {:?}\nstderr: {stderr}\nstdout: {stdout}",
             out.status.code()
         ));
     }
     let val: Value = serde_json::from_str(&stdout)
-        .map_err(|e| format!("run {run_idx}: failed to parse crucible-host JSON: {e}"))?;
+        .map_err(|e| format!("run {run_idx}: failed to parse askel-host JSON: {e}"))?;
     Ok(val)
 }
 
@@ -468,7 +468,7 @@ fn bool_field(v: &Value, key: &str) -> bool {
 }
 
 fn run_verifier() -> Result<(), String> {
-    println!("=== Crucible V31 Canonical Bare-Metal QMDV05_00 + Plane C Bit-Exact Parity Audit ===");
+    println!("=== Askel V31 Canonical Bare-Metal QMDV05_00 + Plane C Bit-Exact Parity Audit ===");
 
     // 1. Pre-flight artifact & hardware checks
     for p in [KERNEL_ELF, CUBIN_PATH, FW_BUNDLE_PATH, HOST_BIN] {

@@ -161,7 +161,7 @@ impl HardwareProfile {
         self.cubin_available && !self.sm120_gpus().is_empty()
     }
 
-    /// Format a compact 2-3 line hardware header for `crucible models`.
+    /// Format a compact 2-3 line hardware header for `askel models`.
     pub fn format_summary_lines(&self) -> Vec<String> {
         let simd = if self.avx512_vnni {
             "AVX-512 VNNI"
@@ -273,7 +273,7 @@ pub struct InstalledModelReport {
     pub fit: ModelFit,
 }
 
-/// Curated open-weight Qwen GGUF preset in Crucible's built-in catalog.
+/// Curated open-weight Qwen GGUF preset in Askel's built-in catalog.
 #[derive(Debug, Clone, Copy)]
 pub struct QwenPreset {
     pub id: &'static str,
@@ -1023,7 +1023,7 @@ pub fn inspect_installed_models(
         .collect()
 }
 
-/// Format the full `crucible models` report (`installed` + `curated presets` for `hw`).
+/// Format the full `askel models` report (`installed` + `curated presets` for `hw`).
 pub fn format_models_catalog_report(
     version: &str,
     models: &[DiscoveredModel],
@@ -1305,7 +1305,7 @@ mod tests {
             vec![mk_gpu(0, "NVIDIA GeForce RTX 5090", 32_607, true)],
             true,
         );
-        let tmp = env::temp_dir().join(format!("crucible-v45-pull-{}", std::process::id()));
+        let tmp = env::temp_dir().join(format!("askel-v45-pull-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
 
         // 1. Multi-shard Qwen4-35B-A3B preset resolves both shard-1 and shard-2 URLs!

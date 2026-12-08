@@ -958,7 +958,7 @@ mod tests {
 
     #[test]
     fn smart_backend_auto_routes_qwen2_and_qwen3_to_cpu_without_cuda() {
-        let missing_cubin = Path::new("/tmp/nonexistent-crucible-cubin.cubin");
+        let missing_cubin = Path::new("/tmp/nonexistent-askel-cubin.cubin");
         assert_eq!(
             resolve_backend_for_arch(BackendMode::Auto, "qwen2", missing_cubin).unwrap(),
             BackendMode::Cpu

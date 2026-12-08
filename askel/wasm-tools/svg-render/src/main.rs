@@ -10,7 +10,7 @@
 //!   ASCII vector stroke font with `text-anchor` and `dominant-baseline`), `<g>`, `<defs>` +
 //!   `<linearGradient>`, inline `style="..."`, `viewBox`, and 2D affine transforms.
 //! - Emits binary Netpbm `P6` (`W * H <= 307,200`, `<= 921.6 KiB` RGB) suitable for inline
-//!   Kitty/Sixel terminal display, `/gfx` & `/ui` streams, `crucible:tools/compose` pipelines,
+//!   Kitty/Sixel terminal display, `/gfx` & `/ui` streams, `askel:tools/compose` pipelines,
 //!   and V48 `mmproj` visual self-attention.
 
 use std::collections::HashMap;

@@ -1,6 +1,6 @@
-//! Crucible V49 Verification: Multi-Transport Raw Hardware Bus (`askel:hw/bus@0.1.0` over
+//! Askel V49 Verification: Multi-Transport Raw Hardware Bus (`askel:hw/bus@0.1.0` over
 //! Linux `SG_IO`, `usbfs` Control/Bulk, `termios` `8N1` `!HUPCL` Serial, `gpiochip` v2, and
-//! `hidraw`) + Live `WASIp2` Peripheral Synthesis (`crucible-v49-verify`).
+//! `hidraw`) + Live `WASIp2` Peripheral Synthesis (`askel-v49-verify`).
 
 use std::env;
 use std::fs;
@@ -691,9 +691,9 @@ fn main() -> Result<(), String> {
     } else {
         "Live Single-5090 Qwen4 Multi-Bus WASIp2 Peripheral Synthesis"
     };
-    println!("=== Crucible V49 Verification (mode={mode_label}) ===");
+    println!("=== Askel V49 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v49-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v49-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

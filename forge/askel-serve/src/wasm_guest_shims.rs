@@ -1,5 +1,5 @@
-//! Zero-dependency Canonical ABI guest shims (`askel_hw`, `askel_tools`, `askel_blobs`, with
-//! `crucible_*` compatibility aliases) and contained offline `bwrap` `rustc --target=wasm32-wasip2`
+//! Zero-dependency Canonical ABI guest shims (`askel_hw`, `askel_tools`, `askel_blobs`)
+//! and contained offline `bwrap` `rustc --target=wasm32-wasip2`
 //! compiler (`+simd128`, `opt-level=3`).
 
 use std::env;
@@ -24,8 +24,7 @@ pub struct WasmToolchain {
 }
 
 /// Zero-dependency Canonical ABI guest shim for `askel:hw/bus@0.1.0`, automatically linked into
-/// single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references `askel_hw`
-/// or `crucible_hw`.
+/// single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references `askel_hw`.
 pub const GUEST_ASKEL_HW_SHIM: &str = r#"
 #[allow(dead_code)]
 pub mod askel_hw {
@@ -239,7 +238,7 @@ pub mod askel_hw {
 
 /// Zero-dependency Canonical ABI guest shim for `askel:tools/compose@0.1.0`, automatically
 /// linked into single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references
-/// `askel_tools` or `crucible_tools` (`V50`).
+/// `askel_tools` (`V50`).
 pub const GUEST_ASKEL_TOOLS_SHIM: &str = r#"
 #[allow(dead_code)]
 pub mod askel_tools {
@@ -289,7 +288,7 @@ pub mod askel_tools {
 
 /// Zero-dependency Canonical ABI guest shim for `askel:blobs/cas@0.1.0`, automatically linked
 /// into single-file `rustc --target=wasm32-wasip2` builds when `rust_source` references
-/// `askel_blobs` or `crucible_blobs` (`V54`).
+/// `askel_blobs` (`V54`).
 pub const GUEST_ASKEL_BLOBS_SHIM: &str = r#"
 #[allow(dead_code)]
 pub mod askel_blobs {
@@ -376,7 +375,7 @@ fn check_rustc_has_wasip2(rustc: &Path) -> Option<WasmToolchain> {
 }
 
 /// Dynamically locate a `rustc` binary + sysroot containing `lib/rustlib/wasm32-wasip2`.
-/// Checks `ASKEL_WASM_RUSTC` (`CRUCIBLE_WASM_RUSTC`), active `rustc`, `$RUSTUP_HOME/toolchains/*`, and `/usr`.
+/// Checks `ASKEL_WASM_RUSTC`, active `rustc`, `$RUSTUP_HOME/toolchains/*`, and `/usr`.
 pub fn discover_wasm_rustc() -> Result<WasmToolchain, String> {
     if let Ok(explicit) = crate::askel_env("WASM_RUSTC") {
         let p = PathBuf::from(explicit.trim());
@@ -1361,8 +1360,6 @@ pub fn validate_static_compose_literals(
     for pat in [
         "askel_tools::call(",
         "askel_tools::call_str(",
-        "crucible_tools::call(",
-        "crucible_tools::call_str(",
     ] {
         let mut rest = clean.as_str();
         while let Some(pos) = rest.find(pat) {

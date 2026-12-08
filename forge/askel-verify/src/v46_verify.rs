@@ -1,7 +1,7 @@
-//! Crucible V46 Verification: Capability-Brokered USB Audio CD Hardware Lens (`hw:cdrom`),
+//! Askel V46 Verification: Capability-Brokered USB Audio CD Hardware Lens (`hw:cdrom`),
 //! Dual-Layer `UntrustedExternal` Taint Isolation (`agent-orchestrator.wasm` + Native Floor),
 //! Red Book CD-DA Extraction & Stereo VU/Waveform Analyzer, and Live `Qwen4-35B-A3B` Autonomous
-//! Hardware Connectivity Test + Interactive Kitty `cd_deck` Synthesis (`crucible-v46-verify`).
+//! Hardware Connectivity Test + Interactive Kitty `cd_deck` Synthesis (`askel-v46-verify`).
 
 use std::collections::VecDeque;
 use std::env;
@@ -385,7 +385,7 @@ Using the `hw:cdrom` JSON fields now in context, use `forge_wasm_tool` to create
         ));
     }
 
-    // Install the touch-verified Qwen4-forged `cd_deck` into `~/.local/share/crucible/tools` when requested
+    // Install the touch-verified Qwen4-forged `cd_deck` into `~/.local/share/askel/tools` when requested
     let mut installed_sha: Option<String> = None;
     if install_shared {
         if let Some(ref rust_src) = inspect.rust_source {
@@ -473,9 +473,9 @@ fn main() -> Result<(), String> {
     } else {
         "Live Single-5090 Qwen4 USB Audio CD Connectivity + Kitty Player"
     };
-    println!("=== Crucible V46 Verification (mode={mode_label}) ===");
+    println!("=== Askel V46 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v46-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v46-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

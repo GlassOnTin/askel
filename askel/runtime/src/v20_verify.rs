@@ -160,9 +160,9 @@ pub fn cmd_verify_v20(statement_wasm_path: &Path) -> Result<(), String> {
     }
 
     // 1D. Real JPEG-75 + 4-byte (32-bit!) visual damage correction inside RS(48,32) ring!
-    let tmp_png = std::env::temp_dir().join("crucible-v20-sigil.png");
-    let tmp_jpg = std::env::temp_dir().join("crucible-v20-sigil-q75.jpg");
-    let tmp_rgb = std::env::temp_dir().join("crucible-v20-sigil-q75.rgb");
+    let tmp_png = std::env::temp_dir().join("askel-v20-sigil.png");
+    let tmp_jpg = std::env::temp_dir().join("askel-v20-sigil-q75.jpg");
+    let tmp_rgb = std::env::temp_dir().join("askel-v20-sigil-q75.rgb");
     fs::write(&tmp_png, &png_bytes).map_err(|e| e.to_string())?;
     let py = format!(
         "from PIL import Image; im=Image.open({:?}).convert('RGB'); im.save({:?}, 'JPEG', quality=75); im2=Image.open({:?}).convert('RGB'); open({:?}, 'wb').write(im2.tobytes())",

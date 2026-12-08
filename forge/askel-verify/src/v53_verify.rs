@@ -1,4 +1,4 @@
-//! Crucible V53 Verification (`crucible-v53-verify`):
+//! Askel V53 Verification (`askel-v53-verify`):
 //! Long-Context GPU (`2.2K` & `8K` QSA Sparse `CUgraphExec`) and CPU (`512p+32d` & `2048p+64d`
 //! `AVX-512 VNNI`) Decode Benchmark + Parity Harness vs `llama-completion`.
 
@@ -26,7 +26,7 @@ use askel_serve::cli_ux::{discover_cuda_module, discover_model};
 use askel_serve::wasm_tool_store::WasmToolStore;
 use serde_json::{json, Value};
 
-const CPU_Q4K_PATH: &str = "/tmp/crucible-v26-quants/qwen2.5-1.5b-q4_k_m.gguf";
+const CPU_Q4K_PATH: &str = "/tmp/askel-v26-quants/qwen2.5-1.5b-q4_k_m.gguf";
 
 fn median(mut xs: Vec<f64>) -> f64 {
     if xs.is_empty() {
@@ -237,7 +237,7 @@ fn bench_cpu_vs_llama(n_runs: usize, threads: usize, tmp: &Path) -> Result<Value
                 l_pf.push(lp);
                 l_dc.push(ld);
                 println!(
-                    "  [CPU {label} #{trial}/{n_runs}] Crucible: pf={pf_tps:.1} dc={dc_tps:.2} tok/s | llama.cpp: pf={lp:.1} dc={ld:.2} tok/s"
+                    "  [CPU {label} #{trial}/{n_runs}] Askel: pf={pf_tps:.1} dc={dc_tps:.2} tok/s | llama.cpp: pf={lp:.1} dc={ld:.2} tok/s"
                 );
             }
         }
@@ -247,15 +247,15 @@ fn bench_cpu_vs_llama(n_runs: usize, threads: usize, tmp: &Path) -> Result<Value
         let ldc = median(l_dc);
         let dc_pct = if ldc > 0.0 { (cdc / ldc) * 100.0 } else { 0.0 };
         println!(
-            "  [CPU {label} Median] Crucible: pf={cpf:.1} dc={cdc:.2} tok/s | llama.cpp: pf={lpf:.1} dc={ldc:.2} tok/s (dc={dc_pct:.1}%)"
+            "  [CPU {label} Median] Askel: pf={cpf:.1} dc={cdc:.2} tok/s | llama.cpp: pf={lpf:.1} dc={ldc:.2} tok/s (dc={dc_pct:.1}%)"
         );
         cases_json.insert(
             label.to_string(),
             json!({
                 "prompt_tokens": prompt_ids.len(),
                 "decode_tokens": n_decode,
-                "crucible_prefill_tok_s": cpf,
-                "crucible_decode_tok_s": cdc,
+                "askel_prefill_tok_s": cpf,
+                "askel_decode_tok_s": cdc,
                 "llama_prefill_tok_s": lpf,
                 "llama_decode_tok_s": ldc,
                 "decode_vs_llama_pct": dc_pct,
@@ -594,7 +594,7 @@ fn main() -> Result<(), String> {
     } else {
         "Live CPU + Long-Context GPU Decode Benchmark"
     };
-    println!("=== Crucible V53 Verification (tag={tag}, mode={mode_label}) ===");
+    println!("=== Askel V53 Verification (tag={tag}, mode={mode_label}) ===");
 
     let g1 = run_gate1_cpu_ci()?;
     if cpu_ci {
@@ -605,7 +605,7 @@ fn main() -> Result<(), String> {
         return Ok(());
     }
 
-    let tmp = env::temp_dir().join(format!("crucible-v53-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v53-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 
@@ -690,7 +690,7 @@ fn main() -> Result<(), String> {
                 val["llama_prefill_tok_s"] = json!(lpf);
                 val["llama_decode_tok_s"] = json!(ldc);
                 println!(
-                    "[GPU 3x5090 125B 2.2K] Crucible: pf={:.1} K=1={:.1} K=2={:.1} tok/s | llama.cpp: pf={lpf:.1} dc={ldc:.1} tok/s",
+                    "[GPU 3x5090 125B 2.2K] Askel: pf={:.1} K=1={:.1} K=2={:.1} tok/s | llama.cpp: pf={lpf:.1} dc={ldc:.1} tok/s",
                     val["prefill_tok_s"].as_f64().unwrap_or(0.0),
                     val["k1_decode_tok_s"].as_f64().unwrap_or(0.0),
                     val["k2_mtp_decode_tok_s"].as_f64().unwrap_or(0.0),

@@ -1,4 +1,4 @@
-//! Crucible V57 Verification (`crucible-v57-verify`):
+//! Askel V57 Verification (`askel-v57-verify`):
 //! Minimalist Haskell Boundary Laws for `WASIp2` Components:
 //! 1. Referentially transparent `compose` memoization (`Shake`-style `(epoch, sha256, input)` LRU)
 //!    with automatic `store_epoch` invalidation on upgrade/rollback and nominal fuel termination.
@@ -8,7 +8,7 @@
 //! 3. Zero-dependency `QuickCheck` property ratcheting (`no_trap`, `utf8`, `json`, `p6`,
 //!    `idempotent`, `roundtrip:<inv>`, `bytes_roundtrip:<inv>`) with binary-chop counterexample
 //!    shrinking (`< 5 ms`).
-//! 4. Compact `in -> out` arrow port signatures, static `crucible tool pipe` `TypeMismatch`
+//! 4. Compact `in -> out` arrow port signatures, static `askel tool pipe` `TypeMismatch`
 //!    rejection, Kleisli `csv -> json -> svg -> p6` pipeline execution, and Hoogle signature lookup.
 //! 5. Gate 2 (live `1×` RTX 5090 `Qwen4-35B-A3B` + `mmproj`): Hoogle `svg -> p6` lookup,
 //!    QuickCheck-verified `roundtrip` + `no_trap` codec synthesis, and `hw:replay:` serial
@@ -48,7 +48,7 @@ fn count_lines(rel: &str) -> Result<usize, String> {
     Ok(text.lines().count())
 }
 
-fn locate_crucible_bin() -> Result<PathBuf, String> {
+fn locate_askel_bin() -> Result<PathBuf, String> {
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("askel");
@@ -63,10 +63,10 @@ fn locate_crucible_bin() -> Result<PathBuf, String> {
             return fs::canonicalize(&p).map_err(|e| e.to_string());
         }
     }
-    Err("could not locate compiled `askel` CLI binary alongside crucible-v57-verify".into())
+    Err("could not locate compiled `askel` CLI binary alongside askel-v57-verify".into())
 }
 
-fn run_crucible_cmd(
+fn run_askel_cmd(
     bin: &Path,
     tools_dir: &Path,
     extra_env: &[(&str, &str)],
@@ -115,7 +115,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         }
     }
 
-    let crucible_bin = locate_crucible_bin()?;
+    let askel_bin = locate_askel_bin()?;
     let tools_dir = tmp.join("g1-tools");
     let store = WasmToolStore::open(tools_dir.clone())?;
 
@@ -265,8 +265,8 @@ fn main() {
     )?;
 
     let trace_file = tmp.join("mic_session.hwjsonl");
-    let (rec_code, rec_out_b, rec_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (rec_code, rec_out_b, rec_err) = run_askel_cmd(
+        &askel_bin,
         &tools_dir,
         &[("ASKEL_HW_PCM_CAPTURE_FILE", pcm_fix.to_str().unwrap())],
         &[
@@ -289,8 +289,8 @@ fn main() {
     let _ = fs::remove_file(&pcm_fix);
     let replay_spec = format!("hw:replay:{}", trace_file.display());
     let t_rep = Instant::now();
-    let (rep_code, rep_out_b, rep_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (rep_code, rep_out_b, rep_err) = run_askel_cmd(
+        &askel_bin,
         &tools_dir,
         &[],
         &["tool", "run", "mic_peak_meter", "--hw", &replay_spec],
@@ -435,8 +435,8 @@ fn main() {
         Some("bytes_roundtrip:hex_dec"),
     )?;
 
-    let (vqc_code, vqc_out_b, vqc_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (vqc_code, vqc_out_b, vqc_err) = run_askel_cmd(
+        &askel_bin,
         &tools_dir,
         &[],
         &[
@@ -451,21 +451,21 @@ fn main() {
     let vqc_out = String::from_utf8_lossy(&vqc_out_b);
     if vqc_code != 0 || !vqc_out.contains("PASS  QUICKCHECK") {
         return Err(format!(
-            "Gate 1 FAIL: CLI `crucible verify --quickcheck` failed: out={vqc_out} err={vqc_err}"
+            "Gate 1 FAIL: CLI `askel verify --quickcheck` failed: out={vqc_out} err={vqc_err}"
         ));
     }
 
-    // 5. Priority 4: Hoogle Arrow Search (`crucible tool find`) & Static `crucible tool pipe` Typecheck
+    // 5. Priority 4: Hoogle Arrow Search (`askel tool find`) & Static `askel tool pipe` Typecheck
     let (find_code, find_out_b, _) =
-        run_crucible_cmd(&crucible_bin, &tools_dir, &[], &["tool", "find", "svg -> p6"])?;
+        run_askel_cmd(&askel_bin, &tools_dir, &[], &["tool", "find", "svg -> p6"])?;
     let find_out = String::from_utf8_lossy(&find_out_b);
     if find_code != 0 || !find_out.contains("svg_render") {
         return Err(format!("Gate 1 FAIL: Hoogle `svg -> p6` missed svg_render: {find_out}"));
     }
 
     // Static TypeMismatch: `svg_render :: svg -> p6` piped into `statement-parse :: csv -> json`!
-    let (bad_pipe_code, _, bad_pipe_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (bad_pipe_code, _, bad_pipe_err) = run_askel_cmd(
+        &askel_bin,
         &tools_dir,
         &[],
         &[
@@ -501,8 +501,8 @@ fn main() {
         "{\"net_cents\":5000}",
         "<svg",
     )?;
-    let (ok_pipe_code, ok_pipe_out, ok_pipe_err) = run_crucible_cmd(
-        &crucible_bin,
+    let (ok_pipe_code, ok_pipe_out, ok_pipe_err) = run_askel_cmd(
+        &askel_bin,
         &tools_dir,
         &[],
         &[
@@ -726,9 +726,9 @@ fn main() -> Result<(), String> {
     } else {
         "Full Minimalist Haskell Laws (Compose Memo + HwBus Replay + QuickCheck + Arrow Pipes + Live Qwen4)"
     };
-    println!("=== Crucible V57 Verification (mode={mode_label}) ===");
+    println!("=== Askel V57 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v57-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v57-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

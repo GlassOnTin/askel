@@ -1,7 +1,7 @@
-//! Crucible V44 Verification: Native Terminal Graphics (`Kitty` APC for Haven & Mutiny, `iTerm2`
+//! Askel V44 Verification: Native Terminal Graphics (`Kitty` APC for Haven & Mutiny, `iTerm2`
 //! `OSC 1337`, Pure-Rust `DEC Sixel` with Independent Round-Trip Pixel Verification, `24-bit`
 //! Halfblock, `$TMUX` DCS Passthrough, Zero-KV-Bloat Inline Chat Frames, Interactive SGR Touch
-//! `/gfx` Loop, and Live `Qwen4-35B-A3B` Touch-Canvas Synthesis) (`crucible-v44-verify`).
+//! `/gfx` Loop, and Live `Qwen4-35B-A3B` Touch-Canvas Synthesis) (`askel-v44-verify`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
@@ -561,9 +561,9 @@ fn main() -> Result<(), String> {
     } else {
         "Live Single-5090 Qwen4 Terminal Gfx"
     };
-    println!("=== Crucible V44 Verification (mode={mode_label}) ===");
+    println!("=== Askel V44 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v44-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v44-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

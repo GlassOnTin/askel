@@ -1,10 +1,10 @@
-//! Crucible V32 End-to-End Verification Harness (`crucible-v32-verify`).
+//! Askel V32 End-to-End Verification Harness (`askel-v32-verify`).
 //!
-//! Verifies all five top-level `crucible` CLI modes at `0 MiB` VRAM (`CUDA_VISIBLE_DEVICES=""`):
-//! 1. `crucible doctor` (including invocation from outside the repo root via `current_exe()` discovery)
-//! 2. `crucible test <temp_crate>` (zero model required, contained `bwrap` `cargo test --offline`)
-//! 3. `crucible demo --auto` (full 7-step disposable tour, `0.000e0` rollback, `TaintEscalationDenied`, clean temp cleanup)
-//! 4. `crucible ask "What does add do?"` + interactive piped session auto-wake (`restored`), `/status`, `/fix` CPU note, `/quit`
+//! Verifies all five top-level `askel` CLI modes at `0 MiB` VRAM (`CUDA_VISIBLE_DEVICES=""`):
+//! 1. `askel doctor` (including invocation from outside the repo root via `current_exe()` discovery)
+//! 2. `askel test <temp_crate>` (zero model required, contained `bwrap` `cargo test --offline`)
+//! 3. `askel demo --auto` (full 7-step disposable tour, `0.000e0` rollback, `TaintEscalationDenied`, clean temp cleanup)
+//! 4. `askel ask "What does add do?"` + interactive piped session auto-wake (`restored`), `/status`, `/fix` CPU note, `/quit`
 //! 5. Hardware isolation audit: `0 MiB` VRAM on NVIDIA GPUs and `0000:49:00.0` untouched on `vfio-pci`.
 
 use std::env;
@@ -97,14 +97,14 @@ fn run_cmd_env(bin: &Path, cwd: &Path, args: &[&str]) -> Result<(String, String,
 fn run() -> Result<(), String> {
     let bin = fs::canonicalize("target/release/askel")
         .map_err(|e| format!("target/release/askel missing (build release first): {e}"))?;
-    let tmp_root = env::temp_dir().join(format!("crucible-v32-verify-{}", process::id()));
+    let tmp_root = env::temp_dir().join(format!("askel-v32-verify-{}", process::id()));
     let temp_crate = tmp_root.join("v32_smoke");
     let state_dir = tmp_root.join("sessions");
 
     let res = (|| -> Result<(), String> {
-        println!("=== Crucible V32 Minimalist CLI End-to-End Verification (0 MiB VRAM) ===");
+        println!("=== Askel V32 Minimalist CLI End-to-End Verification (0 MiB VRAM) ===");
 
-        // 1. `crucible doctor` invoked from `/tmp` (outside repo root!) to verify current_exe() artifact discovery
+        // 1. `askel doctor` invoked from `/tmp` (outside repo root!) to verify current_exe() artifact discovery
         let (doc_out, _, doc_ms) = run_cmd_env(&bin, Path::new("/tmp"), &["doctor"])?;
         for needle in ["bwrap:", "rustc:", "containment:", "wasm:", "models:", "gpus:"] {
             if !doc_out.contains(needle) {
@@ -114,9 +114,9 @@ fn run() -> Result<(), String> {
         if !doc_out.contains("wasm:         ok") {
             return Err(format!("doctor failed to locate wasm from /tmp:\n{doc_out}"));
         }
-        println!("[1/5] crucible doctor (from /tmp): PASS ({doc_ms:.0} ms)");
+        println!("[1/5] askel doctor (from /tmp): PASS ({doc_ms:.0} ms)");
 
-        // 2. `crucible test <temp_crate>` (zero model required)
+        // 2. `askel test <temp_crate>` (zero model required)
         make_temp_crate(&temp_crate)?;
         let (test_out, _, test_ms) = run_cmd_env(
             &bin,
@@ -124,11 +124,11 @@ fn run() -> Result<(), String> {
             &["test", temp_crate.to_str().unwrap()],
         )?;
         if !test_out.contains("1 passed, 0 failed") || !test_out.contains("exit=0") {
-            return Err(format!("crucible test unexpected output:\n{test_out}"));
+            return Err(format!("askel test unexpected output:\n{test_out}"));
         }
-        println!("[2/5] crucible test <temp_crate>: PASS ({test_ms:.0} ms, 1 passed, 0 failed)");
+        println!("[2/5] askel test <temp_crate>: PASS ({test_ms:.0} ms, 1 passed, 0 failed)");
 
-        // 3. `crucible demo --auto`
+        // 3. `askel demo --auto`
         let (demo_out, _, demo_ms) = run_cmd_env(&bin, Path::new("/tmp"), &["demo", "--auto"])?;
         for needle in [
             "[1/7] open:",
@@ -147,9 +147,9 @@ fn run() -> Result<(), String> {
                 return Err(format!("demo --auto missing '{needle}':\n{demo_out}"));
             }
         }
-        println!("[3/5] crucible demo --auto: PASS ({demo_ms:.0} ms, 7/7 tour checks)");
+        println!("[3/5] askel demo --auto: PASS ({demo_ms:.0} ms, 7/7 tour checks)");
 
-        // 4. `crucible ask "What does add do?"` + auto-save + piped interactive auto-wake session
+        // 4. `askel ask "What does add do?"` + auto-save + piped interactive auto-wake session
         let (ask_out, _, ask_ms) = run_cmd_env(
             &bin,
             &temp_crate,
@@ -161,10 +161,10 @@ fn run() -> Result<(), String> {
             ],
         )?;
         if !ask_out.contains("0 MiB VRAM") || ask_out.trim().len() < 20 {
-            return Err(format!("crucible ask unexpected output:\n{ask_out}"));
+            return Err(format!("askel ask unexpected output:\n{ask_out}"));
         }
 
-        // Now launch interactive `crucible` against temp_crate and pipe `/status`, `/fix test`, `/quit`
+        // Now launch interactive `askel` against temp_crate and pipe `/status`, `/fix test`, `/quit`
         let t_repl = Instant::now();
         let mut child = Command::new(&bin)
             .current_dir(&temp_crate)
@@ -174,7 +174,7 @@ fn run() -> Result<(), String> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("spawn crucible repl: {e}"))?;
+            .map_err(|e| format!("spawn askel repl: {e}"))?;
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(b"/status\n/fix add sub\n/quit\n")
@@ -182,12 +182,12 @@ fn run() -> Result<(), String> {
         }
         let repl_out = child
             .wait_with_output()
-            .map_err(|e| format!("wait crucible repl: {e}"))?;
+            .map_err(|e| format!("wait askel repl: {e}"))?;
         let repl_ms = t_repl.elapsed().as_secs_f64() * 1000.0;
         let repl_stdout = String::from_utf8_lossy(&repl_out.stdout);
         if !repl_out.status.success() {
             return Err(format!(
-                "crucible repl failed: {}\nstderr: {}",
+                "askel repl failed: {}\nstderr: {}",
                 repl_stdout,
                 String::from_utf8_lossy(&repl_out.stderr)
             ));
@@ -195,12 +195,12 @@ fn run() -> Result<(), String> {
         for needle in ["restored", "active=v32_smoke", "requires `--gpu`", "0 MiB VRAM"] {
             if !repl_stdout.contains(needle) {
                 return Err(format!(
-                    "crucible repl missing '{needle}':\n{repl_stdout}"
+                    "askel repl missing '{needle}':\n{repl_stdout}"
                 ));
             }
         }
         println!(
-            "[4/5] crucible ask + auto-wake REPL: PASS (ask={ask_ms:.0} ms, wake+repl={repl_ms:.0} ms)"
+            "[4/5] askel ask + auto-wake REPL: PASS (ask={ask_ms:.0} ms, wake+repl={repl_ms:.0} ms)"
         );
 
         // 5. Hardware isolation & 0 MiB VRAM audit
@@ -215,7 +215,7 @@ fn run() -> Result<(), String> {
             return Err(format!("0000:49:00.0 driver changed to {drv49}"));
         }
         println!("[5/5] isolation: PASS (vram={vram:?}, 0000:49:00.0={drv49})");
-        println!("VERDICT: PASS (V32 minimalist crucible CLI verified end-to-end at 0 MiB VRAM)");
+        println!("VERDICT: PASS (V32 minimalist askel CLI verified end-to-end at 0 MiB VRAM)");
         Ok(())
     })();
 

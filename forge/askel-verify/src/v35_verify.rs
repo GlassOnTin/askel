@@ -1,5 +1,5 @@
-//! V35 Canonical Verification Suite (`crucible-v35-verify`):
-//! - Gate 1: Sub-50ms `crucible doctor` via runtime `dlopen("libnvidia-ml.so.1")` (`NO_ATTACH`)
+//! V35 Canonical Verification Suite (`askel-v35-verify`):
+//! - Gate 1: Sub-50ms `askel doctor` via runtime `dlopen("libnvidia-ml.so.1")` (`NO_ATTACH`)
 //!           + live `NvmlProbe` telemetry + GSP-RM `NV2080_CTRL_CMD_PERF_BOOST` ABI/RPC encoding.
 //! - Gate 2: Differential `MMQ`/`MMVQ` vs FP32-activation V34 across 256 token steps
 //!           (`top-1` flips, `top-5` overlap, mean KL), `B=64/256/1024` batched `MMQ` + GPU
@@ -48,7 +48,7 @@ struct Cli {
     gate1_only: bool,
     gate2_only: bool,
     skip_llama: bool,
-    bench_crucible_once: Option<PathBuf>,
+    bench_askel_once: Option<PathBuf>,
     bench_llama_once: Option<PathBuf>,
     verify_nvme_wake: Option<(PathBuf, PathBuf)>,
 }
@@ -64,7 +64,7 @@ fn parse_cli() -> Result<Cli, String> {
         gate1_only: false,
         gate2_only: false,
         skip_llama: false,
-        bench_crucible_once: None,
+        bench_askel_once: None,
         bench_llama_once: None,
         verify_nvme_wake: None,
     };
@@ -109,8 +109,8 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.skip_llama = true;
                 i += 1;
             }
-            "--bench-crucible-once" if i + 1 < args.len() => {
-                cli.bench_crucible_once = Some(PathBuf::from(&args[i + 1]));
+            "--bench-askel-once" if i + 1 < args.len() => {
+                cli.bench_askel_once = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--bench-llama-once" if i + 1 < args.len() => {
@@ -293,9 +293,9 @@ fn build_rust_bench_prompt(tok: &QwenBpeTokenizer) -> Result<(String, Vec<u32>),
 }
 
 fn run_gate1() -> Result<(), String> {
-    println!("=== V35 GATE 1: Sub-50ms NVML crucible doctor + GSP-RM PERF_BOOST ABI/RPC ===");
-    let crucible_bin = Path::new("target/release/askel");
-    if !crucible_bin.is_file() {
+    println!("=== V35 GATE 1: Sub-50ms NVML askel doctor + GSP-RM PERF_BOOST ABI/RPC ===");
+    let askel_bin = Path::new("target/release/askel");
+    if !askel_bin.is_file() {
         return Err("target/release/askel not found; run cargo build --release --workspace".into());
     }
 
@@ -303,14 +303,14 @@ fn run_gate1() -> Result<(), String> {
     let mut last_stdout = String::new();
     for _ in 0..3 {
         let t0 = Instant::now();
-        let out = Command::new(crucible_bin)
+        let out = Command::new(askel_bin)
             .arg("doctor")
             .output()
-            .map_err(|e| format!("spawn crucible doctor: {e}"))?;
+            .map_err(|e| format!("spawn askel doctor: {e}"))?;
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if !out.status.success() {
             return Err(format!(
-                "crucible doctor failed: {}",
+                "askel doctor failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
@@ -319,17 +319,17 @@ fn run_gate1() -> Result<(), String> {
     }
     let med_doc_ms = median(doc_ms.clone());
     println!(
-        "  crucible doctor wall (N=3): median={med_doc_ms:.1} ms (runs={:.1}, {:.1}, {:.1} ms)",
+        "  askel doctor wall (N=3): median={med_doc_ms:.1} ms (runs={:.1}, {:.1}, {:.1} ms)",
         doc_ms[0], doc_ms[1], doc_ms[2]
     );
     if med_doc_ms >= 50.0 {
         return Err(format!(
-            "crucible doctor median {med_doc_ms:.1} ms >= 50.0 ms Gate 1 limit"
+            "askel doctor median {med_doc_ms:.1} ms >= 50.0 ms Gate 1 limit"
         ));
     }
     if !last_stdout.contains("3 nvidia") {
         return Err(format!(
-            "crucible doctor did not report 3 nvidia GPUs:\n{last_stdout}"
+            "askel doctor did not report 3 nvidia GPUs:\n{last_stdout}"
         ));
     }
 
@@ -388,7 +388,7 @@ fn run_gate1() -> Result<(), String> {
         flags,
         NV2080_CTRL_PERF_BOOST_DURATION_MAX
     );
-    println!("GATE 1 PASS: crucible doctor median={med_doc_ms:.1}ms (< 50ms), live NVML 3x RTX 5090 OK, GSP-RM PERF_BOOST ABI/RPC OK.\n");
+    println!("GATE 1 PASS: askel doctor median={med_doc_ms:.1}ms (< 50ms), live NVML 3x RTX 5090 OK, GSP-RM PERF_BOOST ABI/RPC OK.\n");
     Ok(())
 }
 
@@ -399,7 +399,7 @@ fn run_llama_greedy_text(
     n_predict: usize,
     threads: usize,
 ) -> Result<String, String> {
-    let pf = env::temp_dir().join(format!("crucible-v35-llp-{}.txt", std::process::id()));
+    let pf = env::temp_dir().join(format!("askel-v35-llp-{}.txt", std::process::id()));
     fs::write(&pf, prompt).map_err(|e| format!("write temp prompt: {e}"))?;
     let out = Command::new(llama_bin)
         .env("CUDA_VISIBLE_DEVICES", "0,1,2")
@@ -813,7 +813,7 @@ fn run_gate2(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
     }
 
     // 5. CoW Rollback, DDR5 Switch, and Cross-Process NVMe Cold Wake (0.000e0)
-    let tmp_dir = env::temp_dir().join(format!("crucible-v35-gate2-{}", std::process::id()));
+    let tmp_dir = env::temp_dir().join(format!("askel-v35-gate2-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir tmp: {e}"))?;
 
@@ -946,12 +946,12 @@ fn run_gate2(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
             );
             if text_a.trim() != ll_a.trim() && cmp_a < 32 {
                 return Err(format!(
-                    "Prompt A llama parity {cmp_a}/32:\n  crucible: {text_a:?}\n  llama:    {ll_a:?}"
+                    "Prompt A llama parity {cmp_a}/32:\n  askel: {text_a:?}\n  llama:    {ll_a:?}"
                 ));
             }
             if text_b.trim() != ll_b.trim() && cmp_b < 32 {
                 return Err(format!(
-                    "Prompt B llama parity {cmp_b}/32:\n  crucible: {text_b:?}\n  llama:    {ll_b:?}"
+                    "Prompt B llama parity {cmp_b}/32:\n  askel: {text_b:?}\n  llama:    {ll_b:?}"
                 ));
             }
         }
@@ -961,7 +961,7 @@ fn run_gate2(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
     Ok(())
 }
 
-fn run_crucible_bench_once(
+fn run_askel_bench_once(
     cli: &Cli,
     model_path: &Path,
     cubin_path: &Path,
@@ -998,7 +998,7 @@ fn run_crucible_bench_once(
     let (_, _, occ, _, hr) = tri.combined_cache_stats();
 
     let json_line = serde_json::json!({
-        "engine": "crucible-v35-tri",
+        "engine": "askel-v35-tri",
         "prompt_tokens": prompt_ids.len(),
         "decode_tokens": BENCH_DECODE_TOKENS,
         "load_s": load_s,
@@ -1104,7 +1104,7 @@ fn run_gate3(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
     let gguf = GgufFile::open(model_path)?;
     let tok = QwenBpeTokenizer::from_gguf(&gguf)?;
     let (bench_prompt, bench_ids) = build_rust_bench_prompt(&tok)?;
-    let prompt_file = env::temp_dir().join(format!("crucible-v35-bench-prompt-{}.txt", std::process::id()));
+    let prompt_file = env::temp_dir().join(format!("askel-v35-bench-prompt-{}.txt", std::process::id()));
     fs::write(&prompt_file, &bench_prompt).map_err(|e| format!("write bench prompt: {e}"))?;
     println!(
         "  Matched prompt: {} tokens (Rust hot_cache.rs), decode={} tokens",
@@ -1125,21 +1125,21 @@ fn run_gate3(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
             .arg(cubin_path)
             .arg("--threads")
             .arg(cli.threads.to_string())
-            .arg("--bench-crucible-once")
+            .arg("--bench-askel-once")
             .arg(&prompt_file)
             .output()
-            .map_err(|e| format!("spawn crucible bench child: {e}"))?;
+            .map_err(|e| format!("spawn askel bench child: {e}"))?;
         let stdout_c = String::from_utf8_lossy(&out_c.stdout);
         if !out_c.status.success() {
             return Err(format!(
-                "Crucible bench run {run_idx} failed:\n{stdout_c}\n{}",
+                "Askel bench run {run_idx} failed:\n{stdout_c}\n{}",
                 String::from_utf8_lossy(&out_c.stderr)
             ));
         }
         let line_c = stdout_c
             .lines()
             .find_map(|l| l.strip_prefix("BENCH_JSON:"))
-            .ok_or_else(|| format!("missing BENCH_JSON in Crucible run {run_idx}:\n{stdout_c}"))?;
+            .ok_or_else(|| format!("missing BENCH_JSON in Askel run {run_idx}:\n{stdout_c}"))?;
         let val_c: serde_json::Value = serde_json::from_str(line_c).map_err(|e| format!("parse c json: {e}"))?;
         println!(
             "  Run C{run_idx}: load={:.2}s | prefill={:.1} tok/s | K=1={:.1} tok/s | K=2_T1={:.1} tok/s ({:.1}% acc) | K=2_T2={:.1} tok/s ({:.1}% acc)",
@@ -1206,10 +1206,10 @@ fn run_gate3(cli: &Cli, model_path: &Path, cubin_path: &Path) -> Result<(), Stri
     let (c_k2, c_k2min, c_k2max) = med(&c_runs, "k2_t2_tps");
 
     println!("\n=== V35 N={} MEDIAN SUMMARY (3x RTX 5090, {} tok prompt) ===", cli.n_runs, bench_ids.len());
-    println!("  Crucible V35 load:    {c_load:.2} s [{c_lmin:.2}..{c_lmax:.2}]");
-    println!("  Crucible V35 prefill: {c_pf:.1} tok/s [{c_pmin:.1}..{c_pmax:.1}]");
-    println!("  Crucible V35 K=1:     {c_k1:.1} tok/s [{c_k1min:.1}..{c_k1max:.1}]");
-    println!("  Crucible V35 K=2 MTP: {c_k2:.1} tok/s [{c_k2min:.1}..{c_k2max:.1}]");
+    println!("  Askel V35 load:    {c_load:.2} s [{c_lmin:.2}..{c_lmax:.2}]");
+    println!("  Askel V35 prefill: {c_pf:.1} tok/s [{c_pmin:.1}..{c_pmax:.1}]");
+    println!("  Askel V35 K=1:     {c_k1:.1} tok/s [{c_k1min:.1}..{c_k1max:.1}]");
+    println!("  Askel V35 K=2 MTP: {c_k2:.1} tok/s [{c_k2min:.1}..{c_k2max:.1}]");
     if !l_runs.is_empty() {
         let (l_load, l_lmin, l_lmax) = med(&l_runs, "load_s");
         let (l_pf, l_pmin, l_pmax) = med(&l_runs, "prefill_tps");
@@ -1233,8 +1233,8 @@ fn main() -> Result<(), String> {
     if let Some((ref snap, ref meta)) = cli.verify_nvme_wake {
         return run_nvme_wake_child(&model_path, &cubin_path, snap, meta, cli.threads);
     }
-    if let Some(ref pf) = cli.bench_crucible_once {
-        return run_crucible_bench_once(&cli, &model_path, &cubin_path, pf);
+    if let Some(ref pf) = cli.bench_askel_once {
+        return run_askel_bench_once(&cli, &model_path, &cubin_path, pf);
     }
     if let Some(ref pf) = cli.bench_llama_once {
         return run_llama_bench_once(&cli, &model_path, pf);

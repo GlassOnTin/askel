@@ -1,5 +1,5 @@
 //! Portable zero-config model & artifact discovery, compact workspace context
-//! building, and minimalist interactive slash-command parsing for `crucible` (`V32`).
+//! building, and minimalist interactive slash-command parsing for `askel` (`V32`).
 //!
 //! Pure Rust `std` with zero new dependencies and zero hardcoded user paths.
 
@@ -224,10 +224,10 @@ pub fn select_best_model(
 }
 
 /// Standard portable model search directories in strict priority order:
-/// 1. `${XDG_CACHE_HOME:-$HOME/.cache}/crucible/models`
-/// 2. `${XDG_DATA_HOME:-$HOME/.local/share}/crucible/models`
+/// 1. `${XDG_CACHE_HOME:-$HOME/.cache}/askel/models`
+/// 2. `${XDG_DATA_HOME:-$HOME/.local/share}/askel/models`
 /// 3. `$HOME/models` (including 1 level of subdirectories)
-/// 4. `/tmp/crucible-v26-quants` (lowest-priority local dev fallback)
+/// 4. `/tmp/askel-v26-quants` (lowest-priority local dev fallback)
 pub fn default_model_search_dirs() -> Vec<(PathBuf, &'static str, bool)> {
     let home = env::var("HOME")
         .or_else(|_| env::var("USERPROFILE"))
@@ -452,7 +452,7 @@ pub fn discover_model(
     discover_model_in_dirs(prefer_gpu, explicit, env_model.as_deref(), &dirs)
 }
 
-/// Discover all compatible GGUF models across `dirs` (for `crucible models` / `doctor`).
+/// Discover all compatible GGUF models across `dirs` (for `askel models` / `doctor`).
 pub fn discover_all_models_in_dirs(
     env_model: Option<&str>,
     dirs: &[(PathBuf, &'static str, bool)],
@@ -477,7 +477,7 @@ pub fn discover_all_models_in_dirs(
     out
 }
 
-/// Discover all compatible GGUF models across standard directories (for `crucible doctor`).
+/// Discover all compatible GGUF models across standard directories (for `askel doctor`).
 pub fn discover_all_models() -> Vec<DiscoveredModel> {
     let env_model = crate::askel_env("MODEL").ok();
     let dirs = default_model_search_dirs();
@@ -486,10 +486,10 @@ pub fn discover_all_models() -> Vec<DiscoveredModel> {
 
 /// Cross-backend model resolver for `--model <#|alias|name|path>` and interactive `/model <query>`:
 /// 1. Tries `prefer_gpu` pool first so ambiguous queries honor `--gpu` vs CPU default.
-/// 2. Supports `#1` / `1` 1-based index from `crucible models` / `/models`.
+/// 2. Supports `#1` / `1` 1-based index from `askel models` / `/models`.
 /// 3. Expands curated [`crate::model_catalog::QWEN_CATALOG`] preset aliases (`0.5b`, `1.5b`, `8b`, `qwen4`, `qwen4-q8`, `125b`).
-/// 4. Falls back cleanly across CPU <-> GPU pools so `crucible --model qwen4` (without `--gpu`)
-///    and `crucible --gpu --model 1.5b` resolve without manual flag juggling.
+/// 4. Falls back cleanly across CPU <-> GPU pools so `askel --model qwen4` (without `--gpu`)
+///    and `askel --gpu --model 1.5b` resolve without manual flag juggling.
 pub fn resolve_any_model_spec_in_dirs(
     spec: &Path,
     source: &'static str,
@@ -511,7 +511,7 @@ pub fn resolve_any_model_spec_in_dirs(
     let all = discover_all_models_in_dirs(env_model, dirs);
     if let Some(raw) = spec.to_str() {
         let q = raw.trim();
-        // 1-based numeric index (`1` or `#1`) matching `crucible models` / `/models`
+        // 1-based numeric index (`1` or `#1`) matching `askel models` / `/models`
         let idx_str = q.strip_prefix('#').unwrap_or(q);
         if !idx_str.is_empty() && idx_str.bytes().all(|b| b.is_ascii_digit()) {
             if let Ok(idx) = idx_str.parse::<usize>() {
@@ -604,7 +604,7 @@ pub fn resolve_any_model_spec_in_dirs(
     ))
 }
 
-/// Resolve `--model <spec>` or `ASKEL_MODEL` (`CRUCIBLE_MODEL` fallback) across both CPU and GPU backends.
+/// Resolve `--model <spec>` or `ASKEL_MODEL` (`ASKEL_MODEL` fallback) across both CPU and GPU backends.
 pub fn discover_any_model(
     prefer_gpu: bool,
     explicit: Option<&Path>,
@@ -689,7 +689,7 @@ pub fn discover_artifact(env_var: &str, rel_path: &str) -> Option<PathBuf> {
     None
 }
 
-/// Locate Crucible's compiled CUDA kernel module, preferring the multi-arch `sm_80..sm_120` + PTX
+/// Locate Askel's compiled CUDA kernel module, preferring the multi-arch `sm_80..sm_120` + PTX
 /// `qwen4_cuda.fatbin` (`target/` or `artifacts/`) and falling back to `target/qwen4_sm120.cubin`.
 pub fn discover_cuda_module() -> Option<PathBuf> {
     discover_artifact("ASKEL_CUBIN", "target/qwen4_cuda.fatbin")
@@ -698,7 +698,7 @@ pub fn discover_cuda_module() -> Option<PathBuf> {
         .or_else(|| discover_artifact("ASKEL_CUBIN", "artifacts/qwen4_sm120.cubin"))
 }
 
-/// Locate the Crucible repository root (`rust-toolchain.toml` + `Cargo.toml`) from CWD or `current_exe()`.
+/// Locate the Askel repository root (`rust-toolchain.toml` + `Cargo.toml`) from CWD or `current_exe()`.
 pub fn discover_repo_root() -> Option<PathBuf> {
     if let Ok(cwd) = env::current_dir() {
         if cwd.join("rust-toolchain.toml").is_file() && cwd.join("Cargo.toml").is_file() {
@@ -763,7 +763,7 @@ pub fn workspace_name_from_dir(ws_dir: &Path) -> String {
 
 /// Build a bounded compact repository summary (`Cargo.toml`, top-level entries, `src/` filenames,
 /// and small `src/lib.rs` snippet when `<= 1.5 KiB`) so initial prefill stays fast (`< 1 s`).
-/// Concise plain-text system prompt for interactive `crucible` workspaces (does not advertise
+/// Concise plain-text system prompt for interactive `askel` workspaces (does not advertise
 /// `<tools>` XML; autonomous tool execution lives inside `/fix`).
 pub const INTERACTIVE_CHAT_SYSTEM_PROMPT: &str =
     "<|im_start|>system\nYou are Askel, a concise local engineering assistant. Answer directly in plain text using the workspace context provided. Do not emit <tool_call> XML.<|im_end|>\n";
@@ -1448,7 +1448,7 @@ mod tests {
 
     fn mk_tmp(tag: &str) -> PathBuf {
         let dir = env::temp_dir().join(format!(
-            "crucible-v32-cliux-{tag}-{}",
+            "askel-v32-cliux-{tag}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -1473,12 +1473,12 @@ mod tests {
             (xdg_data.clone(), "xdg-data", false),
         ];
 
-        // 1. Explicit wins over CRUCIBLE_MODEL and XDG
+        // 1. Explicit wins over ASKEL_MODEL and XDG
         let m1 = discover_model_in_dirs(false, Some(&explicit), env_p.to_str(), &dirs).unwrap();
         assert_eq!(m1.source, "explicit");
         assert_eq!(m1.path, explicit);
 
-        // 2. CRUCIBLE_MODEL wins over XDG cache & data
+        // 2. ASKEL_MODEL wins over XDG cache & data
         let m2 = discover_model_in_dirs(false, None, env_p.to_str(), &dirs).unwrap();
         assert_eq!(m2.source, "ASKEL_MODEL");
         assert_eq!(m2.path, env_p);
@@ -1492,7 +1492,7 @@ mod tests {
         let m4 = discover_model_in_dirs(false, None, None, &dirs).unwrap();
         assert_eq!(m4.source, "xdg-data");
 
-        // 5. Missing model returns calm 4-line hint mentioning ~/.cache/crucible/models/ and doctor/test
+        // 5. Missing model returns calm 4-line hint mentioning ~/.cache/askel/models/ and doctor/test
         fs::remove_dir_all(&xdg_data).unwrap();
         let err = discover_model_in_dirs(false, None, None, &dirs).unwrap_err();
         assert_eq!(err.lines().count(), 4);
@@ -1823,7 +1823,7 @@ mod tests {
         assert_eq!(m_dir.path, q8_s1);
 
         // V45: Cross-backend `resolve_any_model_spec_in_dirs` resolves GPU `qwen4` even when
-        // `prefer_gpu == false`, resolves `#1` numeric index, and suggests `crucible pull` on missing preset!
+        // `prefer_gpu == false`, resolves `#1` numeric index, and suggests `askel pull` on missing preset!
         let cpu_15b = root.join("qwen2.5-1.5b-q4_k_m.gguf");
         write_tiny_gguf(&cpu_15b, "qwen2");
         let auto_q4 =

@@ -1,7 +1,7 @@
-//! Crucible V50 Verification: Direct Higher-Order `WASIp2`-to-`WASIp2` Functional Composition
+//! Askel V50 Verification: Direct Higher-Order `WASIp2`-to-`WASIp2` Functional Composition
 //! (`askel:tools/compose@0.1.0`, Microsecond Multi-Stage Pipelines, Content-Addressed `@sha256`
 //! Pinning Across Upgrades, Shared Fuel Conservation, Recursion Depth Cap `<= 8`, and Zero Ambient
-//! Hardware Escalation) (`crucible-v50-verify`).
+//! Hardware Escalation) (`askel-v50-verify`).
 
 use std::env;
 use std::fs;
@@ -577,9 +577,9 @@ fn main() -> Result<(), String> {
     } else {
         "Live Single-5090 Qwen4 Higher-Order WASIp2 Functional Composition"
     };
-    println!("=== Crucible V50 Verification (mode={mode_label}) ===");
+    println!("=== Askel V50 Verification (mode={mode_label}) ===");
 
-    let tmp = env::temp_dir().join(format!("crucible-v50-verify-{}", std::process::id()));
+    let tmp = env::temp_dir().join(format!("askel-v50-verify-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Plane C (0000:01:00.0, CUDA 13.3 Driver API) + CPU FP64 Reference Parity Runner
-for Crucible Horizon 2 Stage C (V7).
+for Askel Horizon 2 Stage C (V7).
 
 Loads the exact host-assembled `.cache/sm120_stage_c.cubin` SASS binary on Plane C
 RTX 5090 (`0000:01:00.0`), runs every Stage C primitive and the composed
