@@ -260,6 +260,10 @@ pub fn parse_bmp24_to_rgb(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 pub fn capture_rpicam_ppm_rgb(width: u32, height: u32) -> Result<Vec<u8>, String> {
     let w = width.clamp(32, 1920);
     let h = height.clamp(32, 1920);
+    // Request >= 1600x1200 from PiSP so libcamera selects the full-sensor 2x2 binned mode
+    // (e.g. 2304x1296 on IMX708, 1640x1232 on IMX219) instead of the 1536x864 center crop.
+    let sensor_w = w.max(1600);
+    let sensor_h = h.max(1200);
     let out = Command::new("rpicam-still")
         .args([
             "--nopreview",
@@ -269,9 +273,9 @@ pub fn capture_rpicam_ppm_rgb(width: u32, height: u32) -> Result<Vec<u8>, String
             "--encoding",
             "bmp",
             "--width",
-            &w.to_string(),
+            &sensor_w.to_string(),
             "--height",
-            &h.to_string(),
+            &sensor_h.to_string(),
             "-o",
             "-",
         ])
