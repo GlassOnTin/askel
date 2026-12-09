@@ -284,6 +284,7 @@ fn run_v66() -> Result<(), String> {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
 
+    let mut stage = "seat-forge";
     let res = (|| -> Result<(), String> {
         // 1. Forge zero-rustc `fn:` `WASIp2` `seat_step` tool (`0` rustc, `0`-net/`0`-FS)
         let store = WasmToolStore::open(tmp.join("tools"))?;
@@ -391,6 +392,7 @@ if got > 0 {
         }
 
         // 3. Live Linux POSIX PTY seat (`hw:tty:80x24`): stateful shell + mock `adb` + P6 screenshot + `.hwjsonl` replay
+        stage = "tty";
         let mock_bin = tmp.join("mock-bin");
         fs::create_dir_all(&mock_bin).map_err(|e| e.to_string())?;
         let mock_adb = mock_bin.join("adb");
@@ -499,6 +501,7 @@ if got > 0 {
         }
 
         // 4. Live isolated `/usr/bin/Xvfb` X11 GUI seat (`hw:gui::<disp>`)
+        stage = "gui";
         let mut xvfb_summary = "skipped (Xvfb not installed)".to_string();
         if let Some(xvfb) = start_isolated_xvfb()? {
             let disp_num = xvfb.disp_num;
@@ -643,6 +646,7 @@ if got > 0 {
         set_gui_seat_granted(false);
 
         // 5. Verify 12-locale catalog + CLI `--lang` + dynamic library purity (`0` libX11/libxcb/libcuda/libvulkan)
+        stage = "i18n";
         if i18n::SUPPORTED_LOCALES.len() != 12 {
             return Err(format!("expected 12 locales, got {}", i18n::SUPPORTED_LOCALES.len()));
         }
@@ -690,7 +694,7 @@ if got > 0 {
     set_gui_seat_granted(false);
     LinuxTtySeatBus::reset_shared_seat();
     let _ = fs::remove_dir_all(&tmp);
-    res
+    res.map_err(|error| format!("{stage}: {error}"))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -706,7 +710,18 @@ fn run_v66() -> Result<(), String> {
 
 fn main() {
     if let Err(e) = run_v66() {
-        eprintln!("V66 FAIL: {e}");
-        std::process::exit(1);
+        let code = if e.starts_with("seat-forge:") {
+            20
+        } else if e.starts_with("tty:") {
+            30
+        } else if e.starts_with("gui:") {
+            40
+        } else if e.starts_with("i18n:") {
+            50
+        } else {
+            1
+        };
+        eprintln!("V66 FAIL ({code}): {e}");
+        std::process::exit(code);
     }
 }
