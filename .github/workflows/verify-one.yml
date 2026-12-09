@@ -54,7 +54,15 @@ jobs:
           elif [[ "${VERIFIER}" == "68" ]]; then
             args=(--tcg --artifact-dir target/efi-runs/manual-v68)
           fi
-          CUDA_VISIBLE_DEVICES="" "./target/release/askel-v${VERIFIER}-verify" "${args[@]}"
+          set +e
+          output=$(CUDA_VISIBLE_DEVICES="" "./target/release/askel-v${VERIFIER}-verify" "${args[@]}" 2>&1)
+          rc=$?
+          set -e
+          printf '%s\n' "${output}"
+          if [[ "${rc}" -ne 0 ]]; then
+            OUTPUT="${output}" VERIFIER="${VERIFIER}" python3 -c 'import os; text=os.environ["OUTPUT"].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"); verifier=os.environ["VERIFIER"]; print(f"::error title=V{verifier} failed::{text}")'
+          fi
+          exit "${rc}"
 
       - name: Upload OVMF evidence
         if: always()
