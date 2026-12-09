@@ -504,7 +504,7 @@ if got > 0 {
         stage = "gui-xvfb";
         let mut xvfb_summary = "skipped (Xvfb not installed)".to_string();
         if let Some(xvfb) = start_isolated_xvfb()? {
-            stage = "gui-x11";
+            stage = "gui-x11-spawn";
             let disp_num = xvfb.disp_num;
             let gui_spec = format!("hw:gui::{disp_num}");
             let ready = Arc::new(AtomicBool::new(false));
@@ -517,6 +517,7 @@ if got > 0 {
             }
 
             // 4a. Initial screenshot -> emerald (32, 200, 96) attached to `visual_p6`
+            stage = "gui-capture-initial";
             // Poll briefly in case an overloaded CI runner's Xvfb takes >40ms to composite the mapped window.
             let mid = ((100 * 320 + 160) * 3) as usize;
             let t_paint = Instant::now() + Duration::from_millis(2500);
@@ -554,6 +555,7 @@ if got > 0 {
             }
 
             // 4b. Click `(160, 100)` + type `"ok\n"` over `hw:gui`
+            stage = "gui-input";
             let g_click = execute_resident_tool_call(
                 &ParsedToolCall {
                     id: "9".into(),
@@ -594,6 +596,7 @@ if got > 0 {
             }
 
             // Wait briefly for X11 window thread to process XTEST events & repaint coral
+            stage = "gui-final";
             let mut px2 = [0u8; 3];
             let mut win_json = String::new();
             for _ in 0..20 {
@@ -717,6 +720,14 @@ fn main() {
             30
         } else if e.starts_with("gui-xvfb:") {
             41
+        } else if e.starts_with("gui-x11-spawn:") {
+            43
+        } else if e.starts_with("gui-capture-initial:") {
+            44
+        } else if e.starts_with("gui-input:") {
+            45
+        } else if e.starts_with("gui-final:") {
+            46
         } else if e.starts_with("gui-x11:") {
             42
         } else if e.starts_with("gui:") {
