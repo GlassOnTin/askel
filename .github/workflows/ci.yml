@@ -113,21 +113,71 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/askel-bwrap-test --selfcheck
 
-      - name: Run V45-V66 CPU-safe verification checks
-        run: |
-          mkdir -p target/ci-logs
-          for v in $(seq 45 66); do
-            log="target/ci-logs/V${v}.log"
-            printf 'V%s START\n' "$v"
-            if CUDA_VISIBLE_DEVICES="" "./target/release/askel-v${v}-verify" >"${log}" 2>&1; then
-              printf 'V%s PASS\n' "$v"
-            else
-              rc=$?
-              printf 'V%s FAIL rc=%s\n' "$v" "$rc"
-              cat "${log}"
-              exit "$rc"
-            fi
-          done
+      - name: Run V45
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v45-verify
+
+      - name: Run V46
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v46-verify
+
+      - name: Run V47
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v47-verify
+
+      - name: Run V48
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v48-verify
+
+      - name: Run V49
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v49-verify
+
+      - name: Run V50
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v50-verify
+
+      - name: Run V51
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v51-verify
+
+      - name: Run V52
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v52-verify
+
+      - name: Run V53
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v53-verify
+
+      - name: Run V54
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v54-verify
+
+      - name: Run V55
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v55-verify
+
+      - name: Run V56
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v56-verify
+
+      - name: Run V57
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v57-verify
+
+      - name: Run V58
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v58-verify
+
+      - name: Run V59
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v59-verify
+
+      - name: Run V60
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v60-verify
+
+      - name: Run V61
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v61-verify
+
+      - name: Run V62
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v62-verify
+
+      - name: Run V63
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v63-verify
+
+      - name: Run V64
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v64-verify
+
+      - name: Run V65
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v65-verify
+
+      - name: Run V66
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v66-verify
 
       - name: Run V67 with mandatory OVMF execution
         run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v67-verify --require-ovmf
