@@ -501,9 +501,10 @@ if got > 0 {
         }
 
         // 4. Live isolated `/usr/bin/Xvfb` X11 GUI seat (`hw:gui::<disp>`)
-        stage = "gui";
+        stage = "gui-xvfb";
         let mut xvfb_summary = "skipped (Xvfb not installed)".to_string();
         if let Some(xvfb) = start_isolated_xvfb()? {
+            stage = "gui-x11";
             let disp_num = xvfb.disp_num;
             let gui_spec = format!("hw:gui::{disp_num}");
             let ready = Arc::new(AtomicBool::new(false));
@@ -714,6 +715,10 @@ fn main() {
             20
         } else if e.starts_with("tty:") {
             30
+        } else if e.starts_with("gui-xvfb:") {
+            41
+        } else if e.starts_with("gui-x11:") {
+            42
         } else if e.starts_with("gui:") {
             40
         } else if e.starts_with("i18n:") {

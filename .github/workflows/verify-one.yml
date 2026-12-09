@@ -1,0 +1,68 @@
+name: Verify One
+
+on:
+  workflow_dispatch:
+    inputs:
+      verifier:
+        description: "Verifier number to run on Linux (45-68)"
+        required: true
+        default: "66"
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  verify-one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install verifier dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap python3-pil qemu-system-x86 ovmf dosfstools mtools
+
+      - name: Install pinned Rust toolchain and targets
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup default 1.97.1
+          rustup target add wasm32-wasip2 x86_64-unknown-uefi
+
+      - name: Build selected verifier and host tools
+        env:
+          VERIFIER: ${{ inputs.verifier }}
+        run: |
+          case "${VERIFIER}" in
+            4[5-9]|5[0-9]|6[0-8]) ;;
+            *) echo "verifier must be between 45 and 68" >&2; exit 2 ;;
+          esac
+          cargo build --release --locked \
+            --bin askel --bin askel-host --bin askel-bwrap-test \
+            --bin "askel-v${VERIFIER}-verify"
+
+      - name: Run selected verifier
+        env:
+          VERIFIER: ${{ inputs.verifier }}
+        run: |
+          args=()
+          if [[ "${VERIFIER}" == "67" ]]; then
+            args=(--require-ovmf)
+          elif [[ "${VERIFIER}" == "68" ]]; then
+            args=(--tcg --artifact-dir target/efi-runs/manual-v68)
+          fi
+          CUDA_VISIBLE_DEVICES="" "./target/release/askel-v${VERIFIER}-verify" "${args[@]}"
+
+      - name: Upload OVMF evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: "verify-v${{ inputs.verifier }}-evidence"
+          path: |
+            target/efi-runs/
+            !target/efi-runs/**/*.sock
+          if-no-files-found: warn
+          retention-days: 14
