@@ -1,6 +1,6 @@
 # Askel
 
-Как Haskell, но для функциональных LLM. Минимальная среда выполнения для моделей, работающих непосредственно на железе.
+**Уже есть LLM?** Askel превращает промпт в небольшой инструмент [WASIp2](https://wasi.dev/), который можно тестировать, использовать повторно и запускать с ограничением ресурсов и явными разрешениями на доступ к оборудованию. Инструменты можно объединять, сохранять как подписанные картриджи [`.ask`](../examples/02-web-studio-and-cartridges.md) и откатывать изменения как в рабочей области, так и в состоянии модели. Вы получаете рабочие артефакты, которые остаются полезными после завершения чата.
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>

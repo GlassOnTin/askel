@@ -2,7 +2,7 @@
 
 # Askel
 
-مثل Haskell، للـ LLMs الوظيفية. وقت تشغيل حد أدنى لنماذج اللغة المقيمة على العتاد.
+**هل لديك نموذج LLM بالفعل؟** يحوّل Askel المطالبة إلى أداة [WASIp2](https://wasi.dev/) صغيرة يمكنك اختبارها وإعادة استخدامها وتشغيلها ضمن حدود للموارد وبأذونات صريحة للعتاد. يمكنك تركيب الأدوات، وحفظها كخراطيش [`.ask`](../examples/02-web-studio-and-cartridges.md) موقّعة، والتراجع عن التغييرات في كل من مساحة العمل وحالة النموذج. ويمنحك ذلك نواتج عملية تبقى مفيدة بعد انتهاء المحادثة.
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>

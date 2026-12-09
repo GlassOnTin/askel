@@ -1,6 +1,6 @@
 # Askel
 
-Haskell की तरह, फ़ंक्शनल LLMs के लिए। हार्डवेयर-रहित भाषा मॉडलों के लिए न्यूनतम रन-टाइम।
+**क्या आपके पास पहले से कोई LLM है?** Askel किसी प्रॉम्प्ट को एक छोटे [WASIp2](https://wasi.dev/) टूल में बदल देता है, जिसे आप परख सकते हैं, दोबारा इस्तेमाल कर सकते हैं और सीमित संसाधनों तथा स्पष्ट हार्डवेयर अनुमतियों के साथ चला सकते हैं। आप टूल्स को मिला सकते हैं, उन्हें हस्ताक्षरित [`.ask`](../examples/02-web-studio-and-cartridges.md) कार्ट्रिज के रूप में सहेज सकते हैं और वर्कस्पेस और मॉडल की स्थिति दोनों में किए गए बदलावों को वापस ले सकते हैं। इससे आपको ऐसे कार्यशील आर्टिफैक्ट मिलते हैं जो चैट खत्म होने के बाद भी उपयोगी बने रहते हैं।
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>

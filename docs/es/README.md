@@ -1,6 +1,6 @@
 # Askel
 
-Como Haskell, para LLMs funcionales. Tiempo de ejecución mínimo para modelos de lenguaje residentes en hardware.
+**¿Ya tienes un LLM?** Askel convierte un prompt en una pequeña herramienta [WASIp2](https://wasi.dev/) que puedes probar, reutilizar y ejecutar con límites de recursos y permisos de hardware explícitos. Puedes componer herramientas, guardarlas como cartuchos [`.ask`](../examples/02-web-studio-and-cartridges.md) firmados y revertir los cambios tanto en el espacio de trabajo como en el estado del modelo. Así obtienes artefactos funcionales que siguen siendo útiles después de que termine el chat.
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>

@@ -1,6 +1,6 @@
 # Askel
 
-像 Haskell 一样，用于函数式 LLM。面向硬件驻留语言模型的最小运行时。
+**已经有 LLM 了吗？** Askel 可以将提示词转换为小型 [WASIp2](https://wasi.dev/) 工具，你可以测试和复用它，并在资源有上限、硬件权限明确的情况下运行它。你可以组合工具，将其保存为带签名的 [`.ask`](../examples/02-web-studio-and-cartridges.md) 卡匣，并回滚对工作区和模型状态所做的更改。它为你提供可实际使用的成果，聊天结束后依然有用。
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>

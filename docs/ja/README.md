@@ -1,6 +1,6 @@
 # Askel
 
-Haskell のように、関数型 LLM 用の最小ランタイム。ハードウェア上に常駐する言語モデル向け。
+**LLM をすでにお持ちですか？** Askel は、プロンプトを小さな [WASIp2](https://wasi.dev/) ツールに変換します。このツールはテストや再利用ができ、リソース制限と明示的なハードウェア権限を設けて実行できます。ツールを組み合わせたり、署名付き [`.ask`](../examples/02-web-studio-and-cartridges.md) カートリッジとして保存したり、ワークスペースとモデルの状態の両方に対する変更をロールバックしたりできます。チャット終了後も役立つ、実際に動作する成果物が得られます。
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>

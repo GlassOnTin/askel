@@ -1,6 +1,6 @@
 # Askel
 
-Haskell এর মতো, ফাংশনাল LLM গুলোর জন্য। হার্ডওয়্যার-রেসিডেন্ট ভাষা মডেলগুলোর জন্য ন্যূনতম রানটাইম।
+**আপনার কাছে কি ইতিমধ্যেই একটি LLM আছে?** Askel একটি প্রম্পটকে ছোট [WASIp2](https://wasi.dev/) টুলে রূপান্তরিত করে, যা আপনি পরীক্ষা করতে, পুনরায় ব্যবহার করতে এবং সীমাবদ্ধ রিসোর্স ও সুস্পষ্ট হার্ডওয়্যার অনুমতি নিয়ে চালাতে পারেন। আপনি টুলগুলো একত্রিত করতে, সেগুলো স্বাক্ষরিত [`.ask`](../examples/02-web-studio-and-cartridges.md) কার্ট্রিজ হিসেবে সংরক্ষণ করতে এবং ওয়ার্কস্পেস ও মডেলের অবস্থা দুটোতেই করা পরিবর্তন পূর্বাবস্থায় ফিরিয়ে নিতে পারেন। এটি আপনাকে এমন কার্যকর আর্টিফ্যাক্ট দেয়, যা চ্যাট শেষ হওয়ার পরও উপযোগী থাকে।
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>

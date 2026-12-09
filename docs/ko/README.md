@@ -1,6 +1,6 @@
 # Askel
 
-Haskell처럼 함수형 LLM을 위한 최소 런타임. 하드웨어에 상주하는 언어 모델을 위한 최소 런타임.
+**이미 LLM이 있으신가요?** Askel은 프롬프트를 작은 [WASIp2](https://wasi.dev/) 도구로 바꿔 줍니다. 이 도구는 테스트하고 재사용할 수 있으며, 리소스 제한과 명시적인 하드웨어 권한을 적용해 실행할 수 있습니다. 도구를 조합하고, 서명된 [`.ask`](../examples/02-web-studio-and-cartridges.md) 카트리지로 저장하고, 워크스페이스와 모델 상태 양쪽의 변경 사항을 롤백할 수 있습니다. 이를 통해 실제로 동작하는 산출물을 얻을 수 있으며, 채팅이 끝난 후에도 계속 활용할 수 있습니다.
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>

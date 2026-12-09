@@ -1,6 +1,6 @@
 # Askel
 
-Wie Haskell, aber für funktionale LLMs. Minimaler Runtime für hardwareresidentierte Sprachmodelle.
+**Haben Sie bereits ein LLM?** Askel verwandelt einen Prompt in ein kleines [WASIp2](https://wasi.dev/)-Werkzeug, das Sie testen, wiederverwenden und mit begrenzten Ressourcen sowie expliziten Hardwareberechtigungen ausführen können. Sie können Werkzeuge kombinieren, sie als signierte [`.ask`](../examples/02-web-studio-and-cartridges.md)-Cartridges speichern und Änderungen sowohl am Arbeitsbereich als auch am Modellzustand rückgängig machen. Damit erhalten Sie funktionierende Artefakte, die auch nach Ende des Chats nützlich bleiben.
 
 <p align="center">
   <a href="https://github.com/GlassOnTin/askel/releases/latest"><img src="https://img.shields.io/github/v/release/GlassOnTin/askel?style=flat-square&label=release&color=blue&sort=date" alt="Release" /></a>
