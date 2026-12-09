@@ -124,6 +124,32 @@ fn start_isolated_xvfb() -> Result<Option<XvfbGuard>, String> {
     Err("could not allocate free display :94..:109 for Xvfb".into())
 }
 
+#[cfg(target_os = "linux")]
+fn read_exact_x11(stream: &mut UnixStream, buffer: &mut [u8], deadline: Instant) -> Result<(), String> {
+    let mut offset = 0usize;
+    while offset < buffer.len() {
+        match stream.read(&mut buffer[offset..]) {
+            Ok(0) => return Err("X11 connection closed during setup".into()),
+            Ok(read) => offset += read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err("timed out waiting for X11 setup response".into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(())
+}
+
 /// Pure-Rust X11 test window client on `/tmp/.X11-unix/X<disp>`:
 /// Creates a `320x200` emerald (`0x20C860`) window titled `"ASKEL_GUI_INIT"`, waits for at least
 /// one `ButtonPress` (`4`) and two `KeyPress` (`2`) events, then repaints coral (`0xE64632`) and
@@ -142,14 +168,15 @@ fn spawn_pure_x11_test_window(
         // X11 SetupRequest (no auth, `-ac`)
         let setup = [b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         s.write_all(&setup).map_err(|e| e.to_string())?;
+        let setup_deadline = Instant::now() + Duration::from_secs(10);
         let mut hdr = [0u8; 8];
-        s.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+        read_exact_x11(&mut s, &mut hdr, setup_deadline)?;
         if hdr[0] != 1 {
             return Err(format!("X11 test window setup rejected: {}", hdr[0]));
         }
         let words = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
         let mut body = vec![0u8; words * 4];
-        s.read_exact(&mut body).map_err(|e| e.to_string())?;
+        read_exact_x11(&mut s, &mut body, setup_deadline)?;
         let rid_base = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
         let vlen = ((u16::from_le_bytes([body[16], body[17]]) as usize) + 3) & !3;
         let nfmt = body[21] as usize;
@@ -223,14 +250,26 @@ fn spawn_pure_x11_test_window(
         let mut pkt = [0u8; 32];
 
         // Drain initial Expose + GetInputFocus reply before marking `ready`
-        let t_init = Instant::now() + Duration::from_millis(2500);
+        let t_init = Instant::now() + Duration::from_secs(10);
         while Instant::now() < t_init {
-            if s.read_exact(&mut pkt).is_ok() && pkt[0] == 1 {
-                ready.store(true, Ordering::SeqCst);
-                break;
+            match read_exact_x11(&mut s, &mut pkt, t_init) {
+                Ok(()) if pkt[0] == 1 => {
+                    ready.store(true, Ordering::SeqCst);
+                    break;
+                }
+                Ok(()) if pkt[0] == 0 => {
+                    return Err(format!(
+                        "X11 request error code={} major_opcode={} minor_opcode={}",
+                        pkt[1], pkt[10], u16::from_le_bytes([pkt[8], pkt[9]])
+                    ));
+                }
+                Ok(()) => {}
+                Err(error) => return Err(error),
             }
         }
-        ready.store(true, Ordering::SeqCst);
+        if !ready.load(Ordering::SeqCst) {
+            return Err("X11 initial Expose/GetInputFocus reply was not received".into());
+        }
 
         while !stop.load(Ordering::Relaxed) {
             match s.read_exact(&mut pkt) {
@@ -511,7 +550,7 @@ if got > 0 {
             let stop = Arc::new(AtomicBool::new(false));
             let win_thread =
                 spawn_pure_x11_test_window(disp_num, Arc::clone(&ready), Arc::clone(&stop))?;
-            let t_wait = Instant::now() + Duration::from_secs(3);
+            let t_wait = Instant::now() + Duration::from_secs(10);
             stage = "gui-window-ready";
             while !ready.load(Ordering::SeqCst) && Instant::now() < t_wait {
                 if win_thread.is_finished() {
@@ -537,7 +576,7 @@ if got > 0 {
             stage = "gui-capture-initial";
             // Poll briefly in case an overloaded CI runner's Xvfb takes >40ms to composite the mapped window.
             let mid = ((100 * 320 + 160) * 3) as usize;
-            let t_paint = Instant::now() + Duration::from_millis(2500);
+            let t_paint = Instant::now() + Duration::from_millis(10000);
             loop {
                 let g_shot1 = execute_resident_tool_call(
                     &ParsedToolCall {
