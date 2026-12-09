@@ -6,8 +6,9 @@
 //!   containment the agent harness uses (`run_contained_cargo_test`, read-only
 //!   `Cargo.toml`, `Cargo.lock`, `build.rs`, `tests/`). The target workspace compiles
 //!   offline inside the namespace, so it needs a warm `Cargo.lock` and registry.
-//! - `--selfcheck` re-runs the parent workspace's full `cargo test --workspace` with
-//!   the user-session bus scrubbed from the environment. This is the cold-start gate:
+//! - `--selfcheck` re-runs the parent workspace's full release-mode `cargo test --workspace`
+//!   with the user-session bus scrubbed from the environment. Reusing the release target avoids
+//!   rebuilding a second debug test tree in CI. This is the cold-start gate:
 //!   it fails loudly if any test silently depends on a desktop session being attached.
 //!   It also rejects toolchains older than the channel pinned in `rust-toolchain.toml`
 //!   (`wasmtime 51` requires `rustc >= 1.97.0`), regardless of what PATH resolves to.
@@ -170,9 +171,10 @@ fn run_selfcheck() -> Result<(), String> {
     if let Some(ch) = &channel {
         cmd.env("RUSTUP_TOOLCHAIN", ch);
     }
-    cmd.args(["test", "--workspace"]).current_dir(&root);
+    cmd.args(["test", "--workspace", "--release"])
+        .current_dir(&root);
     println!(
-        "SELFCHECK: `{cargo} test --workspace` in {} using `{ver}` with scrubbed [{}]",
+        "SELFCHECK: `{cargo} test --workspace --release` in {} using `{ver}` with scrubbed [{}]",
         root.display(),
         scrubbed.join(", ")
     );
