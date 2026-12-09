@@ -104,12 +104,12 @@ askel ui --root <tool>
 
 ## プラットフォームとハードウェア
 
-![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI experimental](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI%20%28experimental%29-4c566a?style=flat-square)
 ![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
 ![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
 - **プラットフォーム:** ネイティブ `x86_64` と `aarch64` Linux（Raspberry Pi 5 `askel.target` を含む）、`aarch64` macOS（Apple Silicon）、および `x86_64` Windows（`WASIp2` サンドボックス、ゼロ `rustc` コンパイラ、署名済み `.ask` カートリッジ、ループバック Web UI）。
-- **コンピュート対象:** マルチ GPU テンソル並列 CUDA（`sm_80` から `sm_120`、`K=2 MTP`）、シングル GPU 量子化 Vulkan 1.0+ と MoltenVK、マルチスレッド CPU（`AVX-512` と ARM64 `NEON`/`SDOT`）、`Hailo-10H` PCIe NPU（`hw:hailo`）、さらに `#![no_std]` ベアメタル `x86_64` UEFI（`ASKEL.EFI`）、Blackwell `QMDV05_00` / `0xCAB5` CoW、Raspberry Pi 5 `tryboot` リム（[baremetal-gates.md](../baremetal-gates.md)）。
+- **コンピュート対象:** マルチ GPU テンソル並列 CUDA（`sm_80` から `sm_120`、`K=2 MTP`）、シングル GPU 量子化 Vulkan 1.0+ と MoltenVK、マルチスレッド CPU（`AVX-512` と ARM64 `NEON`/`SDOT`）、`Hailo-10H` PCIe NPU（`hw:hailo`）、Blackwell `QMDV05_00` / `0xCAB5` CoW（PVH/KVM での実証）、Raspberry Pi 5 `tryboot` リム。**実験的:** `#![no_std]` `x86_64` UEFI（`ASKEL.EFI`）は QEMU/OVMF でのみテストされています。物理マザーボードでの起動と物理 EFI GPU での実行は未検証です（[baremetal-gates.md](../baremetal-gates.md)、[EFI の開発と記録](../../CONTRIBUTING.md#efi-development-and-recording)）。
 - **I/O とシリコン (`askel:hw/bus`):** 機能制御された Linux デバイス、ディスプレイ、カメラ、ヒューマンシートバス（`USB`、`SCSI SG_IO`、`HID`、`serial`、`I2C`、`SPI`、`GPIO`、`ALSA/PipeWire PCM`、`/dev/fb0` + `evdev` タッチ、`PiSP` CSI カメラ + `hw:hailo`、`hw:tty`、`hw:gui`）、さらにゼロ ` /dev` 決定論的 `.hwjsonl` 再生を Linux、macOS、Windows で提供。
 
 ![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
@@ -139,7 +139,7 @@ askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
 askel --auto
 ```
 
-タグ `v*` の GitHub リリースは、Linux（`x86_64`、`aarch64`）、macOS（`aarch64`）、Windows（`x86_64` の `.zip`）用の事前ビルドアーカイブと `SHA256SUMS.txt` を公開し、`Get-FileHash -Algorithm SHA256` で `SHA256SUMS.txt` と照合して検証できます。`install.sh` は抽出前に SHA-256 ダイジェストを検証し、`--version v0.1.0` で正確なタグを固定します。また、`./host/package-release.sh` はターゲットホストに `rustc` が不要なオフライン tarball をパッケージ化します。
+タグ `v*` の GitHub リリースは、Linux（`x86_64`、`aarch64`）、macOS（`aarch64`）、Windows（`x86_64` の `.zip`）用の事前ビルドアーカイブと `SHA256SUMS.txt` を公開し、`Get-FileHash -Algorithm SHA256` で `SHA256SUMS.txt` と照合して検証できます。`install.sh` は抽出前に SHA-256 ダイジェストを検証し、`--version v0.1.0` で正確なタグを固定します。また、`./host/package-release.sh` はターゲットホストに `rustc` が不要なオフライン tarball をパッケージ化します。Linux アーカイブには `askel-host` が含まれ、`x86_64` Linux アーカイブには `ASKEL.EFI` も含まれます。インストールでは ESP を準備したり再起動したりせず、これらのファイルをコピーするだけです。EFI は引き続き実験的で、QEMU/OVMF でのみテストされています。
 
 Askel は 9 ツールの `WASIp2` スタータオーケストラを提供し、`fn:`, `pipe:`, `stream:`, `shader:`, `html:`, `svg:` の `.wasm` コンポーネントをプロセス内で `0` `rustc` でコンパイルします。カスタムクレート形式の Rust `.wasm` ツールを作る場合のみ、ホスト側の `rustc` `wasm32-wasip2` が必要です。
 
@@ -174,4 +174,4 @@ CLI、対話セッション、ループバック UI インデックス、README 
 - **カートリッジの信頼性**：`askel unpack <file.ask>` は `ML-DSA-65` + SHA-256 の整合性を検証し、既定で外部キーは拒否します（`UntrustedAuthor`；`--trust-pubkey <64hex>` で許可）。同梱テストはすべて `hw_bus = None` で再生され、環境への暗黙的なハードウェアアクセスは付与されません。ハードウェアアクセスは実行時に明示的に要求されます。
 - **ライセンス境界**：Askel のホストランタイムは `AGPL-3.0-or-later` です。独立した `.wasm` ツールや `.ask` カートリッジは、標準 `WASIp2` / stdio インターフェースを介して交換する場合、作者が選択したライセンスが適用されます。
 
-Copyright (C) 2026 GlassOnTin. Read [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE), and [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Read [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V68](../../forge/verification/), [NOTICE](../../NOTICE), and [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

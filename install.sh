@@ -162,9 +162,24 @@ if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
     exit 1
 fi
 
-# Reject absolute paths or `..` traversal entries before extracting archive.
-if ! tar -tzf "${TAR_PATH}" | awk '/^\// || /(^|\/)\.\.(\/|$)/ { bad=1; exit 1 } END { exit (bad ? 1 : 0) }'; then
+# Reject absolute paths, `..` traversal, and link/special entries before extracting archive.
+ARCHIVE_NAMES="${WORK_DIR}/archive-names.txt"
+if ! tar -tzf "${TAR_PATH}" > "${ARCHIVE_NAMES}"; then
+    echo "error: could not list archive ${TAR_BASE}" >&2
+    exit 1
+fi
+if ! awk '/^\// || /(^|\/)\.\.(\/|$)/ { bad=1; exit 1 } END { exit (bad ? 1 : 0) }' "${ARCHIVE_NAMES}"; then
     echo "error: unsafe path entry detected in ${TAR_BASE}" >&2
+    exit 1
+fi
+
+ARCHIVE_LIST="${WORK_DIR}/archive-list.txt"
+if ! tar -tvzf "${TAR_PATH}" > "${ARCHIVE_LIST}"; then
+    echo "error: could not inspect archive ${TAR_BASE}" >&2
+    exit 1
+fi
+if ! awk 'substr($0, 1, 1) != "-" && substr($0, 1, 1) != "d" { bad=1 } END { exit (bad ? 1 : 0) }' "${ARCHIVE_LIST}"; then
+    echo "error: links and special entries are not allowed in ${TAR_BASE}" >&2
     exit 1
 fi
 
@@ -172,15 +187,19 @@ EXTRACT_DIR="${WORK_DIR}/extract"
 mkdir -p "${EXTRACT_DIR}"
 tar -xzf "${TAR_PATH}" -C "${EXTRACT_DIR}"
 
-DIR_COUNT="$(find "${EXTRACT_DIR}" -mindepth 1 -maxdepth 1 -type d | awk 'END { print NR }')"
-if [ "${DIR_COUNT}" != "1" ]; then
-    echo "error: expected 1 top-level directory in ${TAR_BASE}, found ${DIR_COUNT}" >&2
+EXPECTED_DIR="${TAR_BASE%.tar.gz}"
+SRC_DIR="${EXTRACT_DIR}/${EXPECTED_DIR}"
+ENTRY_COUNT="$(find "${EXTRACT_DIR}" -mindepth 1 -maxdepth 1 | awk 'END { print NR }')"
+if [ "${ENTRY_COUNT}" != "1" ]; then
+    echo "error: expected 1 top-level entry in ${TAR_BASE}, found ${ENTRY_COUNT}" >&2
     exit 1
 fi
-
-SRC_DIR="$(find "${EXTRACT_DIR}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-if [ -z "${SRC_DIR}" ] || [ ! -x "${SRC_DIR}/bin/askel" ]; then
-    echo "error: invalid archive layout in ${TAR_BASE}" >&2
+if [ ! -d "${SRC_DIR}" ] || [ -L "${SRC_DIR}" ]; then
+    echo "error: expected top-level directory '${EXPECTED_DIR}' in ${TAR_BASE}" >&2
+    exit 1
+fi
+if [ ! -f "${SRC_DIR}/bin/askel" ] || [ -L "${SRC_DIR}/bin/askel" ] || [ ! -x "${SRC_DIR}/bin/askel" ]; then
+    echo "error: expected regular executable '${EXPECTED_DIR}/bin/askel' in ${TAR_BASE}" >&2
     exit 1
 fi
 

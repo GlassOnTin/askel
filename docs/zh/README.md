@@ -104,12 +104,12 @@ askel ui --root <tool>
 
 ## 平台与硬件
 
-![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI experimental](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI%20%28experimental%29-4c566a?style=flat-square)
 ![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
 ![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
 - **平台：** 原生 `x86_64` 与 `aarch64` Linux（包括树莓派 5 `askel.target`），`aarch64` macOS（Apple Silicon），以及 `x86_64` Windows（`WASIp2` 沙箱、零 `rustc` 编译器、已签名 `.ask` 卡带、回环网页 UI）。
-- **计算目标：** 多 GPU 张量并行 CUDA（`sm_80` 到 `sm_120`，`K=2 MTP`），单 GPU 量化 Vulkan 1.0+ 与 MoltenVK，多线程 CPU（`AVX-512` 与 ARM64 `NEON`/`SDOT`），`Hailo-10H` PCIe NPU（`hw:hailo`），以及 `#![no_std]` 裸金属 `x86_64` UEFI（`ASKEL.EFI`），Blackwell `QMDV05_00` / `0xCAB5` CoW，和树莓派 5 `tryboot` 分支（[baremetal-gates.md](../baremetal-gates.md)）。
+- **计算目标：** 多 GPU 张量并行 CUDA（`sm_80` 到 `sm_120`，`K=2 MTP`），单 GPU 量化 Vulkan 1.0+ 与 MoltenVK，多线程 CPU（`AVX-512` 与 ARM64 `NEON`/`SDOT`），`Hailo-10H` PCIe NPU（`hw:hailo`），Blackwell `QMDV05_00` / `0xCAB5` CoW（PVH/KVM 验证证据），和树莓派 5 `tryboot` 分支。**实验性：** `#![no_std]` `x86_64` UEFI（`ASKEL.EFI`）仅在 QEMU/OVMF 下测试；物理主板启动和物理 EFI GPU 执行均未验证（[baremetal-gates.md](../baremetal-gates.md)，[EFI 开发与记录](../../CONTRIBUTING.md#efi-development-and-recording)）。
 - **I/O 与硅层（`askel:hw/bus`）：** 受能力限制的 Linux 设备、显示、摄像头和人机总线（`USB`、`SCSI SG_IO`、`HID`、`serial`、`I2C`、`SPI`、`GPIO`、`ALSA/PipeWire PCM`、`/dev/fb0` + `evdev` 触摸、`PiSP` CSI 摄像头 + `hw:hailo`、`hw:tty`、`hw:gui`），以及零 ` /dev` 确定性 `.hwjsonl` 重放，适用于 Linux、macOS 与 Windows。
 
 ![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
@@ -139,7 +139,7 @@ askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
 askel --auto
 ```
 
-标记为 `v*` 的 GitHub Releases 会发布 Linux（`x86_64`、`aarch64`）、macOS（`aarch64`）以及 Windows（`x86_64` `.zip`）的预构建压缩包和 `SHA256SUMS.txt`（可使用 `Get-FileHash -Algorithm SHA256` 对照 `SHA256SUMS.txt` 验证）。`install.sh` 在解压前会验证 SHA-256 摘要（`--version v0.1.0` 固定使用特定标签），而 `./host/package-release.sh` 则在离线环境下打包 tar 包，无需目标主机上安装 `rustc`。
+标记为 `v*` 的 GitHub Releases 会发布 Linux（`x86_64`、`aarch64`）、macOS（`aarch64`）以及 Windows（`x86_64` `.zip`）的预构建压缩包和 `SHA256SUMS.txt`（可使用 `Get-FileHash -Algorithm SHA256` 对照 `SHA256SUMS.txt` 验证）。`install.sh` 在解压前会验证 SHA-256 摘要（`--version v0.1.0` 固定使用特定标签），而 `./host/package-release.sh` 则在离线环境下打包 tar 包，无需目标主机上安装 `rustc`。Linux 压缩包均包含 `askel-host`；`x86_64` Linux 压缩包还包含 `ASKEL.EFI`。安装过程仅复制这些文件，不会准备 ESP，也不会重启。EFI 仍为实验性功能，且仅在 QEMU/OVMF 下测试。
 
 Askel 附带 9 工具的 `WASIp2` 入门套件，并在进程内使用 `0` `rustc` 编译 `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, `svg:` `.wasm` 组件。宿主的 `rustc` `wasm32-wasip2` 仅在自定义 crate-style Rust `.wasm` 工具时需要。
 
@@ -174,4 +174,4 @@ CLI、交互会话、回环 UI 索引以及 README 提供 12 种语言版本：�
 - **卡带信任：** `askel unpack <file.ask>` 验证 `ML-DSA-65` + SHA-256 完整性，默认拒绝未知外部密钥（`UntrustedAuthor`；可使用 `--trust-pubkey <64hex>`），在 `hw_bus = None` 环境下重放所有捆绑测试，且永不授予环境硬件访问。硬件访问始终在运行时显式授权。
 - **许可证边界：** Askel 主机运行时采用 `AGPL-3.0-or-later`。独立的 `.wasm` 工具和 `.ask` 卡带由你自行构建并通过标准 `WASIp2` / stdio 接口交换，使用你选择的许可证。
 
-Copyright (C) 2026 GlassOnTin. 阅读 [VISION.md](../../VISION.md)、[SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md)、[AGENTS.md](../../AGENTS.md)、[verification V1-V66](../../forge/verification/)、[NOTICE](../../NOTICE) 与 [LICENSE](../../LICENSE)（AGPL-3.0-or-later）。
+Copyright (C) 2026 GlassOnTin. 阅读 [VISION.md](../../VISION.md)、[SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md)、[AGENTS.md](../../AGENTS.md)、[verification V1-V68](../../forge/verification/)、[NOTICE](../../NOTICE) 与 [LICENSE](../../LICENSE)（AGPL-3.0-or-later）。

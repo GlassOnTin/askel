@@ -60,10 +60,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install bubblewrap and Pillow (for verify-v20 JPEG check)
+      - name: Install bubblewrap, Pillow, and OVMF test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap python3-pil
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap python3-pil qemu-system-x86 ovmf dosfstools mtools
 
       - name: Install pinned Rust toolchain and wasm32-wasip2 + x86_64-unknown-uefi targets
         run: |
@@ -112,11 +113,32 @@ jobs:
       - name: Run headless bwrap selfcheck
         run: ./target/release/askel-bwrap-test --selfcheck
 
-      - name: Run V45-V67 CPU-safe verification checks
+      - name: Run V45-V66 CPU-safe verification checks
         run: |
-          for v in $(seq 45 67); do
-            CUDA_VISIBLE_DEVICES="" "./target/release/askel-v${v}-verify"
+          mkdir -p target/ci-logs
+          for v in $(seq 45 66); do
+            log="target/ci-logs/V${v}.log"
+            printf 'V%s START\n' "$v"
+            if CUDA_VISIBLE_DEVICES="" "./target/release/askel-v${v}-verify" >"${log}" 2>&1; then
+              printf 'V%s PASS\n' "$v"
+            else
+              rc=$?
+              printf 'V%s FAIL rc=%s\n' "$v" "$rc"
+              cat "${log}"
+              exit "$rc"
+            fi
           done
+
+      - name: Run V67 with mandatory OVMF execution
+        run: CUDA_VISIBLE_DEVICES="" ./target/release/askel-v67-verify --require-ovmf
+
+      - name: Run V68 OVMF recorder under TCG
+        run: |
+          CUDA_VISIBLE_DEVICES="" ./target/release/askel-v68-verify \
+            --tcg --artifact-dir target/efi-runs/ci-v68
+
+      - name: Run Askel CLI smoke tests
+        run: |
           CUDA_VISIBLE_DEVICES="" ./target/release/askel --version
           CUDA_VISIBLE_DEVICES="" ./target/release/askel doctor
           CUDA_VISIBLE_DEVICES="" ./target/release/askel tour --no-gfx
@@ -144,6 +166,18 @@ jobs:
             echo "ERROR: forbidden dynamic dependency linked into askel-runtime"
             exit 1
           fi
+
+      - name: Upload verifier and OVMF evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-verify-evidence
+          path: |
+            target/ci-logs/
+            target/efi-runs/
+            !target/efi-runs/**/*.sock
+          if-no-files-found: warn
+          retention-days: 14
 
   verify-linux-arm64:
     runs-on: ubuntu-24.04-arm

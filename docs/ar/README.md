@@ -118,12 +118,12 @@ askel ui --root <tool>
 
 ## المنصات والأجهزة
 
-![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI experimental](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI%20%28experimental%29-4c566a?style=flat-square)
 ![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
 ![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
 - **المنصات:** لينكس أصلي `x86_64` و `aarch64` (بما في ذلك Raspberry Pi 5 `askel.target`)، macOS `aarch64` (Apple Silicon)، و Windows `x86_64` (صندوق رمل `WASIp2`، مترجمات `rustc` صفرية، خراطيش `.ask` موقعة، وواجهة ويب حلقة رجوع).
-- **أهداف الحوسبة:** CUDA متوازية على عدة GPU (`sm_80` إلى `sm_120`، `K=2 MTP`)، Vulkan 1.0+ ومولتن VK على GPU واحد مُكمًّة، CPU متعدد الخيوط (`AVX-512` و ARM64 `NEON`/`SDOT`)، NPU PCIe `Hailo-10H` (`hw:hailo`)، بالإضافة إلى `#![no_std]` bare-metal `x86_64` UEFI (`ASKEL.EFI`)، Blackwell `QMDV05_00` / `0xCAB5` CoW، وأذرع Raspberry Pi 5 `tryboot` ([baremetal-gates.md](../baremetal-gates.md)).
+- **أهداف الحوسبة:** CUDA متوازية على عدة GPU (`sm_80` إلى `sm_120`، `K=2 MTP`)، Vulkan 1.0+ ومولتن VK على GPU واحد مُكمًّة، CPU متعدد الخيوط (`AVX-512` و ARM64 `NEON`/`SDOT`)، NPU PCIe `Hailo-10H` (`hw:hailo`)، Blackwell `QMDV05_00` / `0xCAB5` CoW (بدليل PVH/KVM)، وأذرع Raspberry Pi 5 `tryboot`. **تجريبي:** `#![no_std]` `x86_64` UEFI (`ASKEL.EFI`) مُختبر تحت QEMU/OVMF فقط؛ الإقلاع على لوحة أم فعلية والتنفيذ على GPU EFI فعلي غير موثقين ([baremetal-gates.md](../baremetal-gates.md)، [تطوير EFI وتسجيله](../../CONTRIBUTING.md#efi-development-and-recording)).
 - **الإدخال/الإخراج والسليكون (`askel:hw/bus`):** جهاز لينكس مقيد بالقدرات، عرض، كاميرا، وحافلات للمستخدم البشري (`USB`، `SCSI SG_IO`، `HID`، `serial`، `I2C`، `SPI`، `GPIO`، `ALSA/PipeWire PCM`، `/dev/fb0` + لمسة `evdev`، كاميرا CSI `PiSP` + `hw:hailo`، `hw:tty`، `hw:gui`)، بالإضافة إلى إعادة تشغيل `.hwjsonl` حتمية صفرية ` /dev` على لينكس، macOS، و Windows.
 
 ![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
@@ -157,7 +157,7 @@ askel --auto
 
 </div>
 
-تم نشر إصدارات GitHub الموسومة بـ `v*` أرشيفات مسبقة البناء وملف `SHA256SUMS.txt` لأنظمة Linux (`x86_64`، `aarch64`)، macOS (`aarch64`)، وWindows (`x86_64` `.zip`؛ تحقق باستخدام `Get-FileHash -Algorithm SHA256` مقابل `SHA256SUMS.txt`). يتحقق `install.sh` من ملخصات SHA-256 قبل الاستخراج (`--version v0.1.0` يثبت علامة محددة)، و`./host/package-release.sh` يُحزم أرشيفات tar غير متصلة بالإنترنت دون الحاجة إلى `rustc` على الأجهزة المستهدفة.
+تم نشر إصدارات GitHub الموسومة بـ `v*` أرشيفات مسبقة البناء وملف `SHA256SUMS.txt` لأنظمة Linux (`x86_64`، `aarch64`)، macOS (`aarch64`)، وWindows (`x86_64` `.zip`؛ تحقق باستخدام `Get-FileHash -Algorithm SHA256` مقابل `SHA256SUMS.txt`). يتحقق `install.sh` من ملخصات SHA-256 قبل الاستخراج (`--version v0.1.0` يثبت علامة محددة)، و`./host/package-release.sh` يُحزم أرشيفات tar غير متصلة بالإنترنت دون الحاجة إلى `rustc` على الأجهزة المستهدفة. تتضمن أرشيفات Linux ملف `askel-host`؛ ويحتوي أرشيف Linux `x86_64` أيضًا على `ASKEL.EFI`. تنسخ عملية التثبيت هذه الملفات دون تجهيز قسم ESP أو إعادة تشغيل الجهاز. يبقى EFI تجريبيًا ومُختبرًا فقط تحت QEMU/OVMF.
 
 يأتي Askel مع أوركسترا `WASIp2` مبدئية مكوّنة من 9 أدوات ويُصرّف مكوّنات `fn:`, `pipe:`, `stream:`, `shader:`, `html:` و `svg:` `.wasm` داخل العملية بـ `0` `rustc`. يحتاج مترجم المضيف `rustc` `wasm32-wasip2` فقط للأدوات Rust `.wasm` المخصصة بنمط crate.
 
@@ -192,6 +192,6 @@ askel --auto
 - **ثقة الحاوية:** `askel unpack <file.ask>` يتحقق من سلامة `ML-DSA-65` + SHA-256، يرفض المفاتيح الخارجية غير المعروفة افتراضيًا (`UntrustedAuthor`; مرّر `--trust-pubkey <64hex>`)، يعيد تشغيل كل اختبار مضمّن مع `hw_bus = None`، ولا يمنح أي وصول عتادي محيطي. يبقى وصول العتاد صريحًا وقت التشغيل.
 - **حد الترخيص:** وقت تشغيل مضيف Askel هو `AGPL-3.0-or-later`. الأدوات `.wasm` المستقلة وحاويات `.ask` التي تبنيها وتبادلها عبر واجهات `WASIp2` / stdio تحمل الترخيص الذي تختاره أنت.
 
-حقوق النشر (C) 2026 GlassOnTin. اقرأ [VISION.md](../../VISION.md)، [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md)، [AGENTS.md](../../AGENTS.md)، [verification V1-V66](../../forge/verification/)، [NOTICE](../../NOTICE)، و [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+حقوق النشر (C) 2026 GlassOnTin. اقرأ [VISION.md](../../VISION.md)، [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md)، [AGENTS.md](../../AGENTS.md)، [verification V1-V68](../../forge/verification/)، [NOTICE](../../NOTICE)، و [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
 
 </div>

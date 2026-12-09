@@ -104,12 +104,12 @@ askel ui --root <tool>
 
 ## प्लेटफ़ॉर्म और हार्डवेयर
 
-![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI experimental](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI%20%28experimental%29-4c566a?style=flat-square)
 ![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
 ![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
 - **प्लेटफ़ॉर्म:** नेटिव `x86_64` और `aarch64` लिनक्स (रास्पबेरी पाई 5 `askel.target` सहित), `aarch64` macOS (एप्पल सिलिकॉन), और `x86_64` विंडोज़ (`WASIp2` सैंडबॉक्स, ज़ीरो-`rustc` कंपाइलर, साइन्ड `.ask` कार्ट्रिज, और लूपबैक वेब UI)।
-- **कम्प्यूट टार्गेट:** मल्टी-GPU टेंसर-पैरालल CUDA (`sm_80` से `sm_120`, `K=2 MTP`), सिंगल-GPU क्वांटाइज़्ड Vulkan 1.0+ और MoltenVK, मल्टी-थ्रेडेड CPU (`AVX-512` और ARM64 `NEON`/`SDOT`), `Hailo-10H` PCIe NPU (`hw:hailo`), साथ ही `#![no_std]` बेयर-मेटल `x86_64` UEFI (`ASKEL.EFI`), ब्लैकवेल `QMDV05_00` / `0xCAB5` CoW, और रास्पबेरी पाई 5 `tryboot` लिम्ब्स ([baremetal-gates.md](../baremetal-gates.md))।
+- **कम्प्यूट टार्गेट:** मल्टी-GPU टेंसर-पैरालल CUDA (`sm_80` से `sm_120`, `K=2 MTP`), सिंगल-GPU क्वांटाइज़्ड Vulkan 1.0+ और MoltenVK, मल्टी-थ्रेडेड CPU (`AVX-512` और ARM64 `NEON`/`SDOT`), `Hailo-10H` PCIe NPU (`hw:hailo`), ब्लैकवेल `QMDV05_00` / `0xCAB5` CoW (PVH/KVM प्रमाण), और रास्पबेरी पाई 5 `tryboot` लिम्ब्स। **प्रायोगिक:** `#![no_std]` `x86_64` UEFI (`ASKEL.EFI`) का परीक्षण केवल QEMU/OVMF के अंतर्गत किया गया है; भौतिक मदरबोर्ड बूट और भौतिक EFI GPU निष्पादन सत्यापित नहीं हैं ([baremetal-gates.md](../baremetal-gates.md), [EFI विकास और रिकॉर्डिंग](../../CONTRIBUTING.md#efi-development-and-recording))।
 - **I/O और सिलिकॉन (`askel:hw/bus`):** क्षमता-गेटेड लिनक्स डिवाइस, डिस्प्ले, कैमरा, और ह्यूमन-सीट बस (`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `/dev/fb0` + `evdev` टच, `PiSP` CSI कैमरा + `hw:hailo`, `hw:tty`, `hw:gui`), साथ ही ज़ीरो-`/dev` डिटरमिनिस्टिक `.hwjsonl` रीप्ले लिनक्स, macOS, और विंडोज़ पर।
 
 ![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
@@ -139,7 +139,7 @@ askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
 askel --auto
 ```
 
-`v*` टैग वाले GitHub रिलीज़ प्रीबिल्ट आर्काइव और `SHA256SUMS.txt` प्रकाशित करते हैं Linux (`x86_64`, `aarch64`), macOS (`aarch64`) और Windows (`x86_64` `.zip`; `Get-FileHash -Algorithm SHA256` से `SHA256SUMS.txt` के विरुद्ध सत्यापित करें) के लिए। `install.sh` निकाले जाने से पहले SHA-256 डाइजेस्ट की जाँच करता है (`--version v0.1.0` एक सटीक टैग को पिन करता है), और `./host/package-release.sh` लक्ष्य होस्ट पर `rustc` की आवश्यकता के बिना ऑफ़लाइन टारबॉल बनाता है।
+`v*` टैग वाले GitHub रिलीज़ प्रीबिल्ट आर्काइव और `SHA256SUMS.txt` प्रकाशित करते हैं Linux (`x86_64`, `aarch64`), macOS (`aarch64`) और Windows (`x86_64` `.zip`; `Get-FileHash -Algorithm SHA256` से `SHA256SUMS.txt` के विरुद्ध सत्यापित करें) के लिए। `install.sh` निकाले जाने से पहले SHA-256 डाइजेस्ट की जाँच करता है (`--version v0.1.0` एक सटीक टैग को पिन करता है), और `./host/package-release.sh` लक्ष्य होस्ट पर `rustc` की आवश्यकता के बिना ऑफ़लाइन टारबॉल बनाता है। Linux आर्काइव में `askel-host` शामिल है; `x86_64` Linux आर्काइव में `ASKEL.EFI` भी है। इंस्टॉलेशन इन फ़ाइलों को बिना ESP तैयार किए और बिना रीबूट किए कॉपी करता है। EFI अभी भी प्रायोगिक है और केवल QEMU/OVMF पर परीक्षित है।
 
 Askel 9-टूल `WASIp2` स्टार्टर ऑर्केस्ट्रा प्रदान करता है और `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, `svg:` `.wasm` कंपोनेंट्स को इन-प्रोसेस `0` `rustc` के साथ कंपाइल करता है। कस्टम क्रेट-स्टाइल Rust `.wasm` टूल्स के लिए होस्ट `rustc` `wasm32-wasip2` केवल तभी आवश्यक है जब आप अपना टूल बनाते हैं।
 
@@ -174,4 +174,4 @@ CLI, इंटरैक्टिव सत्र, लूपबैक UI इं�
 - **कार्ट्रिज भरोसा:** `askel unpack <file.ask>` `ML-DSA-65` + SHA-256 इंटेग्रिटी की जाँच करता है, डिफ़ॉल्ट रूप से अज्ञात बाहरी कुंजियों को अस्वीकार करता है (`UntrustedAuthor`; `--trust-pubkey <64hex>` पास करके), प्रत्येक बंडल टेस्ट को `hw_bus = None` के साथ पुनः चलाता है, और कभी भी एंबिएंट हार्डवेयर एक्सेस नहीं देता। हार्डवेयर एक्सेस रन-टाइम पर स्पष्ट रहता है।
 - **लाइसेंस सीमा:** Askel होस्ट रन-टाइम `AGPL-3.0-or-later` है। स्वतंत्र `.wasm` टूल्स और `.ask` कार्ट्रिज जिन्हें आप बनाते और मानक `WASIp2` / stdio इंटरफ़ेस के माध्यम से साझा करते हैं, आपके द्वारा चुने गए लाइसेंस के तहत होते हैं।
 
-Copyright (C) 2026 GlassOnTin. पढ़ें [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE), और [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. पढ़ें [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V68](../../forge/verification/), [NOTICE](../../NOTICE), और [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

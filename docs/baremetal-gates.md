@@ -26,7 +26,9 @@ Status: `V33` CLI (`askel-host boot-status`, `boot-install`, `boot-uninstall`) a
 
 Goal: prove the entire `x86_64-unknown-uefi` boot path in a virtual UEFI machine before touching any real host EFI System Partition (ESP).
 
-Status: **Gate B1.1** (`askel/efi` -> `ASKEL.EFI`, `150 KiB` zero-dependency `#![no_std]` `PE32+` `EFI_APPLICATION`) is implemented and verified under QEMU OVMF (`4608 MiB` RAM) via `askel-v67-verify` (`1280×800` UEFI GOP console pixels, `SimpleFileSystem` bundle load, `MCFG` ECAM scan + read-only display-GPU isolation, `ExitBootServices()`, `> 4 GiB` 48-bit 4-level `CR3` canary, `3/3` `#DE`/`#UD`/`#PF` trap recovery, and `OVMF_VARS` `AskelReceipt` NVRAM persistence). **Gate B1.2** (`GB202` `V6`/`V7`/`V31` bring-up wired in `askel/efi/src/gb202_boot.rs`) is pending interactive `sudo` `vfio-pci` bind of `0000:49:00.0`.
+Status: **Gate B1.1** passed a forced QEMU/OVMF KVM run at commit `16d3d7a` with `4608 MiB` RAM, a `1280×800` GOP console, ESP file loading, MCFG/ECAM discovery, ExitBootServices, a greater-than-4-GiB RAM canary, `3/3` trap recoveries, NVRAM receipt persistence, and staged safety/uninstall checks ([V67 backfilled receipt](../forge/verification/V67.md)). **Gate B1.2** (`GB202` `V6`/`V7`/`V31` under OVMF with a physical VFIO GPU) remains pending.
+
+V68 adds a shared runner with retained pass/fail bundles, serial stage logs, screenshots, exact input images, and an optional loopback QEMU gdbstub. Use the [EFI development and recording guide](../CONTRIBUTING.md#efi-development-and-recording) and see the [V68 evidence](../forge/verification/V68.md). These are QEMU/OVMF development aids, not deterministic VM replay and not evidence for B1.2 or any physical-firmware gate.
 
 | Gate | Requirement | Pass Criterion |
 | :--- | :--- | :--- |
@@ -39,12 +41,12 @@ Status: **Gate B1.1** (`askel/efi` -> `ASKEL.EFI`, `150 KiB` zero-dependency `#!
 
 Goal: eliminate bricking or blind-hang risk before the first native UEFI boot on real silicon.
 
-Status: **Gates B2.1 & B2.2** host safety tooling (`askel-host efi-status`, `efi-stage`, `efi-bootnext`, `efi-receipt`, and `efi-uninstall`) is implemented and verified under staged ESP + OVMF NVRAM runs (`askel-v67-verify`), including passive Secure Boot detection, active display-GPU collision rejection, isolated `EFI/askel/` staging (`host_loaders_untouched = true`), 120 s hardware UEFI watchdog + post-`ExitBootServices` `AskelReceipt` NVRAM variable persistence, and `zero_residue = true` uninstall. Live `/boot/efi/EFI/askel/` staging and motherboard `BootNext` reboot (**Gate B3.1**) remain human-gated.
+Status: **Gates B2.1 & B2.2** host safety tooling (`askel-host efi-status`, `efi-stage`, `efi-bootnext`, `efi-receipt`, and `efi-uninstall`) is implemented and exercised under staged ESP + OVMF NVRAM runs ([V67](../forge/verification/V67.md)), including passive Secure Boot detection, active display-GPU collision rejection, isolated `EFI/askel/` staging (`host_loaders_untouched = true`), a 120 s pre-ExitBootServices watchdog, post-ExitBootServices `AskelReceipt` persistence under OVMF, and `zero_residue = true` uninstall. Live `/boot/efi/EFI/askel/` staging and motherboard `BootNext` reboot (**Gate B3.1**) remain human-gated. A bounded post-ExitBootServices completion/panic reset is **not implemented**: the current panic and unrecovered-trap paths halt.
 
 | Gate | Requirement | Pass Criterion |
 | :--- | :--- | :--- |
 | **B2.1** | Multi-GPU enumeration & display preservation | `ASKEL.EFI` enumerates multi-bus host PCIe topology without touching the active display GPU (preserving the live GOP framebuffer on DisplayPort/HDMI for console output) and binds strictly to the target internal PCIe Gen 5 x16 compute GPU (`BAR1 = 32 GiB` assigned by firmware). |
-| **B2.2** | Non-destructive `BootNext` & persistent receipt capture | Install `ASKEL.EFI` and `gb202-fw-bundle.bin` only inside an isolated `/boot/efi/EFI/askel/` directory (never modifying the host OS loader). Trigger first boots via one-shot `efibootmgr --bootnext` or manual BIOS boot menu / GRUB `chainloader` so any reset automatically returns to the host OS. Include a bounded completion/panic reset timer and write a structured telemetry receipt (UEFI NVRAM variable or pre-allocated log buffer) readable after reboot. |
+| **B2.2** | Non-destructive `BootNext` & persistent receipt capture | Install `ASKEL.EFI` and `gb202-fw-bundle.bin` only inside an isolated `/boot/efi/EFI/askel/` directory (never modifying the host OS loader). Trigger first boots via one-shot `efibootmgr --bootnext` or manual BIOS boot menu / GRUB `chainloader` so any reset automatically returns to the host OS. Write a structured telemetry receipt (UEFI NVRAM variable or pre-allocated log buffer) readable after reboot. A bounded post-ExitBootServices completion/panic reset remains a pending requirement, not a verified capability. |
 
 ---
 

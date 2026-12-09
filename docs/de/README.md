@@ -104,12 +104,12 @@ askel ui --root <tool>
 
 ## Plattformen und Hardware
 
-![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI experimental](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI%20%28experimental%29-4c566a?style=flat-square)
 ![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
 ![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
 - **Plattformen:** Native `x86_64` und `aarch64` Linux (inklusive Raspberry Pi 5 `askel.target`), `aarch64` macOS (Apple Silicon) und `x86_64` Windows (`WASIp2` Sandbox, null-`rustc` Compiler, signierte `.ask` Cartridges und Loopback-Web-UI).
-- **Rechenziele:** Multi-GPU Tensor-Parallel-CUDA (`sm_80` bis `sm_120`, `K=2 MTP`), Single-GPU quantisiertes Vulkan 1.0+ und MoltenVK, Multi-Thread-CPU (`AVX-512` und ARM64 `NEON`/`SDOT`), `Hailo-10H` PCIe NPU (`hw:hailo`), plus `#![no_std]` Bare-Metal `x86_64` UEFI (`ASKEL.EFI`), Blackwell `QMDV05_00` / `0xCAB5` CoW und Raspberry Pi 5 `tryboot` Limbs ([baremetal-gates.md](../baremetal-gates.md)).
+- **Rechenziele:** Multi-GPU Tensor-Parallel-CUDA (`sm_80` bis `sm_120`, `K=2 MTP`), Single-GPU quantisiertes Vulkan 1.0+ und MoltenVK, Multi-Thread-CPU (`AVX-512` und ARM64 `NEON`/`SDOT`), `Hailo-10H` PCIe NPU (`hw:hailo`), Blackwell `QMDV05_00` / `0xCAB5` CoW (PVH/KVM-Nachweis) und Raspberry Pi 5 `tryboot` Limbs. **Experimentell:** `#![no_std]` `x86_64` UEFI (`ASKEL.EFI`) wurde ausschließlich unter QEMU/OVMF getestet; das Booten auf physischen Motherboards und die Ausführung auf physischen EFI-GPUs sind nicht verifiziert ([baremetal-gates.md](../baremetal-gates.md), [EFI-Entwicklung und -Aufzeichnung](../../CONTRIBUTING.md#efi-development-and-recording)).
 - **E/A und Silizium (`askel:hw/bus`):** Fähigkeits-gesteuerte Linux-Geräte, Anzeige, Kamera und Human-Seat-Busse (`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `/dev/fb0` + `evdev` Touch, `PiSP` CSI-Kamera + `hw:hailo`, `hw:tty`, `hw:gui`), plus null-`/dev` deterministisches `.hwjsonl` Replay auf Linux, macOS und Windows.
 
 ![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
@@ -139,7 +139,7 @@ askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
 askel --auto
 ```
 
-Markierte `v*` GitHub-Releases veröffentlichen vorgebaute Archive und `SHA256SUMS.txt` für Linux (`x86_64`, `aarch64`), macOS (`aarch64`) und Windows (`x86_64` `.zip`; prüfen mit `Get-FileHash -Algorithm SHA256` gegenüber `SHA256SUMS.txt`). `install.sh` prüft SHA-256-Digests vor dem Entpacken (`--version v0.1.0` legt ein genaues Tag fest), und `./host/package-release.sh` erstellt Offline-Tarballs, ohne dass `rustc` auf den Ziel-Hosts benötigt wird.
+Markierte `v*` GitHub-Releases veröffentlichen vorgebaute Archive und `SHA256SUMS.txt` für Linux (`x86_64`, `aarch64`), macOS (`aarch64`) und Windows (`x86_64` `.zip`; prüfen mit `Get-FileHash -Algorithm SHA256` gegenüber `SHA256SUMS.txt`). `install.sh` prüft SHA-256-Digests vor dem Entpacken (`--version v0.1.0` legt ein genaues Tag fest), und `./host/package-release.sh` erstellt Offline-Tarballs, ohne dass `rustc` auf den Ziel-Hosts benötigt wird. Linux-Archive enthalten `askel-host`; das `x86_64`-Linux-Archiv enthält zusätzlich `ASKEL.EFI`. Die Installation kopiert diese Dateien, ohne eine ESP einzurichten oder einen Neustart durchzuführen. EFI bleibt experimentell und wurde ausschließlich unter QEMU/OVMF getestet.
 
 Askel liefert ein 9-Werkzeug `WASIp2` Starter-Orchester und kompiliert `fn:`, `pipe:`, `stream:`, `shader:`, `html:` und `svg:` `.wasm`-Komponenten im Prozess mit `0` `rustc`. Der Host-`rustc` `wasm32-wasip2` wird nur für benutzerdefinierte Crate-Style Rust `.wasm`-Werkzeuge benötigt.
 
@@ -174,4 +174,4 @@ Um eine Formulierung zu verbessern oder eine neue Sprache ohne lokales Rust-Buil
 - **Kassetten-Vertrauen:** `askel unpack <file.ask>` verifiziert `ML-DSA-65` + SHA-256-Integrität, lehnt unbekannte externe Schlüssel standardmäßig ab (`UntrustedAuthor`; nutze `--trust-pubkey <64hex>`), führt jeden gebündelten Test mit `hw_bus = None` aus und gewährt niemals ambienten Hardware-Zugriff. Hardware-Zugriff bleibt zur Laufzeit explizit.
 - **Lizenz-Grenze:** Die Askel-Host-Runtime ist `AGPL-3.0-or-later`. Unabhängige `.wasm`-Werkzeuge und `.ask`-Kassetten, die du baust und über Standard-`WASIp2`/stdio-Schnittstellen austauschst, tragen deine eigene gewählte Lizenz.
 
-Copyright (C) 2026 GlassOnTin. Siehe [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE) und [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Siehe [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V68](../../forge/verification/), [NOTICE](../../NOTICE) und [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

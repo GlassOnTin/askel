@@ -177,6 +177,7 @@ pub fn gop_log_fmt(
 ) {
     let mut lb = LineBuf::new();
     let _ = fmt::Write::write_fmt(&mut lb, args);
+    crate::serial::print(format_args!("{}\n", lb.as_str()));
     if let Some(c) = gop.as_mut() {
         c.write_line_rgb(lb.as_str(), r, g, b);
     }

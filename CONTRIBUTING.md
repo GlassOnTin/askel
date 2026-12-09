@@ -28,6 +28,8 @@ cargo test --workspace --locked
 ./target/release/askel-bwrap-test --selfcheck
 ```
 
+For CPU-only runs on a GPU workstation, set `CUDA_VISIBLE_DEVICES=""` and `ASKEL_VULKAN_VISIBLE_DEVICES=""`. Otherwise parallel Vulkan tests can load vendor GLX libraries into the same process as the W^X mapping assertions. GPU-free CI does not need these overrides.
+
 On macOS and Windows (where `askel-host` is Linux-only), build and verify the portable binary directly:
 
 ```sh
@@ -35,6 +37,44 @@ RUSTFLAGS="-D warnings" cargo build --release --locked --bin askel
 ./target/release/askel doctor
 ./target/release/askel tour --no-gfx
 ```
+
+## EFI development and recording
+
+The x86_64 UEFI application is **experimental and QEMU/OVMF-tested only**. Physical motherboard boot, physical GPU execution, Secure Boot, runtime-service virtualization, and native reset behavior are not verified. The commands below use an isolated synthetic ESP and writable OVMF variable store; they do not modify `/boot/efi` or reboot the host.
+
+On Linux, install the additional development dependencies:
+
+```sh
+rustup target add x86_64-unknown-uefi
+sudo apt-get install qemu-system-x86 ovmf dosfstools mtools
+```
+
+Build the workspace, then run the original regression gate and the retained-evidence runner:
+
+```sh
+cargo build --release --workspace --locked
+./target/release/askel-v67-verify --require-ovmf
+./target/release/askel-v68-verify --tcg --artifact-dir target/efi-runs/manual-tcg
+```
+
+V67 retains its optional OVMF skip unless `--require-ovmf` is present and always uses TCG for a portable regression boot. V68 always requires a real OVMF boot. Use a new or empty artifact directory for each run. Without `--tcg`, V68 uses accessible KVM and falls back to TCG. `--efi-bin <ASKEL.EFI>` tests a supplied image instead of rebuilding it, including an image extracted from a release archive.
+
+Each run records `manifest.json` (`askel.efi.run.v1`), exact EFI/ESP/OVMF inputs, hashes, tool versions and argv, serial/QEMU/QMP logs, GOP screenshots when available, and staging/receipt/uninstall evidence. Failed runs use the same layout and retain their failure gate and error. `source.diff` is added for a dirty tracked worktree; untracked filenames are listed in `git-status.txt`, but their contents are not included in that diff. Release evidence requires a clean tree. This is artifact recording, not deterministic QEMU replay.
+
+For interactive machine-level debugging, start QEMU paused with a loopback-only gdbstub. GDB mode always selects TCG; this is the configuration verified for attach/continue:
+
+```sh
+./target/release/askel-v68-verify --gdb 1234 --artifact-dir target/efi-runs/manual-gdb
+
+gdb -nx askel/efi/target/x86_64-unknown-uefi/release/askel-efi.efi \
+  -ex 'target remote 127.0.0.1:1234' \
+  -ex 'info registers' \
+  -ex 'x/16i $rip'
+```
+
+Inspect registers, memory, and disassembly. `info files` reports the PE entry address; for an automated debug run, use `break *<entry>` followed by `continue`, then `delete breakpoints` and `detach` after inspecting the stopped image. Detaching resumes the VM without keeping GDB connected during `ResetSystem`. Use `continue` directly for interactive sessions and check the recorded receipt afterward. `--timeout <seconds>` changes the boot bound for failure reproduction; GDB mode defaults to 3600 seconds.
+
+QEMU's gdbstub has no authentication; keep it on loopback and only use a disposable VM. Source-level debugging is not claimed unless the PE image supplies usable symbols and the load-address relocation is verified separately. See [baremetal-gates.md](docs/baremetal-gates.md) for the physical gates that remain pending.
 
 ## Translations (12 locales)
 

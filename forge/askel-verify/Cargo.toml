@@ -198,6 +198,10 @@ path = "src/v66_verify.rs"
 name = "askel-v67-verify"
 path = "src/v67_verify.rs"
 
+[[bin]]
+name = "askel-v68-verify"
+path = "src/v68_verify.rs"
+
 [dependencies]
 askel-engine = { path = "../askel-engine" }
 askel-gb202 = { path = "../../askel/gb202" }

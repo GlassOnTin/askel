@@ -73,12 +73,19 @@ pub extern "efiapi" fn efi_main(
 ) -> EfiStatus {
     serial::init();
     serial::write_byte(b'\n');
+    serial_println!("{{\"event\":\"efi_entry\"}}");
 
     if system_table_ptr.is_null() {
+        serial_println!("{{\"event\":\"efi_fatal\",\"reason\":\"null_system_table\"}}");
         return 1;
     }
     let st = unsafe { &*system_table_ptr };
-    if st.boot_services.is_null() || st.runtime_services.is_null() {
+    if st.boot_services.is_null() {
+        serial_println!("{{\"event\":\"efi_fatal\",\"reason\":\"null_boot_services\"}}");
+        return 1;
+    }
+    if st.runtime_services.is_null() {
+        serial_println!("{{\"event\":\"efi_fatal\",\"reason\":\"null_runtime_services\"}}");
         return 1;
     }
     let bs = unsafe { &*st.boot_services };
@@ -438,7 +445,16 @@ pub extern "efiapi" fn efi_main(
         gb202_out.status_tag
     );
 
-    let nvram_ok = write_nvram_receipt(rt, jbuf.as_bytes()).is_ok();
+    let nvram_ok = match write_nvram_receipt(rt, jbuf.as_bytes()) {
+        Ok(()) => true,
+        Err(status) => {
+            serial_println!(
+                "{{\"event\":\"efi_nvram_error\",\"status\":\"0x{:x}\"}}",
+                status
+            );
+            false
+        }
+    };
 
     gop_log_fmt(
         &mut gop,
@@ -473,7 +489,8 @@ fn halt_forever() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
     serial_println!("{{\"event\":\"efi_panic\",\"status\":\"fatal\"}}");
+    serial_println!("panic: {}", info);
     halt_forever()
 }

@@ -53,6 +53,11 @@ jobs:
           sudo ln -sfn /usr/local/cuda-13.3 /usr/local/cuda
           /usr/local/cuda/bin/nvcc --version
 
+      - name: Install OVMF test dependencies for the x86_64 EFI archive check
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf dosfstools mtools
+
       - name: Compile multi-arch CUDA fatbin (sm_80..sm_120) and audit 0-spill sm_120 SASS
         run: |
           chmod +x host/build-cuda-fatbin.sh
@@ -96,7 +101,15 @@ jobs:
         run: |
           RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build" \
             cargo build --release --locked --target "${{ matrix.target }}" \
-            -p askel-runtime -p askel-serve
+            -p askel-runtime -p askel-serve -p askel-host
+
+      - name: Build x86_64 UEFI application
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          rustup target add x86_64-unknown-uefi
+          RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build" \
+            cargo build --manifest-path askel/efi/Cargo.toml \
+            --release --locked --target x86_64-unknown-uefi
 
       - name: Package release tarball and verify zero-compiler install + CUDA fatbin + NOTICE
         run: |
@@ -105,18 +118,32 @@ jobs:
             VER="${{ inputs.version }}"
           fi
           chmod +x host/package-release.sh install.sh
-          ./host/package-release.sh "${{ matrix.target }}" "${VER}" dist \
+          EFI_ARGS=()
+          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
+            EFI_ARGS=(--efi-bin askel/efi/target/x86_64-unknown-uefi/release/askel-efi.efi)
+          fi
+          ./host/package-release.sh "${EFI_ARGS[@]}" "${{ matrix.target }}" "${VER}" dist \
             "target/${{ matrix.target }}/release"
           TARBALL="dist/askel-${VER}-${{ matrix.target }}.tar.gz"
-          for req_entry in \
-            "share/askel/artifacts/qwen4_cuda.fatbin" \
-            "LICENSE" \
-            "NOTICE"; do
+          REQ_ENTRIES=(
+            "share/askel/artifacts/qwen4_cuda.fatbin"
+            "LICENSE"
+            "NOTICE"
+          )
+          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
+            REQ_ENTRIES+=("share/askel/artifacts/ASKEL.EFI")
+          fi
+          for req_entry in "${REQ_ENTRIES[@]}"; do
             if ! tar -tzf "${TARBALL}" | grep -q "/${req_entry}$"; then
               echo "ERROR: ${TARBALL} is missing required entry ${req_entry}" >&2
               exit 1
             fi
           done
+          if [[ "${{ matrix.target }}" != "x86_64-unknown-linux-gnu" ]] && \
+            tar -tzf "${TARBALL}" | grep -q '/ASKEL.EFI$'; then
+            echo "ERROR: ${TARBALL} unexpectedly contains ASKEL.EFI" >&2
+            exit 1
+          fi
           TMP_HOME="$(mktemp -d)"
           if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" ]]; then
             env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" \
@@ -128,6 +155,16 @@ jobs:
               "${TMP_HOME}/.local/bin/askel" tour --no-gfx
             env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" CUDA_VISIBLE_DEVICES="" \
               "${TMP_HOME}/.local/bin/askel" verify
+            RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${HOME}=/build" \
+              cargo build --release --locked --target "${{ matrix.target }}" \
+              -p askel-verify --bin askel-v68-verify
+            EFI_EXTRACT="$(mktemp -d)"
+            tar -xzf "${TARBALL}" -C "${EFI_EXTRACT}"
+            PACKAGED_EFI="${EFI_EXTRACT}/askel-${VER}-${{ matrix.target }}/share/askel/artifacts/ASKEL.EFI"
+            cmp askel/efi/target/x86_64-unknown-uefi/release/askel-efi.efi "${PACKAGED_EFI}"
+            CUDA_VISIBLE_DEVICES="" "target/${{ matrix.target }}/release/askel-v68-verify" \
+              --tcg --efi-bin "${PACKAGED_EFI}" --artifact-dir target/efi-runs/release-v68
+            rm -rf "${EFI_EXTRACT}"
           else
             env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" \
               ./install.sh --arch aarch64 \
@@ -137,6 +174,17 @@ jobs:
             qemu-aarch64 -L /usr/aarch64-linux-gnu "${TMP_HOME}/.local/bin/askel" tool find "pcm -> csv"
           fi
           rm -rf "${TMP_HOME}"
+
+      - name: Upload packaged EFI OVMF evidence
+        if: always() && matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v7
+        with:
+          name: packaged-efi-ovmf-evidence
+          path: |
+            target/efi-runs/
+            !target/efi-runs/**/*.sock
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Upload release bundle artifact
         uses: actions/upload-artifact@v7
@@ -299,11 +347,28 @@ jobs:
             grep -q "  ${expected}\$" release-out/SHA256SUMS.txt
           done
 
+          X86_TAR="release-out/askel-${VER}-x86_64-unknown-linux-gnu.tar.gz"
+          tar -tzf "${X86_TAR}" | grep -q '/share/askel/artifacts/ASKEL.EFI$'
+          for OTHER_TAR in \
+            "release-out/askel-${VER}-aarch64-unknown-linux-gnu.tar.gz" \
+            "release-out/askel-${VER}-aarch64-apple-darwin.tar.gz"; do
+            if tar -tzf "${OTHER_TAR}" | grep -q '/ASKEL.EFI$'; then
+              echo "ERROR: ${OTHER_TAR} unexpectedly contains ASKEL.EFI" >&2
+              exit 1
+            fi
+          done
+          if unzip -l "release-out/askel-${VER}-x86_64-pc-windows-msvc.zip" | grep -q 'ASKEL.EFI'; then
+            echo "ERROR: Windows archive unexpectedly contains ASKEL.EFI" >&2
+            exit 1
+          fi
+
           TMP_HOME="$(mktemp -d)"
           chmod +x install.sh
           env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" \
-            ./install.sh --from-tarball "release-out/askel-${VER}-x86_64-unknown-linux-gnu.tar.gz" \
+            ./install.sh --from-tarball "${X86_TAR}" \
             --sha256-file release-out/SHA256SUMS.txt --prefix "${TMP_HOME}/.local"
+          test -s "${TMP_HOME}/.local/share/askel/artifacts/ASKEL.EFI"
+          test -x "${TMP_HOME}/.local/bin/askel-host"
           env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" CUDA_VISIBLE_DEVICES="" \
             "${TMP_HOME}/.local/bin/askel" --version
           env -i HOME="${TMP_HOME}" PATH="/usr/bin:/bin" CUDA_VISIBLE_DEVICES="" \
@@ -339,4 +404,8 @@ jobs:
             release-out/*.tar.gz
             release-out/*.zip
             release-out/SHA256SUMS.txt
-          generate_release_notes: true
+          generate_release_notes: false
+          body: |
+            Askel ${{ github.ref_name }} provides the native runtime, WASIp2 tools, and prebuilt Linux, macOS, and Windows archives.
+
+            EFI status: experimental. `ASKEL.EFI` is included only in the x86_64 Linux archive and has been tested under QEMU/OVMF. Physical motherboard boot, physical GPU execution, Secure Boot, and native reset behavior are not verified.

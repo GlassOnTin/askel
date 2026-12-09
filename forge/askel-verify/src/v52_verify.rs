@@ -5,12 +5,89 @@
 
 use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+
 use askel_runtime::sandbox::Wasip2Sandbox;
+use askel_runtime::sha256::{digest_to_hex, sha256_bytes};
 use askel_serve::cli_ux::discover_repo_root;
 use askel_serve::wasm_tool_store::WasmToolStore;
 use serde_json::{json, Value};
+
+fn write_minimal_archive_root(root: &Path) -> Result<(), String> {
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(root.join("share/askel/artifacts")).map_err(|e| e.to_string())?;
+    let askel = bin_dir.join("askel");
+    fs::write(&askel, "#!/bin/sh\nexit 0\n").map_err(|e| e.to_string())?;
+    fs::set_permissions(&askel, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+}
+
+fn verify_archive_layout_rejection<F>(
+    tmp: &Path,
+    install_script: &Path,
+    case_name: &str,
+    expected_error: &str,
+    arrange: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path, &Path) -> Result<(), String>,
+{
+    const ARCHIVE_STEM: &str = "askel-v0.1.0-v52-layout-x86_64-unknown-linux-gnu";
+
+    let case_dir = tmp.join(format!("layout-{case_name}"));
+    let stage_dir = case_dir.join("stage");
+    fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+    let expected_root = stage_dir.join(ARCHIVE_STEM);
+    arrange(&stage_dir, &expected_root)?;
+
+    let tarball = case_dir.join(format!("{ARCHIVE_STEM}.tar.gz"));
+    let mut tar = Command::new("tar");
+    tar.arg("-czf").arg(&tarball).arg("-C").arg(&stage_dir);
+    for entry in fs::read_dir(&stage_dir).map_err(|e| e.to_string())? {
+        tar.arg(entry.map_err(|e| e.to_string())?.file_name());
+    }
+    let tar_out = tar.output().map_err(|e| format!("tar {case_name}: {e}"))?;
+    if !tar_out.status.success() {
+        return Err(format!(
+            "Gate 1 FAIL: could not create {case_name} fixture: {}",
+            String::from_utf8_lossy(&tar_out.stderr)
+        ));
+    }
+
+    let archive_bytes = fs::read(&tarball).map_err(|e| e.to_string())?;
+    let archive_sha = digest_to_hex(&sha256_bytes(&archive_bytes));
+    let sums = case_dir.join("SHA256SUMS.txt");
+    fs::write(&sums, format!("{archive_sha}  {ARCHIVE_STEM}.tar.gz\n"))
+        .map_err(|e| e.to_string())?;
+
+    let prefix = case_dir.join("prefix");
+    let output = Command::new("/bin/sh")
+        .env_clear()
+        .env("HOME", &case_dir)
+        .env("PATH", "/usr/bin:/bin")
+        .arg(install_script)
+        .args([
+            "--from-tarball",
+            tarball.to_str().unwrap(),
+            "--sha256-file",
+            sums.to_str().unwrap(),
+            "--prefix",
+            prefix.to_str().unwrap(),
+        ])
+        .output()
+        .map_err(|e| format!("install.sh {case_name}: {e}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() || !stderr.contains(expected_error) || prefix.exists() {
+        return Err(format!(
+            "Gate 1 FAIL: {case_name} archive was not rejected before prefix creation: status={} stderr={stderr} prefix_exists={}",
+            output.status,
+            prefix.exists()
+        ));
+    }
+    Ok(())
+}
 
 fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     let repo_root =
@@ -77,7 +154,45 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    // 2. Clean install into an isolated HOME with ZERO `rustc`/`cargo` in PATH or HOME!
+    // 2. Checksum-valid malformed archives must be rejected before creating the prefix.
+    verify_archive_layout_rejection(
+        tmp,
+        &install_script,
+        "renamed_expected_root",
+        "expected top-level directory",
+        |stage_dir, _expected_root| write_minimal_archive_root(&stage_dir.join("renamed-root")),
+    )?;
+    verify_archive_layout_rejection(
+        tmp,
+        &install_script,
+        "extra_top_level_directory",
+        "expected 1 top-level entry",
+        |stage_dir, expected_root| {
+            write_minimal_archive_root(expected_root)?;
+            fs::create_dir(stage_dir.join("extra-directory")).map_err(|e| e.to_string())
+        },
+    )?;
+    verify_archive_layout_rejection(
+        tmp,
+        &install_script,
+        "extra_top_level_file",
+        "expected 1 top-level entry",
+        |stage_dir, expected_root| {
+            write_minimal_archive_root(expected_root)?;
+            fs::write(stage_dir.join("extra-file"), b"not allowed\n").map_err(|e| e.to_string())
+        },
+    )?;
+    verify_archive_layout_rejection(
+        tmp,
+        &install_script,
+        "symlinked_expected_root",
+        "links and special entries are not allowed",
+        |_stage_dir, expected_root| {
+            std::os::unix::fs::symlink("payload", expected_root).map_err(|e| e.to_string())
+        },
+    )?;
+
+    // 3. Clean install into an isolated HOME with ZERO `rustc`/`cargo` in PATH or HOME!
     let clean_home = tmp.join("clean-home");
     let empty_ws = tmp.join("empty-workspace");
     fs::create_dir_all(&clean_home).map_err(|e| e.to_string())?;
@@ -126,7 +241,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         }
     }
 
-    // 3. Build a strictly compiler-free PATH (`bwrap`, `prlimit`, `true` only — even if host has `/usr/bin/rustc`)
+    // 4. Build a strictly compiler-free PATH (`bwrap`, `prlimit`, `true` only — even if host has `/usr/bin/rustc`)
     let min_bin = tmp.join("no-compiler-bin");
     fs::create_dir_all(&min_bin).map_err(|e| e.to_string())?;
     for tool in ["bwrap", "prlimit", "true", "uname"] {
@@ -160,7 +275,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    // 4. Run `askel models --all`, `askel pull qwen3-8b --dry-run`, and `askel-runtime verify-v18` with `PATH=min_bin` (zero `rustc` / `cargo`!)
+    // 5. Run `askel models --all`, `askel pull qwen3-8b --dry-run`, and `askel-runtime verify-v18` with `PATH=min_bin` (zero `rustc` / `cargo`!)
     let mod_out = Command::new(&installed_askel)
         .env_clear()
         .env("HOME", &clean_home)
@@ -202,7 +317,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         ));
     }
 
-    // 5. Execute installed `code-outline.wasm` directly in `Wasip2Sandbox` (`0` host `rustc`)
+    // 6. Execute installed `code-outline.wasm` directly in `Wasip2Sandbox` (`0` host `rustc`)
     let sb = Wasip2Sandbox::new()?;
     let _ = sb.load_component_file("code-outline", &installed_outline_wasm)?;
     let res = sb.run_tool(
@@ -223,7 +338,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
     }
 
     println!(
-        "[Gate 1 PASS] x86_64_tarball={:.1} MiB | sha256_tamper_rejected=true | zero_rustc_doctor=OK | bwrap_selfcheck=OK | wasip2_outline=OK | rwxp=0 libcuda=0",
+        "[Gate 1 PASS] x86_64_tarball={:.1} MiB | sha256_tamper_rejected=true | archive_layout_rejections=4 | zero_rustc_doctor=OK | bwrap_selfcheck=OK | wasip2_outline=OK | rwxp=0 libcuda=0",
         tarball_bytes as f64 / (1024.0 * 1024.0)
     );
 
@@ -231,6 +346,12 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
         "gate1_pass": true,
         "x86_64_tarball_bytes": tarball_bytes,
         "sha256_tamper_rejected": true,
+        "archive_layout_rejections": {
+            "renamed_expected_root": true,
+            "extra_top_level_directory": true,
+            "extra_top_level_file": true,
+            "symlinked_expected_root": true,
+        },
         "zero_rustc_doctor_ok": true,
         "zero_rustc_bwrap_selfcheck_ok": true,
         "installed_wasip2_exec_ok": true,
@@ -262,7 +383,7 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
         .filter(|p| Path::new(p).is_file())
         .unwrap_or_else(|| "cargo".to_string());
 
-    // 1. Cross-compile release `askel-runtime` and `askel-serve` (`askel`) for `aarch64-unknown-linux-gnu`
+    // 1. Cross-compile release `askel-runtime`, `askel-serve` (`askel`), and `askel-host` for `aarch64-unknown-linux-gnu`
     let build_out = Command::new(&cargo_bin)
         .current_dir(&repo_root)
         .env(
@@ -279,6 +400,8 @@ fn run_gate2_aarch64_cross_build_and_qemu(tmp: &Path) -> Result<Value, String> {
             "askel-runtime",
             "-p",
             "askel-serve",
+            "-p",
+            "askel-host",
         ])
         .output()
         .map_err(|e| format!("cargo build aarch64: {e}"))?;

@@ -104,12 +104,12 @@ askel ui --root <tool>
 
 ## প্ল্যাটফর্ম এবং হার্ডওয়্যার
 
-![Platform: Linux, macOS, Windows, Pi 5, UEFI](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI-4c566a?style=flat-square)
+![Platform: Linux, macOS, Windows, Pi 5, UEFI experimental](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Pi%205%20%7C%20UEFI%20%28experimental%29-4c566a?style=flat-square)
 ![Compute: CUDA sm80-120, Vulkan, AVX-512, NEON/SDOT, Hailo](https://img.shields.io/badge/compute-CUDA%20sm80--120%20%7C%20Vulkan%20%7C%20AVX--512%20%7C%20NEON%2FSDOT%20%7C%20Hailo-2e8b57?style=flat-square)
 ![Hardware I/O: USB, I2C, SPI, GPIO, CSI/Hailo, fb0, PCM, TTY/GUI](https://img.shields.io/badge/hardware%20I%2FO-USB%20%7C%20I2C%20%7C%20SPI%20%7C%20GPIO%20%7C%20CSI%20%7C%20fb0%20%7C%20PCM%20%7C%20TTY%2FGUI-007ec6?style=flat-square)
 
 - **প্ল্যাটফর্ম:** নেটিভ `x86_64` এবং `aarch64` লিনাক্স (র‌্যাসবেরি পাই 5 `askel.target` সহ), `aarch64` macOS (অ্যাপল সিলিকন), এবং `x86_64` উইন্ডোজ (`WASIp2` স্যান্ডবক্স, জিরো-`rustc` কম্পাইলার, সাইনড `.ask` কার্ট্রিজ, এবং লুপব্যাক ওয়েব UI)।
-- **কম্পিউট টার্গেট:** মাল্টি-GPU টেনসর-প্যারালেল CUDA (`sm_80` থেকে `sm_120`, `K=2 MTP`), সিঙ্গল-GPU কোয়ান্টাইজড Vulkan 1.0+ এবং MoltenVK, মাল্টি-থ্রেডেড CPU (`AVX-512` এবং ARM64 `NEON`/`SDOT`), `Hailo-10H` PCIe NPU (`hw:hailo`), পাশাপাশি `#![no_std]` বেয়ার-মেটাল `x86_64` UEFI (`ASKEL.EFI`), ব্ল্যাকওয়েল `QMDV05_00` / `0xCAB5` CoW, এবং র‌্যাসবেরি পাই 5 `tryboot` লিম্বস ([baremetal-gates.md](../baremetal-gates.md))।
+- **কম্পিউট টার্গেট:** মাল্টি-GPU টেনসর-প্যারালেল CUDA (`sm_80` থেকে `sm_120`, `K=2 MTP`), সিঙ্গল-GPU কোয়ান্টাইজড Vulkan 1.0+ এবং MoltenVK, মাল্টি-থ্রেডেড CPU (`AVX-512` এবং ARM64 `NEON`/`SDOT`), `Hailo-10H` PCIe NPU (`hw:hailo`), ব্ল্যাকওয়েল `QMDV05_00` / `0xCAB5` CoW (PVH/KVM প্রমাণসহ), এবং র‌্যাসবেরি পাই 5 `tryboot` লিম্বস। **পরীক্ষামূলক:** `#![no_std]` `x86_64` UEFI (`ASKEL.EFI`) কেবল QEMU/OVMF-এর অধীনে পরীক্ষিত; ফিজিক্যাল মাদারবোর্ড বুট এবং ফিজিক্যাল EFI GPU এক্সিকিউশন যাচাই করা হয়নি ([baremetal-gates.md](../baremetal-gates.md), [EFI ডেভেলপমেন্ট ও রেকর্ডিং](../../CONTRIBUTING.md#efi-development-and-recording))।
 - **I/O এবং সিলিকন (`askel:hw/bus`):** ক্যাপাবিলিটি-গেটেড লিনাক্স ডিভাইস, ডিসপ্লে, ক্যামেরা, এবং হিউম্যান-সিট বাস (`USB`, `SCSI SG_IO`, `HID`, `serial`, `I2C`, `SPI`, `GPIO`, `ALSA/PipeWire PCM`, `/dev/fb0` + `evdev` টাচ, `PiSP` CSI ক্যামেরা + `hw:hailo`, `hw:tty`, `hw:gui`), পাশাপাশি জিরো-`/dev` ডিটারমিনিস্টিক `.hwjsonl` রেপ্লে লিনাক্স, macOS, এবং উইন্ডোজে।
 
 ![Askel on Raspberry Pi 5: plain-English WASIp2 camera tool forging, 6 ms Hailo-10H NPU classification, and native 720x1280 /dev/fb0 Touch Display 2 HUD](../../assets/askel-pi5-hailo-hero.webp)
@@ -139,7 +139,7 @@ askel pull qwen2.5-1.5b   # ~1.5 GB RAM/VRAM (CPU, laptop iGPU, or Vulkan)
 askel --auto
 ```
 
-`v*` ট্যাগযুক্ত GitHub রিলিজগুলো লিনাক্সের জন্য (`x86_64`, `aarch64`), macOS এর জন্য (`aarch64`) এবং উইন্ডোজের জন্য (`x86_64` `.zip`) প্রি-বিল্ট আর্কাইভ এবং `SHA256SUMS.txt` প্রকাশ করে; `Get-FileHash -Algorithm SHA256` ব্যবহার করে `SHA256SUMS.txt`-এর সঙ্গে যাচাই করুন। `install.sh` এক্সট্র্যাকশনের আগে SHA-256 ডাইজেস্ট যাচাই করে (`--version v0.1.0` নির্দিষ্ট ট্যাগ নির্ধারণ করে), এবং `./host/package-release.sh` টারবল অফলাইন প্যাকেজ করে যাতে টার্গেট হোস্টে `rustc` দরকার না হয়।
+`v*` ট্যাগযুক্ত GitHub রিলিজগুলো লিনাক্সের জন্য (`x86_64`, `aarch64`), macOS এর জন্য (`aarch64`) এবং উইন্ডোজের জন্য (`x86_64` `.zip`) প্রি-বিল্ট আর্কাইভ এবং `SHA256SUMS.txt` প্রকাশ করে; `Get-FileHash -Algorithm SHA256` ব্যবহার করে `SHA256SUMS.txt`-এর সঙ্গে যাচাই করুন। `install.sh` এক্সট্র্যাকশনের আগে SHA-256 ডাইজেস্ট যাচাই করে (`--version v0.1.0` নির্দিষ্ট ট্যাগ নির্ধারণ করে), এবং `./host/package-release.sh` টারবল অফলাইন প্যাকেজ করে যাতে টার্গেট হোস্টে `rustc` দরকার না হয়। Linux আর্কাইভগুলোতে `askel-host` অন্তর্ভুক্ত থাকে; `x86_64` Linux আর্কাইভে আরও `ASKEL.EFI` থাকে। ইনস্টলেশন ESP প্রস্তুত না করে বা রিবুট না করেই এই ফাইলগুলো কপি করে। EFI এখনও পরীক্ষামূলক এবং কেবল QEMU/OVMF-এ পরীক্ষিত।
 
 Askel একটি ৯-টুল `WASIp2` স্টার্টার অর্কেস্ট্রা সরবরাহ করে এবং `fn:`, `pipe:`, `stream:`, `shader:`, `html:`, এবং `svg:` `.wasm` কম্পোনেন্টগুলো ইন-প্রসেসে `0` `rustc` দিয়ে কম্পাইল করে। হোস্ট `rustc` `wasm32-wasip2` কেবল কাস্টম ক্রেট-স্টাইল রাস্ট `.wasm` টুলের জন্য প্রয়োজন।
 
@@ -174,4 +174,4 @@ CLI, ইন্টারেক্টিভ সেশন, লুপব্যাক
 - **কার্ট্রিজ বিশ্বাস:** `askel unpack <file.ask>` `ML-DSA-65` + SHA-256 অখণ্ডতা যাচাই করে, ডিফল্টভাবে অজানা বাহ্যিক কী প্রত্যাখ্যান করে (`UntrustedAuthor`; `--trust-pubkey <64hex>` দিয়ে অনুমোদন), `hw_bus = None` দিয়ে সব বান্ডল টেস্ট পুনরায় চালায়, এবং কখনোই পরিবেশগত হার্ডওয়্যার অ্যাক্সেস দেয় না। হার্ডওয়্যার অ্যাক্সেস রানটাইমে স্পষ্টভাবে প্রদান করতে হয়।
 - **লাইসেন্স সীমা:** Askel হোস্ট রানটাইম `AGPL-3.0-or-later`। স্বাধীন `.wasm` টুল এবং আপনি তৈরি করা `.ask` কার্ট্রিজগুলো স্ট্যান্ডার্ড `WASIp2` / stdio ইন্টারফেসের মাধ্যমে আপনার পছন্দের লাইসেন্স বহন করে।
 
-Copyright (C) 2026 GlassOnTin. Read [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V66](../../forge/verification/), [NOTICE](../../NOTICE), and [LICENSE](../../LICENSE) (AGPL-3.0-or-later).
+Copyright (C) 2026 GlassOnTin. Read [VISION.md](../../VISION.md), [SECURITY.md](../../SECURITY.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [AGENTS.md](../../AGENTS.md), [verification V1-V68](../../forge/verification/), [NOTICE](../../NOTICE), and [LICENSE](../../LICENSE) (AGPL-3.0-or-later).

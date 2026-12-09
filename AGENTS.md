@@ -16,6 +16,10 @@ cargo test --workspace
 `--selfcheck` runs the whole workspace with the session bus scrubbed; a suite
 that only passes with a desktop session attached is broken, not done.
 
+EFI changes additionally require `./target/release/askel-v67-verify --require-ovmf`
+and `./target/release/askel-v68-verify --tcg --artifact-dir <NEW_RUN_DIR>`, with
+the retained V67/V68 evidence described in `CONTRIBUTING.md`.
+
 ## Environment facts (verified 2026-12-02)
 
 - Toolchain: `rust-toolchain.toml` pins rustc 1.97.1 — wasmtime 51 requires

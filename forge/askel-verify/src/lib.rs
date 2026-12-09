@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 GlassOnTin
 
-//! Shared verification helpers for `askel-v21-verify` through `askel-v27-verify`.
+//! Shared verification helpers and the V67/V68 QEMU/OVMF runner.
 //! Kept strictly outside production `forge/askel-serve/` so the production runtime carries
 //! zero legacy benchmark fixtures or trajectory emitters.
 
+pub mod efi_ovmf;
 pub mod legacy_helpers;
 
 pub fn home_str(rel: &str) -> String {
