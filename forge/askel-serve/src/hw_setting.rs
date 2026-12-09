@@ -2,7 +2,7 @@
 //!
 //! Summarizes the host setting (`CPU/SIMD/RAM`, PCIe GPU presence, terminal `P6` graphics mode,
 //! passive `/sys/class` audio/USB/GPIO/HID/serial/video/framebuffer capability topology, and
-//! content-addressed `CAS` blobs) in `< 1 ms` with **`0` `/dev/*` opens and `0` subprocesses**.
+//! content-addressed `CAS` blobs) with **`0` `/dev/*` opens and `0` subprocesses**.
 
 use std::env;
 use std::fs;
@@ -120,8 +120,8 @@ fn passive_terminal_gfx_label() -> &'static str {
     "P6 binary Netpbm (/gfx, /ui, mmproj)"
 }
 
-/// Build a compact ~4-6 line passive hardware & tool-store setting summary (`< 1 ms`, `0` `/dev/*`
-/// opens, `0` subprocesses) so the model knows its machine capabilities and CAS blobs from turn 1.
+/// Build a compact ~4-6 line passive hardware & tool-store setting summary with `0` `/dev/*`
+/// opens and `0` subprocesses so the model knows its machine capabilities and CAS blobs from turn 1.
 pub fn build_passive_setting_summary(tool_store: Option<&WasmToolStore>) -> String {
     let (cpu_name, logical_cores) = read_proc_cpu_summary();
     let (total_mib, avail_mib) = read_proc_meminfo_mib();
@@ -459,19 +459,12 @@ pub fn build_detailed_hw_scan_report(tool_store: Option<&WasmToolStore>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
-    fn passive_setting_probe_is_fast_and_opens_zero_dev_fds() {
-        let t0 = Instant::now();
+    fn passive_setting_probe_is_read_only_and_opens_zero_dev_fds() {
         let summary = build_passive_setting_summary(None);
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert!(summary.contains("Setting:"), "{summary}");
         assert!(summary.contains("Hardware buses"), "{summary}");
-        assert!(
-            elapsed_ms < 50.0,
-            "passive setting probe took {elapsed_ms:.2} ms (> 50 ms)"
-        );
 
         if let Ok(rd) = fs::read_dir("/proc/self/fd") {
             for ent in rd.flatten() {

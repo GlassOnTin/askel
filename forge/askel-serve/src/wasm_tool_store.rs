@@ -7,7 +7,7 @@
 //!   signatures over `"askel-wasm-tool-v2\n..."`.
 //! - Fail-closed verification on every `invoke_wasm_tool`: ML-DSA-65 signature + `TrustedKeyStore` +
 //!   recomputed SHA-256 (`DigestMismatch` on 1-byte tamper) + static `0`-net/`0`-FS WASI import audit
-//!   + resident precompiled `Wasip2Sandbox` execution (`0` `rwxp`, `10M` fuel, `16 MiB`, `500 ms`).
+//!   + resident precompiled `Wasip2Sandbox` execution (`0` `rwxp`, bounded fuel, memory, and wall time).
 //! - Contained offline `forge_wasm_tool`: compiles zero-dependency Rust `fn main()` inside unprivileged
 //!   `bwrap --unshare-all`, audits `0` net/FS imports, self-tests under fuel/memory caps, ML-DSA-65-signs,
 //!   and registers across all workspaces.

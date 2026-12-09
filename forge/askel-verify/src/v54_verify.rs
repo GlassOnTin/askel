@@ -230,7 +230,13 @@ fn main() {{
     }
 
     // Verify `24 MiB` working buffer traps under `16 MiB` default cap, and succeeds under `compute()`!
-    let default_24m = store.invoke_tool("ears_dsp", b"alloc24m")?;
+    let default_24m = store.invoke_tool_with_options(
+        "ears_dsp",
+        &[],
+        b"alloc24m",
+        WasmResourceLimits::default(),
+        None,
+    )?;
     if default_24m.ok {
         return Err("Gate 1 FAIL: 24 MiB allocation unexpectedly succeeded under 16 MiB default cap".into());
     }
