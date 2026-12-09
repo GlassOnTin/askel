@@ -512,8 +512,25 @@ if got > 0 {
             let win_thread =
                 spawn_pure_x11_test_window(disp_num, Arc::clone(&ready), Arc::clone(&stop))?;
             let t_wait = Instant::now() + Duration::from_secs(3);
+            stage = "gui-window-ready";
             while !ready.load(Ordering::SeqCst) && Instant::now() < t_wait {
+                if win_thread.is_finished() {
+                    match win_thread.join() {
+                        Ok(Ok((clicks, keys))) => {
+                            return Err(format!(
+                                "X11 window exited before ready (clicks={clicks} keys={keys})"
+                            ));
+                        }
+                        Ok(Err(error)) => {
+                            return Err(format!("X11 window setup failed: {error}"));
+                        }
+                        Err(_) => return Err("X11 window thread panicked".into()),
+                    }
+                }
                 thread::sleep(Duration::from_millis(15));
+            }
+            if !ready.load(Ordering::SeqCst) {
+                return Err("X11 window thread did not become ready".into());
             }
 
             // 4a. Initial screenshot -> emerald (32, 200, 96) attached to `visual_p6`
@@ -724,6 +741,8 @@ fn main() {
             43
         } else if e.starts_with("gui-capture-initial:") {
             44
+        } else if e.starts_with("gui-window-ready:") {
+            47
         } else if e.starts_with("gui-input:") {
             45
         } else if e.starts_with("gui-final:") {
