@@ -1,0 +1,423 @@
+{
+  "version": 1,
+  "description": "Synthetic, bounded protocol parser controls. No captured client or model data.",
+  "outputs": [
+    {
+      "name": "empty",
+      "input": "",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "", "calls": [] }
+    },
+    {
+      "name": "plain_ascii",
+      "input": "The answer is 276 MPa.",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "The answer is 276 MPa.", "calls": [] }
+    },
+    {
+      "name": "plain_unicode_nul_crlf",
+      "input": "Snowman ☃\u0000\r\nnext line",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "Snowman ☃\u0000\r\nnext line", "calls": [] }
+    },
+    {
+      "name": "thinking_explicit_terminated",
+      "input": "<think>weigh options</think>\nAnswer.",
+      "started_in_thinking": false,
+      "expect": { "thinking": "weigh options", "text": "Answer.", "calls": [] }
+    },
+    {
+      "name": "thinking_started_terminated",
+      "input": "weigh options</think>\nAnswer.",
+      "started_in_thinking": true,
+      "expect": { "thinking": "weigh options", "text": "Answer.", "calls": [] }
+    },
+    {
+      "name": "thinking_compact_bare_closer",
+      "input": "compact analysis</think>\nAnswer.",
+      "started_in_thinking": false,
+      "expect": { "thinking": "compact analysis", "text": "Answer.", "calls": [] }
+    },
+    {
+      "name": "thinking_explicit_unterminated",
+      "input": "<think>unfinished analysis",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "<think>unfinished analysis", "calls": [] }
+    },
+    {
+      "name": "thinking_started_unterminated",
+      "input": "unfinished analysis",
+      "started_in_thinking": true,
+      "expect": { "thinking": null, "text": "unfinished analysis", "calls": [] }
+    },
+    {
+      "name": "thinking_empty_terminated",
+      "input": "<think> \r\n </think>Answer",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "Answer", "calls": [] }
+    },
+    {
+      "name": "json_call",
+      "input": "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"docs/PROTOCOL.md\",\"start_line\":2}}</tool_call>",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "",
+        "calls": [
+          { "name": "read_file", "input": { "path": "docs/PROTOCOL.md", "start_line": 2 } }
+        ]
+      }
+    },
+    {
+      "name": "json_call_string_arguments",
+      "input": "<tool_call>{\"name\":\"list_files\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\",\\\"recursive\\\":false}\"}</tool_call>",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "",
+        "calls": [
+          { "name": "list_files", "input": { "path": "README.md", "recursive": false } }
+        ]
+      }
+    },
+    {
+      "name": "json_call_input_alias",
+      "input": "<tool_call>{\"name\":\"lookup\",\"input\":{\"query\":\"askel\",\"limit\":3}}</tool_call>",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "",
+        "calls": [
+          { "name": "lookup", "input": { "query": "askel", "limit": 3 } }
+        ]
+      }
+    },
+    {
+      "name": "xml_call_typed_values",
+      "input": "<tool_call>\n<function=edit_file>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n<parameter=enabled>\ntrue\n</parameter>\n<parameter=count>\n42\n</parameter>\n<parameter=options>\n{\"recursive\":false}\n</parameter>\n</function>\n</tool_call>",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "",
+        "calls": [
+          {
+            "name": "edit_file",
+            "input": {
+              "path": "src/lib.rs",
+              "enabled": true,
+              "count": 42,
+              "options": { "recursive": false }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "elided_function_open_regression",
+      "input": "<tool_call>function=list_files>\n<parameter=path>\nsrc\n</parameter>\n</function>\n</tool_call>",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "",
+        "calls": [
+          { "name": "list_files", "input": { "path": "src" } }
+        ]
+      }
+    },
+    {
+      "name": "multiple_json_calls_preserve_order",
+      "input": "Before<tool_call>{\"name\":\"first\",\"arguments\":{\"sequence\":1}}</tool_call>Middle<tool_call>{\"name\":\"second\",\"arguments\":{\"sequence\":2}}</tool_call>After",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "BeforeMiddleAfter",
+        "calls": [
+          { "name": "first", "input": { "sequence": 1 } },
+          { "name": "second", "input": { "sequence": 2 } }
+        ]
+      }
+    },
+    {
+      "name": "multiple_mixed_calls_preserve_order",
+      "input": "<tool_call>{\"name\":\"json_first\",\"arguments\":{\"value\":\"A\"}}</tool_call><tool_call><function=xml_second><parameter=value>B</parameter></function></tool_call>",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "",
+        "calls": [
+          { "name": "json_first", "input": { "value": "A" } },
+          { "name": "xml_second", "input": { "value": "B" } }
+        ]
+      }
+    },
+    {
+      "name": "unicode_nul_json_call",
+      "input": "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"文档/☃.txt\",\"note\":\"a\\u0000b\"}}</tool_call>",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "",
+        "calls": [
+          { "name": "read_file", "input": { "path": "文档/☃.txt", "note": "a\u0000b" } }
+        ]
+      }
+    },
+    {
+      "name": "crlf_beside_xml_markers",
+      "input": "<tool_call>\r\n<function=run>\r\n<parameter=value>\r\nleft\r\nright\r\n</parameter>\r\n</function>\r\n</tool_call>",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "",
+        "calls": [
+          { "name": "run", "input": { "value": "left\r\nright" } }
+        ]
+      }
+    },
+    {
+      "name": "nul_beside_json_markers",
+      "input": "pre\u0000<tool_call>{\"name\":\"noop\",\"arguments\":{}}</tool_call>\u0000post",
+      "started_in_thinking": false,
+      "expect": {
+        "thinking": null,
+        "text": "pre\u0000\u0000post",
+        "calls": [
+          { "name": "noop", "input": {} }
+        ]
+      }
+    },
+    {
+      "name": "malformed_json_truncated",
+      "input": "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"x\"",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "", "calls": [] }
+    },
+    {
+      "name": "malformed_tool_closer_truncated",
+      "input": "before<tool_call>{\"name\":\"x\",\"arguments\":{}}</tool_call",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "before", "calls": [] }
+    },
+    {
+      "name": "malformed_function_closer",
+      "input": "<tool_call><function=read><parameter=path>x</parameter>",
+      "started_in_thinking": false
+    },
+    {
+      "name": "malformed_parameter_closer",
+      "input": "<tool_call><function=read><parameter=path>x</function></tool_call>",
+      "started_in_thinking": false
+    },
+    {
+      "name": "empty_tool_call_invalid",
+      "input": "<tool_call></tool_call>",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "", "calls": [] }
+    },
+    {
+      "name": "scalar_tool_call_invalid",
+      "input": "<tool_call>42</tool_call>",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "", "calls": [] }
+    },
+    {
+      "name": "marker_only_unterminated",
+      "input": "<tool_call>",
+      "started_in_thinking": false,
+      "expect": { "thinking": null, "text": "", "calls": [] }
+    }
+  ],
+  "requests": [
+    {
+      "name": "anthropic_system_history_and_lower_clamp",
+      "targets": ["anthropic"],
+      "request": {
+        "model": "synthetic",
+        "system": "SYS_A",
+        "max_tokens": 0,
+        "messages": [
+          { "role": "user", "content": "USER_A" },
+          {
+            "role": "assistant",
+            "content": [
+              { "type": "thinking", "thinking": "THINK_A" },
+              { "type": "text", "text": "ASSIST_A" },
+              { "type": "tool_use", "id": "t1", "name": "read_file", "input": { "path": "A" } }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              { "type": "tool_result", "tool_use_id": "t1", "content": "RESULT_A" },
+              { "type": "text", "text": "USER_B" }
+            ]
+          }
+        ]
+      },
+      "default_max_tokens": 4096,
+      "expect": "ok",
+      "expected_max_tokens": 1,
+      "prompt_order": ["SYS_A", "USER_A", "THINK_A", "ASSIST_A", "read_file", "RESULT_A", "USER_B"]
+    },
+    {
+      "name": "anthropic_upper_clamp",
+      "targets": ["anthropic"],
+      "request": { "max_tokens": 4096, "messages": [{ "role": "user", "content": "hello" }] },
+      "default_max_tokens": 1,
+      "expect": "ok",
+      "expected_max_tokens": 2048,
+      "prompt_order": ["hello"]
+    },
+    {
+      "name": "anthropic_default_lower_clamp",
+      "targets": ["anthropic"],
+      "request": { "messages": [{ "role": "user", "content": "default" }] },
+      "default_max_tokens": 0,
+      "expect": "ok",
+      "expected_max_tokens": 1,
+      "prompt_order": ["default"]
+    },
+    {
+      "name": "anthropic_missing_messages_invalid",
+      "targets": ["anthropic"],
+      "request": { "model": "synthetic" },
+      "default_max_tokens": 64,
+      "expect": "error",
+      "prompt_order": []
+    },
+    {
+      "name": "anthropic_non_object_invalid",
+      "targets": ["anthropic"],
+      "request": [],
+      "default_max_tokens": 64,
+      "expect": "error",
+      "prompt_order": []
+    },
+    {
+      "name": "anthropic_messages_object_invalid",
+      "targets": ["anthropic"],
+      "request": { "messages": { "role": "user" } },
+      "default_max_tokens": 64,
+      "expect": "error",
+      "prompt_order": []
+    },
+    {
+      "name": "openai_system_history_and_upper_bound",
+      "targets": ["openai"],
+      "request": {
+        "model": "synthetic",
+        "max_completion_tokens": 2048,
+        "messages": [
+          { "role": "system", "content": "SYS_O" },
+          { "role": "user", "content": "USER_O" },
+          {
+            "role": "assistant",
+            "content": "ASSIST_O",
+            "tool_calls": [
+              { "id": "t1", "type": "function", "function": { "name": "read_file", "arguments": "{\"path\":\"O\"}" } }
+            ]
+          },
+          { "role": "tool", "content": "RESULT_O" },
+          { "role": "user", "content": "USER_P" }
+        ]
+      },
+      "default_max_tokens": 1,
+      "expect": "ok",
+      "expected_max_tokens": 2048,
+      "prompt_order": ["SYS_O", "USER_O", "ASSIST_O", "read_file", "RESULT_O", "USER_P"]
+    },
+    {
+      "name": "openai_lower_clamp",
+      "targets": ["openai"],
+      "request": { "max_tokens": 0, "messages": [{ "role": "user", "content": "zero" }] },
+      "default_max_tokens": 100,
+      "expect": "ok",
+      "expected_max_tokens": 1,
+      "prompt_order": ["zero"]
+    },
+    {
+      "name": "openai_default_upper_clamp",
+      "targets": ["openai"],
+      "request": { "messages": [{ "role": "user", "content": "default" }] },
+      "default_max_tokens": 5000,
+      "expect": "ok",
+      "expected_max_tokens": 2048,
+      "prompt_order": ["default"]
+    },
+    {
+      "name": "openai_missing_messages_invalid",
+      "targets": ["openai"],
+      "request": { "model": "synthetic" },
+      "default_max_tokens": 64,
+      "expect": "error",
+      "prompt_order": []
+    },
+    {
+      "name": "openai_non_object_invalid",
+      "targets": ["openai"],
+      "request": "synthetic",
+      "default_max_tokens": 64,
+      "expect": "error",
+      "prompt_order": []
+    },
+    {
+      "name": "openai_messages_null_invalid",
+      "targets": ["openai"],
+      "request": { "messages": null },
+      "default_max_tokens": 64,
+      "expect": "error",
+      "prompt_order": []
+    }
+  ],
+  "streams": [
+    { "name": "stream_empty", "input": "", "expected": "" },
+    { "name": "stream_plain_ascii", "input": "Use Vec<u8> and Option<String>.", "expected": "Use Vec<u8> and Option<String>." },
+    { "name": "stream_plain_unicode_nul_crlf", "input": "π ☃\u0000\r\ntext", "expected": "π ☃\u0000\r\ntext" },
+    { "name": "stream_nonmatching_open_prefix", "input": "Check <token> ok", "expected": "Check <token> ok" },
+    {
+      "name": "stream_complete_json_call",
+      "input": "Before<tool_call>{\"name\":\"noop\",\"arguments\":{}}</tool_call>After",
+      "expected": "BeforeAfter"
+    },
+    {
+      "name": "stream_post_close_crlf_whitespace",
+      "input": "Before\r\n<tool_call><function=noop></function></tool_call>\r\n \tAfter",
+      "expected": "Before\r\nAfter"
+    },
+    {
+      "name": "stream_multiple_calls",
+      "input": "Start<tool_call>{\"name\":\"a\",\"arguments\":{}}</tool_call>Middle<tool_call><function=b></function></tool_call>End",
+      "expected": "StartMiddleEnd"
+    },
+    {
+      "name": "stream_unicode_inside_call",
+      "input": "前<tool_call>{\"name\":\"noop\",\"arguments\":{\"text\":\"☃文档\"}}</tool_call>後",
+      "expected": "前後"
+    },
+    {
+      "name": "stream_unclosed_call",
+      "input": "Start <tool_call><function=read_file>partial",
+      "expected": "Start "
+    },
+    {
+      "name": "stream_malformed_close_truncated",
+      "input": "Start<tool_call>{}</tool_call",
+      "expected": "Start"
+    },
+    {
+      "name": "stream_dangling_open_prefix",
+      "input": "before<to",
+      "expected": "before"
+    },
+    {
+      "name": "stream_lone_less_than_at_finish",
+      "input": "a<",
+      "expected": "a<"
+    },
+    {
+      "name": "stream_close_without_open_is_plain",
+      "input": "plain</tool_call>text",
+      "expected": "plain</tool_call>text"
+    }
+  ]
+}

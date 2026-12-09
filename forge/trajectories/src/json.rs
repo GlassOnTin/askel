@@ -120,7 +120,9 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
             self.pos += 1;
         }
     }
@@ -199,6 +201,12 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                b if b < 0x20 => {
+                    return Err(format!(
+                        "unescaped control character in JSON string at offset {}",
+                        self.pos - 1
+                    ));
+                }
                 _ => {
                     // Decode UTF-8 sequence starting at self.pos - 1
                     let start = self.pos - 1;
@@ -227,9 +235,15 @@ impl<'a> Parser<'a> {
         }
         let slice = core::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid number UTF-8".to_string())?;
+        if !valid_json_number(slice) {
+            return Err(format!("invalid JSON number '{slice}'"));
+        }
         let val = slice
             .parse::<f64>()
             .map_err(|_| format!("invalid JSON number '{slice}'"))?;
+        if !val.is_finite() {
+            return Err(format!("non-finite JSON number '{slice}'"));
+        }
         Ok(Json::Number(val))
     }
 
@@ -286,6 +300,53 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn valid_json_number(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    if bytes.get(i).copied() == Some(b'-') {
+        i += 1;
+    }
+    match bytes.get(i).copied() {
+        Some(b'0') => {
+            i += 1;
+            if bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(i).copied() == Some(b'.') {
+        i += 1;
+        let first_digit = i;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+        if i == first_digit {
+            return false;
+        }
+    }
+    if matches!(bytes.get(i).copied(), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i).copied(), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let first_digit = i;
+        while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+        if i == first_digit {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
 pub fn parse_json(s: &str) -> Result<Json, String> {
     let mut p = Parser::new(s);
     let v = p.parse_value()?;
@@ -306,5 +367,45 @@ mod tests {
         let parsed = parse_json(raw).unwrap();
         let compact = parsed.to_compact_string();
         assert_eq!(parse_json(&compact).unwrap(), parsed);
+    }
+
+    #[test]
+    fn rejects_invalid_number_grammar_and_nonfinite_values() {
+        for raw in ["1.", "01", "-01", "1e", "1e+", ".1", "-", "1e999", "00"] {
+            assert!(parse_json(raw).is_err(), "accepted invalid number {raw:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_standard_number_grammar() {
+        for raw in ["0", "-0", "-1", "0.0", "-1.25", "1e2", "1E-2", "0.1e+2", "20.5"] {
+            assert!(parse_json(raw).is_ok(), "rejected valid number {raw:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_unescaped_controls_and_non_json_whitespace() {
+        let invalid_strings: &[&[u8]] = &[
+            b"{\"s\":\"a\nb\"}",
+            b"{\"s\":\"\x00\"}",
+            b"{\"s\":\"\x1f\"}",
+        ];
+        for raw in invalid_strings {
+            let text = String::from_utf8_lossy(raw);
+            assert!(parse_json(&text).is_err(), "accepted control bytes {raw:?}");
+        }
+        for raw in ["\x0bnull", "\x0cnull", "null\x0b", "null\x0c"] {
+            assert!(parse_json(raw).is_err(), "accepted non-JSON whitespace {raw:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_escaped_controls_and_json_whitespace() {
+        let raw = br#" { "s" : "\n\r\t\b\f\u0000\u001f" } "#;
+        let raw = std::str::from_utf8(raw).unwrap();
+        assert!(parse_json(raw).is_ok());
+        for raw in [" null", "\tnull", "\nnull", "\rnull", "null "] {
+            assert!(parse_json(raw).is_ok(), "rejected JSON whitespace {raw:?}");
+        }
     }
 }

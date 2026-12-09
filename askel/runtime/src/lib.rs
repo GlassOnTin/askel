@@ -38,6 +38,9 @@ pub mod vulkan_qwen4;
 pub mod vulkan_spirv;
 pub mod vulkan_spirv_quant;
 
+#[cfg(test)]
+mod parser_fuzz_tests;
+
 /// Read `ASKEL_<suffix>` from the process environment.
 pub fn askel_env(suffix: &str) -> Result<String, std::env::VarError> {
     std::env::var(format!("ASKEL_{suffix}"))
