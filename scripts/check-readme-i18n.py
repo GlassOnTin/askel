@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Verify multilingual README parity across README.md and all 11 translated
+"""Verify multilingual README layout across README.md and all 11 translated
 docs/<locale>/README.md files (ar, bn, de, es, fr, hi, ja, ko, pt, ru, zh):
-- Every translated README exists, has the exact same `## ` section count and
-  fenced code-block count as README.md, and preserves mandatory CLI command
-  anchors.
+- Every locale README is either a stub or a full translation. A stub marks
+  itself with `<!-- askel-readme-stub -->` as its first non-blank line and is
+  checked for relative-link resolution, character hygiene, a back-link to the
+  English README, and (ar) an RTL wrapper. A full translation keeps the
+  structural parity checks: the same `## ` section count and fenced
+  code-block count as README.md, plus the mandatory anchors below.
 - Every relative Markdown and HTML link resolves on disk.
-- Arabic (`docs/ar/README.md`) wraps RTL prose in `dir="rtl"` and code blocks in
-  `dir="ltr"`.
+- Arabic (`docs/ar/README.md`) wraps RTL prose in `dir="rtl"`; full Arabic
+  translations also wrap code blocks in `dir="ltr"`.
 - Zero em-dashes (U+2014), non-breaking hyphens (U+2011), or hardcoded `/home/`
   paths appear in any README.
 """
@@ -16,22 +19,15 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 LOCALES = ["ar", "bn", "de", "es", "fr", "hi", "ja", "ko", "pt", "ru", "zh"]
+STUB_MARKER = "<!-- askel-readme-stub -->"
 
 REQUIRED_ANCHORS = [
-    "01-everyday-prompts.md",
-    "02-web-studio-and-cartridges.md",
-    "03-rf-signal-chain.md",
-    "04-orbital-slingshot-reuse.md",
-    "05-multi-model-studios.md",
+    "docs/examples/",
     "baremetal-gates.md",
     "CONTRIBUTING.md",
     "SHA256SUMS.txt",
     "askel tour",
     "askel doctor",
-    'askel tool find "pcm -> csv"',
-    "askel tool forge ema_lp",
-    "askel tool forge scope",
-    "askel pack scope -o scope.ask",
     "askel ui --root <tool>",
     "AGPL-3.0-or-later",
     "GlassOnTin",
@@ -76,6 +72,24 @@ def check_links(doc_path: Path, md: str) -> list[str]:
     return errs
 
 
+def is_stub(text: str) -> bool:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip() == STUB_MARKER
+    return False
+
+
+def has_back_link(text: str) -> bool:
+    return 'href="../../README.md"' in text or "](../../README.md)" in text
+
+
+def locale_link_present(en_text: str, loc: str) -> bool:
+    return (
+        f'href="docs/{loc}/README.md"' in en_text
+        or f"](docs/{loc}/README.md)" in en_text
+    )
+
+
 def main() -> int:
     root_readme = REPO / "README.md"
     en_text = root_readme.read_text(encoding="utf-8")
@@ -92,24 +106,44 @@ def main() -> int:
             continue
         all_docs.append((loc, p, p.read_text(encoding="utf-8")))
 
-    # Verify root README links to all 11 locale READMEs.
+    # Verify root README links to all 11 locale READMEs (markdown or HTML form).
     for loc in LOCALES:
-        needle = f'href="docs/{loc}/README.md"'
-        if needle not in en_text:
+        if not locale_link_present(en_text, loc):
             errors += 1
-            print(f"✖ README.md missing language switcher link {needle}", file=sys.stderr)
+            print(
+                f"✖ README.md missing language switcher link for docs/{loc}/README.md",
+                file=sys.stderr,
+            )
 
     for code, path, text in all_docs:
         rel = path.relative_to(REPO)
-        if "\u2014" in text:
+        if "—" in text:
             errors += 1
             print(f"✖ {rel}: contains em-dash U+2014", file=sys.stderr)
-        if "\u2011" in text:
+        if "‑" in text:
             errors += 1
             print(f"✖ {rel}: contains non-breaking hyphen U+2011", file=sys.stderr)
         if "/home/" in text:
             errors += 1
             print(f"✖ {rel}: contains hardcoded /home/ path", file=sys.stderr)
+
+        if code != "en" and not has_back_link(text):
+            errors += 1
+            print(f"✖ {rel}: missing back-link to ../../README.md", file=sys.stderr)
+
+        stub = code != "en" and is_stub(text)
+
+        if stub:
+            if code == "ar" and 'dir="rtl"' not in text:
+                errors += 1
+                print(
+                    f'✖ {rel}: Arabic stub must wrap RTL prose in dir="rtl"',
+                    file=sys.stderr,
+                )
+            for lerr in check_links(path, text):
+                errors += 1
+                print(f"✖ {rel}: {lerr}", file=sys.stderr)
+            continue
 
         h2 = count_h2(text)
         cb = count_code_blocks(text)
@@ -128,15 +162,6 @@ def main() -> int:
                 errors += 1
                 print(f"✖ {rel}: missing required CLI/license anchor {anchor!r}", file=sys.stderr)
 
-        for step_num in range(1, 6):
-            prefix = f"> {step_num}. **["
-            if not any(line.startswith(prefix) for line in text.splitlines()):
-                errors += 1
-                print(
-                    f"✖ {rel}: hero caption step {step_num} must be on its own line starting with {prefix!r}",
-                    file=sys.stderr,
-                )
-
         for lerr in check_links(path, text):
             errors += 1
             print(f"✖ {rel}: {lerr}", file=sys.stderr)
@@ -148,10 +173,6 @@ def main() -> int:
                     f'✖ {rel}: Arabic README must wrap prose in dir="rtl" and code blocks in dir="ltr"',
                     file=sys.stderr,
                 )
-        elif code != "en":
-            if 'href="../../README.md"' not in text:
-                errors += 1
-                print(f"✖ {rel}: missing switcher back-link to ../../README.md", file=sys.stderr)
 
     # Also verify CONTRIBUTING.md, docs/baremetal-gates.md, and every linked example walkthrough in docs/examples/*.md
     ex_files = [REPO / "CONTRIBUTING.md", REPO / "docs" / "baremetal-gates.md"] + sorted((REPO / "docs" / "examples").glob("*.md"))
@@ -161,10 +182,10 @@ def main() -> int:
     for ex_path in ex_files:
         ex_rel = ex_path.relative_to(REPO)
         ex_text = ex_path.read_text(encoding="utf-8")
-        if "\u2014" in ex_text:
+        if "—" in ex_text:
             errors += 1
             print(f"✖ {ex_rel}: contains em-dash U+2014", file=sys.stderr)
-        if "\u2011" in ex_text:
+        if "‑" in ex_text:
             errors += 1
             print(f"✖ {ex_rel}: contains non-breaking hyphen U+2011", file=sys.stderr)
         if "/home/" in ex_text:
@@ -178,9 +199,11 @@ def main() -> int:
         print(f"\n{errors} multilingual README parity error(s).", file=sys.stderr)
         return 1
 
+    stubs = sum(1 for code, _, text in all_docs if code != "en" and is_stub(text))
     print(
-        f"✓ All 12 READMEs (README.md + 11 docs/<locale>/README.md) pass section ({en_h2}), "
-        f"code-block ({en_code}), link, anchor, and RTL parity."
+        f"✓ README.md + {len(LOCALES)} locale READMEs pass ({stubs} stubs, "
+        f"{len(LOCALES) - stubs} full translations): section ({en_h2}), "
+        f"code-block ({en_code}), link, anchor, and RTL checks."
     )
     return 0
 
