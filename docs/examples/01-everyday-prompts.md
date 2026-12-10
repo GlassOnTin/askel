@@ -1,6 +1,6 @@
 # Step 1: Everyday Prompts in `askel`
 
-[<- Back to README](../../README.md) · [Next: Browser studio and `.ask` cartridges ->](02-web-studio-and-cartridges.md)
+[<- Back to README](../../README.md) · [Next: Loopback browser studio and `.ask` cartridges ->](02-web-studio-and-cartridges.md)
 
 The opening scene of the hero recording starts inside an interactive `askel` session with three plain-English requests and zero coding flags.
 
@@ -40,9 +40,9 @@ demo> Build a reusable smoothing filter for noisy sensor readings and check 0, 1
 
 Askel compiles, tests, and signs a reusable `csv -> csv` smoothing filter (`smooth_filter`), folds the scratch tokens out of active context, and runs it on `0, 12, 4, 11, 6, 10`. Type `/tools` to inspect the registered tools or `/quit` to exit.
 
-## 2. Reproduce the same three tools without a GPU (`0 MiB` VRAM, `0` `rustc`)
+## 2. Build equivalent tools directly from the CLI (`0 MiB` VRAM, `0` `rustc`)
 
-Every tool forged during an interactive session is a standalone `WASIp2` component that runs without loading a language model or installing a Rust compiler. You can reproduce the three steps directly from the CLI in a fresh tool store:
+Every tool forged during an interactive session is a standalone `WASIp2` component that runs without loading a language model or installing a Rust compiler. The commands below build equivalent tools from the CLI in a fresh tool store; they do not replay the recorded model session:
 
 ```sh
 export ASKEL_TOOLS_DIR="$(mktemp -d)"
@@ -50,7 +50,7 @@ export ASKEL_TOOLS_DIR="$(mktemp -d)"
 # 1. Daily coffee expense statistics via Starter Orchestra `num_stats`
 askel tool run num_stats --input "4.50, 3.80, 5.20, 4.10, 4.90"
 
-# 2. Forge and run the 320x160 sunset sky gradient (`0` rustc, < 2 ms compile)
+# 2. Forge and run the 320x160 sunset sky gradient (`0` rustc)
 askel tool forge sunset_gradient \
   "shader: 320x160 r=24.0 + 231.0*v; g=20.0 + 156.0*v*v; b=112.0 - 48.0*v" \
   --desc "Warm twilight-indigo to golden-orange sunset sky gradient" \
@@ -74,4 +74,4 @@ askel tool list
 
 ---
 
-[<- Back to README](../../README.md) · [Next: Browser studio and `.ask` cartridges ->](02-web-studio-and-cartridges.md)
+[<- Back to README](../../README.md) · [Next: Loopback browser studio and `.ask` cartridges ->](02-web-studio-and-cartridges.md)

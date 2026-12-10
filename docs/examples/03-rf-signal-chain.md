@@ -1,6 +1,6 @@
-# Step 3: Live RF and Audio Signal Chain (`v1`)
+# Step 3: Synthesized Audio/DSP Signal Chain (`v1`)
 
-[<- Step 2: Browser studio & cartridges](02-web-studio-and-cartridges.md) · [Back to README](../../README.md) · [Next: Orbital slingshot & shared primitives ->](04-orbital-slingshot-reuse.md)
+[<- Step 2: Loopback browser studio & cartridges](02-web-studio-and-cartridges.md) · [Back to README](../../README.md) · [Next: Orbital slingshot & shared primitives ->](04-orbital-slingshot-reuse.md)
 
 Scene 3 of the hero recording zooms into the **RF / Audio Spectral Analyzer** panel (`660 Hz` switched live to `1378.1 Hz`, exact FFT `BIN 32`) and pans right to its **Verified Signal Chain** call tree.
 
@@ -14,20 +14,20 @@ Instead of routing thousands of audio samples back through LLM token generation,
 4. `num_stats` (`csv -> json`, Starter Orchestra): computes exact `count`, `min`, `max`, `mean`, `rms`, and `peak` over the filtered waveform.
 5. `plot_svg` (`csv -> svg`) and `svg_render` (`svg -> p6`): rasterize vector waveforms and spectral plots into binary Netpbm `P6` frames served as `image/png` by `/api/run/<tool>`.
 
-Why `1378.125 Hz` hits exact `BIN 32`: at a `44,100 Hz` sample rate with a `1024`-point FFT, bin spacing is `44100 / 1024 = 43.06640625 Hz`, so `32 * 43.06640625 = 1378.125 Hz` lands dead-center on bin `32` with minimal spectral leakage (`> 80 dB` bin-peak SNR).
+Why `1378.125 Hz` hits exact `BIN 32`: at a `44,100 Hz` sample rate with a `1024`-point FFT, bin spacing is `44100 / 1024 = 43.06640625 Hz`, so `32 * 43.06640625 = 1378.125 Hz` lands dead-center on bin `32` with minimal spectral leakage. The CLI demo synthesizes and processes audio; it does not measure RF input or FFT SNR.
 
-## Reproduce the composed RF chain from the CLI (`0` `rustc`, `0 MiB` VRAM)
+## Build the composed signal chain from the CLI (`0` `rustc`, `0 MiB` VRAM)
 
-You can build and test the signal chain on any machine without a Rust toolchain:
+You can build and test the signal chain on a supported Askel installation without a Rust toolchain:
 
 ```sh
 export ASKEL_TOOLS_DIR="$(mktemp -d)"
 
-# 1. Search the Starter Orchestra by arrow type (Hoogle-style signature lookup)
+# 1. Search the Starter Orchestra by input and output type
 askel tool find "utf8 -> pcm"
 askel tool find "pcm -> csv"
 
-# 2. Forge the reusable one-pole IIR smoother (`rf_smooth`, < 1 ms compile, 0 rustc)
+# 2. Forge the reusable one-pole IIR smoother (`rf_smooth`, 0 rustc)
 askel tool forge rf_smooth \
   "stream: in=csv out=csv => 0.28*x + 0.72*y_prev" \
   --desc "Reusable one-pole IIR smoother for audio waveforms and scalar telemetry" \
@@ -58,9 +58,9 @@ askel tool run rf_stats --input "1378.125,24,0.5"
 askel tool run rf_wave_p6 --input "1378.125,24,0.5" -o /tmp/rf_bin32.ppm
 ```
 
-## Composing custom Rust `WASIp2` FFT blocks (optional, when `rustc` `wasm32-wasip2` is installed)
+## Calling existing tools from a custom Rust guest (optional, when `rustc` `wasm32-wasip2` is installed)
 
-For custom radix-2 FFT plots like `rf_metrics` and `rf_scope` in the recording, a Rust guest calls existing tools directly inside WebAssembly via the auto-injected `askel_tools::call` shim (`askel tool sdk` prints the full reference):
+A custom Rust guest can call existing tools directly inside WebAssembly via the auto-injected `askel_tools::call` shim (`askel tool sdk` prints the full reference). The recording's `rf_metrics` and `rf_scope` tools add their own radix-2 FFT plotting code on top of these calls:
 
 ```rust
 // Inside a custom `@src/rf_metrics.rs` guest:
@@ -74,4 +74,4 @@ Every `askel_tools::call("<callee>", ...)` edge is recorded in the tool manifest
 
 ---
 
-[<- Step 2: Browser studio & cartridges](02-web-studio-and-cartridges.md) · [Back to README](../../README.md) · [Next: Orbital slingshot & shared primitives ->](04-orbital-slingshot-reuse.md)
+[<- Step 2: Loopback browser studio & cartridges](02-web-studio-and-cartridges.md) · [Back to README](../../README.md) · [Next: Orbital slingshot & shared primitives ->](04-orbital-slingshot-reuse.md)

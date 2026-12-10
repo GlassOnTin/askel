@@ -1,6 +1,6 @@
-# Step 2: Self-Hosted Browser Studios and Signed `.ask` Cartridges
+# Step 2: Loopback Browser Studio and Signed `.ask` Cartridges
 
-[<- Step 1: Everyday prompts](01-everyday-prompts.md) · [Back to README](../../README.md) · [Next: RF and audio signal chain ->](03-rf-signal-chain.md)
+[<- Step 1: Everyday prompts](01-everyday-prompts.md) · [Back to README](../../README.md) · [Next: Synthesized audio/DSP signal chain ->](03-rf-signal-chain.md)
 
 Once small `WASIp2` tools are registered in the store, `askel ui --root <tool>` can mount a pure `json -> html` WebAssembly component directly at `http://127.0.0.1:18791/` with `0` host HTML chrome, and `askel pack` bundles a whole multi-tool stack into a single ML-DSA-65 signed `.ask` file.
 
@@ -14,9 +14,9 @@ Same-origin JavaScript inside the page can query three loopback endpoints:
 - `GET /api/session`: runtime version, root tool name, and active tool counts.
 - `GET /api/run/<tool>?input=<str>` (or `POST /api/run/<tool>`): executes `<tool>.wasm` in the `W^X` sandbox, automatically transcoding Netpbm `P6` visual outputs to `image/png` so `<img>` or `fetch()` works directly, and returning `X-Wasm-Exec-Us`, `X-Wasm-Fuel`, and `X-Wasm-Sha256` telemetry headers.
 
-## Reproduce a self-hosted web studio and `.ask` cartridge (`0` `rustc`, `0 MiB` VRAM)
+## Build a local web studio and `.ask` cartridge (`0` `rustc`, `0 MiB` VRAM)
 
-Run the commands below in a clean terminal to forge a waveform pipeline, mount a self-hosted `askel_ui` web page over it, pack both into a signed `.ask` cartridge, and verify clean-room unpacking:
+Run the commands below in a clean terminal to forge a waveform pipeline, mount a loopback `askel_ui` web page over it, pack both into a signed `.ask` cartridge, and test unpacking into a fresh store:
 
 ```sh
 export ASKEL_TOOLS_DIR="$(mktemp -d)"
@@ -83,15 +83,16 @@ askel pack askel_ui mini_scope -o askel_studio.ask
 askel verify askel_studio.ask
 ```
 
-## Verify cross-machine trust enforcement on `.ask` unpack
+## Verify author-key handling in a fresh local store
 
-Unpacking into a separate machine's store rejects unknown authors by default (`UntrustedAuthor`) until you explicitly pass `--trust-pubkey <64hex>` from `askel verify`:
+Unpacking into a fresh store rejects unknown authors by default (`UntrustedAuthor`) until you explicitly pass `--trust-pubkey <64hex>` from `askel verify`. This is a local author-key check, not a cross-machine test, and it does not establish real-world author identity:
 
 ```sh
 PEER_STORE="$(mktemp -d)"
 
 # Rejected without explicit trust:
-ASKEL_TOOLS_DIR="$PEER_STORE" askel unpack askel_studio.ask || true
+ASKEL_TOOLS_DIR="$PEER_STORE" askel unpack askel_studio.ask 2>&1 | tee reject.log
+grep -q "UntrustedAuthor" reject.log || { echo "unexpected: expected UntrustedAuthor rejection"; exit 1; }
 
 # Extract the 64-hex author public key fingerprint and import cleanly:
 PUBKEY="$(askel verify askel_studio.ask | awk '/^author_pubkey:/ {print $2}')"
@@ -101,4 +102,4 @@ ASKEL_TOOLS_DIR="$PEER_STORE" askel ui --root askel_ui --check
 
 ---
 
-[<- Step 1: Everyday prompts](01-everyday-prompts.md) · [Back to README](../../README.md) · [Next: RF and audio signal chain ->](03-rf-signal-chain.md)
+[<- Step 1: Everyday prompts](01-everyday-prompts.md) · [Back to README](../../README.md) · [Next: Synthesized audio/DSP signal chain ->](03-rf-signal-chain.md)

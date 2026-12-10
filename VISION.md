@@ -1,10 +1,12 @@
 # Vision
 
-Askel is a minimal runtime for hardware-resident language models: a thin native floor where a local model builds, verifies, and composes pure WebAssembly tools and drivers on demand. Licensed AGPL-3.0-or-later.
+Askel is a minimal runtime for hardware-resident language models: a thin native floor where a local model builds, tests, and composes WebAssembly tools and drivers on demand. Licensed AGPL-3.0-or-later.
+
+> **Status note:** The axioms below are design rules for the runtime; the Horizons are targets, and their timing figures are goals, not measured receipts. Several Horizon 5 items ship in v0.1.0 (tool ratchets, zero-`rustc` forging, `.ask` cartridges, `askel:tools/compose` memoization, CoW folding). Current verified behavior is documented in [README.md](README.md), [SECURITY.md](SECURITY.md), and `forge/verification/`.
 
 ## Lineage
 
-- [`alesha-pro/llm.asm`](https://github.com/alesha-pro/llm.asm): strip inference to an irreducible native floor.
+- [`alesha-pro/llm.asm`](https://github.com/alesha-pro/llm.asm): strip inference to a small native runtime.
 - [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp): build on open GGUF/GGML weight formats and benchmark honestly against a strong reference.
 - [`tinygrad/tinygrad`](https://github.com/tinygrad/tinygrad) (`NV`): extract version-pinned GPU RPC bindings directly from `open-gpu-kernel-modules`.
 - [`bytecodealliance/wasmtime`](https://github.com/bytecodealliance/wasmtime): isolate agency and tools in `W^X` `WASIp2` components.
@@ -18,7 +20,7 @@ Askel is a minimal runtime for hardware-resident language models: a thin native 
    - `O(1)` copy-on-write hybrid `SSM + KV` state trees tiered across VRAM, DDR5 hugepages, and NVMe.
    - Token-level grammar masking on logits.
    - A `W^X` `WASIp2` host enforcing fuel, memory, taint, and capability limits (including capability-gated raw hardware packet/DMA bus `askel:hw/bus@0.1.0` so device drivers live in `WASIp2`, not native code).
-3. Everything above the floor lives in KV+SSM state and `W^X` `WASIp2` components: complex systems assemble functionally from small, stateless, verified building blocks whose internals leave active context once proven.
+3. Everything above the floor lives in KV+SSM state and `W^X` `WASIp2` components: complex systems assemble functionally from small, stateless, tested building blocks whose internals can leave active context once their gates pass.
 4. Thin Linux remains the permanent supervisor for hardware housekeeping: UEFI, IOMMU, USB4/Thunderbolt tunnels, NVMe HMB, networking, and PCIe FLR.
 5. External coding harnesses are temporary day-1 bootstrappers, retired once Askel self-hosts.
 
@@ -28,11 +30,11 @@ Concrete reference hardware bring-up logs live in `forge/verification/` and `hos
 
 1. **Minimal floor.** Native code owns only silicon hot paths and state invariants; device protocols, solvers, parsers, and interfaces live in `WASIp2`.
 2. **State is a tree.** Every session and candidate design is a copy-on-write branch that forks, parks to RAM, wakes from NVMe, or rolls back bit-for-bit alongside the model's memory.
-3. **Functional composition.** Systems grow bottom-up from small, stateless, content-addressed `WASIp2` functions with `in -> out` port signatures locked behind a monotonic regression and QuickCheck property ratchet; once verified, internals leave active context and higher layers compose directly against compact interfaces (`askel:tools/compose@0.1.0`, with referentially transparent memoization on pure calls) without routing intermediate buffers through token generation.
+3. **Functional composition.** Systems grow bottom-up from small, stateless, content-addressed `WASIp2` functions with `in -> out` port signatures locked behind a monotonic regression and QuickCheck property ratchet; once their gates pass, internals can leave active context and higher layers compose directly against compact interfaces (`askel:tools/compose@0.1.0`, with referentially transparent memoization on pure calls) without routing intermediate buffers through token generation.
 4. **Zero ambient authority.** Synthesized components run in `W^X` `WASIp2` with deterministic fuel/memory caps and zero network or filesystem imports; hardware access requires an explicit `askel:hw/bus` capability on an untainted branch. Host builds and tests run offline inside unprivileged `bwrap` with immutable verifier paths.
 5. **Closed sensory loop.** CPU/GPU/`WASIp2` traps, bus sense bytes, and rendered `P6` frames return directly to the model (projecting pixels through native `mmproj` + 2D M-RoPE into self-attention at `0 MiB` extra GPU VRAM), so it checks its own work against reality.
 6. **Empirical closure.** No layer is retired without a parity test and a controlled benchmark against the reference stack.
-7. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm` (portable across thin Linux and bare-metal `Plane D`), ML-DSA-65-signed single-file `.ask` stack cartridges (`0` `rustc`, `0` ambient hardware grants), GGUF/safetensors, JSONL ledgers, terminal `P6`/Kitty streams, and `MCP`/HTTP interfaces.
+7. **Portable outputs.** Durable artifacts ship as standard `WASIp2` `.wasm` (with intended portability to thin Linux and bare-metal `Plane D`), ML-DSA-65-signed single-file `.ask` stack cartridges (`0` `rustc`, `0` ambient hardware grants), GGUF/safetensors, JSONL ledgers, terminal `P6`/Kitty streams, and `MCP`/HTTP interfaces.
 
 ## Non-Goals
 
@@ -43,7 +45,7 @@ Concrete reference hardware bring-up logs live in `forge/verification/` and `hos
 
 ## Split-Plane Model
 
-Consumer workstations are asymmetric. Architecture follows real bus physics.
+Consumer workstations are asymmetric.
 
 - **Plane A (Human & Web Edge):** Desktop and mobile terminals (`Kitty`/`Sixel` touch over SSH), browser UIs, authenticated web/banking sessions, hardware 2FA.
 - **Plane B (Thin Linux Supervisor):** Permanent hardware housekeeping (`iommu=pt`, `vfio-pci`, USB4/TB tunnels, NVMe HMB, networking, FLR).
@@ -51,8 +53,6 @@ Consumer workstations are asymmetric. Architecture follows real bus physics.
 - **Plane D (Bare-Metal Askel):** Optional `vfio-pci` GPU inside a `KVM` microVM for `no_std` queue bring-up, fault injection, and bare-metal execution of the same `WASIp2` components.
 
 ## Trust & Consent
-
-Trust is a property of the verb, enforced in code.
 
 1. **Tier 1 (Observe):** Read-only state, telemetry, and bridge inspection. No prompt.
 2. **Tier 2 (Ephemeral):** Sandboxed `W^X` `WASIp2`, speculative CoW forks, and offline `bwrap` tests inside `MemoryMax` and timeout caps.

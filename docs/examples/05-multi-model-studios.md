@@ -1,8 +1,8 @@
-# Step 5: Independent Multi-Model Self-Forged `WASIp2` Studios
+# Step 5: Multi-Model Studio Challenge
 
 [<- Step 4: Orbital slingshot & shared primitives](04-orbital-slingshot-reuse.md) · [Back to README](../../README.md)
 
-The final scene of the hero recording shows three different models (`Kimi-K3.1`, `DeepSeek-V4.1`, and `GLM-5.3`) given the exact same bare `ASKEL_TOOLS_DIR` and task brief. Because Askel provides zero built-in host HTML chrome for `--root <tool>`, each model designs and verifies its own `WASIp2` web interface from scratch.
+The final scene of the hero recording shows three different models (`Kimi-K3.1`, `DeepSeek-V4.1`, and `GLM-5.3`) given the same task brief. Because Askel provides zero built-in host HTML chrome for `--root <tool>`, each model designs and tests its own `WASIp2` web interface from scratch.
 
 ## Clean-room setup
 
@@ -17,7 +17,7 @@ cd "$WORK"
 askel tool list
 ```
 
-## Prompt brief to reproduce the two-project studio challenge
+## Prompt brief for the two-project studio challenge
 
 Give the model or agent the following plain-English specification:
 
@@ -40,8 +40,9 @@ Starting from this fresh ASKEL_TOOLS_DIR:
    shared building blocks with 2 or more callers are highlighted in the topology
    graph. Verify `v2` with `askel ui --root askel_ui --check`.
 5. Pack the full stack into `askel_studio.ask` via `askel pack`, unpack it into
-   a brand-new empty `ASKEL_TOOLS_DIR`, and run `askel ui --root askel_ui --check`
-   against the unpacked store.
+   a brand-new empty `ASKEL_TOOLS_DIR` with `--trust-pubkey <64hex>` from
+   `askel verify` (the author key is new to that store), and run
+   `askel ui --root askel_ui --check` against the unpacked store.
 ```
 
 ## Verification checklist

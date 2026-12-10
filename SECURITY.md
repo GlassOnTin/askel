@@ -34,7 +34,7 @@ This document defines the active containment boundaries in Askel (`v0.1.0`), wha
 
 ## Non-Guarantees & Scope Limits
 
-- **Immutable vs Unreadable Tests:** Verifier tests mounted `--ro-bind` at `/work/tests` are immutable (cannot be edited or bypassed), not unreadable; the agent can read test assertions inside `/work/tests`.
+- **Immutable vs Unreadable Tests:** Verifier tests mounted `--ro-bind` at `/work/tests` are read-only but readable. The mount prevents edits to those files; it does not by itself prove that a test harness cannot be bypassed. The agent can read test assertions inside `/work/tests`.
 - **Same-UID Kernel/Hardware Boundary:** `bwrap` and `prlimit` provide unprivileged namespace and resource isolation, not a VM boundary against Linux kernel or speculative-execution exploits. In headless mode without `systemd-run --user`, `RLIMIT_NPROC` is per-UID across the host, so Askel sets `--nproc=<cur_uid_threads+256>` rather than a global container PID cgroup.
 - **Dirty Parent Worktrees:** `git worktree` forks anchor strictly at committed `HEAD`. Staged, unstaged, and untracked parent files are recorded in `parent_dirty_files` and left untouched in the parent checkout.
 - **Remote Transport:** TLS termination and multi-tenant remote deployment are outside `v0.1.0` scope.

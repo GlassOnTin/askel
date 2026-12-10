@@ -57,7 +57,7 @@ cargo build --release --workspace --locked
 ./target/release/askel-v68-verify --tcg --artifact-dir target/efi-runs/manual-tcg
 ```
 
-V67 retains its optional OVMF skip unless `--require-ovmf` is present and always uses TCG for a portable regression boot. V68 always requires a real OVMF boot. Use a new or empty artifact directory for each run. Without `--tcg`, V68 uses accessible KVM and falls back to TCG. `--efi-bin <ASKEL.EFI>` tests a supplied image instead of rebuilding it, including an image extracted from a release archive.
+V67 retains its optional OVMF skip unless `--require-ovmf` is present and always uses TCG for a portable regression boot. V68 always performs an OVMF boot inside QEMU; it does not test physical firmware. Use a new or empty artifact directory for each run. Without `--tcg`, V68 uses accessible KVM and falls back to TCG. `--efi-bin <ASKEL.EFI>` tests a supplied image instead of rebuilding it, including an image extracted from a release archive.
 
 Each run records `manifest.json` (`askel.efi.run.v1`), exact EFI/ESP/OVMF inputs, hashes, tool versions and argv, serial/QEMU/QMP logs, GOP screenshots when available, and staging/receipt/uninstall evidence. Failed runs use the same layout and retain their failure gate and error. `source.diff` is added for a dirty tracked worktree; untracked filenames are listed in `git-status.txt`, but their contents are not included in that diff. Release evidence requires a clean tree. This is artifact recording, not deterministic QEMU replay.
 
@@ -78,7 +78,7 @@ QEMU's gdbstub has no authentication; keep it on loopback and only use a disposa
 
 ## Translations (12 locales)
 
-You can improve or add a translation without installing Rust using the browser-based [translation editor](docs/translate.html), or by editing `locales/<code>.json` and regenerating `docs/i18n/strings.json` via `python3 scripts/i18n_export.py`. See [docs/i18n.md](docs/i18n.md) for details.
+You can improve or add a translation without installing Rust using the browser-based [translation editor](docs/translate.html), or by editing `locales/<code>.json` and regenerating `docs/i18n/strings.json` via `python3 scripts/i18n_export.py`. The README pages under `docs/<locale>/` are English-first stubs; translate one by editing the file directly and opening a pull request. See [docs/i18n.md](docs/i18n.md) for details.
 
 ## Engineering and claim discipline
 
