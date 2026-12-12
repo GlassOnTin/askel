@@ -26,7 +26,7 @@ Status: `V33` CLI (`askel-host boot-status`, `boot-install`, `boot-uninstall`) a
 
 Goal: prove the entire `x86_64-unknown-uefi` boot path in a virtual UEFI machine before touching any real host EFI System Partition (ESP).
 
-Status: **Gate B1.1** passed a forced QEMU/OVMF KVM run at commit `16d3d7a` with `4608 MiB` RAM, a `1280×800` GOP console, ESP file loading, MCFG/ECAM discovery, ExitBootServices, a greater-than-4-GiB RAM canary, `3/3` trap recoveries, NVRAM receipt persistence, and staged safety/uninstall checks ([V67 backfilled receipt](../forge/verification/V67.md)). **Gate B1.2** (`GB202` `V6`/`V7`/`V31` under OVMF with a physical VFIO GPU) remains pending.
+Status: **Gate B1.1** passed a forced QEMU/OVMF KVM run at commit `16d3d7a` with `4608 MiB` RAM, a `1280×800` GOP console, ESP file loading, MCFG/ECAM discovery, ExitBootServices, a greater-than-4-GiB RAM canary, `3/3` trap recoveries, NVRAM receipt persistence, and staged safety/uninstall checks ([V67 backfilled receipt](../forge/verification/V67.md)). A 2026-12-11 GMKtec M6 Ultra run verified physical motherboard boot and gate completion outside QEMU, with the verdict read back on-panel by the companion `askel-receipt-viewer` ([V69](../forge/verification/V69.md)). **Gate B1.2** (`GB202` `V6`/`V7`/`V31` under OVMF with a physical VFIO GPU) remains pending.
 
 V68 adds a shared runner with retained pass/fail bundles, serial stage logs, screenshots, exact input images, and an optional loopback QEMU gdbstub. Use the [EFI development and recording guide](../CONTRIBUTING.md#efi-development-and-recording) and see the [V68 evidence](../forge/verification/V68.md). These are QEMU/OVMF development aids, not deterministic VM replay and not evidence for B1.2 or any physical-firmware gate.
 
