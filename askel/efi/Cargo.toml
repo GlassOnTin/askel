@@ -17,6 +17,12 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "askel-receipt-viewer"
+path = "src/bin/receipt_viewer.rs"
+test = false
+bench = false
+
 [profile.dev]
 panic = "abort"
 
