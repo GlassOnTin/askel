@@ -40,7 +40,7 @@ RUSTFLAGS="-D warnings" cargo build --release --locked --bin askel
 
 ## EFI development and recording
 
-The x86_64 UEFI application is **experimental and QEMU/OVMF-tested only**. Physical motherboard boot, physical GPU execution, Secure Boot, runtime-service virtualization, and native reset behavior are not verified. The commands below use an isolated synthetic ESP and writable OVMF variable store; they do not modify `/boot/efi` or reboot the host.
+The x86_64 UEFI application is **experimental**. Physical motherboard boot is verified on one board: on 2026-12-11 `ASKEL.EFI` booted from USB virtual media on a GMKtec M6 Ultra, completed its run, and persisted a `PASS` `AskelReceipt` that the companion `askel-receipt-viewer` read back on-panel. Physical GPU execution, Secure Boot, runtime-service virtualization, and native reset behavior remain unverified. The commands below use an isolated synthetic ESP and writable OVMF variable store; they do not modify `/boot/efi` or reboot the host.
 
 On Linux, install the additional development dependencies:
 
