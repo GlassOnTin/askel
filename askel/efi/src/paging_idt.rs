@@ -388,11 +388,11 @@ extern "efiapi" fn efi_trap_dispatch(frame: &mut TrapFrame) {
     if recovered {
         frame.rip = resume;
     } else {
-        loop {
-            unsafe {
-                asm!("cli; hlt", options(nomem, nostack));
-            }
-        }
+        // V70: an unrecovered trap escalates to the bounded-reset ladder
+        // instead of halting forever (gate B2.2). The ladder drains the
+        // UART, pulses the 8042, and ends in a terminal triple fault, so
+        // the machine always resets.
+        crate::bounded_reset::bounded_reset("unrecovered_trap")
     }
 }
 

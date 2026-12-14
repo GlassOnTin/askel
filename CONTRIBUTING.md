@@ -61,6 +61,8 @@ V67 retains its optional OVMF skip unless `--require-ovmf` is present and always
 
 Each run records `manifest.json` (`askel.efi.run.v1`), exact EFI/ESP/OVMF inputs, hashes, tool versions and argv, serial/QEMU/QMP logs, GOP screenshots when available, and staging/receipt/uninstall evidence. Failed runs use the same layout and retain their failure gate and error. `source.diff` is added for a dirty tracked worktree; untracked filenames are listed in `git-status.txt`, but their contents are not included in that diff. Release evidence requires a clean tree. This is artifact recording, not deterministic QEMU replay.
 
+Two further gates build on the same runner. `askel-v70-verify` (B2.2) exercises the bounded post-ExitBootServices reset: a `fault=panic|trap` key in the staged `boot.cfg` injects a fault before the receipt write, and each scenario (1 completion + 3 panic + 3 trap by default) retains its own evidence directory; fault scenarios boot without `-no-reboot` so a guest reset is observed rather than converted to shutdown. `askel-v71-verify` (B1.2 skeleton) boots OVMF with a vfio-pci-attached GB202 and the real firmware bundle; its preflight refuses cleanly unless the target is already bound to `vfio-pci` (it never binds or unbinds anything itself) and KVM is available (no TCG fallback). The live B1.2 run procedure is `docs/b12-safe-test-strategy.md`.
+
 For interactive machine-level debugging, start QEMU paused with a loopback-only gdbstub. GDB mode always selects TCG; this is the configuration verified for attach/continue:
 
 ```sh

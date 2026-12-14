@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 GlassOnTin
 
-//! Shared QEMU/OVMF verification for the V67 regression gate and V68 evidence runs.
+//! Shared QEMU/OVMF verification for the V67 regression gate, the V68 evidence
+//! runs, the V70 bounded post-ExitBootServices reset gate, and the V71 B1.2
+//! GB202 runs (QEMU OVMF + vfio-attached RTX 5090).
 //!
 //! The serial log and persisted receipt are authoritative. Screenshots are supporting
 //! observations, not a claim of deterministic VM photography or record/replay.
@@ -15,6 +17,99 @@ pub struct V68Options {
     pub force_tcg: bool,
     pub gdb_port: Option<u16>,
     pub timeout_seconds: Option<u64>,
+}
+
+/// Fault injected into the staged `boot.cfg` by a V70 fault-reboot scenario
+/// (`fault=panic` / `fault=trap`, parsed by ASKEL.EFI's `BootConfig`; the
+/// host-written cfg carries no `fault` key, so completion behavior is
+/// unchanged).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum V70Fault {
+    Panic,
+    Trap,
+}
+
+impl V70Fault {
+    /// Value written to the `fault=` key of the staged `boot.cfg`.
+    pub fn boot_cfg_value(self) -> &'static str {
+        match self {
+            V70Fault::Panic => "panic",
+            V70Fault::Trap => "trap",
+        }
+    }
+
+    /// Serial marker proving the injected fault fired before the
+    /// bounded-reset ladder took over. The panic handler emits
+    /// `{"event":"efi_panic","status":"fatal"}`; an unrecovered trap
+    /// dispatch logs `"recovered":false` (recovered self-test traps log
+    /// `"recovered":true` and never reach the ladder).
+    pub fn fault_marker(self) -> &'static str {
+        match self {
+            V70Fault::Panic => "{\"event\":\"efi_panic\"",
+            V70Fault::Trap => "\"recovered\":false",
+        }
+    }
+}
+
+/// V70 scenario-loop options. `completion_runs` normal-completion scenarios
+/// plus `fault_runs` panic and `fault_runs` trap fault-reboot scenarios
+/// (default 1 + 3 + 3 = 7 QEMU boots); both counts cannot be 0.
+#[derive(Debug)]
+pub struct V70Options {
+    pub artifact_dir: Option<PathBuf>,
+    pub efi_bin: Option<PathBuf>,
+    pub force_tcg: bool,
+    pub timeout_seconds: Option<u64>,
+    pub completion_runs: u32,
+    pub fault_runs: u32,
+}
+
+impl Default for V70Options {
+    fn default() -> Self {
+        Self {
+            artifact_dir: None,
+            efi_bin: None,
+            force_tcg: false,
+            timeout_seconds: None,
+            completion_runs: 1,
+            fault_runs: 3,
+        }
+    }
+}
+
+/// V71 B1.2 scenario-loop options: `runs` consecutive cold boots of
+/// ASKEL.EFI under QEMU OVMF with the vfio-bound RTX 5090 attached. vfio
+/// passthrough requires KVM; there is no TCG fallback (the gate refuses
+/// `--tcg`-style acceleration for vfio). The harness never binds or
+/// unbinds host devices: binding is the operator's explicit
+/// `askel-host askel-bind` step (same division of labor as `kvm-run`/V31).
+#[derive(Debug)]
+pub struct V71Options {
+    pub artifact_dir: Option<PathBuf>,
+    pub efi_bin: Option<PathBuf>,
+    /// The real firmware bundle (GSP-RM + qwen4 cubin). Staged byte-exactly
+    /// in place of the synthetic 8192-byte probe bundle; its SHA-256 is
+    /// recorded in the run evidence.
+    pub fw_bundle: PathBuf,
+    /// Host BDF attached via `-device vfio-pci,host=<bdf>,rombar=0`.
+    /// Default `0000:49:00.0`, the established V31/VFIO target.
+    pub vfio_bdf: String,
+    pub timeout_seconds: Option<u64>,
+    pub runs: u32,
+}
+
+impl Default for V71Options {
+    fn default() -> Self {
+        Self {
+            artifact_dir: None,
+            efi_bin: None,
+            // Empty sentinel: `run_v71` rejects it; `--fw-bundle` is required.
+            fw_bundle: PathBuf::new(),
+            vfio_bdf: "0000:49:00.0".to_string(),
+            timeout_seconds: None,
+            runs: 3,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -36,7 +131,7 @@ mod linux {
     use askel_serve::wasm_ui_server::parse_ppm_p6;
     use serde_json::{json, Map, Value};
 
-    use super::V68Options;
+    use super::{V68Options, V70Fault, V70Options, V71Options};
 
     const HOST_BOOT_CANARY: &[u8] = b"HOST_DEFAULT_BOOTX64_DO_NOT_TOUCH";
     const HOST_GRUB_CANARY: &[u8] = b"HOST_UBUNTU_GRUBX64_DO_NOT_TOUCH";
@@ -47,6 +142,17 @@ mod linux {
     enum Frontend {
         V67,
         V68,
+        V70,
+        V71,
+    }
+
+    fn frontend_label(frontend: Frontend) -> &'static str {
+        match frontend {
+            Frontend::V67 => "V67",
+            Frontend::V68 => "V68",
+            Frontend::V70 => "V70",
+            Frontend::V71 => "V71",
+        }
     }
 
     struct Config {
@@ -57,6 +163,19 @@ mod linux {
         force_tcg: bool,
         gdb_port: Option<u16>,
         timeout_override: Option<u64>,
+        /// V70 only: `Some` for a fault-reboot scenario, `None` for the
+        /// normal-completion scenario (and for V67/V68).
+        fault: Option<V70Fault>,
+        /// V70 only: pre-created per-scenario evidence directory. `run_v70`
+        /// owns the scenario loop and directory allocation; V67/V68 always
+        /// pass `None` and use `prepare_run_dir`.
+        scenario_dir: Option<PathBuf>,
+        /// V71 only: host BDF attached via vfio-pci. `None` for V67/V68/V70
+        /// keeps their QEMU argv byte-identical to the pre-V71 builder.
+        vfio_bdf: Option<String>,
+        /// V71 only: the real firmware bundle staged byte-exactly in place
+        /// of the synthetic 8192-byte probe bundle.
+        fw_bundle: Option<PathBuf>,
     }
 
     struct Evidence {
@@ -86,6 +205,9 @@ mod linux {
         force_tcg: bool,
         gdb_port: Option<u16>,
         timeout_override: Option<u64>,
+        fault: Option<V70Fault>,
+        vfio_bdf: Option<String>,
+        fw_bundle: Option<PathBuf>,
         gate: String,
         evidence: Option<Evidence>,
     }
@@ -176,6 +298,10 @@ mod linux {
             force_tcg: true,
             gdb_port: None,
             timeout_override: None,
+            fault: None,
+            scenario_dir: None,
+            vfio_bdf: None,
+            fw_bundle: None,
         })
         .map(|_| ())
     }
@@ -194,8 +320,244 @@ mod linux {
             force_tcg: options.force_tcg,
             gdb_port: options.gdb_port,
             timeout_override: options.timeout_seconds,
+            fault: None,
+            scenario_dir: None,
+            vfio_bdf: None,
+            fw_bundle: None,
         })
         .map(|_| ())
+    }
+
+    /// V70 gate entry: runs the scenario loop (completion + panic + trap
+    /// fault-reboot scenarios), one `run` per scenario, fail-fast. Each
+    /// scenario retains its own evidence directory; the first scenario
+    /// error aborts the loop and is returned as-is.
+    pub fn run_v70(options: V70Options) -> Result<(), String> {
+        if let Some(seconds) = options.timeout_seconds {
+            if !(1..=3600).contains(&seconds) {
+                return Err("--timeout must be between 1 and 3600 seconds".into());
+            }
+        }
+        if options.completion_runs == 0 && options.fault_runs == 0 {
+            return Err(
+                "--completion-runs and --fault-runs cannot both be 0; the gate needs at least one scenario"
+                    .into(),
+            );
+        }
+        let root = repo_root()?;
+        let parent = match options.artifact_dir.as_ref() {
+            Some(requested) => {
+                let absolute = if requested.is_absolute() {
+                    requested.clone()
+                } else {
+                    env::current_dir().map_err(|e| e.to_string())?.join(requested)
+                };
+                ensure_new_or_empty_dir(&absolute)?;
+                absolute
+            }
+            None => {
+                let parent = root.join("target/efi-runs");
+                fs::create_dir_all(&parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+                parent
+            }
+        };
+        let nanos = unique_nanos()?;
+        let pid = std::process::id();
+        let mut scenario_dirs: Vec<PathBuf> = Vec::new();
+        let mut completed = 0usize;
+        let mut panicked = 0usize;
+        let mut trapped = 0usize;
+        for index in 0..options.completion_runs {
+            let dir =
+                allocate_scenario_dir(&parent, "v70", &format!("completion-{index}"), nanos, pid)?;
+            run(Config {
+                frontend: Frontend::V70,
+                require_ovmf: true,
+                artifact_dir: None,
+                efi_bin: options.efi_bin.clone(),
+                force_tcg: options.force_tcg,
+                gdb_port: None,
+                timeout_override: options.timeout_seconds,
+                fault: None,
+                scenario_dir: Some(dir.clone()),
+                vfio_bdf: None,
+                fw_bundle: None,
+            })?;
+            scenario_dirs.push(dir);
+            completed += 1;
+        }
+        for (label, fault) in [("panic", V70Fault::Panic), ("trap", V70Fault::Trap)] {
+            for index in 0..options.fault_runs {
+                let dir =
+                    allocate_scenario_dir(&parent, "v70", &format!("{label}-{index}"), nanos, pid)?;
+                run(Config {
+                    frontend: Frontend::V70,
+                    require_ovmf: true,
+                    artifact_dir: None,
+                    efi_bin: options.efi_bin.clone(),
+                    force_tcg: options.force_tcg,
+                    gdb_port: None,
+                    timeout_override: options.timeout_seconds,
+                    fault: Some(fault),
+                    scenario_dir: Some(dir.clone()),
+                    vfio_bdf: None,
+                    fw_bundle: None,
+                })?;
+                scenario_dirs.push(dir);
+                if fault == V70Fault::Panic {
+                    panicked += 1;
+                } else {
+                    trapped += 1;
+                }
+            }
+        }
+        println!(
+            "=== V70 PASS ({} completion + {} panic + {} trap bounded-reset scenarios; evidence under {}) ===",
+            completed,
+            panicked,
+            trapped,
+            parent.display()
+        );
+        for dir in &scenario_dirs {
+            println!("  scenario evidence: {}", dir.display());
+        }
+        Ok(())
+    }
+
+    fn allocate_scenario_dir(
+        parent: &Path,
+        prefix: &str,
+        label: &str,
+        nanos: u128,
+        pid: u32,
+    ) -> Result<PathBuf, String> {
+        for attempt in 0..100u32 {
+            let run_id = if attempt == 0 {
+                format!("{prefix}-{label}-{nanos}-{pid}")
+            } else {
+                format!("{prefix}-{label}-{nanos}-{pid}-{attempt}")
+            };
+            let candidate = parent.join(&run_id);
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(format!("create {}: {error}", candidate.display()))
+                }
+            }
+        }
+        Err(format!(
+            "could not allocate a unique {prefix} scenario directory for {label}"
+        ))
+    }
+
+    /// V71 gate entry: the B1.2 consecutive-boot loop, one `run` per boot,
+    /// fail-fast. Each boot retains its own evidence directory. The hardware
+    /// preflight (sysfs driver state, memlock limit, AER baseline, VRAM)
+    /// lives in the `askel-v71-verify` frontend, which refuses cleanly
+    /// before ever calling this; `run_v71` re-validates its own options.
+    pub fn run_v71(options: V71Options) -> Result<(), String> {
+        if let Some(seconds) = options.timeout_seconds {
+            if !(1..=3600).contains(&seconds) {
+                return Err("--timeout must be between 1 and 3600 seconds".into());
+            }
+        }
+        if options.runs == 0 || options.runs > 100 {
+            return Err("--runs must be between 1 and 100".into());
+        }
+        if options.fw_bundle.as_os_str().is_empty() {
+            return Err(
+                "--fw-bundle is required: B1.2 needs the real firmware bundle, not the synthetic probe"
+                    .into(),
+            );
+        }
+        if !options.fw_bundle.is_file() {
+            return Err(format!(
+                "firmware bundle {} is not a file",
+                options.fw_bundle.display()
+            ));
+        }
+        let root = repo_root()?;
+        let parent = match options.artifact_dir.as_ref() {
+            Some(requested) => {
+                let absolute = if requested.is_absolute() {
+                    requested.clone()
+                } else {
+                    env::current_dir().map_err(|e| e.to_string())?.join(requested)
+                };
+                ensure_new_or_empty_dir(&absolute)?;
+                absolute
+            }
+            None => {
+                let parent = root.join("target/efi-runs");
+                fs::create_dir_all(&parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+                parent
+            }
+        };
+        let nanos = unique_nanos()?;
+        let pid = std::process::id();
+        // A real GSP-RM cold boot plus V6/V7/V31 kernel validation under
+        // emulation is far slower than the synthetic-probe path; 300 s is a
+        // generous bound, not a measurement. The live window records actuals
+        // and the default can be tightened in V71.md.
+        let timeout_override = options.timeout_seconds.or(Some(300));
+        let mut scenario_dirs: Vec<PathBuf> = Vec::new();
+        for index in 0..options.runs {
+            let dir =
+                allocate_scenario_dir(&parent, "v71", &format!("run-{index}"), nanos, pid)?;
+            run(Config {
+                frontend: Frontend::V71,
+                require_ovmf: true,
+                artifact_dir: None,
+                efi_bin: options.efi_bin.clone(),
+                force_tcg: false,
+                gdb_port: None,
+                timeout_override,
+                fault: None,
+                scenario_dir: Some(dir.clone()),
+                vfio_bdf: Some(options.vfio_bdf.clone()),
+                fw_bundle: Some(options.fw_bundle.clone()),
+            })?;
+            scenario_dirs.push(dir);
+        }
+        println!(
+            "=== V71 PASS ({} consecutive OVMF+vfio GB202 boots; evidence under {}) ===",
+            scenario_dirs.len(),
+            parent.display()
+        );
+        for dir in &scenario_dirs {
+            println!("  scenario evidence: {}", dir.display());
+        }
+        Ok(())
+    }
+
+    fn ensure_new_or_empty_dir(absolute: &Path) -> Result<(), String> {
+        match fs::symlink_metadata(absolute) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(format!(
+                        "explicit artifact directory {} is not a real directory",
+                        absolute.display()
+                    ));
+                }
+                let mut entries = fs::read_dir(absolute)
+                    .map_err(|e| format!("read {}: {e}", absolute.display()))?;
+                if entries.next().is_some() {
+                    return Err(format!(
+                        "explicit artifact directory {} must be new or empty",
+                        absolute.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(absolute)
+                    .map_err(|e| format!("create {}: {e}", absolute.display()))?;
+            }
+            Err(error) => return Err(format!("inspect {}: {error}", absolute.display())),
+        }
+        Ok(())
     }
 
     fn run(config: Config) -> Result<RunSummary, String> {
@@ -205,7 +567,10 @@ mod linux {
         let started_instant = Instant::now();
         let root = repo_root()?;
         let (work_dir, run_id) = prepare_run_dir(&root, &config)?;
-        let retain = config.frontend == Frontend::V68;
+        let retain = matches!(
+            config.frontend,
+            Frontend::V68 | Frontend::V70 | Frontend::V71
+        );
         let evidence = if retain {
             Some(Evidence {
                 run_id,
@@ -238,6 +603,9 @@ mod linux {
             force_tcg: config.force_tcg,
             gdb_port: config.gdb_port,
             timeout_override: config.timeout_override,
+            fault: config.fault,
+            vfio_bdf: config.vfio_bdf,
+            fw_bundle: config.fw_bundle,
             gate: "initialization".into(),
             evidence,
         };
@@ -245,9 +613,10 @@ mod linux {
         let artifact_dir = ctx.work_dir.clone();
         let finalized = ctx.finish(result);
         if ctx.retain {
-            println!("V68 evidence directory: {}", artifact_dir.display());
+            let label = frontend_label(config.frontend);
+            println!("{label} evidence directory: {}", artifact_dir.display());
             if finalized.is_ok() {
-                println!("=== V68 PASS (QEMU/OVMF runtime assertions + retained evidence + staged uninstall) ===");
+                println!("=== {label} PASS (QEMU/OVMF runtime assertions + retained evidence + staged uninstall) ===");
             }
         }
         finalized
@@ -403,6 +772,8 @@ mod linux {
         match ctx.frontend {
             Frontend::V67 => println!("=== Askel V67 Verification: Native x86_64 UEFI (ASKEL.EFI) & Stage 2 Safety Rails ==="),
             Frontend::V68 => println!("=== Askel V68 Verification: Retained QEMU/OVMF Development Evidence ==="),
+            Frontend::V70 => println!("=== Askel V70 Verification: Bounded Post-ExitBootServices Reset (Gate B2.2) ==="),
+            Frontend::V71 => println!("=== Askel V71 Verification: B1.2 GB202 V6/V7/V31 under QEMU OVMF with VFIO RTX 5090 ==="),
         }
 
         ctx.set_gate("environment");
@@ -436,11 +807,29 @@ mod linux {
                 .and_then(|sha| sha.get(..12))
                 .unwrap_or("unknown"),
         );
+        // V70 fault scenarios: append the injected `fault=` key to the staged
+        // boot.cfg before build_esp_image mcpys it into the ESP image, so the
+        // retained boot.cfg copy stays authoritative.
+        if let Some(fault) = ctx.fault {
+            inject_fault_key(ctx, fault)?;
+        }
+        // V71: efi-stage always writes a `target_bdf=` key (host BDF or its
+        // recommended fallback), but the host BDF (e.g. 0000:49:00.0) can
+        // never match inside the guest: devfn is 5 bits, and QEMU assigns
+        // the vfio device the first free slot (empirically 00:02.0 on a
+        // `-nic none` q35 machine with the default VGA at 00:01.0). Omitting
+        // the key makes ASKEL.EFI select the sole unprotected GB202 as its
+        // compute target (scan_pcie_ecam's `target_bdf: None` branch); with
+        // rombar=0 the vfio 5090 exposes no GOP, so it cannot be mistaken
+        // for a protected display.
+        if ctx.frontend == Frontend::V71 {
+            omit_guest_target_bdf(ctx)?;
+        }
 
         ctx.set_gate("ovmf-boot");
         let tools_ready = tools.ovmf_ready();
         let should_boot = match ctx.frontend {
-            Frontend::V68 => {
+            Frontend::V68 | Frontend::V70 | Frontend::V71 => {
                 if !tools_ready {
                     ctx.record_check(
                         "mandatory QEMU/OVMF runtime available",
@@ -448,10 +837,10 @@ mod linux {
                         &["versions.json"],
                         json!({"qemu": tools.qemu, "ovmf": tools.ovmf_pair}),
                     );
-                    return Err(
-                        "V68 requires OVMF_CODE_4M.fd / qemu-system-x86_64 / dosfstools / mtools; live OVMF cannot be skipped"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "{} requires OVMF_CODE_4M.fd / qemu-system-x86_64 / dosfstools / mtools; live OVMF cannot be skipped",
+                        frontend_label(ctx.frontend)
+                    ));
                 }
                 true
             }
@@ -466,18 +855,48 @@ mod linux {
         };
 
         if should_boot {
-            let boot = run_ovmf_boot_gate(ctx, &tools)?;
-            let validated = validate_boot(ctx, &askel_host, &boot)?;
-            println!(
-                "  [3/4] Gate B1.1 QEMU OVMF ({}) PASS in {:.2}s: GOP {}x{} ({} glyphs, {} emerald px), MCFG={}, ExitBootServices=true, >4GiB canary=true, IDT=3/3 (#DE/#UD/#PF), OVMF_VARS AskelReceipt persisted",
-                if validated.used_kvm { "KVM" } else { "TCG" },
-                validated.elapsed_seconds,
-                validated.gop_width,
-                validated.gop_height,
-                validated.receipt["gop_glyphs"].as_u64().unwrap_or(0),
-                validated.emerald_pixels,
-                validated.receipt["mcfg_ecam0"].as_str().unwrap_or("?"),
-            );
+            match ctx.fault {
+                None => {
+                    let boot = run_ovmf_boot_gate(ctx, &tools)?;
+                    let validated = validate_boot(ctx, &askel_host, &boot)?;
+                    if ctx.frontend == Frontend::V71 {
+                        println!(
+                            "  [3/4] Gate B1.2 QEMU OVMF+vfio ({}) PASS in {:.2}s: GOP {}x{} ({} glyphs), MCFG ECAM={}, gb202_count={}, GSP-RM init=true, V6/V7/V31 stages=true, CoW fork/rollback {} ns / {} ns, OVMF_VARS AskelReceipt persisted",
+                            if validated.used_kvm { "KVM" } else { "TCG" },
+                            validated.elapsed_seconds,
+                            validated.gop_width,
+                            validated.gop_height,
+                            validated.receipt["gop_glyphs"].as_u64().unwrap_or(0),
+                            validated.receipt["mcfg_ecam0"].as_str().unwrap_or("?"),
+                            validated.receipt["gb202_count"].as_u64().unwrap_or(0),
+                            validated.receipt["gb202_cow_fork_ns"].as_u64().unwrap_or(0),
+                            validated.receipt["gb202_cow_rollback_ns"].as_u64().unwrap_or(0),
+                        );
+                    } else {
+                        println!(
+                            "  [3/4] Gate B1.1 QEMU OVMF ({}) PASS in {:.2}s: GOP {}x{} ({} glyphs, {} emerald px), MCFG={}, ExitBootServices=true, >4GiB canary=true, IDT=3/3 (#DE/#UD/#PF), OVMF_VARS AskelReceipt persisted",
+                            if validated.used_kvm { "KVM" } else { "TCG" },
+                            validated.elapsed_seconds,
+                            validated.gop_width,
+                            validated.gop_height,
+                            validated.receipt["gop_glyphs"].as_u64().unwrap_or(0),
+                            validated.emerald_pixels,
+                            validated.receipt["mcfg_ecam0"].as_str().unwrap_or("?"),
+                        );
+                    }
+                }
+                Some(fault) => {
+                    let reboot = run_fault_reboot_gate(ctx, &tools, fault)?;
+                    validate_fault_reboot(ctx, &askel_host, &reboot)?;
+                    println!(
+                        "  [3/4] V70 fault={} bounded-reset reboot PASS in {:.2}s ({}) on serial: fault event -> efi_bounded_reset{} -> second efi_entry; no AskelReceipt in serial or OVMF_VARS",
+                        fault.boot_cfg_value(),
+                        reboot.elapsed_seconds,
+                        if reboot.used_kvm { "KVM" } else { "TCG" },
+                        reboot.mechanisms.iter().map(|m| format!(" {m}")).collect::<String>(),
+                    );
+                }
+            }
         } else {
             println!(
                 "  [3/4] QEMU OVMF runtime tools not installed on this runner; skipped live OVMF boot (PE32+ & Stage 2 host rails verified)"
@@ -535,6 +954,22 @@ mod linux {
     }
 
     fn prepare_run_dir(root: &Path, config: &Config) -> Result<(PathBuf, String), String> {
+        // V70 scenarios arrive with a directory `run_v70` already created;
+        // no allocation or new-or-empty validation happens here (the parent
+        // was validated once, up front).
+        if let Some(scenario_dir) = &config.scenario_dir {
+            let canonical = fs::canonicalize(scenario_dir).map_err(|e| {
+                format!(
+                    "canonicalize scenario directory {}: {e}",
+                    scenario_dir.display()
+                )
+            })?;
+            let run_id = canonical
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "v70-scenario".into());
+            return Ok((canonical, run_id));
+        }
         let nanos = unique_nanos()?;
         let pid = std::process::id();
         let path = match (config.frontend, config.artifact_dir.as_ref()) {
@@ -551,29 +986,7 @@ mod linux {
                         .map_err(|e| e.to_string())?
                         .join(requested)
                 };
-                match fs::symlink_metadata(&absolute) {
-                    Ok(metadata) => {
-                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                            return Err(format!(
-                                "explicit artifact directory {} is not a real directory",
-                                absolute.display()
-                            ));
-                        }
-                        let mut entries = fs::read_dir(&absolute)
-                            .map_err(|e| format!("read {}: {e}", absolute.display()))?;
-                        if entries.next().is_some() {
-                            return Err(format!(
-                                "explicit artifact directory {} must be new or empty",
-                                absolute.display()
-                            ));
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        fs::create_dir_all(&absolute)
-                            .map_err(|e| format!("create {}: {e}", absolute.display()))?;
-                    }
-                    Err(error) => return Err(format!("inspect {}: {error}", absolute.display())),
-                }
+                ensure_new_or_empty_dir(&absolute)?;
                 absolute
             }
             (Frontend::V68, None) => {
@@ -601,6 +1014,22 @@ mod linux {
                 }
                 selected
                     .ok_or_else(|| "could not allocate a unique V68 run directory".to_string())?
+            }
+            (Frontend::V70, _) => {
+                // Unreachable: `run_v70` always passes a `scenario_dir`, which
+                // returned above. Kept as a loud error rather than a silent
+                // default directory.
+                return Err(
+                    "V70 scenarios always carry a prepared scenario directory".into(),
+                );
+            }
+            (Frontend::V71, _) => {
+                // Unreachable: `run_v71` always passes a `scenario_dir`, which
+                // returned above. Kept as a loud error rather than a silent
+                // default directory.
+                return Err(
+                    "V71 scenarios always carry a prepared scenario directory".into(),
+                );
             }
         };
         let canonical = fs::canonicalize(&path)
@@ -1006,10 +1435,30 @@ mod linux {
         fs::write(esp_dir.join("EFI/ubuntu/grubx64.efi"), HOST_GRUB_CANARY)
             .map_err(|e| e.to_string())?;
 
-        let synthetic_bundle = ctx.work_dir.join("gb202-fw-bundle.bin");
-        let mut bundle_payload = b"ASKEL_SYNTH_PROBE\0".to_vec();
-        bundle_payload.resize(8192, 0xA5);
-        fs::write(&synthetic_bundle, &bundle_payload).map_err(|e| e.to_string())?;
+        // V67/V68/V70 stage the synthetic 8192-byte probe bundle; V71 stages
+        // the real firmware bundle (GSP-RM + qwen4 cubin) byte-exactly.
+        // `copy_exact` verifies both hashes, so the staged copy is provably
+        // the input the operator supplied via `--fw-bundle`.
+        let real_bundle = ctx.fw_bundle.clone();
+        let bundle_source = ctx.work_dir.join("gb202-fw-bundle.bin");
+        match real_bundle.as_deref() {
+            Some(real) => {
+                copy_exact(real, &bundle_source)?;
+                let sha = sha256_file(&bundle_source)?;
+                let bytes = fs::metadata(&bundle_source).map_err(|e| e.to_string())?.len();
+                ctx.record_check(
+                    "real firmware bundle staged byte-exactly",
+                    true,
+                    &["gb202-fw-bundle.bin"],
+                    json!({"source": real.to_string_lossy(), "sha256": sha, "bytes": bytes}),
+                );
+            }
+            None => {
+                let mut bundle_payload = b"ASKEL_SYNTH_PROBE\0".to_vec();
+                bundle_payload.resize(8192, 0xA5);
+                fs::write(&bundle_source, &bundle_payload).map_err(|e| e.to_string())?;
+            }
+        }
 
         let bad_stage = Command::new(askel_host)
             .args(["efi-stage", "--esp-dir"])
@@ -1045,13 +1494,23 @@ mod linux {
             json!({"exit_code": bad_stage.status.code()}),
         );
 
-        let stage_output = Command::new(askel_host)
+        let mut stage_command = Command::new(askel_host);
+        stage_command
             .args(["efi-stage", "--esp-dir"])
             .arg(&esp_dir)
             .args(["--efi-bin"])
             .arg(&efi.path)
             .args(["--fw-bundle"])
-            .arg(&synthetic_bundle)
+            .arg(&bundle_source);
+        if real_bundle.is_some() {
+            // Fold the B1.2 contract into the receipt's own `status`: the
+            // EFI's gate_ok requires gb202_attempted (--require-gpu) and
+            // stage_d_v31_passed (--require-v31), so a boot that fails to
+            // bring the GB202 all the way to V31 stages marks the receipt
+            // FAIL instead of silently passing the B1.1 field checks.
+            stage_command.args(["--require-gpu", "--require-v31"]);
+        }
+        let stage_output = stage_command
             .args([
                 "--protect-bdf",
                 "0000:00:01.0",
@@ -1133,13 +1592,96 @@ mod linux {
         let staged_cfg = esp_dir.join("EFI/askel/boot.cfg");
         copy_exact(&staged_cfg, &retained_cfg)?;
         note_input(ctx, "boot_cfg", &staged_cfg, &retained_cfg)?;
-        note_input(
-            ctx,
-            "synthetic_firmware_bundle",
-            &synthetic_bundle,
-            &synthetic_bundle,
-        )?;
+        match real_bundle.as_deref() {
+            Some(real) => note_input(ctx, "firmware_bundle", real, &bundle_source)?,
+            None => note_input(
+                ctx,
+                "synthetic_firmware_bundle",
+                &bundle_source,
+                &bundle_source,
+            )?,
+        }
         Ok(stage_json)
+    }
+
+    /// V70 fault scenario: append `fault=<panic|trap>` to the staged
+    /// `boot.cfg` between `stage_and_verify` and `build_esp_image` (which
+    /// pins FAT timestamps and mcpys the staged tree into `esp.img`), then
+    /// re-copy and re-note the retained `boot.cfg` so the retained copy is
+    /// authoritative. The host-written cfg carries no `fault` key; ASKEL.EFI
+    /// parses the injected one through its `BootConfig` parser.
+    fn inject_fault_key(ctx: &mut RunContext, fault: V70Fault) -> Result<(), String> {
+        let staged_cfg = ctx.work_dir.join("esp/EFI/askel/boot.cfg");
+        let original = fs::read_to_string(&staged_cfg).map_err(|e| {
+            format!("read staged boot.cfg {}: {e}", staged_cfg.display())
+        })?;
+        let key = fault.boot_cfg_value();
+        let mut augmented = original;
+        if !augmented.ends_with('\n') {
+            augmented.push('\n');
+        }
+        augmented.push_str(&format!("fault={key}\n"));
+        fs::write(&staged_cfg, augmented)
+            .map_err(|e| format!("write {}: {e}", staged_cfg.display()))?;
+        let retained_cfg = ctx.work_dir.join("boot.cfg");
+        copy_exact(&staged_cfg, &retained_cfg)?;
+        note_input(ctx, "boot_cfg", &staged_cfg, &retained_cfg)?;
+        ctx.record_check(
+            &format!("fault={key} appended to staged boot.cfg before ESP image build"),
+            true,
+            &["boot.cfg"],
+            json!({"fault": key}),
+        );
+        Ok(())
+    }
+
+    /// V71 scenario: replace the `target_bdf=` line of the staged
+    /// `boot.cfg` with an explanatory comment. `efi-stage` always writes
+    /// that key (the host BDF or its recommended fallback), but the host
+    /// BDF is unreachable inside the guest (devfn is 5 bits; QEMU assigns
+    /// the vfio device the first free slot). With the key absent,
+    /// ASKEL.EFI's `scan_pcie_ecam` selects the sole unprotected GB202 as
+    /// the compute target. Re-copy and re-note the retained `boot.cfg` so
+    /// the retained copy is authoritative, exactly like `inject_fault_key`.
+    fn omit_guest_target_bdf(ctx: &mut RunContext) -> Result<(), String> {
+        let staged_cfg = ctx.work_dir.join("esp/EFI/askel/boot.cfg");
+        let original = fs::read_to_string(&staged_cfg).map_err(|e| {
+            format!("read staged boot.cfg {}: {e}", staged_cfg.display())
+        })?;
+        let mut kept_target = false;
+        let mut rewritten = String::new();
+        for line in original.lines() {
+            if line.trim_start().starts_with("target_bdf=") {
+                kept_target = true;
+                rewritten.push_str(
+                    "# target_bdf omitted for V71: QEMU assigns the vfio GPU a guest BDF\n\
+                     # (first free slot; empirically 00:02.0 on a -nic none q35 machine\n\
+                     # with the default VGA at 00:01.0). With the key absent, ASKEL.EFI\n\
+                     # selects the sole unprotected GB202 as the compute target.\n",
+                );
+            } else {
+                rewritten.push_str(line);
+            }
+            rewritten.push('\n');
+        }
+        if !kept_target {
+            return Err(format!(
+                "staged boot.cfg {} has no target_bdf= line to omit",
+                staged_cfg.display()
+            ));
+        }
+        fs::write(&staged_cfg, rewritten)
+            .map_err(|e| format!("write {}: {e}", staged_cfg.display()))?;
+        let retained_cfg = ctx.work_dir.join("boot.cfg");
+        copy_exact(&staged_cfg, &retained_cfg)?;
+        note_input(ctx, "boot_cfg", &staged_cfg, &retained_cfg)?;
+        ctx.record_check(
+            "V71 omitted target_bdf from staged boot.cfg (guest BDF is allocator-assigned)",
+            true,
+            &["boot.cfg"],
+            Value::Null,
+        );
+        Ok(())
     }
 
     fn save_command_json(
@@ -1170,7 +1712,16 @@ mod linux {
         }
     }
 
-    fn run_ovmf_boot_gate(ctx: &mut RunContext, tools: &Tools) -> Result<BootSuccess, String> {
+    /// OVMF copies + ESP image build shared by the completion and the V70
+    /// fault-reboot gates. Extracted from `run_ovmf_boot_gate` without
+    /// behavior change (same tool resolution order, same copies, same notes).
+    struct OvmfPrep {
+        qemu: PathBuf,
+        vars_fd: PathBuf,
+        used_kvm: bool,
+    }
+
+    fn prepare_ovmf_and_esp(ctx: &mut RunContext, tools: &Tools) -> Result<OvmfPrep, String> {
         let (ovmf_code_source, ovmf_vars_source) = tools
             .ovmf_pair
             .as_ref()
@@ -1178,7 +1729,8 @@ mod linux {
         let qemu = tools
             .qemu
             .as_ref()
-            .ok_or_else(|| "qemu-system-x86_64 is missing".to_string())?;
+            .ok_or_else(|| "qemu-system-x86_64 is missing".to_string())?
+            .clone();
         let mkfs = tools
             .mkfs_vfat
             .as_ref()
@@ -1211,6 +1763,130 @@ mod linux {
         note_input(ctx, "esp_image", &esp_img, &esp_img)?;
 
         let used_kvm = tools.kvm_available && !ctx.force_tcg && ctx.gdb_port.is_none();
+        if ctx.vfio_bdf.is_some() && !used_kvm {
+            // Same posture as host/src/kvm.rs, which hardcodes accel=kvm for
+            // vfio: TCG cannot service VFIO region mappings.
+            return Err(
+                "vfio-pci passthrough requires KVM acceleration; /dev/kvm is unavailable or TCG is forced"
+                    .into(),
+            );
+        }
+        Ok(OvmfPrep {
+            qemu,
+            vars_fd,
+            used_kvm,
+        })
+    }
+
+    /// QEMU argv builder shared by both gates. `no_reboot` inserts
+    /// `-no-reboot` (the completion gate: a guest `ResetSystem` shutdown must
+    /// not loop). The V70 fault gate drops it: under `-no-reboot`, QEMU 10.2.1
+    /// converts a guest reset into the SHUTDOWN path (`system/runstate.c`),
+    /// which would mask the very reset being observed. `-no-shutdown` is kept
+    /// in both so a stray shutdown cannot silently exit QEMU. With
+    /// `no_reboot=true` the argv is byte-identical to the pre-V70 inline
+    /// builder (proven by the `qemu-argv.json` regression diff).
+    fn build_qemu_command(
+        qemu: &Path,
+        qemu_dir: &Path,
+        used_kvm: bool,
+        no_reboot: bool,
+        gdb_port: Option<u16>,
+        vfio_bdf: Option<&str>,
+    ) -> Command {
+        let mut command = Command::new(qemu);
+        if used_kvm {
+            if vfio_bdf.is_some() {
+                // vfio contract per host/src/kvm.rs: a passthrough GPU with
+                // a 32 GiB BAR1 above 4G needs host-phys-bits.
+                command.args(["-enable-kvm", "-cpu", "host,host-phys-bits=on"]);
+            } else {
+                command.args(["-enable-kvm", "-cpu", "host"]);
+            }
+        } else {
+            command.args(["-accel", "tcg", "-cpu", "qemu64"]);
+        }
+        command
+            .args(["-machine", "q35", "-m", "4608M", "-nic", "none"])
+            .arg("-drive")
+            .arg(format!(
+                "if=pflash,format=raw,readonly=on,file={}",
+                qemu_dir.join("OVMF_CODE.fd").display()
+            ))
+            .arg("-drive")
+            .arg(format!(
+                "if=pflash,format=raw,file={}",
+                qemu_dir.join("OVMF_VARS.fd").display()
+            ))
+            .arg("-drive")
+            .arg(format!(
+                "format=raw,file={}",
+                qemu_dir.join("esp.img").display()
+            ))
+            .arg("-serial")
+            .arg(format!("file:{}", qemu_dir.join("serial.log").display()))
+            .arg("-qmp")
+            .arg(format!(
+                "unix:{},server,nowait",
+                qemu_dir.join("qmp.sock").display()
+            ))
+            .args(["-display", "none"]);
+        if no_reboot {
+            command.arg("-no-reboot");
+        }
+        command.arg("-no-shutdown");
+        if let Some(port) = gdb_port {
+            command
+                .arg("-S")
+                .arg("-gdb")
+                .arg(format!("tcp:127.0.0.1:{port}"));
+        }
+        if let Some(bdf) = vfio_bdf {
+            // Appended after every shared argument so the V67/V68/V70 argv
+            // stays byte-identical. Flags per host/src/kvm.rs; `rombar=0`
+            // stops firmware hanging on the UEFI-only RTX 5090 VBIOS
+            // (V3.md:39), which also keeps the 5090 out of the guest's
+            // display topology so the virtual VGA stays the console.
+            command.args([
+                "-global",
+                "q35-pcihost.pci-hole64-size=64G",
+                "-device",
+                &format!("vfio-pci,host={bdf},rombar=0"),
+            ]);
+        }
+        command
+    }
+
+    fn write_qemu_argv_json(
+        ctx: &RunContext,
+        command: &Command,
+        used_kvm: bool,
+        timeout_seconds: u64,
+        qemu_dir: &Path,
+    ) -> Result<(), String> {
+        let qemu_argv = command_argv(command);
+        write_json(
+            &ctx.work_dir.join("qemu-argv.json"),
+            &json!({
+                "argv": qemu_argv,
+                "cwd": env::current_dir().map_err(|e| e.to_string())?.to_string_lossy(),
+                "acceleration": if used_kvm { "KVM" } else { "TCG" },
+                "timeout_seconds": timeout_seconds,
+                "path_alias": (qemu_dir != ctx.work_dir).then(|| json!({
+                    "path": qemu_dir,
+                    "target": ctx.work_dir,
+                })),
+                "network": "disabled with -nic none; QMP uses a local Unix socket; optional gdbstub is loopback only",
+            }),
+        )
+    }
+
+    fn run_ovmf_boot_gate(ctx: &mut RunContext, tools: &Tools) -> Result<BootSuccess, String> {
+        let OvmfPrep {
+            qemu,
+            vars_fd,
+            used_kvm,
+        } = prepare_ovmf_and_esp(ctx, tools)?;
         let timeout_seconds = if let Some(override_seconds) = ctx.timeout_override {
             override_seconds
         } else if ctx.gdb_port.is_some() {
@@ -1252,70 +1928,27 @@ mod linux {
         let final_ppm = ctx.work_dir.join("screenshot-final.ppm");
         let failure_ppm = ctx.work_dir.join("screenshot-failure.ppm");
         let early_ppm = ctx.work_dir.join("screenshot-early.ppm");
-        let qmp_sock = ctx.work_dir.join("qmp.sock");
-        let _qmp_socket_guard = RemoveFileGuard(qmp_sock.clone());
+        // The socket file physically lands at `work_dir/qmp.sock` (QEMU
+        // resolves alias symlinks at bind time), so cleanup guards that
+        // path. Wait/connect must use the same path QEMU was given: when
+        // `work_dir` needed an alias (long or comma-bearing path) the
+        // original path can exceed the 108-byte `sun_path` limit, and
+        // `connect()` rejects it even though the socket exists.
+        let _qmp_socket_guard = RemoveFileGuard(ctx.work_dir.join("qmp.sock"));
         let (qemu_dir, _qemu_alias_guard) = prepare_qemu_alias(&ctx.work_dir)?;
+        let qmp_sock = qemu_dir.join("qmp.sock");
         let qemu_stderr = ctx.work_dir.join("qemu.stderr.log");
         let qemu_started = Instant::now();
 
-        let mut command = Command::new(qemu);
-        if used_kvm {
-            command.args(["-enable-kvm", "-cpu", "host"]);
-        } else {
-            command.args(["-accel", "tcg", "-cpu", "qemu64"]);
-        }
-        command
-            .args(["-machine", "q35", "-m", "4608M", "-nic", "none"])
-            .arg("-drive")
-            .arg(format!(
-                "if=pflash,format=raw,readonly=on,file={}",
-                qemu_dir.join("OVMF_CODE.fd").display()
-            ))
-            .arg("-drive")
-            .arg(format!(
-                "if=pflash,format=raw,file={}",
-                qemu_dir.join("OVMF_VARS.fd").display()
-            ))
-            .arg("-drive")
-            .arg(format!(
-                "format=raw,file={}",
-                qemu_dir.join("esp.img").display()
-            ))
-            .arg("-serial")
-            .arg(format!("file:{}", qemu_dir.join("serial.log").display()))
-            .arg("-qmp")
-            .arg(format!(
-                "unix:{},server,nowait",
-                qemu_dir.join("qmp.sock").display()
-            ))
-            .args(["-display", "none", "-no-reboot", "-no-shutdown"]);
-        if let Some(port) = ctx.gdb_port {
-            command
-                .arg("-S")
-                .arg("-gdb")
-                .arg(format!("tcp:127.0.0.1:{port}"));
-        }
+        let mut command =
+            build_qemu_command(&qemu, &qemu_dir, used_kvm, true, ctx.gdb_port, ctx.vfio_bdf.as_deref());
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(File::create(&qemu_stderr).map_err(|e| {
                 format!("create {}: {e}", qemu_stderr.display())
             })?));
-        let qemu_argv = command_argv(&command);
-        write_json(
-            &ctx.work_dir.join("qemu-argv.json"),
-            &json!({
-                "argv": qemu_argv,
-                "cwd": env::current_dir().map_err(|e| e.to_string())?.to_string_lossy(),
-                "acceleration": if used_kvm { "KVM" } else { "TCG" },
-                "timeout_seconds": timeout_seconds,
-                "path_alias": (qemu_dir != ctx.work_dir).then(|| json!({
-                    "path": qemu_dir,
-                    "target": ctx.work_dir,
-                })),
-                "network": "disabled with -nic none; QMP uses a local Unix socket; optional gdbstub is loopback only",
-            }),
-        )?;
+        write_qemu_argv_json(ctx, &command, used_kvm, timeout_seconds, &qemu_dir)?;
 
         let child = command
             .spawn()
@@ -1423,6 +2056,387 @@ mod linux {
         }
     }
 
+    /// Result of a V70 fault-reboot scenario. The final serial facts are
+    /// recomputed from the retained log by `validate_fault_reboot`; the
+    /// observation loop's pass condition is authoritative for the reboot,
+    /// this struct carries the evidence pointers and the display facts.
+    struct FaultRebootOutcome {
+        vars_fd: PathBuf,
+        serial_log: PathBuf,
+        elapsed_seconds: f64,
+        used_kvm: bool,
+        mechanisms: Vec<&'static str>,
+    }
+
+    fn run_fault_reboot_gate(
+        ctx: &mut RunContext,
+        tools: &Tools,
+        fault: V70Fault,
+    ) -> Result<FaultRebootOutcome, String> {
+        let OvmfPrep {
+            qemu,
+            vars_fd,
+            used_kvm,
+        } = prepare_ovmf_and_esp(ctx, tools)?;
+        // Default observation window: the fault fires shortly after the first
+        // `efi_entry` (UART drains + 8042 pulse + 200 ms confirm spin, ~0.3 s),
+        // then the machine resets, OVMF re-initializes, and a second
+        // `efi_entry` must appear in the persistent serial log.
+        let timeout_seconds = ctx
+            .timeout_override
+            .unwrap_or(if used_kvm { 45 } else { 120 });
+        if let Some(evidence) = ctx.evidence.as_mut() {
+            evidence.acceleration = json!({
+                "selected": if used_kvm { "KVM" } else { "TCG" },
+                "forced_tcg": ctx.force_tcg,
+                "kvm_available": tools.kvm_available,
+                "scenario": fault.boot_cfg_value(),
+            });
+            evidence.timeout_seconds = Some(timeout_seconds);
+        }
+        ctx.record_check(
+            "mandatory QEMU/OVMF runtime available",
+            true,
+            &["versions.json", "OVMF_CODE.fd", "OVMF_VARS_TEMPLATE.fd"],
+            json!({
+                "acceleration": if used_kvm { "KVM" } else { "TCG" },
+                "timeout_seconds": timeout_seconds,
+                "scenario": fault.boot_cfg_value(),
+            }),
+        );
+
+        let serial_log = ctx.work_dir.join("serial.log");
+        let reboot_ppm = ctx.work_dir.join("screenshot-reboot.ppm");
+        let failure_ppm = ctx.work_dir.join("screenshot-failure.ppm");
+        // The socket file physically lands at `work_dir/qmp.sock` (QEMU
+        // resolves alias symlinks at bind time), so cleanup guards that
+        // path. Wait/connect must use the same path QEMU was given: when
+        // `work_dir` needed an alias (long or comma-bearing path) the
+        // original path can exceed the 108-byte `sun_path` limit, and
+        // `connect()` rejects it even though the socket exists.
+        let _qmp_socket_guard = RemoveFileGuard(ctx.work_dir.join("qmp.sock"));
+        let (qemu_dir, _qemu_alias_guard) = prepare_qemu_alias(&ctx.work_dir)?;
+        let qmp_sock = qemu_dir.join("qmp.sock");
+        let qemu_stderr = ctx.work_dir.join("qemu.stderr.log");
+        let qemu_started = Instant::now();
+
+        // The fault scenario drops `-no-reboot` so a guest reset (8042 pulse,
+        // or the terminal triple fault when the pulse does not land) is
+        // observed as a reboot instead of being converted into the SHUTDOWN
+        // path by QEMU. `-no-shutdown` stays so a stray shutdown cannot exit
+        // QEMU silently; a QMP SHUTDOWN event inside the loop fails the
+        // scenario instead.
+        let mut command =
+            build_qemu_command(&qemu, &qemu_dir, used_kvm, false, None, ctx.vfio_bdf.as_deref());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(File::create(&qemu_stderr).map_err(|e| {
+                format!("create {}: {e}", qemu_stderr.display())
+            })?));
+        write_qemu_argv_json(ctx, &command, used_kvm, timeout_seconds, &qemu_dir)?;
+
+        let child = command
+            .spawn()
+            .map_err(|e| format!("spawn qemu-system-x86_64: {e}"))?;
+        let mut child = ChildGuard::new(child);
+        let boot_timeout = Duration::from_secs(timeout_seconds);
+        let qmp_setup = wait_for_qmp(&mut child, &qmp_sock, qemu_started, boot_timeout)
+            .and_then(|()| {
+                QmpConnection::connect(
+                    &qmp_sock,
+                    &ctx.work_dir.join("qmp.jsonl"),
+                    qemu_started + boot_timeout,
+                )
+            });
+        let mut qmp = match qmp_setup {
+            Ok(qmp) => qmp,
+            Err(setup_error) => {
+                let cleanup = child.terminate(None);
+                ctx.record_check(
+                    "QEMU child terminated and reaped",
+                    cleanup.is_ok(),
+                    &["qemu.stderr.log"],
+                    json!({"error": cleanup.as_ref().err()}),
+                );
+                return Err(combine_boot_errors(setup_error, cleanup));
+            }
+        };
+
+        let wait_result =
+            match qmp.execute("qmp_capabilities", Value::Null, Duration::from_secs(5)) {
+                Ok(_) => observe_fault_reboot(
+                    &mut qmp,
+                    child.child_mut()?,
+                    &serial_log,
+                    &reboot_ppm,
+                    &ctx.work_dir.join("reboot-screenshot.json"),
+                    fault,
+                    qemu_started + boot_timeout,
+                ),
+                Err(error) => Err(BootWaitError::new(error)),
+            };
+
+        // The `-serial file:` chardev fd persists across machine resets, so
+        // `serial.log` accumulates every boot's evidence; snapshot the fault
+        // progress after the observation loop ends (or fails).
+        let serial_snapshot = fs::read_to_string(&serial_log).unwrap_or_default();
+        write_json(
+            &ctx.work_dir.join("fault-progress.json"),
+            &fault_progress(&serial_snapshot, fault),
+        )?;
+
+        if wait_result.is_err() {
+            let screenshot = capture_screenshot(&mut qmp, &failure_ppm);
+            write_json(
+                &ctx.work_dir.join("failure-screenshot.json"),
+                &screenshot_metadata("failure", &failure_ppm, &screenshot),
+            )?;
+        }
+
+        let cleanup = child.terminate(Some(&mut qmp));
+        ctx.record_check(
+            "QEMU child terminated and reaped",
+            cleanup.is_ok(),
+            &["qmp.jsonl", "qemu.stderr.log"],
+            json!({"error": cleanup.as_ref().err()}),
+        );
+        match wait_result {
+            Ok(()) => {
+                cleanup?;
+                let elapsed_seconds = qemu_started.elapsed().as_secs_f64();
+                let serial = fs::read_to_string(&serial_log).unwrap_or_default();
+                let (_, _, _, mechanisms) = fault_serial_facts(&serial, fault);
+                ctx.record_check(
+                    "bounded-reset reboot observed on serial",
+                    true,
+                    &[
+                        "serial.log",
+                        "fault-progress.json",
+                        "screenshot-reboot.ppm",
+                        "qmp.jsonl",
+                    ],
+                    fault_progress(&serial, fault),
+                );
+                Ok(FaultRebootOutcome {
+                    vars_fd,
+                    serial_log,
+                    elapsed_seconds,
+                    used_kvm,
+                    mechanisms,
+                })
+            }
+            Err(error) => {
+                let serial = fs::read_to_string(&serial_log).unwrap_or_default();
+                let message = format!("{}; serial:\n{serial}", error.message);
+                Err(combine_boot_errors(message, cleanup))
+            }
+        }
+    }
+
+    /// Observation loop for the fault scenario. It cannot reuse
+    /// `wait_for_shutdown`: that treats `efi_panic` on serial as failure,
+    /// which is correct for the completion gate and wrong here, because the
+    /// panic is the injected subject. Pass condition: the injected fault
+    /// marker, `efi_bounded_reset`, and at least two `efi_entry` events in the
+    /// persistent serial log, followed by a 5 s grace period (the reboot loop
+    /// is expected: the second boot re-reads the fault key). A QMP SHUTDOWN
+    /// event inside the loop fails fast; so does an early QEMU exit.
+    fn observe_fault_reboot(
+        qmp: &mut QmpConnection,
+        child: &mut Child,
+        serial_log: &Path,
+        reboot_ppm: &Path,
+        reboot_metadata: &Path,
+        fault: V70Fault,
+        deadline: Instant,
+    ) -> Result<(), BootWaitError> {
+        let timeout_seconds = deadline.duration_since(Instant::now()).as_secs_f64();
+        let mut grace_until: Option<Instant> = None;
+        let mut reboot_captured = false;
+        while Instant::now() < deadline {
+            termination_checkpoint().map_err(BootWaitError::new)?;
+            if qmp.shutdown_seen {
+                return Err(BootWaitError::new(
+                    "QMP SHUTDOWN event observed during the fault scenario; the bounded-reset ladder must end in a machine reset, not the shutdown path".into(),
+                ));
+            }
+            if child
+                .try_wait()
+                .map_err(|e| BootWaitError::new(format!("query QEMU child: {e}")))?
+                .is_some()
+                && !qmp.shutdown_seen
+            {
+                return Err(BootWaitError::new(
+                    "QEMU exited before the bounded-reset reboot evidence was observed".into(),
+                ));
+            }
+            let serial = fs::read_to_string(serial_log).unwrap_or_default();
+            let (efi_entry_count, fault_marker_seen, bounded_reset_seen, _) =
+                fault_serial_facts(&serial, fault);
+            if fault_marker_seen && bounded_reset_seen && efi_entry_count >= 2 {
+                grace_until.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+                if !reboot_captured {
+                    reboot_captured = true;
+                    let screenshot = capture_screenshot(qmp, reboot_ppm);
+                    let mut metadata = screenshot_metadata("reboot", reboot_ppm, &screenshot);
+                    metadata["efi_entry_count"] = json!(efi_entry_count);
+                    metadata["fault"] = json!(fault.boot_cfg_value());
+                    write_json(reboot_metadata, &metadata).map_err(|e| {
+                        BootWaitError::new(format!("write reboot screenshot metadata: {e}"))
+                    })?;
+                }
+            }
+            if let Some(grace) = grace_until {
+                if Instant::now() >= grace {
+                    qmp.poll().map_err(BootWaitError::new)?;
+                    return Ok(());
+                }
+            }
+            qmp.poll().map_err(BootWaitError::new)?;
+        }
+        let serial = fs::read_to_string(serial_log).unwrap_or_default();
+        let (efi_entry_count, fault_marker_seen, bounded_reset_seen, _) =
+            fault_serial_facts(&serial, fault);
+        Err(BootWaitError::timeout(format!(
+            "timed out after {:.1}s observing the fault={} reboot: fault_marker_seen={fault_marker_seen}, efi_bounded_reset_seen={bounded_reset_seen}, efi_entry_count={efi_entry_count} (need >= 2)",
+            timeout_seconds,
+            fault.boot_cfg_value(),
+        )))
+    }
+
+    fn fault_serial_facts(serial: &str, fault: V70Fault) -> (usize, bool, bool, Vec<&'static str>) {
+        let efi_entry_count = serial.matches("{\"event\":\"efi_entry\"}").count();
+        let fault_marker_seen = serial.contains(fault.fault_marker());
+        let bounded_reset_seen = serial.contains("{\"event\":\"efi_bounded_reset\"");
+        let mechanisms = ["kbd8042", "triple_fault"]
+            .into_iter()
+            .filter(|mechanism| serial.contains(&format!("\"mechanism\":\"{mechanism}\"")))
+            .collect();
+        (
+            efi_entry_count,
+            fault_marker_seen,
+            bounded_reset_seen,
+            mechanisms,
+        )
+    }
+
+    fn fault_progress(serial: &str, fault: V70Fault) -> Value {
+        let (efi_entry_count, fault_marker_seen, bounded_reset_seen, mechanisms) =
+            fault_serial_facts(serial, fault);
+        json!({
+            "fault": fault.boot_cfg_value(),
+            "fault_marker": fault.fault_marker(),
+            "efi_entry_count": efi_entry_count,
+            "efi_entry_required": 2,
+            "fault_marker_seen": fault_marker_seen,
+            "efi_bounded_reset_seen": bounded_reset_seen,
+            "mechanisms_observed": mechanisms,
+            "serial_log_remains_authoritative": true,
+        })
+    }
+
+    fn validate_fault_reboot(
+        ctx: &mut RunContext,
+        askel_host: &Path,
+        outcome: &FaultRebootOutcome,
+    ) -> Result<(), String> {
+        ctx.set_gate("fault-reboot-assertions");
+        let fault = ctx
+            .fault
+            .ok_or("validate_fault_reboot without a configured fault")?;
+        let serial = fs::read_to_string(&outcome.serial_log)
+            .map_err(|e| format!("read serial log {}: {e}", outcome.serial_log.display()))?;
+        let (efi_entry_count, fault_marker_seen, bounded_reset_seen, _mechanisms) =
+            fault_serial_facts(&serial, fault);
+
+        ctx.record_check(
+            &format!(
+                "injected fault={} marker present in serial",
+                fault.boot_cfg_value()
+            ),
+            fault_marker_seen,
+            &["serial.log", "fault-progress.json"],
+            fault_progress(&serial, fault),
+        );
+        if !fault_marker_seen {
+            return Err(format!(
+                "V70 fault={} scenario: marker `{}` absent from serial.log; the injected fault never fired",
+                fault.boot_cfg_value(),
+                fault.fault_marker()
+            ));
+        }
+        ctx.record_check(
+            "efi_bounded_reset event present in serial",
+            bounded_reset_seen,
+            &["serial.log", "fault-progress.json"],
+            fault_progress(&serial, fault),
+        );
+        if !bounded_reset_seen {
+            return Err(
+                "V70 fault scenario: efi_bounded_reset absent from serial.log".into(),
+            );
+        }
+        ctx.record_check(
+            "efi_entry count >= 2 (machine actually rebooted)",
+            efi_entry_count >= 2,
+            &["serial.log", "fault-progress.json"],
+            fault_progress(&serial, fault),
+        );
+        if efi_entry_count < 2 {
+            return Err(format!(
+                "V70 fault scenario: efi_entry count {efi_entry_count} < 2; the ladder did not produce an observed reboot"
+            ));
+        }
+        let receipt_free_serial = !serial.contains("ASKEL_EFI_RECEIPT ");
+        ctx.record_check(
+            "no ASKEL_EFI_RECEIPT in serial (injected runs never reach the step-9 receipt write)",
+            receipt_free_serial,
+            &["serial.log"],
+            json!({"contains_receipt_marker": !receipt_free_serial}),
+        );
+        if !receipt_free_serial {
+            return Err(
+                "V70 fault scenario: ASKEL_EFI_RECEIPT present in serial; the fault fired after the receipt write"
+                    .into(),
+            );
+        }
+
+        // Negative NVRAM assertion: the injected run must not have persisted
+        // an AskelReceipt. `askel-host efi-receipt` exits non-zero when the
+        // variable or its JSON is absent (run_efi_receipt's Err propagates
+        // through main's `?` to process::exit(EXIT_ERROR)).
+        let receipt_output = Command::new(askel_host)
+            .args(["efi-receipt", "--ovmf-vars"])
+            .arg(&outcome.vars_fd)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())?;
+        let fault_receipt = ctx.work_dir.join("fault-receipt.json");
+        let fault_receipt_stderr = ctx.work_dir.join("fault-receipt.stderr.log");
+        // save_command_json tolerates non-JSON stdout by writing the
+        // envelope; a parse error here is expected (the receipt is absent)
+        // and is not a gate failure. The exit code is the assertion.
+        let _ = save_command_json(&fault_receipt, &fault_receipt_stderr, &receipt_output);
+        let receipt_absent = !receipt_output.status.success();
+        ctx.record_check(
+            "injected run persisted no AskelReceipt NVRAM variable",
+            receipt_absent,
+            &["fault-receipt.json", "fault-receipt.stderr.log", "OVMF_VARS.fd"],
+            json!({
+                "efi_receipt_exit_code": receipt_output.status.code(),
+                "stderr": String::from_utf8_lossy(&receipt_output.stderr),
+            }),
+        );
+        if !receipt_absent {
+            return Err(
+                "V70 fault scenario: askel-host efi-receipt found an AskelReceipt in OVMF_VARS despite the fault firing before the receipt write"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     fn build_esp_image(
         ctx: &RunContext,
         esp_img: &Path,
@@ -1522,7 +2536,16 @@ mod linux {
     }
 
     fn prepare_qemu_alias(work_dir: &Path) -> Result<(PathBuf, Option<RemoveFileGuard>), String> {
-        if !work_dir.to_string_lossy().contains(',') {
+        // QEMU rejects a QMP unix socket path of 108 bytes or more (the
+        // `sockaddr_un.sun_path` limit), and commas break QEMU's argument
+        // quoting. Deep artifact directories - the per-scenario subdirectories
+        // V70 adds, or a long `--artifact-dir` - can push `work_dir/qmp.sock`
+        // over the limit, so alias those through a short /tmp symlink too.
+        // A path that fits keeps using `work_dir` directly, so existing
+        // gates' argv stays byte-identical in the normal case.
+        let needs_alias = work_dir.to_string_lossy().contains(',')
+            || work_dir.as_os_str().len() + "/qmp.sock".len() > 107;
+        if !needs_alias {
             return Ok((work_dir.to_path_buf(), None));
         }
         let alias = env::temp_dir().join(format!(
@@ -2025,7 +3048,8 @@ mod linux {
             );
             let offset = offset.ok_or_else(|| {
                 format!(
-                    "V68 serial observability assertion failed: missing {marker} at or after byte {cursor}"
+                    "{} serial observability assertion failed: missing {marker} at or after byte {cursor}",
+                    frontend_label(ctx.frontend)
                 )
             })?;
             cursor = offset + marker.len();
@@ -2139,51 +3163,158 @@ mod linux {
         let receipt: Value = serde_json::from_str(raw_receipt)
             .map_err(|e| format!("parse inner AskelReceipt JSON: {e}"))?;
         write_json(&ctx.work_dir.join("receipt-raw.json"), &receipt)?;
-        if ctx.frontend == Frontend::V68 {
-            let serial = fs::read_to_string(&boot.serial_log)
-                .map_err(|e| format!("read serial log for V68 stage assertions: {e}"))?;
+        if matches!(
+            ctx.frontend,
+            Frontend::V68 | Frontend::V70 | Frontend::V71
+        ) {
+            let serial = fs::read_to_string(&boot.serial_log).map_err(|e| {
+                format!(
+                    "read serial log for {} stage assertions: {e}",
+                    frontend_label(ctx.frontend)
+                )
+            })?;
             validate_serial_observability(ctx, &serial, &receipt)?;
+            if ctx.frontend == Frontend::V70 {
+                // Completion scenario: the bounded-reset ladder must NOT fire
+                // on the normal path. ResetSystem(Shutdown) hands control to
+                // OVMF and the QMP SHUTDOWN path ends the run; if ResetSystem
+                // ever returned, ASKEL.EFI would log the status and escalate,
+                // and this check would catch it.
+                let ladder_events = serial.contains("efi_bounded_reset")
+                    || serial.contains("efi_reset_system_returned");
+                ctx.record_check(
+                    "normal completion path emitted no bounded-reset ladder events",
+                    !ladder_events,
+                    &["serial.log"],
+                    json!({
+                        "efi_bounded_reset": serial.contains("efi_bounded_reset"),
+                        "efi_reset_system_returned": serial.contains("efi_reset_system_returned"),
+                    }),
+                );
+                if ladder_events {
+                    return Err(
+                        "V70 completion scenario: bounded-reset ladder events observed on the normal path"
+                            .into(),
+                    );
+                }
+            }
         }
 
-        let checks: &[(&str, bool)] = &[
-            ("status == PASS", receipt["status"].as_str() == Some("PASS")),
-            (
-                "bundle_bytes == 8192",
-                receipt["bundle_bytes"].as_u64() == Some(8192),
-            ),
-            (
-                "gop_glyphs >= 300",
-                receipt["gop_glyphs"].as_u64().unwrap_or(0) >= 300,
-            ),
-            (
-                "mcfg_segments >= 1",
-                receipt["mcfg_segments"].as_u64().unwrap_or(0) >= 1,
-            ),
-            (
-                "protected_displays >= 1",
-                receipt["protected_displays"].as_u64().unwrap_or(0) >= 1,
-            ),
-            (
-                "exit_boot_services == true",
-                receipt["exit_boot_services"].as_bool() == Some(true),
-            ),
-            (
-                "total_ram_mib >= 4096 (>4 GiB map)",
-                receipt["total_ram_mib"].as_u64().unwrap_or(0) >= 4096,
-            ),
-            (
-                "high_ram_canary_ok == true",
-                receipt["high_ram_canary_ok"].as_bool() == Some(true),
-            ),
-            (
-                "traps_caught == 3",
-                receipt["traps_caught"].as_u64() == Some(3),
-            ),
-            ("idt_de == true", receipt["idt_de"].as_bool() == Some(true)),
-            ("idt_ud == true", receipt["idt_ud"].as_bool() == Some(true)),
-            ("idt_pf == true", receipt["idt_pf"].as_bool() == Some(true)),
-        ];
-        for (label, passed) in checks {
+        let mut checks: Vec<(String, bool)> = Vec::new();
+        checks.push((
+            "status == PASS".to_string(),
+            receipt["status"].as_str() == Some("PASS"),
+        ));
+        // bundle_bytes: V67/V68/V70 assert the synthetic 8192-byte probe;
+        // V71 asserts the real firmware bundle staged byte-exactly.
+        let bundle_label;
+        let bundle_passed;
+        if ctx.frontend == Frontend::V71 {
+            let expected = fs::metadata(ctx.work_dir.join("gb202-fw-bundle.bin"))
+                .map(|m| m.len())
+                .ok();
+            bundle_label = format!("bundle_bytes == {}", expected.unwrap_or(0));
+            bundle_passed = expected.is_some() && receipt["bundle_bytes"].as_u64() == expected;
+        } else {
+            bundle_label = "bundle_bytes == 8192".to_string();
+            bundle_passed = receipt["bundle_bytes"].as_u64() == Some(8192);
+        }
+        checks.push((bundle_label, bundle_passed));
+        checks.push((
+            "gop_glyphs >= 300".to_string(),
+            receipt["gop_glyphs"].as_u64().unwrap_or(0) >= 300,
+        ));
+        checks.push((
+            "mcfg_segments >= 1".to_string(),
+            receipt["mcfg_segments"].as_u64().unwrap_or(0) >= 1,
+        ));
+        checks.push((
+            "protected_displays >= 1".to_string(),
+            receipt["protected_displays"].as_u64().unwrap_or(0) >= 1,
+        ));
+        checks.push((
+            "exit_boot_services == true".to_string(),
+            receipt["exit_boot_services"].as_bool() == Some(true),
+        ));
+        checks.push((
+            "total_ram_mib >= 4096 (>4 GiB map)".to_string(),
+            receipt["total_ram_mib"].as_u64().unwrap_or(0) >= 4096,
+        ));
+        checks.push((
+            "high_ram_canary_ok == true".to_string(),
+            receipt["high_ram_canary_ok"].as_bool() == Some(true),
+        ));
+        checks.push((
+            "traps_caught == 3".to_string(),
+            receipt["traps_caught"].as_u64() == Some(3),
+        ));
+        checks.push((
+            "idt_de == true".to_string(),
+            receipt["idt_de"].as_bool() == Some(true),
+        ));
+        checks.push((
+            "idt_ud == true".to_string(),
+            receipt["idt_ud"].as_bool() == Some(true),
+        ));
+        checks.push((
+            "idt_pf == true".to_string(),
+            receipt["idt_pf"].as_bool() == Some(true),
+        ));
+        if ctx.frontend == Frontend::V71 {
+            // B1.2 receipt contract (docs/baremetal-gates.md gate B1.2 and
+            // docs/b12-safe-test-strategy.md pass criteria): MCFG ECAM
+            // discovery, FSP -> GSP-RM boot, the V6/V7/V31 stages including
+            // hardware CoW, and exactly one GB202 visible to the guest (the
+            // vfio target). The staged `--require-gpu --require-v31` already
+            // folds attempted + stage_d into `status == PASS`; these
+            // per-field checks pin down which field failed when it does.
+            let ecam0 = receipt["mcfg_ecam0"]
+                .as_str()
+                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+            checks.push((
+                "mcfg_ecam0 != 0 (MCFG ECAM discovery, not 0xCF8 alone)".to_string(),
+                ecam0.unwrap_or(0) != 0,
+            ));
+            checks.push((
+                "gb202_count == 1 (exactly one GB202 visible to the guest)".to_string(),
+                receipt["gb202_count"].as_u64() == Some(1),
+            ));
+            checks.push((
+                "gb202_attempted == true".to_string(),
+                receipt["gb202_attempted"].as_bool() == Some(true),
+            ));
+            checks.push((
+                "gb202_gsp_init_done == true (FSP -> GSP-RM)".to_string(),
+                receipt["gb202_gsp_init_done"].as_bool() == Some(true),
+            ));
+            checks.push((
+                "gb202_stage_b == true (V6)".to_string(),
+                receipt["gb202_stage_b"].as_bool() == Some(true),
+            ));
+            checks.push((
+                "gb202_stage_c == true (V7)".to_string(),
+                receipt["gb202_stage_c"].as_bool() == Some(true),
+            ));
+            checks.push((
+                "gb202_stage_d_v31 == true (V31: 7/7 QMDV05_00 + 0xCAB5 CoW)".to_string(),
+                receipt["gb202_stage_d_v31"].as_bool() == Some(true),
+            ));
+            checks.push((
+                "gb202_status == v31_all_passed".to_string(),
+                receipt["gb202_status"].as_str() == Some("v31_all_passed"),
+            ));
+            checks.push((
+                "gb202_cow_fork_ns / gb202_cow_rollback_ns recorded".to_string(),
+                receipt["gb202_cow_fork_ns"].as_u64().is_some()
+                    && receipt["gb202_cow_rollback_ns"].as_u64().is_some(),
+            ));
+        }
+        let gate_label = if ctx.frontend == Frontend::V71 {
+            "B1.2"
+        } else {
+            "B1.1"
+        };
+        for (label, passed) in &checks {
             ctx.record_check(
                 label,
                 *passed,
@@ -2192,7 +3323,7 @@ mod linux {
             );
             if !passed {
                 return Err(format!(
-                    "Gate B1.1 assertion failed ({label}); receipt={raw_receipt}"
+                    "Gate {gate_label} assertion failed ({label}); receipt={raw_receipt}"
                 ));
             }
         }
@@ -2451,7 +3582,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{run_v67, run_v68};
+pub use linux::{run_v67, run_v68, run_v70, run_v71};
 
 #[cfg(not(target_os = "linux"))]
 pub fn run_v67(_require_ovmf: bool) -> Result<(), String> {
@@ -2461,4 +3592,14 @@ pub fn run_v67(_require_ovmf: bool) -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 pub fn run_v68(_options: V68Options) -> Result<(), String> {
     Err("V68 requires live Linux QEMU/OVMF execution; it cannot be skipped".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_v70(_options: V70Options) -> Result<(), String> {
+    Err("V70 requires live Linux QEMU/OVMF execution; it cannot be skipped".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_v71(_options: V71Options) -> Result<(), String> {
+    Err("V71 requires live Linux QEMU/OVMF + vfio execution; it cannot be skipped".into())
 }

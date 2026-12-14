@@ -79,6 +79,29 @@ pub fn write_byte(b: u8) {
     }
 }
 
+/// Wait until the UART transmitter is fully drained (LSR `TEMT`: both
+/// the transmit FIFO and the shift register are empty), bounded by a
+/// TSC deadline. [`write_byte`] waits only for `THRE`, so a byte still
+/// shifting out can be lost when the machine resets immediately after
+/// the last write, truncating `serial.log` (the harness's source of
+/// truth). The bound keeps a dead or absent UART from stalling the
+/// caller (used by the V70 bounded-reset ladder).
+pub fn drain_tx_bounded(per_us: u64, limit_us: u64) {
+    unsafe {
+        if !SERIAL_PRESENT {
+            return;
+        }
+        let per_us = if per_us == 0 { 1_000 } else { per_us };
+        let deadline = rdtsc().saturating_add(limit_us.saturating_mul(per_us));
+        while (inb(COM1 + 5) & 0x40) == 0 {
+            if rdtsc() >= deadline {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
 pub struct SerialWriter;
 
 impl fmt::Write for SerialWriter {

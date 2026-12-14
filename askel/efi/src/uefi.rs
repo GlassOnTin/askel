@@ -260,7 +260,7 @@ pub struct EfiRuntimeServices {
         reset_status: EfiStatus,
         data_size: usize,
         reset_data: *const c_void,
-    ) -> !,
+    ) -> EfiStatus,
 }
 
 #[repr(C)]

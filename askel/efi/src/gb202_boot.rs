@@ -19,6 +19,16 @@ use crate::uefi::{EFI_RESET_COLD, EFI_RESET_SHUTDOWN, EFI_RESET_WARM};
 pub const BAR1_WORKING_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
 pub const DMA_ARENA_CAPACITY_BYTES: usize = 64 * 1024 * 1024;
 
+/// V70 fault-injection mode for the bounded-reset gate (`fault=` key in
+/// `boot.cfg`). Production configs carry no `fault` key, so `None`
+/// keeps normal boots bit-identical.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FaultMode {
+    None,
+    Panic,
+    Trap,
+}
+
 #[derive(Clone, Copy)]
 pub struct BootConfig {
     pub target_bdf: Option<PciBdf>,
@@ -26,6 +36,7 @@ pub struct BootConfig {
     pub reset_type: u32,
     pub require_gpu: bool,
     pub require_v31: bool,
+    pub fault: FaultMode,
 }
 
 impl BootConfig {
@@ -36,6 +47,7 @@ impl BootConfig {
             reset_type: EFI_RESET_SHUTDOWN,
             require_gpu: false,
             require_v31: false,
+            fault: FaultMode::None,
         }
     }
 
@@ -66,6 +78,11 @@ impl BootConfig {
                 }
                 "require_gpu" => cfg.require_gpu = matches!(val, "1" | "true" | "yes"),
                 "require_v31" => cfg.require_v31 = matches!(val, "1" | "true" | "yes"),
+                "fault" => cfg.fault = match val {
+                    "panic" => FaultMode::Panic,
+                    "trap" => FaultMode::Trap,
+                    _ => FaultMode::None,
+                },
                 _ => {}
             }
         }

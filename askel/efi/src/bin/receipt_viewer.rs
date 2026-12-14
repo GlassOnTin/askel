@@ -228,8 +228,9 @@ pub extern "efiapi" fn efi_main(
 }
 
 /// Disable-maskable-interrupt + halt loop: holds the framebuffer on screen forever
-/// (the GPU keeps scanning it out) until power is removed. Mirrors ASKEL.EFI's
-/// `halt_forever` so a held verdict never self-resets.
+/// (the GPU keeps scanning it out) until power is removed. The viewer holds a rendered
+/// verdict on purpose (V69 design), so unlike the main `ASKEL.EFI` application, which
+/// escalates panics to the V70 bounded-reset ladder, a held panel never self-resets.
 fn hold_forever() -> ! {
     loop {
         unsafe {

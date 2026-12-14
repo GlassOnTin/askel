@@ -5,6 +5,7 @@
 #![no_main]
 
 mod acpi_mcfg;
+mod bounded_reset;
 mod gb202_boot;
 mod gop_console;
 mod paging_idt;
@@ -15,10 +16,11 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::ptr;
+use core::sync::atomic::Ordering;
 
 use acpi_mcfg::scan_pcie_ecam;
 use gb202_boot::{
-    prepare_target_gb202_bars, run_gb202_on_efi, BootConfig, Gb202EfiOutcome,
+    prepare_target_gb202_bars, run_gb202_on_efi, BootConfig, FaultMode, Gb202EfiOutcome,
     BAR1_WORKING_WINDOW_BYTES, DMA_ARENA_CAPACITY_BYTES,
 };
 use gop_console::{gop_log_fmt, GopConsole};
@@ -101,6 +103,9 @@ pub extern "efiapi" fn efi_main(
     let dt = rdtsc().saturating_sub(t0);
     let tsc_per_us = (dt / 10_000).clamp(500, 10_000);
     let tsc_mhz = tsc_per_us;
+    // Publish the calibration to the V70 bounded-reset ladder so its
+    // bounded waits stay accurate no matter which fault path fires.
+    bounded_reset::TSC_PER_US.store(tsc_per_us, Ordering::Relaxed);
 
     // 2. Initialize UEFI GOP linear framebuffer console (zero serial cable required on real monitors).
     let gop_info = query_gop(bs);
@@ -316,7 +321,9 @@ pub extern "efiapi" fn efi_main(
         Ok(r) => r,
         Err(reason) => {
             serial_println!("{{\"event\":\"efi_fatal\",\"reason\":\"{}\"}}", reason);
-            halt_forever();
+            // V70: post-EBS fatals escalate to the bounded-reset ladder
+            // instead of halting forever (gate B2.2).
+            bounded_reset::bounded_reset("post_ebs_fatal");
         }
     };
 
@@ -348,6 +355,27 @@ pub extern "efiapi" fn efi_main(
             pt_idt.high_ram_canary_ok
         ),
     );
+
+    // 7b. V70 fault injection for the bounded-reset gate: `fault=panic|trap`
+    // in `boot.cfg`. Runs after the IDT self-test and before the receipt
+    // write, so an injected run never persists an `AskelReceipt` and the
+    // receipt schema stays untouched. Production configs carry no `fault`
+    // key (and unknown keys are ignored), so normal boots are unaffected.
+    match cfg.fault {
+        FaultMode::Panic => {
+            panic!("injected fault=panic (V70 bounded-reset gate)");
+        }
+        FaultMode::Trap => {
+            // `EFI_FAULT_RESUME_RIP` is 0 after the self-test, so this
+            // `#UD` takes the unrecovered branch in `efi_trap_dispatch`
+            // and escalates to the bounded-reset ladder.
+            unsafe { asm!("ud2", options(nostack)) };
+            // Unreachable: `#UD` does not return. The halt is a net in
+            // case firmware emulates the instruction instead of trapping.
+            halt_forever();
+        }
+        FaultMode::None => {}
+    }
 
     // 8. If an isolated target Blackwell GB202 compute GPU is present, run bare-metal bring-up!
     let gb202_out = match target_sized {
@@ -477,10 +505,19 @@ pub extern "efiapi" fn efi_main(
     );
 
     // 10. Clean UEFI RuntimeServices ResetSystem (`EfiResetShutdown` by default, `EfiResetCold` via boot.cfg).
-    (rt.reset_system)(cfg.reset_type, EFI_SUCCESS, 0, ptr::null())
+    // Per the UEFI spec `ResetSystem` *returns* `EFI_STATUS`; if firmware
+    // returns to us instead of resetting, log the status and escalate to
+    // the bounded-reset ladder (V70) rather than falling off the end of
+    // `efi_main`.
+    let reset_status = (rt.reset_system)(cfg.reset_type, EFI_SUCCESS, 0, ptr::null());
+    serial_println!(
+        "{{\"event\":\"efi_reset_system_returned\",\"status\":\"0x{:x}\"}}",
+        reset_status
+    );
+    bounded_reset::bounded_reset("reset_system_returned")
 }
 
-fn halt_forever() -> ! {
+pub(crate) fn halt_forever() -> ! {
     loop {
         unsafe {
             asm!("cli; hlt", options(nomem, nostack));
@@ -492,5 +529,7 @@ fn halt_forever() -> ! {
 fn panic(info: &PanicInfo) -> ! {
     serial_println!("{{\"event\":\"efi_panic\",\"status\":\"fatal\"}}");
     serial_println!("panic: {}", info);
-    halt_forever()
+    // V70: a panic ends in the bounded-reset ladder, not an unbounded
+    // halt, so an unattended machine always recovers by reset (B2.2).
+    bounded_reset::bounded_reset("panic")
 }

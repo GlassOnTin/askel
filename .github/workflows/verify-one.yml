@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       verifier:
-        description: "Verifier number to run on Linux (45-68)"
+        description: "Verifier number to run on Linux (45-68, 70, 71)"
         required: true
         default: "66"
 
@@ -37,8 +37,8 @@ jobs:
           VERIFIER: ${{ inputs.verifier }}
         run: |
           case "${VERIFIER}" in
-            4[5-9]|5[0-9]|6[0-8]) ;;
-            *) echo "verifier must be between 45 and 68" >&2; exit 2 ;;
+            4[5-9]|5[0-9]|6[0-8]|7[01]) ;;
+            *) echo "verifier must be between 45 and 68, or 70/71 (69 is a physical-hardware record with no binary)" >&2; exit 2 ;;
           esac
           cargo build --release --locked \
             --bin askel --bin askel-host --bin askel-bwrap-test \
@@ -53,6 +53,8 @@ jobs:
             args=(--require-ovmf)
           elif [[ "${VERIFIER}" == "68" ]]; then
             args=(--tcg --artifact-dir target/efi-runs/manual-v68)
+          elif [[ "${VERIFIER}" == "70" ]]; then
+            args=(--tcg --artifact-dir target/efi-runs/manual-v70)
           fi
           set +e
           output=$(CUDA_VISIBLE_DEVICES="" "./target/release/askel-v${VERIFIER}-verify" "${args[@]}" 2>&1)
