@@ -24,6 +24,7 @@ pub use crate::kernels::{
     Blk47CapturedStep, Blk47LoraWeights, Blk47WeightRefs, K2StepTelemetry, MtpDraftResult,
     StepTelemetry,
 };
+use crate::kv_block_planner::GlobalKvPlanner;
 use crate::moe_pool::MoeThreadPool;
 use crate::paged_kv::{NATIVE_MAX_CTX, NATIVE_MAX_PAGES, QSA_POOL_RATIO, QSA_TOP_K_BLOCKS};
 use crate::qwen4_loader::{
@@ -182,6 +183,12 @@ pub struct HybridQwen4V17Engine<'ctx> {
     /// Total K+V page slabs hydrated back from host DDR5 into GDDR7 on demand.
     pub kv_pages_hydrated_from_ddr5: u64,
     pub(crate) kv_access_clock: u64,
+    /// V72: optional global KV block planner (MFlashKV-inspired NVMe tier).
+    /// `Some` routes decode/prefill tiering through the planner (global
+    /// cross-branch LRU + NVMe blocks) and disables the static `CUgraphExec`
+    /// fast path (CPU-orchestrated path only). Callers must register every
+    /// branch with the planner and attach an `NvmeTierCtx` to it.
+    pub(crate) kv_planner: Option<Arc<GlobalKvPlanner>>,
     /// V35: enable `Q8_1` + `__dp4a` `MMVQ` decode kernels (`true` by default; `ASKEL_DISABLE_MMVQ=1` disables).
     pub use_mmvq: bool,
     /// V35: enable `Q8_1` + Blackwell INT8 Tensor Core `MMQ` & expert-grouped MoE prefill (`true` by default).
@@ -982,6 +989,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             kv_pages_spilled_to_ddr5: 0,
             kv_pages_hydrated_from_ddr5: 0,
             kv_access_clock: 1,
+            kv_planner: None,
             use_mmvq: askel_runtime::askel_env_os("DISABLE_MMVQ").is_none(),
             use_mmq: askel_runtime::askel_env_os("DISABLE_MMQ").is_none(),
             use_split_kv: askel_runtime::askel_env_os("DISABLE_SPLIT_KV").is_none(),
@@ -1000,6 +1008,18 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             n_kv_total,
             self.hc_mult,
         )
+    }
+
+    /// Attach the global KV planner (V72 NVMe tier). Branch registration is
+    /// the caller's responsibility (the engine does not own branches);
+    /// telemetry reads through [`kv_planner_stats`](Self::kv_planner_stats).
+    pub fn attach_kv_planner(&mut self, planner: Arc<GlobalKvPlanner>) {
+        self.kv_planner = Some(planner);
+    }
+
+    /// Planner telemetry snapshot (`None` when the NVMe tier is disabled).
+    pub fn kv_planner_stats(&self) -> Option<crate::kv_block_planner::PlannerStats> {
+        self.kv_planner.as_ref().map(|p| p.stats())
     }
 
     pub fn set_use_vnni(&mut self, enabled: bool) {

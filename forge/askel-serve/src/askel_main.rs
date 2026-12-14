@@ -21,13 +21,20 @@ use std::time::Instant;
 use askel_engine::cuda_driver::CudaContext;
 use askel_engine::dual_engine::{DualQwen4V17Engine, DualSlabPools};
 use askel_engine::engine::{GpuSlabPool, HybridQwen4V17Engine};
+use askel_engine::kv_block_planner::GlobalKvPlanner;
+#[cfg(unix)]
+use askel_engine::kv_block_planner::PlannerConfig;
 use askel_engine::moe_pool::default_moe_threads;
 use askel_engine::nvml::NvmlProbe;
 use askel_engine::prefix_cache::{CowPrefixCache, ServerEngine, ServerPools};
 use askel_engine::tri_engine::{TriQwen4Engine, TriSlabPools};
 use askel_runtime::gguf::{GgufFile, QwenBpeTokenizer};
+#[cfg(unix)]
+use askel_runtime::kv_nvme::{NvmeKvBlockStore, NvmeStoreConfig};
 use askel_runtime::qwen_engine::QwenModel;
-use askel_runtime::sha256::sha256_bytes;
+use askel_runtime::sha256::{sha256_bytes, Sha256Digest};
+#[cfg(unix)]
+use askel_runtime::sha256::digest_to_hex;
 use askel_serve::agent_loop::run_native_agent_task;
 use askel_serve::cli_ux::{
     build_compact_repo_context, build_compact_repo_context_with_store, default_state_dir,
@@ -567,6 +574,164 @@ fn sha256_file_head4m(path: &Path) -> Result<[u8; 32], String> {
 
 fn resolve_state_dir(cfg: &CliConfig) -> PathBuf {
     cfg.state_dir.clone().unwrap_or_else(default_state_dir)
+}
+
+// ===========================================================================
+// V72: NVMe KV block tier wiring (MFlashKV-inspired Stage 1)
+// ===========================================================================
+
+/// The device name of the mount backing `path` (last path component of the
+/// longest-matching `/proc/self/mounts` source), when resolvable.
+#[cfg(unix)]
+fn mount_device_of(path: &Path) -> Option<String> {
+    let text = fs::read_to_string("/proc/self/mounts").ok()?;
+    let mut best: Option<(usize, String)> = None;
+    for line in text.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(dev) = cols.next() else { continue };
+        let Some(mnt) = cols.next() else { continue };
+        let mnt_path = Path::new(mnt);
+        if path.starts_with(mnt_path) {
+            let len = mnt_path.as_os_str().len();
+            if best.as_ref().is_none_or(|(best_len, _)| len > *best_len) {
+                best = Some((len, dev.to_string()));
+            }
+        }
+    }
+    best.map(|(_, dev)| {
+        dev.rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&dev)
+            .to_string()
+    })
+}
+
+/// Parse an `ASKEL_KV_NVME_*` numeric knob with a default; a malformed value
+/// disables the tier (loud warning — never a silent default).
+#[cfg(unix)]
+fn kv_nvme_env_num(suffix: &str, default: u64) -> Result<u64, String> {
+    match askel_runtime::askel_env_os(suffix) {
+        None => Ok(default),
+        Some(v) => {
+            let s = v.to_string_lossy().trim().to_string();
+            if s.is_empty() {
+                return Err(format!("ASKEL_{suffix} is empty (expected a number)"));
+            }
+            s.parse::<u64>()
+                .map_err(|e| format!("ASKEL_{suffix}={s:?} is not a number: {e}"))
+        }
+    }
+}
+
+/// Build the NVMe KV block tier (store + global planner) from the
+/// `ASKEL_KV_NVME_*` environment variables, or `None` when the tier is
+/// disabled (`ASKEL_KV_NVME_DIR` unset — the default). ANY setup failure
+/// (unusable dir, boot-drive dir, stale manifest, malformed knob, unwritable
+/// dir) prints ONE warning and disables the tier: the engine then runs the
+/// legacy DDR5-only tiering path byte-identically.
+///
+/// Placement rule: the directory must not sit on nvme0 (the boot drive — `/`
+/// and `/var/tmp` land there on this host class). Recommended: a data-drive
+/// cache dir outside the repo tree, e.g. `~/.cache/askel-kv` on nvme1.
+///
+/// Manifest identity: `(model head-4m sha256, workspace ledger.jsonl sha256
+/// at open)`. The ledger grows per turn, so a persistent dir pins the ledger
+/// generation at first open — a later open with a diverged ledger refuses the
+/// tier (stale-cache protection; ledger replay stays authoritative per
+/// VISION.md). Block sessions are per-process unique, so stale blocks are
+/// never looked up again and are reclaimed by the store's session sweep.
+#[cfg(unix)]
+fn build_kv_planner(model_sha: &Sha256Digest, ws_dir: &Path) -> Option<Arc<GlobalKvPlanner>> {
+    let dir = match askel_runtime::askel_env_os("KV_NVME_DIR") {
+        Some(d) if !d.is_empty() => PathBuf::from(&d),
+        _ => return None, // tier disabled (default): the green-light path is unchanged
+    };
+    match kv_planner_from_dir(model_sha, ws_dir, &dir) {
+        Ok(planner) => Some(planner),
+        Err(e) => {
+            eprintln!("askel: NVMe KV tier disabled ({e}); legacy DDR5-only tiering");
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kv_planner_from_dir(
+    model_sha: &Sha256Digest,
+    ws_dir: &Path,
+    dir: &Path,
+) -> Result<Arc<GlobalKvPlanner>, String> {
+    let canon =
+        fs::canonicalize(dir).map_err(|e| format!("KV dir {} unusable: {e}", dir.display()))?;
+    if canon == Path::new("/") {
+        return Err("KV dir must not be `/`".into());
+    }
+    if let Some(dev) = mount_device_of(&canon) {
+        if dev.starts_with("nvme0") {
+            return Err(format!(
+                "KV dir {} is backed by {dev} (nvme0 boot drive) — refusing; point \
+                 ASKEL_KV_NVME_DIR at a data drive (e.g. ~/.cache/askel-kv on nvme1)",
+                dir.display()
+            ));
+        }
+    }
+    let quota_gb = kv_nvme_env_num("KV_NVME_QUOTA_GB", 64)?;
+    let prefetch_mib = kv_nvme_env_num("KV_NVME_PREFETCH_MIB_PER_STEP", 2)?;
+    let warmup_tokens = kv_nvme_env_num("KV_NVME_WARMUP_TOKENS", 512)?;
+    let warmup_max_blocks = kv_nvme_env_num("KV_NVME_WARMUP_MAX_BLOCKS", 2048)?;
+    let hbm_budget_mb = kv_nvme_env_num("KV_NVME_HBM_BUDGET_MB", 0)?;
+    let ddr5_highwater_mb = kv_nvme_env_num("KV_NVME_DDR5_HIGHWATER_MB", 0)?;
+    let o_direct = askel_runtime::askel_env_os("KV_NVME_ODIRECT")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+
+    // One 32 KiB K+V page-pair per 32 page-pairs per MiB.
+    let pairs_per_mib = (1024 * 1024 / askel_runtime::kv_transport::KV_BLOCK_BYTES) as u64;
+    let hbm_pairs = hbm_budget_mb
+        .checked_mul(pairs_per_mib)
+        .ok_or("ASKEL_KV_NVME_HBM_BUDGET_MB overflows the page-pair budget")?;
+    let ddr5_pairs = ddr5_highwater_mb
+        .checked_mul(pairs_per_mib)
+        .ok_or("ASKEL_KV_NVME_DDR5_HIGHWATER_MB overflows the page budget")?;
+
+    let ledger_path = ws_dir.join("ledger.jsonl");
+    let ledger_sha = if ledger_path.is_file() {
+        let bytes = fs::read(&ledger_path)
+            .map_err(|e| format!("read {}: {e}", ledger_path.display()))?;
+        digest_to_hex(&sha256_bytes(&bytes))
+    } else {
+        // Fresh workspace: the empty-ledger generation (the dir pins THIS
+        // ledger generation; see `build_kv_planner`).
+        digest_to_hex(&sha256_bytes(b""))
+    };
+
+    let store_cfg = NvmeStoreConfig {
+        direct_io: o_direct,
+        quota_bytes: quota_gb.saturating_mul(1024 * 1024 * 1024),
+        ..Default::default()
+    };
+    let store = NvmeKvBlockStore::open(
+        &canon,
+        &digest_to_hex(model_sha),
+        &ledger_sha,
+        store_cfg,
+    )?;
+    let planner_cfg = PlannerConfig {
+        hbm_budget_page_pairs: hbm_pairs as usize,
+        ddr5_high_water_pages: ddr5_pairs as usize,
+        warmup_tokens: warmup_tokens as usize,
+        warmup_max_blocks_per_layer: warmup_max_blocks as usize,
+        prefetch_bytes_per_step: (prefetch_mib as usize).saturating_mul(1024 * 1024),
+        ..Default::default()
+    };
+    Ok(Arc::new(GlobalKvPlanner::new(Arc::new(store), planner_cfg)))
+}
+
+#[cfg(not(unix))]
+fn build_kv_planner(_model_sha: &Sha256Digest, _ws_dir: &Path) -> Option<Arc<GlobalKvPlanner>> {
+    // The O_DIRECT/io_uring store is Unix-only; other platforms stay tier-less.
+    None
 }
 
 fn resolve_cubin(cfg: &CliConfig) -> Option<PathBuf> {
@@ -1856,6 +2021,13 @@ fn run_gpu_session(
         }
     };
 
+    // V72: opt-in NVMe KV block tier (default OFF via `ASKEL_KV_NVME_DIR`).
+    // Any setup failure warns once and leaves the engine on the byte-identical
+    // legacy tiering path.
+    if let Some(planner) = build_kv_planner(&model_sha, ws_dir) {
+        engine.attach_nvme_planner(planner);
+    }
+
     let state_dir = resolve_state_dir(cfg);
     let mut mgr = WorkspaceManager::new(state_dir.clone())?;
     let current_sys_prompt = build_interactive_system_prompt(Some(&orch), Some(&tool_store));
@@ -2808,6 +2980,13 @@ fn run_single_gpu_ask(
             )
         }
     };
+
+    // V72: opt-in NVMe KV block tier (default OFF via `ASKEL_KV_NVME_DIR`).
+    // Any setup failure warns once and leaves the engine on the byte-identical
+    // legacy tiering path.
+    if let Some(planner) = build_kv_planner(&model_sha, ws_dir) {
+        engine.attach_nvme_planner(planner);
+    }
 
     let state_dir = resolve_state_dir(cfg);
     let mut mgr = WorkspaceManager::new(state_dir.clone())?;

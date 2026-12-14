@@ -29,6 +29,7 @@ pub mod engine;
 pub mod graph_exec;
 #[allow(dead_code)]
 pub mod hot_cache;
+pub mod kv_block_planner;
 #[allow(dead_code)]
 pub(crate) mod kernels;
 pub mod mmproj;

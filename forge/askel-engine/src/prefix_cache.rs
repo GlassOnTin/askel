@@ -5,11 +5,24 @@
 //! length `L` can be forked in O(1) (`~1–5 µs`, `0` extra VRAM slabs at fork!) whenever an incoming
 //! prompt starts with the exact `L` tokens, skipping full re-prefill and executing only the delta!
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::dual_engine::{DualCowBranch, DualQwen4V17Engine, DualSlabPools};
 use crate::engine::{GpuSlabPool, HybridCowBranch, HybridQwen4V17Engine, MtpDraftResult, MAX_PREFILL_BATCH};
+use crate::kv_block_planner::{GlobalKvPlanner, PageState};
+use crate::paged_kv::PagedKvSlot;
+use crate::state_tree::{NvmeTierCtx, ParkedStageState};
 use crate::tri_engine::{TriCowBranch, TriQwen4Engine, TriSlabPools};
+
+/// V72: drop a released branch's planner entry (LRU + residency tables); its
+/// NVMe blocks survive for sibling branches and are reclaimed by the store's
+/// session age/quota sweep.
+fn unregister_nvme(branch: &HybridCowBranch) {
+    if let Some(tier) = branch.nvme.as_ref() {
+        tier.planner.unregister_branch(tier.branch_id);
+    }
+}
 
 pub const MAX_CACHED_PREFIXES: usize = 8;
 
@@ -54,6 +67,20 @@ impl ServerBranch {
     }
 
     pub fn release(&mut self, pools: &mut ServerPools<'_, '_>) {
+        // V72: unregister planner entries before releasing GPU slabs (stale
+        // planner state would otherwise skew the global residency counts).
+        match self {
+            ServerBranch::Single(b) => unregister_nvme(b),
+            ServerBranch::Dual(b) => {
+                unregister_nvme(&b.b0);
+                unregister_nvme(&b.b1);
+            }
+            ServerBranch::Tri(b) => {
+                unregister_nvme(&b.b0);
+                unregister_nvme(&b.b1);
+                unregister_nvme(&b.b2);
+            }
+        }
         match (self, pools) {
             (ServerBranch::Single(b), ServerPools::Single(p)) => b.release(p),
             (ServerBranch::Dual(b), ServerPools::Dual(p)) => b.release(p),
@@ -104,16 +131,131 @@ pub struct K2Out {
 }
 
 impl<'c0, 'c1> ServerEngine<'c0, 'c1> {
+    /// V72: register a freshly created branch with its stage's planner (when
+    /// one is attached): unique planner id + stage-scoped session, residency
+    /// tables seeded at 1 page (grown on demand by the tier steps), and the
+    /// branch's `NvmeTierCtx` attached. A no-op when no planner is attached —
+    /// the branch stays on the legacy DDR5-only tiering path.
+    fn register_nvme_fresh(
+        branch: &mut HybridCowBranch,
+        planner: Option<&Arc<GlobalKvPlanner>>,
+        stage: u64,
+    ) -> Result<(), String> {
+        let Some(planner) = planner else {
+            return Ok(());
+        };
+        let id = planner.register_branch_stage(stage, branch.kv_k_pages.len().max(1), 1)?;
+        branch.attach_nvme_ctx(NvmeTierCtx {
+            transport: planner.transport(),
+            planner: Arc::clone(planner),
+            branch_id: id,
+        });
+        Ok(())
+    }
+
+    /// V72: seed a (re)born branch's planner residency tables from its slot
+    /// tables (`Resident` / `SpilledHost`→`Ddr5` / `SpilledNvme`→`Nvme(key)`),
+    /// growing the tables to the current page count first. No-op when the
+    /// branch carries no tier context.
+    fn seed_planner_from_branch(
+        planner: &GlobalKvPlanner,
+        branch: &HybridCowBranch,
+    ) -> Result<(), String> {
+        let Some(tier) = branch.nvme.as_ref() else {
+            return Ok(());
+        };
+        let bid = tier.branch_id;
+        let max_pages = branch
+            .kv_k_pages
+            .iter()
+            .map(|l| l.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        planner.grow_branch(bid, branch.kv_k_pages.len(), max_pages)?;
+        for (slot, k_pages) in branch.kv_k_pages.iter().enumerate() {
+            let states: Vec<(u32, PageState)> = k_pages
+                .iter()
+                .enumerate()
+                .map(|(p, k)| {
+                    let st = match k {
+                        PagedKvSlot::Resident(_) => PageState::Resident,
+                        PagedKvSlot::SpilledHost(_) => PageState::Ddr5,
+                        PagedKvSlot::SpilledNvme(bref) => PageState::Nvme(bref.key),
+                    };
+                    (p as u32, st)
+                })
+                .collect();
+            planner.register_existing_states(bid, slot as u32, &states)?;
+        }
+        Ok(())
+    }
+
+    /// V72 tier-aware wake for ONE pipeline stage: register a fresh planner
+    /// id + stage session, wake through `wake_stage_from_ddr5_with_tier`
+    /// (cold pages with a `NVMEBLK1` origin record are lazily re-installed as
+    /// `SpilledNvme` instead of re-uploading DDR5 bytes), then seed the
+    /// planner tables from the woken slots. Falls back to the legacy wake
+    /// when the stage carries no planner.
+    fn wake_nvme_stage<'a, 'b>(
+        engine: &'a HybridQwen4V17Engine<'b>,
+        stage: u64,
+        parked: &ParkedStageState,
+        pool: &mut GpuSlabPool<'b>,
+    ) -> Result<HybridCowBranch, String> {
+        let Some(planner) = engine.kv_planner.clone() else {
+            return engine.wake_stage_from_ddr5(parked, pool);
+        };
+        let id = planner.register_branch_stage(stage, parked.kv_layers.len().max(1), 1)?;
+        let ctx = NvmeTierCtx {
+            transport: planner.transport(),
+            planner: Arc::clone(&planner),
+            branch_id: id,
+        };
+        let b = engine.wake_stage_from_ddr5_with_tier(parked, pool, Some(&ctx))?;
+        Self::seed_planner_from_branch(&planner, &b)?;
+        Ok(b)
+    }
+
+    /// V72: attach the process-singleton planner to EVERY stage engine of
+    /// this server mode (one store/planner per process; stage namespaces stay
+    /// disjoint through stage-scoped sessions assigned at branch registration).
+    /// Call before creating any branches; branches created afterwards join
+    /// the tier, existing branches stay on the legacy path.
+    pub fn attach_nvme_planner(&mut self, planner: Arc<GlobalKvPlanner>) {
+        match self {
+            ServerEngine::Single(e) => e.attach_kv_planner(Arc::clone(&planner)),
+            ServerEngine::Dual(e) => {
+                e.stage0.attach_kv_planner(Arc::clone(&planner));
+                e.stage1.attach_kv_planner(Arc::clone(&planner));
+            }
+            ServerEngine::Tri(e) => {
+                e.stage0.attach_kv_planner(Arc::clone(&planner));
+                e.stage1.attach_kv_planner(Arc::clone(&planner));
+                e.stage2.attach_kv_planner(Arc::clone(&planner));
+            }
+        }
+    }
+
     pub fn new_branch(&self, pools: &mut ServerPools<'c0, 'c1>) -> Result<ServerBranch, String> {
         match (self, pools) {
             (ServerEngine::Single(e), ServerPools::Single(p)) => {
-                Ok(ServerBranch::Single(e.new_branch(p)?))
+                let mut b = e.new_branch(p)?;
+                Self::register_nvme_fresh(&mut b, e.kv_planner.as_ref(), 0)?;
+                Ok(ServerBranch::Single(b))
             }
             (ServerEngine::Dual(e), ServerPools::Dual(p)) => {
-                Ok(ServerBranch::Dual(e.new_branch(p)?))
+                let mut dual = e.new_branch(p)?;
+                Self::register_nvme_fresh(&mut dual.b0, e.stage0.kv_planner.as_ref(), 0)?;
+                Self::register_nvme_fresh(&mut dual.b1, e.stage1.kv_planner.as_ref(), 1)?;
+                Ok(ServerBranch::Dual(dual))
             }
             (ServerEngine::Tri(e), ServerPools::Tri(p)) => {
-                Ok(ServerBranch::Tri(e.new_branch(p)?))
+                let mut tri = e.new_branch(p)?;
+                Self::register_nvme_fresh(&mut tri.b0, e.stage0.kv_planner.as_ref(), 0)?;
+                Self::register_nvme_fresh(&mut tri.b1, e.stage1.kv_planner.as_ref(), 1)?;
+                Self::register_nvme_fresh(&mut tri.b2, e.stage2.kv_planner.as_ref(), 2)?;
+                Ok(ServerBranch::Tri(tri))
             }
             _ => Err("mismatched ServerEngine / ServerPools mode".into()),
         }
@@ -653,6 +795,21 @@ impl<'c0, 'c1> crate::state_tree::CowStateApi for ServerEngine<'c0, 'c1> {
         branch: Self::Branch,
         pools: &mut Self::Pools,
     ) -> Result<crate::state_tree::ParkedHybridState, String> {
+        // V72: unregister planner entries before the branches are consumed by
+        // the park — a stale entry would keep phantom residents in the global
+        // budget. Wake re-registers fresh ids and seeds from the woken slots.
+        match &branch {
+            ServerBranch::Single(b) => unregister_nvme(b),
+            ServerBranch::Dual(b) => {
+                unregister_nvme(&b.b0);
+                unregister_nvme(&b.b1);
+            }
+            ServerBranch::Tri(b) => {
+                unregister_nvme(&b.b0);
+                unregister_nvme(&b.b1);
+                unregister_nvme(&b.b2);
+            }
+        }
         match (self, branch, pools) {
             (ServerEngine::Single(e), ServerBranch::Single(b), ServerPools::Single(p)) => {
                 Ok(crate::state_tree::ParkedHybridState::Single(
@@ -679,13 +836,32 @@ impl<'c0, 'c1> crate::state_tree::CowStateApi for ServerEngine<'c0, 'c1> {
                 ServerEngine::Single(e),
                 crate::state_tree::ParkedHybridState::Single(st),
                 ServerPools::Single(p),
-            ) => Ok(ServerBranch::Single(e.wake_stage_from_ddr5(st, p)?)),
-            (ServerEngine::Dual(e), parked_dual, ServerPools::Dual(p)) => Ok(ServerBranch::Dual(
-                e.wake_branch_from_ddr5(parked_dual, p)?,
-            )),
-            (ServerEngine::Tri(e), parked_tri, ServerPools::Tri(p)) => Ok(ServerBranch::Tri(
-                e.wake_branch_from_ddr5(parked_tri, p)?,
-            )),
+            ) => Ok(ServerBranch::Single(Self::wake_nvme_stage(e, 0, st, p)?)),
+            (ServerEngine::Dual(e), parked_dual, ServerPools::Dual(p)) => {
+                let crate::state_tree::ParkedHybridState::Dual { stage0, stage1 } = parked_dual
+                else {
+                    return Err(
+                        "cannot wake Single parked state onto DualQwen4V17Engine".into(),
+                    );
+                };
+                let b0 = Self::wake_nvme_stage(&e.stage0, 0, stage0, &mut p.p0)?;
+                let b1 = Self::wake_nvme_stage(&e.stage1, 1, stage1, &mut p.p1)?;
+                Ok(ServerBranch::Dual(DualCowBranch { b0, b1 }))
+            }
+            (ServerEngine::Tri(e), parked_tri, ServerPools::Tri(p)) => {
+                let crate::state_tree::ParkedHybridState::Tri {
+                    stage0,
+                    stage1,
+                    stage2,
+                } = parked_tri
+                else {
+                    return Err("cannot wake non-Tri parked state onto TriQwen4Engine".into());
+                };
+                let b0 = Self::wake_nvme_stage(&e.stage0, 0, stage0, &mut p.p0)?;
+                let b1 = Self::wake_nvme_stage(&e.stage1, 1, stage1, &mut p.p1)?;
+                let b2 = Self::wake_nvme_stage(&e.stage2, 2, stage2, &mut p.p2)?;
+                Ok(ServerBranch::Tri(TriCowBranch { b0, b1, b2 }))
+            }
             _ => Err("mismatched ServerEngine / ParkedHybridState / ServerPools mode".into()),
         }
     }

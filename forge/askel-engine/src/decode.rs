@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use askel_runtime::gguf::GgmlType;
+use askel_runtime::kv_transport::BlockKey;
 use askel_runtime::qwen4_block::{current_vm_rss_mib, max_abs_diff_f32};
 
 use crate::cuda_driver::CUdeviceptr;
@@ -12,12 +13,13 @@ use crate::engine::{
     Blk47CapturedStep, Blk47LoraWeights, FullAttnRefs, GpuDenseFfn, GpuMixer, GpuSsmWeights,
     HybridFfn, HybridQwen4V17Engine, K2StepTelemetry, MtpDraftResult, StepTelemetry,
 };
+use crate::kv_block_planner::DemoteVictim;
 use crate::moe_pool::K2ExpertEntry;
 use crate::paged_kv::{
     select_top_qsa_blocks, KV_PAGE_TOKENS, NATIVE_MAX_CTX, NATIVE_MAX_PAGES, QSA_BLOCKS_PER_PAGE,
     QSA_TOP_K_BLOCKS,
 };
-use crate::state_tree::{GpuSlabPool, HybridCowBranch};
+use crate::state_tree::{GpuSlabPool, HybridCowBranch, NvmeTierCtx};
 
 impl<'ctx> HybridQwen4V17Engine<'ctx> {
     pub(crate) fn run_ple_gpu_slot(
@@ -400,6 +402,181 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         Ok(())
     }
 
+    /// V72 planner-driven tier step for one QSA slot: LRU touch, per-step
+    /// protection, NVMe + DDR5 hydration of the win pages, the global
+    /// demotion pass (this branch's victims only), the quota-floor check, and
+    /// lossless over-fetch prefetch. Planner desync errors are surfaced —
+    /// they are wiring bugs and must fail loudly, never silently degrade.
+    /// V73 fail-soft wrapper: any tier error (transport quota/IO, corrupt block,
+    /// planner fault) degrades the branch to the legacy DDR5-only path instead
+    /// of aborting generation. The cold `SpilledNvme` pages are read back into
+    /// DDR5, the tier is detached, and this step's win pages are hydrated from
+    /// DDR5 so attention proceeds. Only an unreadable block (corrupt/dead store)
+    /// surfaces a controlled error — that data is regenerable via ledger replay.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn kv_planner_tier_step(
+        &mut self,
+        branch: &mut HybridCowBranch,
+        tier: &NvmeTierCtx,
+        kv_slot: usize,
+        prot: &[bool],
+        win_pages: &[usize],
+        clock: u64,
+        slot_tbl: usize,
+        pool: &mut GpuSlabPool<'ctx>,
+        kv_dim: usize,
+        count_quota_floor: bool,
+    ) -> Result<(), String> {
+        match self.kv_planner_tier_step_inner(
+            branch,
+            tier,
+            kv_slot,
+            prot,
+            win_pages,
+            clock,
+            slot_tbl,
+            pool,
+            kv_dim,
+            count_quota_floor,
+        ) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                eprintln!("askel: NVMe KV tier degraded to DDR5-only: {e}");
+                branch.recover_nvme_to_ddr5()?;
+                let st = self.stream.stream;
+                let hyd =
+                    branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, win_pages, kv_dim, clock)?;
+                self.kv_pages_hydrated_from_ddr5 += hyd as u64;
+                if hyd > 0 {
+                    self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn kv_planner_tier_step_inner(
+        &mut self,
+        branch: &mut HybridCowBranch,
+        tier: &NvmeTierCtx,
+        kv_slot: usize,
+        prot: &[bool],
+        win_pages: &[usize],
+        clock: u64,
+        slot_tbl: usize,
+        pool: &mut GpuSlabPool<'ctx>,
+        kv_dim: usize,
+        count_quota_floor: bool,
+    ) -> Result<(), String> {
+        let st = self.stream.stream;
+        let bid = tier.branch_id;
+        let slot32 = kv_slot as u32;
+
+        // Grow the planner residency tables to the branch's CURRENT page count
+        // (registration seeds `max_pages = 1`; prefill/decode allocations grow
+        // it — the planner must see every page before it can plan).
+        let max_pages = branch
+            .kv_k_pages
+            .iter()
+            .map(|l| l.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        tier.planner
+            .grow_branch(bid, branch.kv_k_pages.len(), max_pages)
+            .map_err(|e| format!("kv_planner_tier_step grow_branch(slot={kv_slot}): {e}"))?;
+
+        // Reap async prefetch completions into staging so this step's
+        // `take_staged` can hit (non-blocking peek; bounded wait only when
+        // completions are outstanding). Best-effort: sync reads cover misses.
+        let _ = tier.transport.prefetch_poll();
+
+        // 1. LRU freshness: the win pages are the hottest right now.
+        let win_u32: Vec<u32> = win_pages.iter().map(|&p| p as u32).collect();
+        tier.planner.touch(bid, slot32, &win_u32)?;
+
+        // 2. Protection mirrors `spill_lru_to_budget`: the appending page +
+        //    this step's win pages on the current slot, tail-2 on every other
+        //    slot. Protection is per-step (`plan_demotions` clears it after
+        //    victim selection).
+        let prot_pages: Vec<u32> = prot
+            .iter()
+            .enumerate()
+            .filter(|&(_, &p)| p)
+            .map(|(i, _)| i as u32)
+            .collect();
+        tier.planner.protect(bid, slot32, &prot_pages)?;
+        for (s, pages) in branch.kv_k_pages.iter().enumerate() {
+            if s == kv_slot || pages.is_empty() {
+                continue;
+            }
+            let tail: Vec<u32> = (pages.len().saturating_sub(2)..pages.len())
+                .map(|p| p as u32)
+                .collect();
+            tier.planner.protect(bid, s as u32, &tail)?;
+        }
+
+        // 3. Hydrate win pages: NVMe block tier first (staging hits + one
+        //    batched sync read), then DDR5 for `SpilledHost` pages.
+        let (n_nvme, _stall_us) = branch.hydrate_kv_pages_from_blocks(
+            self.ctx,
+            st,
+            pool,
+            kv_slot,
+            win_pages,
+            kv_dim,
+            clock,
+        )?;
+        let n_ddr5 = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, win_pages, kv_dim, clock)?;
+        self.kv_pages_hydrated_from_ddr5 += n_ddr5 as u64;
+        if n_nvme + n_ddr5 > 0 {
+            self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
+        }
+
+        // 4. Quota floor (paper: resident quota below ~8K tokens/request
+        //    degrades 3.8-5.6x) — counted once per decode step, on the first
+        //    QSA slot of the step. Prefill chunks pass `false` (the floor is a
+        //    decode working-set property, not a prefill one).
+        if count_quota_floor && kv_slot == 0 {
+            tier.planner.note_quota_floor(branch.resident_kv_page_pairs());
+        }
+
+        // 5. Global demotion pass. Victims for OTHER branches stay unexecuted:
+        //    they left the LRU at plan time and re-enter on their next touch
+        //    (self-healing), so single-branch decode executes only this
+        //    branch's victims.
+        let plan = tier.planner.plan_demotions()?;
+        let mine: Vec<DemoteVictim> = plan
+            .hbm_victims
+            .iter()
+            .chain(plan.nvme_victims.iter())
+            .filter(|v| v.branch == bid)
+            .copied()
+            .collect();
+        if !mine.is_empty() {
+            let (n_ddr5_moved, _n_nvme_moved) = branch.demote_pages(self.ctx, st, pool, kv_dim, &mine)?;
+            self.kv_pages_spilled_to_ddr5 += n_ddr5_moved as u64;
+        }
+
+        // 6. Lossless over-fetch: predict the NEXT step's win set (union of
+        //    this step's pages, the last step's, warm-up, ±1-page neighbors),
+        //    budget-capped, submitted async into the store's staging ring.
+        //    Predictions never change attention's selections — a mispredict
+        //    costs bandwidth only, never accuracy.
+        let prefetch = tier.planner.plan_prefetch(bid, slot32, &win_u32)?;
+        if !prefetch.is_empty() {
+            let keys: Vec<BlockKey> = prefetch.iter().map(|&(_, k)| k).collect();
+            // Best-effort: prefetch is lossless over-fetch, so a submit failure
+            // only costs bandwidth (sync reads cover the misses) — never abort.
+            match tier.transport.prefetch_submit(&keys) {
+                Ok(accepted) => tier.planner.note_prefetch_submitted(accepted),
+                Err(e) => eprintln!("askel: NVMe prefetch submit skipped ({e}); sync reads cover misses"),
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_full_attn_state_ptr(
         &mut self,
@@ -576,9 +753,40 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 self.qsa_evicted_blocks_total += evicted as u64;
                 self.qsa_sparse_steps += 1;
 
-                // V22 Live GDDR7 <-> DDR5 on-demand hydration of winning QSA Top-2048 pages
-                // (skip scan/alloc completely when KV paging is unbounded and 0 pages are spilled).
-                if self.kv_vram_page_budget < usize::MAX || branch.spilled_kv_page_pairs() > 0 {
+                // V22/V72 Live GDDR7 <-> DDR5 <-> NVMe on-demand hydration of winning QSA
+                // Top-2048 pages. A planner-attached branch runs the global tier step;
+                // otherwise the legacy per-branch DDR5 budget path (skip scan/alloc
+                // completely when KV paging is unbounded and 0 pages are spilled).
+                if let Some(tier) = branch.nvme.clone() {
+                    self.kv_access_clock += 1;
+                    let clock = self.kv_access_clock;
+                    let n_pages_cur = branch.kv_k_pages[kv_slot].len();
+                    let mut prot = vec![false; n_pages_cur];
+                    let mut win_pages: Vec<usize> = Vec::with_capacity(kept.len() / 2 + 2);
+                    if page_idx < n_pages_cur {
+                        prot[page_idx] = true;
+                        win_pages.push(page_idx);
+                    }
+                    for &b in &kept {
+                        let p = (b as usize) / QSA_BLOCKS_PER_PAGE;
+                        if p < n_pages_cur && !prot[p] {
+                            prot[p] = true;
+                            win_pages.push(p);
+                        }
+                    }
+                    self.kv_planner_tier_step(
+                        branch,
+                        &tier,
+                        kv_slot,
+                        &prot,
+                        &win_pages,
+                        clock,
+                        slot_tbl,
+                        pool,
+                        kv_dim,
+                        true,
+                    )?;
+                } else if self.kv_vram_page_budget < usize::MAX || branch.spilled_kv_page_pairs() > 0 {
                     self.kv_access_clock += 1;
                     let clock = self.kv_access_clock;
                     let n_pages_cur = branch.kv_k_pages[kv_slot].len();
@@ -633,14 +841,41 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             }
         }
         // Dense attention fallback (`seq_len <= indexer_top_k`): ensure pages `0..=page_idx` are hydrated!
-        if p_kept == 0 && (self.kv_vram_page_budget < usize::MAX || branch.spilled_kv_page_pairs() > 0) {
+        if p_kept == 0
+            && (self.kv_vram_page_budget < usize::MAX
+                || branch.spilled_kv_page_pairs() > 0
+                || branch.nvme.is_some())
+        {
             self.kv_access_clock += 1;
             let clock = self.kv_access_clock;
             let all_p: Vec<usize> = (0..=page_idx).collect();
-            let hyd = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, &all_p, kv_dim, clock)?;
-            self.kv_pages_hydrated_from_ddr5 += hyd as u64;
-            if hyd > 0 {
-                self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
+            if let Some(tier) = branch.nvme.clone() {
+                // Planner path: dense attention reads every page, so the whole
+                // range is both the win set and protected from demotion.
+                let mut prot = vec![false; branch.kv_k_pages[kv_slot].len()];
+                for &p in &all_p {
+                    if p < prot.len() {
+                        prot[p] = true;
+                    }
+                }
+                self.kv_planner_tier_step(
+                    branch,
+                    &tier,
+                    kv_slot,
+                    &prot,
+                    &all_p,
+                    clock,
+                    slot_tbl,
+                    pool,
+                    kv_dim,
+                    true,
+                )?;
+            } else {
+                let hyd = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, &all_p, kv_dim, clock)?;
+                self.kv_pages_hydrated_from_ddr5 += hyd as u64;
+                if hyd > 0 {
+                    self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
+                }
             }
         }
 

@@ -12,6 +12,8 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use askel_runtime::kv_transport::NvmeBlockRef;
+
 use crate::engine::{GpuSlabId, GpuSlabPool};
 
 /// Number of tokens stored per lazy `FP16` KV page (`16` tokens = `16 KiB` K + `16 KiB` V/layer).
@@ -94,13 +96,22 @@ pub fn compute_context_memory_plan(seq_len: usize) -> ContextMemoryPlan {
     }
 }
 
-/// One `16`-token `FP16` page in a tiered GDDR7 / DDR5 KV or QSA indexer page table.
+/// One `16`-token `FP16` page in a tiered GDDR7 / DDR5 / NVMe KV or QSA indexer
+/// page table.
 #[derive(Debug, Clone)]
 pub enum PagedKvSlot {
     /// Hot page resident in GDDR7 VRAM (O(1) CoW via `GpuSlabPool` refcount).
     Resident(GpuSlabId),
     /// Cold page spilled to host DDR5 RAM (`Arc` preserves O(1) CoW across forks).
     SpilledHost(Arc<Vec<u16>>),
+    /// Cold page demoted to the NVMe block tier: one immutable `32 KiB`
+    /// `[K ‖ V]` record (this slot is either the K or the V half; the engine
+    /// assembles/splits the pair) keyed by `(session, kv_slot, page,
+    /// generation)`. `Arc` preserves O(1) CoW across forks exactly like
+    /// `SpilledHost`; a CoW mutation re-spills under a bumped generation, so
+    /// sibling branches keep valid pre-mutation bytes. The QSA indexer tables
+    /// are never demoted here — scoring always reads the full index from VRAM.
+    SpilledNvme(Arc<NvmeBlockRef>),
 }
 
 impl PagedKvSlot {
@@ -119,7 +130,7 @@ impl PagedKvSlot {
     pub fn resident_id(&self) -> Option<GpuSlabId> {
         match *self {
             PagedKvSlot::Resident(id) => Some(id),
-            PagedKvSlot::SpilledHost(_) => None,
+            PagedKvSlot::SpilledHost(_) | PagedKvSlot::SpilledNvme(_) => None,
         }
     }
 }

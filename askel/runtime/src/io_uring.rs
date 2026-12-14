@@ -6,12 +6,23 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::os::fd::RawFd;
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(target_os = "linux")]
 use std::ptr;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{fence, AtomicU32, Ordering};
+
+/// One read/write request for the batched io_uring helpers. `addr` must stay
+/// valid and (for O_DIRECT) `KV_BLOCK_ALIGN`-aligned until the CQE is reaped.
+#[derive(Clone, Copy)]
+pub struct IoBatchReq {
+    pub fd: RawFd,
+    pub off: u64,
+    pub addr: *mut u8,
+    pub len: u32,
+}
 
 #[cfg(not(target_os = "linux"))]
 pub struct IoUring {
@@ -32,6 +43,30 @@ impl IoUring {
     pub fn read_file_exact(&mut self, _file: &std::fs::File, _total_len: usize) -> Result<Vec<u8>, String> {
         Err("io_uring is Linux-only".into())
     }
+
+    pub fn read_batches(&mut self, _reqs: &[IoBatchReq], _user_data_base: u64) -> Result<Vec<(u64, i32)>, String> {
+        Err("io_uring is Linux-only".into())
+    }
+
+    pub fn write_batches(&mut self, _reqs: &[IoBatchReq], _user_data_base: u64) -> Result<Vec<(u64, i32)>, String> {
+        Err("io_uring is Linux-only".into())
+    }
+
+    pub fn submit_read_batches(&mut self, _reqs: &[IoBatchReq], _user_data_base: u64) -> Result<(), String> {
+        Err("io_uring is Linux-only".into())
+    }
+
+    pub fn poll_peek(&mut self, _max: usize) -> Vec<(u64, i32)> {
+        Vec::new()
+    }
+
+    pub fn poll_wait(&mut self, _min_complete: u32) -> Result<Vec<(u64, i32)>, String> {
+        Err("io_uring is Linux-only".into())
+    }
+
+    pub fn open_direct_file(_path: &std::path::Path) -> Result<std::fs::File, String> {
+        Err("O_DIRECT open is Linux-only".into())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -51,6 +86,13 @@ const IORING_ENTER_GETEVENTS: u32 = 0x1;
 const IORING_OFF_SQ_RING: isize = 0x0;
 const IORING_OFF_CQ_RING: isize = 0x0800_0000;
 const IORING_OFF_SQES: isize = 0x1000_0000;
+
+const SYS_OPENAT: i64 = 257;
+const AT_FDCWD: i64 = -100;
+const O_RDWR: i32 = 0x2;
+const O_CREAT: i32 = 0x40;
+/// `0o40000` — bypass the page cache; buffer/offset/length must stay aligned.
+const O_DIRECT: i32 = 0x4000;
 
 const PROT_READ: i32 = 0x1;
 const PROT_WRITE: i32 = 0x2;
@@ -422,6 +464,158 @@ impl IoUring {
     pub fn read_file_exact(&mut self, file: &std::fs::File, total_len: usize) -> Result<Vec<u8>, String> {
         self.read_exact(file.as_raw_fd(), total_len)
     }
+
+    /// Free SQ slots before pushing a batch (the ring has no overflow path).
+    fn sq_free(&self) -> usize {
+        let tail = unsafe { (*self.sq_tail).load(Ordering::Relaxed) };
+        let head = unsafe { (*self.sq_head).load(Ordering::Acquire) };
+        (self.sq_ring_mask + 1) as usize - (tail.wrapping_sub(head) as usize)
+    }
+
+    fn check_batch_fits(&self, n: usize) -> Result<(), String> {
+        if n == 0 {
+            return Ok(());
+        }
+        if n > self.sq_free() {
+            return Err(format!(
+                "batch of {n} exceeds io_uring ring capacity ({} free SQ slots)",
+                self.sq_free()
+            ));
+        }
+        Ok(())
+    }
+
+    fn push_io_sqes(&mut self, opcode: u8, reqs: &[IoBatchReq], user_data_base: u64) {
+        for (i, req) in reqs.iter().enumerate() {
+            self.push_sqe(IoUringSqe {
+                opcode,
+                fd: req.fd,
+                off: req.off,
+                addr: req.addr as u64,
+                len: req.len,
+                user_data: user_data_base + i as u64,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Batched reads in ONE `io_uring_enter` (submit + wait for all CQEs).
+    /// `user_data` values are `user_data_base + index`; a negative CQE `res`
+    /// carries the errno for that request. Results are returned in REQUEST
+    /// order (CQEs may complete out of order). Callers keep every buffer alive
+    /// until this returns.
+    pub fn read_batches(&mut self, reqs: &[IoBatchReq], user_data_base: u64) -> Result<Vec<(u64, i32)>, String> {
+        self.check_batch_fits(reqs.len())?;
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.push_io_sqes(IORING_OP_READ, reqs, user_data_base);
+        let n = reqs.len() as u32;
+        let cqes = self.submit_and_wait(n, n)?;
+        order_batch_results(cqes, user_data_base, reqs.len())
+    }
+
+    /// Batched writes in ONE `io_uring_enter`, mirroring [`IoUring::read_batches`].
+    /// Results are returned in REQUEST order.
+    pub fn write_batches(&mut self, reqs: &[IoBatchReq], user_data_base: u64) -> Result<Vec<(u64, i32)>, String> {
+        self.check_batch_fits(reqs.len())?;
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.push_io_sqes(IORING_OP_WRITE, reqs, user_data_base);
+        let n = reqs.len() as u32;
+        let cqes = self.submit_and_wait(n, n)?;
+        order_batch_results(cqes, user_data_base, reqs.len())
+    }
+
+    /// Submit reads WITHOUT waiting (the prefetch path): CQEs arrive later and
+    /// are reaped by [`IoUring::poll_peek`] / [`IoUring::poll_wait`]. Buffers
+    /// must stay alive until the completions are reaped.
+    pub fn submit_read_batches(&mut self, reqs: &[IoBatchReq], user_data_base: u64) -> Result<(), String> {
+        self.check_batch_fits(reqs.len())?;
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        self.push_io_sqes(IORING_OP_READ, reqs, user_data_base);
+        let n = reqs.len() as u32;
+        self.submit_and_wait(n, 0).map(|_| ())
+    }
+
+    /// Drain whatever CQEs the kernel has already published, without a syscall.
+    pub fn poll_peek(&mut self, max: usize) -> Vec<(u64, i32)> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            let head = unsafe { (*self.cq_head).load(Ordering::Relaxed) };
+            let tail = unsafe { (*self.cq_tail).load(Ordering::Acquire) };
+            if head == tail {
+                break;
+            }
+            // SAFETY: the CQE is published (tail > head) and exclusively owned.
+            let cqe = unsafe { ptr::read(self.cqes.add((head & self.cq_ring_mask) as usize)) };
+            unsafe {
+                (*self.cq_head).store(head.wrapping_add(1), Ordering::Release);
+            }
+            self.cqes_completed += 1;
+            out.push((cqe.user_data, cqe.res));
+        }
+        out
+    }
+
+    /// Wait for (and reap) `min_complete` CQEs, submitting nothing new.
+    pub fn poll_wait(&mut self, min_complete: u32) -> Result<Vec<(u64, i32)>, String> {
+        self.submit_and_wait(0, min_complete)
+    }
+
+    /// Open (creating if needed) with `O_DIRECT | O_RDWR | O_CREAT`, mode 0644.
+    /// The KV tier's blocks are 32 KiB at 32 KiB-aligned offsets, satisfying
+    /// the alignment contract; callers that get an error here (filesystem
+    /// without O_DIRECT support) fall back to a buffered open.
+    pub fn open_direct_file(path: &std::path::Path) -> Result<std::fs::File, String> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut cstr = path.as_os_str().as_bytes().to_vec();
+        cstr.push(0);
+        let fd = unsafe {
+            syscall(
+                SYS_OPENAT,
+                AT_FDCWD,
+                cstr.as_ptr(),
+                O_RDWR | O_CREAT | O_DIRECT,
+                0o644u32,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "openat(O_DIRECT) {}: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `fd` is a fresh, exclusively-owned descriptor.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd as RawFd) })
+    }
+}
+
+/// Reorder batch CQEs into request order by `user_data` (io_uring may complete
+/// requests out of order). Errors on a foreign or missing completion rather than
+/// silently pairing a result with the wrong request's buffer.
+fn order_batch_results(cqes: Vec<(u64, i32)>, base: u64, n: usize) -> Result<Vec<(u64, i32)>, String> {
+    let mut slots: Vec<Option<(u64, i32)>> = (0..n).map(|_| None).collect();
+    for (ud, res) in cqes {
+        let idx = ud
+            .checked_sub(base)
+            .filter(|&i| (i as usize) < n)
+            .ok_or_else(|| {
+                format!(
+                    "io_uring batch CQE user_data {ud} outside [{base}, {})",
+                    base.saturating_add(n as u64)
+                )
+            })?;
+        slots[idx as usize] = Some((ud, res));
+    }
+    slots
+        .into_iter()
+        .map(|s| s.ok_or_else(|| "io_uring batch missing a completion".to_string()))
+        .collect()
 }
 
 impl Drop for IoUring {
@@ -443,8 +637,141 @@ pub use linux_imp::IoUring;
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::kv_transport::{AlignedBuf, KV_BLOCK_BYTES};
     use std::fs::OpenOptions;
     use std::os::fd::AsRawFd;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("askel-iouring-{tag}-{}.bin", std::process::id()))
+    }
+
+    #[test]
+    fn read_batches_single_enter_matches_sequential() {
+        let path = temp_path("batch-read");
+        let blocks: Vec<Vec<u8>> = (0..8u32)
+            .map(|b| (0..KV_BLOCK_BYTES).map(|i| ((b as usize + i) % 251) as u8).collect())
+            .collect();
+        let mut all = Vec::new();
+        for b in &blocks {
+            all.extend_from_slice(b);
+        }
+        std::fs::write(&path, &all).expect("write temp file");
+
+        let mut ring = IoUring::new(64).expect("io_uring_setup");
+        let f = OpenOptions::new().read(true).open(&path).expect("open temp");
+        let fd = f.as_raw_fd();
+        let mut bufs: Vec<AlignedBuf> = (0..8).map(|_| AlignedBuf::new().expect("aligned")).collect();
+        let reqs: Vec<IoBatchReq> = bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, b)| IoBatchReq {
+                fd,
+                off: (i * KV_BLOCK_BYTES) as u64,
+                addr: b.as_mut_slice().as_mut_ptr(),
+                len: KV_BLOCK_BYTES as u32,
+            })
+            .collect();
+        let cqes = ring.read_batches(&reqs, 1000).expect("batched read");
+        assert_eq!(cqes.len(), 8);
+        for (i, (ud, res)) in cqes.iter().enumerate() {
+            assert_eq!(*ud, 1000 + i as u64, "user_data maps to request index");
+            assert_eq!(*res, KV_BLOCK_BYTES as i32, "full-length read");
+            assert_eq!(bufs[i].as_slice(), blocks[i].as_slice());
+        }
+        assert!(ring.sqes_submitted >= 8);
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn submit_read_batches_then_poll_reaps_all() {
+        let path = temp_path("batch-poll");
+        std::fs::write(&path, vec![7u8; KV_BLOCK_BYTES * 4]).expect("write temp file");
+        let mut ring = IoUring::new(64).expect("io_uring_setup");
+        let f = OpenOptions::new().read(true).open(&path).expect("open temp");
+        let mut bufs: Vec<AlignedBuf> = (0..4).map(|_| AlignedBuf::new().expect("aligned")).collect();
+        let reqs: Vec<IoBatchReq> = bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(i, b)| IoBatchReq {
+                fd: f.as_raw_fd(),
+                off: (i * KV_BLOCK_BYTES) as u64,
+                addr: b.as_mut_slice().as_mut_ptr(),
+                len: KV_BLOCK_BYTES as u32,
+            })
+            .collect();
+        ring.submit_read_batches(&reqs, 0).expect("submit without wait");
+        let mut reaped = ring.poll_peek(reqs.len()).len();
+        if reaped < reqs.len() {
+            let more = ring.poll_wait((reqs.len() - reaped) as u32).expect("poll wait");
+            reaped += more.len();
+        }
+        assert_eq!(reaped, reqs.len());
+        for b in &bufs {
+            assert!(b.iter().all(|&x| x == 7));
+        }
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_direct_file_roundtrip_and_misaligned_einval() {
+        let path = temp_path("o-direct");
+        let _ = std::fs::remove_file(&path);
+        let mut ring = IoUring::new(32).expect("io_uring_setup");
+        let w = IoUring::open_direct_file(&path).expect("O_DIRECT open (create)");
+        let mut src = AlignedBuf::new().expect("aligned src");
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(13) & 0xFF) as u8;
+        }
+        let cqes = ring
+            .write_batches(
+                &[IoBatchReq {
+                    fd: w.as_raw_fd(),
+                    off: 0,
+                    addr: src.as_slice().as_ptr() as *mut u8,
+                    len: KV_BLOCK_BYTES as u32,
+                }],
+                0,
+            )
+            .expect("direct write");
+        assert_eq!(cqes[0].1, KV_BLOCK_BYTES as i32);
+        drop(w);
+
+        let r = IoUring::open_direct_file(&path).expect("O_DIRECT open (read)");
+        let mut dst = AlignedBuf::new().expect("aligned dst");
+        let ok = ring
+            .read_batches(
+                &[IoBatchReq {
+                    fd: r.as_raw_fd(),
+                    off: 0,
+                    addr: dst.as_mut_slice().as_mut_ptr(),
+                    len: KV_BLOCK_BYTES as u32,
+                }],
+                0,
+            )
+            .expect("aligned direct read");
+        assert_eq!(ok[0].1, KV_BLOCK_BYTES as i32);
+        assert_eq!(dst.as_slice(), src.as_slice());
+
+        // Misaligned destination (offset +64, length -64): O_DIRECT rejects it.
+        let mut bad = AlignedBuf::new().expect("aligned base");
+        let bad_slice = &mut bad.as_mut_slice()[64..];
+        let res = ring
+            .read_batches(
+                &[IoBatchReq {
+                    fd: r.as_raw_fd(),
+                    off: 0,
+                    addr: bad_slice.as_mut_ptr(),
+                    len: (KV_BLOCK_BYTES - 64) as u32,
+                }],
+                0,
+            )
+            .expect("batched call");
+        assert!(res[0].1 < 0, "misaligned O_DIRECT read must fail, got {}", res[0].1);
+        drop(r);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn raw_linux_io_uring_write_fsync_and_read_roundtrip() {

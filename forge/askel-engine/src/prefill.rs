@@ -16,7 +16,7 @@ use crate::paged_kv::{
     select_top_qsa_blocks, KV_PAGE_TOKENS, NATIVE_MAX_PAGES, QSA_BLOCKS_PER_PAGE,
     QSA_TOP_K_BLOCKS,
 };
-use crate::state_tree::{GpuSlabPool, HybridCowBranch};
+use crate::state_tree::{GpuSlabPool, HybridCowBranch, NvmeTierCtx};
 
 impl<'ctx> HybridQwen4V17Engine<'ctx> {
     pub(crate) fn launch_hc_mix_batch(&self, hc: &GpuHcMixer<'ctx>, batch: usize) -> Result<(), String> {
@@ -1212,10 +1212,24 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                 if !need_sparse {
                     // Dense causal across all `batch` tokens in ONE parallel kernel launch (`0` CPU syncs)!
                     let all_p: Vec<usize> = (0..=end_page).collect();
-                    let hyd = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, &all_p, kv_dim, clock)?;
-                    self.kv_pages_hydrated_from_ddr5 += hyd as u64;
-                    if hyd > 0 {
-                        self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
+                    if let Some(tier) = branch.nvme.clone() {
+                        // V72 planner path: dense attention reads every page, so
+                        // the whole range is the win set and fully protected.
+                        let mut prot = vec![false; branch.kv_k_pages[kv_slot].len()];
+                        for &p in &all_p {
+                            if p < prot.len() {
+                                prot[p] = true;
+                            }
+                        }
+                        self.kv_planner_tier_step(
+                            branch, &tier, kv_slot, &prot, &all_p, clock, 0, pool, kv_dim, false,
+                        )?;
+                    } else {
+                        let hyd = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, &all_p, kv_dim, clock)?;
+                        self.kv_pages_hydrated_from_ddr5 += hyd as u64;
+                        if hyd > 0 {
+                            self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
+                        }
                     }
                     if self.use_flash_attn && head_dim == 256 {
                         let mut pqg = self.sc.batch.q_and_gate.ptr;
@@ -1378,21 +1392,39 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                         }
                         self.kv_access_clock += 1;
                         let sub_clock = self.kv_access_clock;
-                        let hyd = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, &win_pages, kv_dim, sub_clock)?;
-                        let sp = branch.spill_lru_to_budget(
-                            self.ctx,
-                            st,
-                            pool,
-                            kv_dim,
-                            self.kv_vram_page_budget,
-                            kv_slot,
-                            &prot,
-                            2,
-                        )?;
-                        self.kv_pages_hydrated_from_ddr5 += hyd as u64;
-                        self.kv_pages_spilled_to_ddr5 += sp as u64;
-                        if hyd > 0 || sp > 0 {
-                            self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
+                        if let Some(tier) = branch.nvme.clone() {
+                            // V72 planner path: same tier step as decode (the
+                            // legacy per-branch budget spill is superseded by
+                            // the planner's global demotion pass).
+                            self.kv_planner_tier_step(
+                                branch,
+                                &tier,
+                                kv_slot,
+                                &prot,
+                                &win_pages,
+                                sub_clock,
+                                0,
+                                pool,
+                                kv_dim,
+                                false,
+                            )?;
+                        } else {
+                            let hyd = branch.hydrate_kv_pages(self.ctx, st, pool, kv_slot, &win_pages, kv_dim, sub_clock)?;
+                            let sp = branch.spill_lru_to_budget(
+                                self.ctx,
+                                st,
+                                pool,
+                                kv_dim,
+                                self.kv_vram_page_budget,
+                                kv_slot,
+                                &prot,
+                                2,
+                            )?;
+                            self.kv_pages_hydrated_from_ddr5 += hyd as u64;
+                            self.kv_pages_spilled_to_ddr5 += sp as u64;
+                            if hyd > 0 || sp > 0 {
+                                self.upload_kv_page_tables(kv_slot, 0, pool, branch)?;
+                            }
                         }
                         let n_kept_sub = sub_len * top_blocks;
                         self.pin.b_kept_blocks.as_mut_slice()[..n_kept_sub]
@@ -1432,8 +1464,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
                     }
                 }
 
-                // After FullAttn finishes this layer, enforce VRAM KV page budget (keep tail 2 pages hot!)
-                if self.kv_vram_page_budget < usize::MAX {
+                // After FullAttn finishes this layer, enforce VRAM KV page budget (keep tail 2 pages hot!).
+                // Skipped when a planner is attached: the global demotion pass already ran in
+                // the sub-batch tier step and its protection mirrors this tail rule.
+                if self.kv_vram_page_budget < usize::MAX && branch.nvme.is_none() {
                     let n_pages_cur = branch.kv_k_pages[kv_slot].len();
                     let mut prot_tail = vec![false; n_pages_cur];
                     for p in n_pages_cur.saturating_sub(2)..n_pages_cur {
@@ -1471,6 +1505,13 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             Some(vis) => vis.n_pos(),
             None => batch,
         };
+
+        // V72 warm-up (paper: persist the last `min(L_ext, warmup_tokens)`
+        // tokens of every QSA layer to the NVMe tier and stage them so the
+        // first decode steps hit the prefetch ring instead of sync misses).
+        if let Some(tier) = branch.nvme.clone() {
+            self.kv_planner_warmup(branch, &tier, pool)?;
+        }
 
         // Preserve final token's `res_hc` in `sc.res_hc[0]` so `run_mtp_draft` works seamlessly!
         let last_res_ptr = self.sc.batch.res_hc.ptr + ((batch - 1) * hc_dim * 4) as u64;
@@ -1513,6 +1554,68 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             fast_path_hit: false,
             logits,
         })
+    }
+
+    /// V72 warm-up pass at the end of a prefill call: record each slot's tail
+    /// pages with the planner, persist what `plan_warmup_persist` selects, then
+    /// submit prefetches for the warm-up set so the first decode steps find
+    /// blocks in the staging ring. Best-effort staging: the reap is bounded and
+    /// whatever is still in flight completes at the next decode hook's poll.
+    fn kv_planner_warmup(
+        &mut self,
+        branch: &mut HybridCowBranch,
+        tier: &NvmeTierCtx,
+        pool: &mut GpuSlabPool<'ctx>,
+    ) -> Result<(), String> {
+        let st = self.stream.stream;
+        let bid = tier.branch_id;
+        let warmup_tokens = tier.planner.warmup_tokens();
+        let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+        let tail_pages_per_slot = warmup_tokens.div_ceil(KV_PAGE_TOKENS);
+        // Grow first: `note_warmup` filters pages beyond the planner's
+        // registered `max_pages`.
+        let max_pages = branch
+            .kv_k_pages
+            .iter()
+            .map(|l| l.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        tier.planner
+            .grow_branch(bid, branch.kv_k_pages.len(), max_pages)
+            .map_err(|e| format!("kv_planner_warmup grow_branch: {e}"))?;
+        for kv_slot in 0..branch.kv_k_pages.len() {
+            let n_pages = branch.kv_k_pages[kv_slot].len();
+            if n_pages == 0 {
+                continue;
+            }
+            let tail: Vec<u32> = (n_pages.saturating_sub(tail_pages_per_slot)..n_pages)
+                .map(|p| p as u32)
+                .collect();
+            tier.planner.note_warmup(bid, kv_slot as u32, &tail)?;
+        }
+        let items = tier.planner.plan_warmup_persist(bid)?;
+        if !items.is_empty() {
+            branch.persist_warmup_pages(self.ctx, st, pool, kv_dim, &items)?;
+        }
+        // Stage the warm-up set for the first decode steps (per-call budget
+        // caps; the store's staging ring caps acceptance).
+        for kv_slot in 0..branch.kv_k_pages.len() {
+            let prefetch = tier.planner.plan_prefetch(bid, kv_slot as u32, &[])?;
+            if !prefetch.is_empty() {
+                let keys: Vec<askel_runtime::kv_transport::BlockKey> =
+                    prefetch.iter().map(|&(_, k)| k).collect();
+                // Best-effort over-fetch: a submit failure costs bandwidth only.
+                match tier.transport.prefetch_submit(&keys) {
+                    Ok(accepted) => tier.planner.note_prefetch_submitted(accepted),
+                    Err(e) => eprintln!("askel: NVMe warm-up prefetch skipped ({e})"),
+                }
+            }
+        }
+        // Bounded reap so the first decode step hits staging for whatever
+        // completed; the remainder is reaped by the next decode hook's poll.
+        let _ = tier.transport.prefetch_poll();
+        Ok(())
     }
 
 }

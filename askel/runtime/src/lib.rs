@@ -13,6 +13,9 @@ pub mod consent;
 pub mod gguf;
 pub mod grammar;
 pub mod io_uring;
+#[cfg(unix)]
+pub mod kv_nvme;
+pub mod kv_transport;
 pub mod mcp_server;
 pub mod quant_k;
 pub mod qwen4_block;

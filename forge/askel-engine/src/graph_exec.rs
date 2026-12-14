@@ -1397,7 +1397,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         branch: &mut HybridCowBranch,
     ) -> Result<StepTelemetry, String> {
         let pos = branch.tokens_committed;
-        if self.kv_vram_page_budget < usize::MAX || branch.spilled_kv_page_pairs() > 0 {
+        if self.kv_vram_page_budget < usize::MAX
+            || branch.spilled_kv_page_pairs() > 0
+            || self.kv_planner.is_some()
+        {
             return self.forward_stage_k1_fast(
                 token_id,
                 incoming_res_hc,
@@ -1571,7 +1574,10 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         branch: &mut HybridCowBranch,
     ) -> Result<(K2StepTelemetry, HybridCowBranch), String> {
         let pos0 = branch.tokens_committed;
-        if self.kv_vram_page_budget < usize::MAX || branch.spilled_kv_page_pairs() > 0 {
+        if self.kv_vram_page_budget < usize::MAX
+            || branch.spilled_kv_page_pairs() > 0
+            || self.kv_planner.is_some()
+        {
             return self.forward_stage_k2_slow_with_mid(
                 tok0,
                 tok1,
@@ -2556,6 +2562,7 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             || self.cfg.n_embd % 32 != 0
             || self.kv_vram_page_budget < usize::MAX
             || branch.spilled_kv_page_pairs() > 0
+            || self.kv_planner.is_some()
             || (self.cfg.expert_count > 0 && !self.hot_cache.is_layer_fully_resident(self.layers.len()))
         {
             return Ok(None);

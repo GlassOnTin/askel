@@ -424,6 +424,7 @@ fn run_gate1_cpu_safe(tmp: &Path) -> Result<Value, String> {
             idx_pooled_k: Arc::new(vec![0x3800u16; 4]),
             last_used: 9,
             was_resident: true,
+            nvme_block: None,
         }]],
         gpu_slabs_released: 4,
     });
