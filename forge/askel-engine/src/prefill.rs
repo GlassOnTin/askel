@@ -1584,6 +1584,13 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
         tier.planner
             .grow_branch(bid, branch.kv_k_pages.len(), max_pages)
             .map_err(|e| format!("kv_planner_warmup grow_branch: {e}"))?;
+        // V74: seed the planner's residency view from the branch's slot
+        // tables. Grown pages start `Absent`; without this pass no page is
+        // eligible for warm-up persist or budget demotion (V72 Gate-2 run 1:
+        // the store stayed manifest-only — the tier never engaged).
+        for kv_slot in 0..branch.kv_k_pages.len() {
+            branch.sync_planner_slot(tier, kv_slot)?;
+        }
         for kv_slot in 0..branch.kv_k_pages.len() {
             let n_pages = branch.kv_k_pages[kv_slot].len();
             if n_pages == 0 {

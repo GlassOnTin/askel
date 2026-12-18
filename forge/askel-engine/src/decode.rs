@@ -534,6 +534,21 @@ impl<'ctx> HybridQwen4V17Engine<'ctx> {
             self.upload_kv_page_tables(kv_slot, slot_tbl, pool, branch)?;
         }
 
+        // 3b. V74: report branch-side page states for the win set and the
+        //     slot tail. Pages the engine appends during decode register
+        //     `Absent` in the planner; without this sync they never become
+        //     Resident there, so the budget planner sees an empty working set
+        //     (V72 Gate-2 run 1: the tier never engaged).
+        let mut sync_pages: Vec<u32> = win_u32.clone();
+        let n_pages_cur = branch.kv_k_pages[kv_slot].len();
+        for p in n_pages_cur.saturating_sub(2)..n_pages_cur {
+            let p32 = p as u32;
+            if !sync_pages.contains(&p32) {
+                sync_pages.push(p32);
+            }
+        }
+        branch.sync_planner_pages(tier, kv_slot, &sync_pages)?;
+
         // 4. Quota floor (paper: resident quota below ~8K tokens/request
         //    degrades 3.8-5.6x) — counted once per decode step, on the first
         //    QSA slot of the step. Prefill chunks pass `false` (the floor is a

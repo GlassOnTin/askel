@@ -309,9 +309,17 @@ fn run_maps_audit() -> Result<Value, String> {
 fn main() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut artifact_dir: Option<PathBuf> = None;
+    let mut skip_loc = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            // V74 grew state_tree.rs past the V73 cap (sync helpers + their
+            // test); the raised cap lives in v74_verify. --skip-loc re-runs
+            // the V73 behavioral receipts without the stale ratchet.
+            "--skip-loc" => {
+                skip_loc = true;
+                i += 1;
+            }
             "--artifact-dir" if i + 1 < args.len() => {
                 artifact_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -324,7 +332,12 @@ fn main() -> Result<(), String> {
 
     println!("=== Askel V73 Verification (CPU-only; NVMe KV tier hardening) ===");
     let t0 = Instant::now();
-    let loc = run_loc_caps()?;
+    let loc = if skip_loc {
+        println!("[Gate H6] LOC caps skipped (--skip-loc; the V74 cap table is the current authority)");
+        json!({ "skipped": true })
+    } else {
+        run_loc_caps()?
+    };
     let maps = run_maps_audit()?;
     let h1 = run_cqe_interleave()?;
     let h2 = run_degrade_latch()?;
@@ -351,9 +364,12 @@ fn main() -> Result<(), String> {
     let receipt_path = artifact.join("receipt.json");
     fs::write(&receipt_path, serde_json::to_string_pretty(&receipt).map_err(|e| e.to_string())?)
         .map_err(|e| format!("write receipt: {e}"))?;
+    let loc_label = match loc["rows_checked"].as_u64() {
+        Some(n) => format!("{n} rows"),
+        None => "skipped (--skip-loc)".to_string(),
+    };
     println!(
-        "[Gate PASS] loc={} rows | maps clean | H1 CQE disjoint | H2 degrade latch | H3 torn-tail | H4 orphan sweep | H5 exact IO | {} ms",
-        loc["rows_checked"].as_u64().unwrap_or(0),
+        "[Gate PASS] loc={loc_label} | maps clean | H1 CQE disjoint | H2 degrade latch | H3 torn-tail | H4 orphan sweep | H5 exact IO | {} ms",
         total_ms as u64,
     );
     println!("=== V73 HARDENING PASSED (receipt: {}) ===", receipt_path.display());

@@ -514,6 +514,57 @@ impl HybridCowBranch {
         self.nvme = Some(ctx);
     }
 
+    /// Map a K/V page slot to the planner's page state (the same mapping
+    /// seeds fork children and woken branches).
+    fn planner_state_of(slot: &PagedKvSlot) -> PageState {
+        match slot {
+            PagedKvSlot::Resident(_) => PageState::Resident,
+            PagedKvSlot::SpilledHost(_) => PageState::Ddr5,
+            PagedKvSlot::SpilledNvme(bref) => PageState::Nvme(bref.key),
+        }
+    }
+
+    /// V74: report the branch's true page states to the NVMe planner for
+    /// `pages` of one KV slot. The planner registers freshly grown pages
+    /// `Absent`; without this sync the prefill working set (and decode-
+    /// appended pages) never becomes visible to `plan_demotions` /
+    /// `plan_warmup_persist`, and the tier cannot engage (V72 Gate-2 run 1:
+    /// the store stayed manifest-only for a whole decode). Out-of-range
+    /// pages are ignored; repeated entries are no-ops in
+    /// `register_existing_states`.
+    pub fn sync_planner_pages(
+        &self,
+        tier: &NvmeTierCtx,
+        kv_slot: usize,
+        pages: &[u32],
+    ) -> Result<(), String> {
+        let Some(k_pages) = self.kv_k_pages.get(kv_slot) else {
+            return Ok(());
+        };
+        let states: Vec<(u32, PageState)> = pages
+            .iter()
+            .copied()
+            .filter(|p| (*p as usize) < k_pages.len())
+            .map(|p| (p, Self::planner_state_of(&k_pages[p as usize])))
+            .collect();
+        if states.is_empty() {
+            return Ok(());
+        }
+        tier.planner
+            .register_existing_states(tier.branch_id, kv_slot as u32, &states)
+            .map_err(|e| format!("sync_planner_pages(kv_slot={kv_slot}): {e}"))
+    }
+
+    /// V74: `sync_planner_pages` over one KV slot's whole page range — the
+    /// prefill-end seeding pass.
+    pub fn sync_planner_slot(&self, tier: &NvmeTierCtx, kv_slot: usize) -> Result<(), String> {
+        let Some(k_pages) = self.kv_k_pages.get(kv_slot) else {
+            return Ok(());
+        };
+        let pages: Vec<u32> = (0..k_pages.len() as u32).collect();
+        self.sync_planner_pages(tier, kv_slot, &pages)
+    }
+
     /// Ensure pages `0..=page_idx` exist, hydrate ONLY `page_idx` if spilled, and make ONLY `page_idx`
     /// exclusively mutable (`refcount == 1`). Does NOT blindly hydrate cold spilled pages `0..page_idx`!
     pub fn ensure_page_mutable_kv<'ctx>(
@@ -2723,6 +2774,91 @@ mod tests {
         other => panic!("expected SpilledHost, got {other:?}"),
     }
     let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// V74: the planner registers grown pages `Absent`, so without the
+    /// branch-state sync an engine path that never spills can demote nothing
+    /// and the tier stays inert (V72 Gate-2 run 1: manifest-only store). This
+    /// drives the exact contract the prefill/decode call sites rely on: the
+    /// sync publishes the branch's true states, after which the DDR5
+    /// high-water selects victims and the demotion writes real blocks.
+    #[cfg(unix)]
+    #[test]
+    fn sync_planner_pages_engages_budget_demotion() {
+        use askel_runtime::kv_nvme::{NvmeKvBlockStore, NvmeStoreConfig};
+        use crate::kv_block_planner::PlannerConfig;
+
+        let dir = std::env::temp_dir().join(format!("askel-v74-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Arc::new(
+            NvmeKvBlockStore::open(&dir, "v74-model", "v74-ledger", NvmeStoreConfig::default())
+                .expect("open store"),
+        );
+        let transport: Arc<dyn KvBlockTransport> = store.clone();
+        let planner = Arc::new(GlobalKvPlanner::new(
+            Arc::clone(&transport),
+            PlannerConfig {
+                ddr5_high_water_pages: 1,
+                ..PlannerConfig::default()
+            },
+        ));
+        planner.register_branch(7, 42, 1, 4).expect("register");
+
+        let kv_elems = wi5_kv_elems();
+        let pages: Vec<(Vec<u16>, Vec<u16>)> = (0..4u32)
+            .map(|p| {
+                let k: Vec<u16> = (0..kv_elems as u32)
+                    .map(|i| (i.wrapping_mul(37 + p) % 0x8000) as u16)
+                    .collect();
+                let v: Vec<u16> = (0..kv_elems as u32)
+                    .map(|i| (i.wrapping_mul(91 - p) % 0x8000) as u16)
+                    .collect();
+                (k, v)
+            })
+            .collect();
+        let tier = NvmeTierCtx {
+            transport: Arc::clone(&transport),
+            planner: Arc::clone(&planner),
+            branch_id: 7,
+        };
+        let mut branch = wi5_branch(Some(tier.clone()), pages);
+
+        // Grown pages are `Absent`: nothing is eligible, nothing demotes.
+        planner.grow_branch(7, 1, 4).expect("grow");
+        assert_eq!(planner.stats().ddr5_page_pairs, 0);
+        assert_eq!(
+            planner.plan_demotions().expect("plan cold").nvme_victims.len(),
+            0
+        );
+
+        // The sync publishes the branch's states; the high-water now selects
+        // the oldest `4 - 1 = 3` pages as NVMe victims.
+        branch.sync_planner_slot(&tier, 0).expect("sync");
+        assert_eq!(planner.stats().ddr5_page_pairs, 4);
+        let plan = planner.plan_demotions().expect("plan warm");
+        let victims: Vec<u32> = plan.nvme_victims.iter().map(|v| v.page).collect();
+        assert_eq!(victims, vec![0, 1, 2]);
+
+        // Executing the plan writes real blocks and mirrors the transition.
+        let moved = branch
+            .demote_pages_to_nvme(&plan.nvme_victims)
+            .expect("demote");
+        assert_eq!(moved, 3);
+        assert_eq!(store.used_bytes(), 3 * 32 * 1024);
+        let st = planner.stats();
+        assert_eq!(st.nvme_pages, 3);
+        assert_eq!(st.ddr5_page_pairs, 1);
+        // Re-planning is bounded by the high-water.
+        assert_eq!(
+            planner
+                .plan_demotions()
+                .expect("plan again")
+                .nvme_victims
+                .len(),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
