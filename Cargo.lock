@@ -31,29 +31,29 @@ checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
 name = "askel-bindgen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "askel-gb202",
 ]
 
 [[package]]
 name = "askel-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "askel-runtime",
 ]
 
 [[package]]
 name = "askel-gb202"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "askel-host"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "askel-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "askel-gb202",
  "askel-trajectories",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "askel-serve"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "askel-engine",
  "askel-runtime",
@@ -78,11 +78,11 @@ dependencies = [
 
 [[package]]
 name = "askel-trajectories"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "askel-verify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "askel-engine",
  "askel-gb202",
